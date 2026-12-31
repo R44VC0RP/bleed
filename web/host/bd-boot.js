@@ -248,13 +248,16 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     }
   }
 
-  const loadWasmData = (url, fn) => fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null)).then(async (ab) => {
-    if (!ab || destroyed || !app || typeof fn !== "function") return;
+  const fetchWasmData = (url) => fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+  const applyWasmData = async (abP, getFn) => {
+    const ab = await abP;
+    if (!ab || destroyed || !app) return;
     await new Promise((r) => setTimeout(r, 0));
-    if (destroyed || !app) return;
+    const fn = getFn();
+    if (destroyed || !app || typeof fn !== "function") return;
     const len = app.writeIn(new Uint8Array(ab));
     handleRet(withWasm(() => fn(app.handle, app.inPtr, len) >>> 0));
-  }).catch(noop);
+  };
   const ML_MODELS = ["auto", "fast", "hd", "ultra"];
   let mlP = null, mlInst = null;
   const getMl = () => (mlP ||= import("/js/bd-ml.js").then((m) => (mlInst = m.createBdMl({
@@ -291,7 +294,14 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   };
   const ensureFonts = () => {
     if (!app || destroyed) return Promise.resolve();
-    if (!fontsP) { if (fontsTimer) { win.clearTimeout(fontsTimer); fontsTimer = 0; } fontsP = loadWasmData("/data/fonts-catalog.json", app.ex.bd_load_fonts_catalog).then(() => loadWasmData("/data/fonts-vibe.bin", app?.ex?.bd_load_fonts_vibe)).finally(() => { fontsDone = true; }); }
+    if (!fontsP) {
+      if (fontsTimer) { win.clearTimeout(fontsTimer); fontsTimer = 0; }
+      const catP = fetchWasmData("/data/fonts-catalog.json");
+      const vibeP = fetchWasmData("/data/fonts-vibe.bin");
+      fontsP = applyWasmData(catP, () => app?.ex?.bd_load_fonts_catalog).catch(noop)
+        .then(() => applyWasmData(vibeP, () => app?.ex?.bd_load_fonts_vibe).catch(noop))
+        .finally(() => { fontsDone = true; });
+    }
     return fontsP;
   };
 
@@ -904,7 +914,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   if (win.__bdDesktop) sendExt({ op: "host.env", desktop: true });
   if (doc.hasFocus?.()) sendExt({ op: "win.focus" });
   flushIn(); syncResize(true); runFrame(true, 16.67);
-  fontsTimer = win.setTimeout(() => { fontsTimer = 0; if (win.requestIdleCallback) win.requestIdleCallback(() => void ensureFonts(), { timeout: 1500 }); else void ensureFonts(); }, 300);
+  fontsTimer = win.setTimeout(() => { fontsTimer = 0; void ensureFonts(); }, 0);
   const swDisabled = new URLSearchParams(win.location?.search || "").get("sw") === "0";
   let swTimer = 0;
   if (!qaMode && !swDisabled && !win.__bdDesktop && win.isSecureContext && "serviceWorker" in navigator) {
