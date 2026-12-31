@@ -152,7 +152,8 @@ $patches = @(
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-clipboard.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-cursor.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-open-urls.patch'),
-    (Join-Path $Root 'apps\desktop\patches\pkg-ui-dawn-cache.patch')
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-dawn-cache.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-startup.patch')
 )
 $stageAbs = [System.IO.Path]::GetFullPath($StageDir)
 $prevCeil = $env:GIT_CEILING_DIRECTORIES
@@ -186,6 +187,9 @@ if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\mac\shell_m
 }
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\wgpu_linux.c') -SimpleMatch 'bd_dawn_fill_cache_desc')) {
     throw 'build-desktop: UI dawn-cache patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\win\d3d12_win.c') -SimpleMatch 'flush_pending_uploads')) {
+    throw 'build-desktop: UI startup patch was skipped'
 }
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)

@@ -74,6 +74,13 @@ uint32_t bd_c2d_height(uint64_t s);
 uint32_t bd_c2d_stride(uint64_t s);
 // Flushes pending drawing and returns pointer to premultiplied RGBA8 pixels.
 uint64_t bd_c2d_pixels_ptr(uint64_t s);
+// Zero-swizzle access to the backend's native premultiplied 8-bit pixels
+// (BGRA8 when bd_c2d_native_is_bgra() != 0, else RGBA8). Call
+// bd_c2d_pixels_unlock() once the upload finishes.
+uint32_t bd_c2d_native_is_bgra(void);
+uint64_t bd_c2d_pixels_ptr_native(uint64_t s);
+uint32_t bd_c2d_native_stride(uint64_t s);
+void     bd_c2d_pixels_unlock(uint64_t s);
 
 // State stack and transforms.
 void bd_c2d_save(uint64_t s);

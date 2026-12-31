@@ -9,8 +9,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
 #include <unknwn.h>
 
+#include <dawn/native/D3DBackend.h>
 #include <dawn/native/DawnNative.h>
 #include <webgpu/webgpu.h>
 
@@ -211,4 +214,72 @@ extern "C" WGPUInstance bd_dawn_create_instance_win(const WGPUInstanceDescriptor
     WGPUInstanceDescriptor copy = desc ? *desc : WGPUInstanceDescriptor{};
     copy.nextInChain = reinterpret_cast<WGPUChainedStruct *>(&dawn_desc);
     return wgpuCreateInstance(&copy);
+}
+
+static bool env_is_one_win(const char *name) {
+    char buf[8];
+    DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+    return n == 1u && buf[0] == '1';
+}
+
+// Queries ID3D12Device::GetAdapterLuid in C++ to avoid the MSVC hidden-sret
+// ABI mismatch in C COBJMACROS for virtual methods returning LUID by value.
+extern "C" int bd_dawn_d3d12_luid_win(void *d3d12_dev, uint32_t *out_low, int32_t *out_high) {
+    if (!d3d12_dev || !out_low || !out_high) return 0;
+    auto *dev = static_cast<ID3D12Device *>(d3d12_dev);
+    LUID luid = dev->GetAdapterLuid();
+    if (luid.LowPart == 0 && luid.HighPart == 0) return 0;
+    *out_low = static_cast<uint32_t>(luid.LowPart);
+    *out_high = static_cast<int32_t>(luid.HighPart);
+    return 1;
+}
+
+// Mirrors pkg/ui/win/d3d12_win.c adapter selection so background Dawn prewarm
+// targets the same D3D12 adapter (and skips prewarm when debug layer or WARP
+// overrides are requested so EnableDebugLayer runs before D3D12CreateDevice).
+extern "C" int bd_dawn_pick_default_luid_win(uint32_t *out_low, int32_t *out_high) {
+    if (!out_low || !out_high) return 0;
+    if (env_is_one_win("BLOOD_UI_D3D12_DEBUG") ||
+        env_is_one_win("BLOOD_UI_FORCE_WARP") ||
+        env_is_one_win("BLOOD_UI_PREFER_WARP")) {
+        return 0;
+    }
+    IDXGIFactory6 *factory = nullptr;
+    if (FAILED(CreateDXGIFactory2(0u, IID_PPV_ARGS(&factory))) || !factory) return 0;
+    int found = 0;
+    for (UINT idx = 0u;; idx++) {
+        IDXGIAdapter1 *adapter = nullptr;
+        HRESULT hr = factory->EnumAdapterByGpuPreference(
+            idx, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IID_PPV_ARGS(&adapter));
+        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !adapter) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        HRESULT hd = adapter->GetDesc1(&desc);
+        adapter->Release();
+        bool is_basic = (desc.VendorId == 0x1414u && desc.DeviceId == 0x008cu);
+        if (SUCCEEDED(hd) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0u && !is_basic) {
+            *out_low = static_cast<uint32_t>(desc.AdapterLuid.LowPart);
+            *out_high = static_cast<int32_t>(desc.AdapterLuid.HighPart);
+            found = 1;
+            break;
+        }
+    }
+    factory->Release();
+    return found;
+}
+
+extern "C" WGPUFuture bd_dawn_request_adapter_luid_win(
+    WGPUInstance inst,
+    const WGPURequestAdapterOptions *base_opts,
+    uint32_t luid_low,
+    int32_t luid_high,
+    WGPURequestAdapterCallbackInfo cb) {
+    dawn::native::d3d::RequestAdapterOptionsLUID lo;
+    lo.adapterLUID.LowPart = static_cast<DWORD>(luid_low);
+    lo.adapterLUID.HighPart = static_cast<LONG>(luid_high);
+    lo.nextInChain = base_opts ? reinterpret_cast<wgpu::ChainedStruct *>(
+                                     const_cast<WGPUChainedStruct *>(base_opts->nextInChain))
+                               : nullptr;
+    WGPURequestAdapterOptions copy = base_opts ? *base_opts : WGPURequestAdapterOptions{};
+    copy.nextInChain = reinterpret_cast<WGPUChainedStruct *>(&lo);
+    return wgpuInstanceRequestAdapter(inst, &copy, cb);
 }

@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,8 +50,11 @@ typedef struct C2dState {
 
 typedef struct BdC2d {
     uint32_t         w, h, stride;
+    uint32_t         active_w, active_h;
     cairo_surface_t *surf;
     cairo_t         *cr;
+    PangoLayout     *lay;
+    uint32_t         lay_gen;
     uint8_t         *rgba;
     size_t           rgba_cap;
     int              dirty;
@@ -60,6 +64,7 @@ typedef struct BdC2d {
 } BdC2d;
 
 static pthread_mutex_t g_fc_mu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint g_fc_gen = 1u;
 
 static void state_default(C2dState *st) {
     memset(st, 0, sizeof(*st));
@@ -83,6 +88,7 @@ static int rebuild(BdC2d *s, uint32_t w, uint32_t h) {
     if (w == 0) w = 1;
     if (h == 0) h = 1;
     if (w > 16384 || h > 16384) return 0;
+    if (s->lay) { g_object_unref(s->lay); s->lay = NULL; }
     if (s->cr) { cairo_destroy(s->cr); s->cr = NULL; }
     if (s->surf) { cairo_surface_destroy(s->surf); s->surf = NULL; }
     s->surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)w, (int)h);
@@ -90,14 +96,7 @@ static int rebuild(BdC2d *s, uint32_t w, uint32_t h) {
     s->cr = cairo_create(s->surf);
     if (!s->cr || cairo_status(s->cr) != CAIRO_STATUS_SUCCESS) return 0;
     s->w = w; s->h = h; s->stride = w * 4u;
-    size_t need = (size_t)s->stride * h;
-    if (need > s->rgba_cap) {
-        uint8_t *np = (uint8_t *)malloc(need);
-        if (!np) return 0;
-        free(s->rgba);
-        s->rgba = np;
-        s->rgba_cap = need;
-    }
+    s->active_w = w; s->active_h = h;
     for (int i = 0; i <= s->top; i++) state_release(&s->stack[i]);
     s->top = 0;
     state_default(&s->stack[0]);
@@ -119,6 +118,7 @@ void bd_c2d_destroy(uint64_t hs) {
     BdC2d *s = P(BdC2d *, hs);
     if (!s) return;
     for (int i = 0; i <= s->top; i++) state_release(&s->stack[i]);
+    if (s->lay) g_object_unref(s->lay);
     if (s->cr) cairo_destroy(s->cr);
     if (s->surf) cairo_surface_destroy(s->surf);
     free(s->rgba);
@@ -131,10 +131,20 @@ uint32_t bd_c2d_resize(uint64_t hs, uint32_t w, uint32_t h, uint32_t grow_only) 
     if (w == 0) w = 1;
     if (h == 0) h = 1;
     if (grow_only) {
-        if (s->w >= w && s->h >= h && s->cr) return 1u;
-        return rebuild(s, s->w > w ? s->w : w, s->h > h ? s->h : h) ? 1u : 0u;
+        if (s->w >= w && s->h >= h && s->cr) {
+            if (w > s->active_w || h > s->active_h) s->dirty = 1;
+            s->active_w = w; s->active_h = h;
+            return 1u;
+        }
+        if (!rebuild(s, s->w > w ? s->w : w, s->h > h ? s->h : h)) return 0u;
+        s->active_w = w; s->active_h = h;
+        return 1u;
     }
-    if (s->w == w && s->h == h && s->cr) return 1u;
+    if (s->w == w && s->h == h && s->cr) {
+        if (w > s->active_w || h > s->active_h) s->dirty = 1;
+        s->active_w = w; s->active_h = h;
+        return 1u;
+    }
     return rebuild(s, w, h) ? 1u : 0u;
 }
 
@@ -156,25 +166,62 @@ uint32_t bd_c2d_stride(uint64_t hs) { return hs ? P(BdC2d *, hs)->stride : 0u; }
 
 uint64_t bd_c2d_pixels_ptr(uint64_t hs) {
     BdC2d *s = P(BdC2d *, hs);
-    if (!s || !s->surf || !s->rgba) return 0;
+    if (!s || !s->surf) return 0;
+    size_t need = (size_t)s->stride * s->h;
+    if (need > s->rgba_cap) {
+        uint8_t *np = (uint8_t *)malloc(need);
+        if (!np) return 0;
+        free(s->rgba);
+        s->rgba = np;
+        s->rgba_cap = need;
+        s->dirty = 1;
+    }
     cairo_surface_flush(s->surf);
     if (s->dirty) {
         const uint8_t *src = cairo_image_surface_get_data(s->surf);
         int cs = cairo_image_surface_get_stride(s->surf);
-        for (uint32_t y = 0; y < s->h; y++) {
-            const uint8_t *sr = src + (size_t)y * (size_t)cs;
-            uint8_t *dr = s->rgba + (size_t)y * s->stride;
-            for (uint32_t x = 0; x < s->w; x++) {
-                dr[x * 4u + 0] = sr[x * 4u + 2];
-                dr[x * 4u + 1] = sr[x * 4u + 1];
-                dr[x * 4u + 2] = sr[x * 4u + 0];
-                dr[x * 4u + 3] = sr[x * 4u + 3];
+        uint32_t sw = (s->active_w > 0 && s->active_w <= s->w) ? s->active_w : s->w;
+        uint32_t sh = (s->active_h > 0 && s->active_h <= s->h) ? s->active_h : s->h;
+        for (uint32_t y = 0; y < sh; y++) {
+            const uint32_t *sr = (const uint32_t *)(const void *)(src + (size_t)y * (size_t)cs);
+            uint32_t *dr = (uint32_t *)(void *)(s->rgba + (size_t)y * s->stride);
+            for (uint32_t x = 0; x < sw; x++) {
+                uint32_t px = sr[x];
+                dr[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
             }
         }
         s->dirty = 0;
     }
     return H(s->rgba);
 }
+uint32_t bd_c2d_native_is_bgra(void) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return 1u;
+#else
+    return 0u;
+#endif
+}
+uint64_t bd_c2d_pixels_ptr_native(uint64_t hs) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    BdC2d *s = P(BdC2d *, hs);
+    if (!s || !s->surf) return 0;
+    cairo_surface_flush(s->surf);
+    return H(cairo_image_surface_get_data(s->surf));
+#else
+    return bd_c2d_pixels_ptr(hs);
+#endif
+}
+uint32_t bd_c2d_native_stride(uint64_t hs) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    BdC2d *s = P(BdC2d *, hs);
+    if (!s || !s->surf) return 0u;
+    int cs = cairo_image_surface_get_stride(s->surf);
+    return cs > 0 ? (uint32_t)cs : 0u;
+#else
+    return bd_c2d_stride(hs);
+#endif
+}
+void bd_c2d_pixels_unlock(uint64_t hs) { (void)hs; }
 
 void bd_c2d_save(uint64_t hs) {
     BdC2d *s = P(BdC2d *, hs);
@@ -508,7 +555,10 @@ static PangoFontDescription *make_pango_desc(const char *families, float size_px
 }
 
 static void apply_pango_attrs(PangoLayout *lay, double letter_spacing, const char *features) {
-    if (fabs(letter_spacing) <= 1e-4 && (!features || !features[0])) return;
+    if (fabs(letter_spacing) <= 1e-4 && (!features || !features[0])) {
+        pango_layout_set_attributes(lay, NULL);
+        return;
+    }
     PangoAttrList *al = pango_attr_list_new();
     if (fabs(letter_spacing) > 1e-4) {
         pango_attr_list_insert(al, pango_attr_letter_spacing_new((int)llround(letter_spacing * PANGO_SCALE)));
@@ -550,11 +600,20 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
     BdC2d *s = P(BdC2d *, hs);
     if (!s || !s->cr || !text || len == 0) return;
     C2dState *st = &s->stack[s->top];
-    PangoLayout *lay = pango_cairo_create_layout(s->cr);
-    configure_text(pango_layout_get_context(lay));
+    uint32_t gen = atomic_load_explicit(&g_fc_gen, memory_order_acquire);
+    if (!s->lay || s->lay_gen != gen) {
+        if (s->lay) g_object_unref(s->lay);
+        s->lay = pango_cairo_create_layout(s->cr);
+        configure_text(pango_layout_get_context(s->lay));
+        pango_layout_set_single_paragraph_mode(s->lay, TRUE);
+        s->lay_gen = gen;
+    } else {
+        pango_cairo_update_layout(s->cr, s->lay);
+        configure_text(pango_layout_get_context(s->lay));
+    }
+    PangoLayout *lay = s->lay;
     PangoFontDescription *desc = make_pango_desc(st->families, st->font_size, st->font_weight, st->font_flags);
     pango_layout_set_font_description(lay, desc);
-    pango_layout_set_single_paragraph_mode(lay, TRUE);
     apply_pango_attrs(lay, st->letter_spacing, st->features);
     pango_layout_set_text(lay, (const char *)text, (int)len);
     PangoRectangle logical;
@@ -584,7 +643,6 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
     cairo_new_path(s->cr);
     if (saved) { cairo_append_path(s->cr, saved); cairo_path_destroy(saved); }
     pango_font_description_free(desc);
-    g_object_unref(lay);
     s->dirty = 1;
 }
 
@@ -602,29 +660,74 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
     if (features && tn) memcpy(feat, features, tn);
     feat[tn] = '\0';
 
-    PangoFontMap *fm = pango_cairo_font_map_get_default();
-    PangoContext *pc = pango_font_map_create_context(fm);
-    configure_text(pc);
+    // Cache PangoContext/PangoLayout and per-font ascent/descent per thread;
+    // pango_context_get_metrics dominates repeated measure_run calls on Linux.
+    typedef struct MetricsSlot {
+        uint32_t gen;
+        uint32_t weight;
+        uint32_t flags;
+        uint32_t size_bits;
+        float    ascent;
+        float    descent;
+        char     fam[256];
+    } MetricsSlot;
+    enum { kMetricsSlots = 128 };
+    static _Thread_local PangoContext *tl_pc = NULL;
+    static _Thread_local PangoLayout  *tl_lay = NULL;
+    static _Thread_local uint32_t      tl_gen = 0u;
+    static _Thread_local MetricsSlot   tl_mc[kMetricsSlots];
+
+    uint32_t gen = atomic_load_explicit(&g_fc_gen, memory_order_acquire);
+    if (!tl_pc || !tl_lay || tl_gen != gen) {
+        if (tl_lay) { g_object_unref(tl_lay); tl_lay = NULL; }
+        if (tl_pc) { g_object_unref(tl_pc); tl_pc = NULL; }
+        PangoFontMap *fm = pango_cairo_font_map_get_default();
+        tl_pc = pango_font_map_create_context(fm);
+        configure_text(tl_pc);
+        tl_lay = pango_layout_new(tl_pc);
+        pango_layout_set_single_paragraph_mode(tl_lay, TRUE);
+        tl_gen = gen;
+    }
+
     PangoFontDescription *desc = make_pango_desc(fam, size_px, weight, flags);
-    PangoFontMetrics *m = pango_context_get_metrics(pc, desc, NULL);
-    float ascent = m ? (float)pango_font_metrics_get_ascent(m) / (float)PANGO_SCALE : size_px * 0.8f;
-    float descent = m ? (float)pango_font_metrics_get_descent(m) / (float)PANGO_SCALE : size_px * 0.2f;
-    if (m) pango_font_metrics_unref(m);
+    uint32_t size_bits = 0u;
+    memcpy(&size_bits, &size_px, sizeof(size_bits));
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < fn; i++) { h ^= (uint8_t)fam[i]; h *= 16777619u; }
+    h = (h ^ size_bits) * 16777619u;
+    h = (h ^ weight) * 16777619u;
+    h = (h ^ flags) * 16777619u;
+    MetricsSlot *slot = &tl_mc[h & (kMetricsSlots - 1u)];
+    float ascent = 0.0f, descent = 0.0f;
+    if (slot->gen == gen && slot->size_bits == size_bits &&
+        slot->weight == weight && slot->flags == flags &&
+        strcmp(slot->fam, fam) == 0) {
+        ascent = slot->ascent;
+        descent = slot->descent;
+    } else {
+        PangoFontMetrics *m = pango_context_get_metrics(tl_pc, desc, NULL);
+        ascent = m ? (float)pango_font_metrics_get_ascent(m) / (float)PANGO_SCALE : size_px * 0.8f;
+        descent = m ? (float)pango_font_metrics_get_descent(m) / (float)PANGO_SCALE : size_px * 0.2f;
+        if (m) pango_font_metrics_unref(m);
+        slot->gen = gen;
+        slot->size_bits = size_bits;
+        slot->weight = weight;
+        slot->flags = flags;
+        slot->ascent = ascent;
+        slot->descent = descent;
+        memcpy(slot->fam, fam, fn + 1u);
+    }
 
     float width = 0.0f;
     if (text && text_len > 0) {
-        PangoLayout *lay = pango_layout_new(pc);
-        pango_layout_set_font_description(lay, desc);
-        pango_layout_set_single_paragraph_mode(lay, TRUE);
-        apply_pango_attrs(lay, isfinite(letter_spacing) ? letter_spacing : 0.0, feat);
-        pango_layout_set_text(lay, (const char *)text, (int)text_len);
+        pango_layout_set_font_description(tl_lay, desc);
+        apply_pango_attrs(tl_lay, isfinite(letter_spacing) ? letter_spacing : 0.0, feat);
+        pango_layout_set_text(tl_lay, (const char *)text, (int)text_len);
         PangoRectangle logical;
-        pango_layout_get_extents(lay, NULL, &logical);
+        pango_layout_get_extents(tl_lay, NULL, &logical);
         width = (float)logical.width / (float)PANGO_SCALE;
-        g_object_unref(lay);
     }
     pango_font_description_free(desc);
-    g_object_unref(pc);
     memcpy(out + 0, &width, 4);
     memcpy(out + 4, &ascent, 4);
     memcpy(out + 8, &descent, 4);
@@ -651,8 +754,12 @@ uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len,
     pthread_mutex_lock(&g_fc_mu);
     FcConfig *cfg = FcConfigGetCurrent();
     FcBool ok = cfg ? FcConfigAppFontAddFile(cfg, (const FcChar8 *)path) : FcFalse;
-    if (ok) pango_font_map_changed(pango_cairo_font_map_get_default());
-    else close(fd);
+    if (ok) {
+        pango_font_map_changed(pango_cairo_font_map_get_default());
+        atomic_fetch_add_explicit(&g_fc_gen, 1u, memory_order_release);
+    } else {
+        close(fd);
+    }
     pthread_mutex_unlock(&g_fc_mu);
     return ok ? 1u : 0u;
 }
@@ -667,7 +774,10 @@ uint32_t bd_c2d_register_font_file(const uint8_t *alias, size_t alias_len,
     pthread_mutex_lock(&g_fc_mu);
     FcConfig *cfg = FcConfigGetCurrent();
     FcBool ok = cfg ? FcConfigAppFontAddFile(cfg, (const FcChar8 *)cpath) : FcFalse;
-    if (ok) pango_font_map_changed(pango_cairo_font_map_get_default());
+    if (ok) {
+        pango_font_map_changed(pango_cairo_font_map_get_default());
+        atomic_fetch_add_explicit(&g_fc_gen, 1u, memory_order_release);
+    }
     pthread_mutex_unlock(&g_fc_mu);
     return ok ? 1u : 0u;
 }

@@ -19,7 +19,9 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -41,13 +43,25 @@ ComPtr<IWICImagingFactory> g_wic;
 ComPtr<IDWriteInMemoryFontFileLoader> g_mem_loader;
 ComPtr<IDWriteFontSetBuilder1> g_font_set_builder;
 ComPtr<IDWriteFontCollection1> g_custom_fonts;
+ComPtr<IDWriteFontCollection> g_sys_fonts;
 uint32_t g_font_key_seq = 0;
+std::atomic<uint32_t> g_font_gen{1u};
+std::atomic<bool> g_factories_ready{false};
 
-bool ensure_factories() {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_d2d) {
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_d2d.GetAddressOf()))) return false;
-    }
+struct FmtCacheSlot {
+    uint32_t gen = 0;
+    uint32_t size_bits = 0;
+    uint32_t weight = 0;
+    uint32_t flags = 0;
+    std::string families;
+    ComPtr<IDWriteTextFormat> fmt;
+};
+constexpr size_t kFmtCacheSlots = 64;
+FmtCacheSlot g_fmt_cache[kFmtCacheSlots];
+
+// Initializes DirectWrite alone without touching COM apartment state so font
+// registration can run before pkg/ui initializes STA COM for windowed mode.
+bool ensure_dwrite_locked() {
     if (!g_dw) {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                        reinterpret_cast<IUnknown **>(g_dw.GetAddressOf())))) return false;
@@ -57,11 +71,31 @@ bool ensure_factories() {
             (void)g_dw5->CreateFontSetBuilder(&g_font_set_builder);
         }
     }
+    return true;
+}
+
+bool ensure_dwrite() {
+    if (g_factories_ready.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return ensure_dwrite_locked();
+}
+
+bool ensure_factories() {
+    if (g_factories_ready.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_d2d) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_d2d.GetAddressOf()))) return false;
+    }
+    if (!ensure_dwrite_locked()) return false;
     if (!g_wic) {
         (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                     IID_PPV_ARGS(&g_wic)))) return false;
     }
+    if (!g_sys_fonts && g_dw) {
+        (void)g_dw->GetSystemFontCollection(&g_sys_fonts, FALSE);
+    }
+    g_factories_ready.store(true, std::memory_order_release);
     return true;
 }
 
@@ -145,7 +179,10 @@ void composite_pixel(BYTE *src, const BYTE *dst, uint32_t op, int coverage) {
 
 struct BdC2d {
     uint32_t w = 0, h = 0, stride = 0;
+    uint32_t active_w = 0, active_h = 0;
     ComPtr<IWICBitmap> bmp;
+    ComPtr<IWICBitmapLock> read_lock;
+    uint32_t read_stride = 0;
     ComPtr<ID2D1RenderTarget> rt;
     ComPtr<ID2D1PathGeometry> geom;
     ComPtr<ID2D1GeometrySink> sink;
@@ -153,7 +190,23 @@ struct BdC2d {
     bool sink_closed = true;
     bool drawing = false;
     bool dirty = true;
-    std::vector<uint8_t> rgba;
+    bool freshly_cleared = false;
+    uint8_t *rgba = nullptr;
+    size_t rgba_cap = 0;
+
+    ~BdC2d() { read_lock.Reset(); std::free(rgba); }
+    void unlock_read() { read_lock.Reset(); read_stride = 0; }
+    bool ensure_rgba() {
+        size_t need = static_cast<size_t>(stride) * h;
+        if (need <= rgba_cap) return true;
+        auto *np = static_cast<uint8_t *>(std::malloc(need));
+        if (!np) return false;
+        std::free(rgba);
+        rgba = np;
+        rgba_cap = need;
+        dirty = true;
+        return true;
+    }
     std::vector<State> stack;
     // Transparent layers composite over existing pixels when popped. A clear
     // inside such a layer cannot erase the reused scratch bitmap underneath.
@@ -183,6 +236,7 @@ struct BdC2d {
         for (auto it = clips.rbegin(); it != clips.rend(); ++it) it->pop(rt.Get());
     }
     void begin_draw() {
+        unlock_read();
         if (!drawing && rt) { rt->BeginDraw(); push_clips(); drawing = true; }
     }
     void end_draw() {
@@ -194,16 +248,20 @@ struct BdC2d {
     template<class Draw> void paint(Draw draw) { paint(draw, st().composite); }
     template<class Draw> void paint(Draw draw, uint32_t op) {
         dirty = true;
+        freshly_cleared = false;
         if (op == BD_C2D_COMP_SOURCE_OVER) {
             begin_draw();
             draw();
             return;
         }
         end_draw();
-        if (FAILED(bmp->CopyPixels(nullptr, stride, UINT(rgba.size()), rgba.data()))) return;
+        unlock_read();
+        size_t total = static_cast<size_t>(stride) * h;
+        if (!ensure_rgba()) return;
+        if (FAILED(bmp->CopyPixels(nullptr, stride, UINT(total), rgba))) return;
         std::vector<uint8_t> mask;
         if (!clips.empty()) {
-            mask.resize(rgba.size());
+            mask.resize(total);
             ComPtr<ID2D1SolidColorBrush> white;
             if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &white))) return;
             rt->BeginDraw();
@@ -225,9 +283,9 @@ struct BdC2d {
         for (uint32_t y = 0; y < h; ++y) {
             BYTE *row = data + size_t(y) * pitch;
             size_t start = size_t(y) * stride;
-            if (FAILED(hr)) { std::memcpy(row, rgba.data() + start, stride); continue; }
+            if (FAILED(hr)) { std::memcpy(row, rgba + start, stride); continue; }
             for (uint32_t x = 0; x < stride; x += 4) {
-                const BYTE *dst = rgba.data() + start + x;
+                const BYTE *dst = rgba + start + x;
                 int coverage = mask.empty() ? 255 : mask[start + x + 3];
                 composite_pixel(row + x, dst, op, coverage);
             }
@@ -300,7 +358,7 @@ struct BdC2d {
         if (!ensure_factories()) return false;
         nw = std::max(1u, nw); nh = std::max(1u, nh);
         if (nw > 16384u || nh > 16384u) return false;
-        end_draw(); clips.clear();
+        end_draw(); unlock_read(); clips.clear();
         close_sink(); geom.Reset(); rt.Reset(); bmp.Reset();
         if (FAILED(g_wic->CreateBitmap(nw, nh, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp))) return false;
         D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties(
@@ -310,20 +368,37 @@ struct BdC2d {
         if (FAILED(g_d2d->CreateWicBitmapRenderTarget(bmp.Get(), &rtp, &rt))) return false;
         rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         w = nw; h = nh; stride = nw * 4u;
-        rgba.resize(static_cast<size_t>(stride) * nh);
+        active_w = nw; active_h = nh;
         stack.clear();
         stack.emplace_back();
         begin_draw();
         rt->Clear(D2D1::ColorF(0, 0, 0, 0));
         dirty = true;
+        freshly_cleared = true;
         return true;
     }
 };
 
 ComPtr<IDWriteTextFormat> make_text_format(const std::string &families, float size_px, uint32_t weight, uint32_t flags) {
     if (!ensure_factories()) return nullptr;
-    ComPtr<IDWriteFontCollection> sys_col;
-    (void)g_dw->GetSystemFontCollection(&sys_col, FALSE);
+    uint32_t gen = g_font_gen.load(std::memory_order_acquire);
+    uint32_t size_bits = 0;
+    std::memcpy(&size_bits, &size_px, sizeof(size_bits));
+    uint32_t hv = 2166136261u;
+    for (unsigned char ch : families) { hv ^= ch; hv *= 16777619u; }
+    hv = (hv ^ size_bits) * 16777619u;
+    hv = (hv ^ weight) * 16777619u;
+    hv = (hv ^ flags) * 16777619u;
+    size_t slot_ix = hv & (kFmtCacheSlots - 1u);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        FmtCacheSlot &cs = g_fmt_cache[slot_ix];
+        if (cs.fmt && cs.gen == gen && cs.size_bits == size_bits &&
+            cs.weight == weight && cs.flags == flags && cs.families == families) {
+            return cs.fmt;
+        }
+    }
+    IDWriteFontCollection *sys_col = g_sys_fonts.Get();
     IDWriteFontCollection *chosen_col = nullptr;
     std::wstring chosen = L"Segoe UI";
     size_t i = 0;
@@ -352,7 +427,17 @@ ComPtr<IDWriteTextFormat> make_text_format(const std::string &families, float si
     float sz = (std::isfinite(size_px) && size_px > 0.25f) ? size_px : 12.0f;
     ComPtr<IDWriteTextFormat> fmt;
     (void)g_dw->CreateTextFormat(chosen.c_str(), chosen_col, dw, ds, DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &fmt);
-    if (fmt) fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (fmt) {
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        std::lock_guard<std::mutex> lk(g_mu);
+        FmtCacheSlot &cs = g_fmt_cache[slot_ix];
+        cs.gen = gen;
+        cs.size_bits = size_bits;
+        cs.weight = weight;
+        cs.flags = flags;
+        cs.families = families;
+        cs.fmt = fmt;
+    }
     return fmt;
 }
 
@@ -406,10 +491,20 @@ void bd_c2d_destroy(uint64_t hs) {
 uint32_t bd_c2d_resize(uint64_t hs, uint32_t w, uint32_t h, uint32_t grow_only) {
     auto *s = S(hs); if (!s) return 0u;
     if (grow_only) {
-        if (s->w >= w && s->h >= h && s->rt) return 1u;
-        return s->rebuild(std::max(s->w, w), std::max(s->h, h)) ? 1u : 0u;
+        if (s->w >= w && s->h >= h && s->rt) {
+            if (w > s->active_w || h > s->active_h) s->dirty = true;
+            s->active_w = w; s->active_h = h;
+            return 1u;
+        }
+        if (!s->rebuild(std::max(s->w, w), std::max(s->h, h))) return 0u;
+        s->active_w = w; s->active_h = h;
+        return 1u;
     }
-    if (s->w == w && s->h == h && s->rt) return 1u;
+    if (s->w == w && s->h == h && s->rt) {
+        if (w > s->active_w || h > s->active_h) s->dirty = true;
+        s->active_w = w; s->active_h = h;
+        return 1u;
+    }
     return s->rebuild(w, h) ? 1u : 0u;
 }
 void bd_c2d_reset_state(uint64_t hs) {
@@ -423,14 +518,56 @@ uint32_t bd_c2d_stride(uint64_t hs) { return hs ? S(hs)->stride : 0u; }
 uint64_t bd_c2d_pixels_ptr(uint64_t hs) {
     auto *s = S(hs); if (!s || !s->bmp) return 0;
     s->end_draw();
+    s->unlock_read();
+    if (!s->ensure_rgba()) return 0;
     if (s->dirty) {
-        WICRect rc = { 0, 0, static_cast<INT>(s->w), static_cast<INT>(s->h) };
-        if (SUCCEEDED(s->bmp->CopyPixels(&rc, s->stride, static_cast<UINT>(s->rgba.size()), s->rgba.data()))) {
-            for (size_t i = 0; i + 3 < s->rgba.size(); i += 4) std::swap(s->rgba[i], s->rgba[i + 2]);
+        uint32_t sw = (s->active_w > 0 && s->active_w <= s->w) ? s->active_w : s->w;
+        uint32_t sh = (s->active_h > 0 && s->active_h <= s->h) ? s->active_h : s->h;
+        WICRect rc = { 0, 0, static_cast<INT>(sw), static_cast<INT>(sh) };
+        ComPtr<IWICBitmapLock> lock;
+        UINT pitch = 0, len = 0;
+        BYTE *src = nullptr;
+        if (SUCCEEDED(s->bmp->Lock(&rc, WICBitmapLockRead, &lock)) &&
+            SUCCEEDED(lock->GetStride(&pitch)) &&
+            SUCCEEDED(lock->GetDataPointer(&len, &src)) && src) {
+            for (uint32_t y = 0; y < sh; y++) {
+                const auto *sr = reinterpret_cast<const uint32_t *>(src + static_cast<size_t>(y) * pitch);
+                auto *dr = reinterpret_cast<uint32_t *>(s->rgba + static_cast<size_t>(y) * s->stride);
+                for (uint32_t x = 0; x < sw; x++) {
+                    uint32_t px = sr[x];
+                    dr[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+                }
+            }
         }
         s->dirty = false;
     }
-    return H(s->rgba.data());
+    return H(s->rgba);
+}
+uint32_t bd_c2d_native_is_bgra(void) { return 1u; }
+uint64_t bd_c2d_pixels_ptr_native(uint64_t hs) {
+    auto *s = S(hs); if (!s || !s->bmp) return 0;
+    s->end_draw();
+    s->unlock_read();
+    WICRect rc = { 0, 0, static_cast<INT>(s->w), static_cast<INT>(s->h) };
+    ComPtr<IWICBitmapLock> lock;
+    UINT pitch = 0, len = 0;
+    BYTE *src = nullptr;
+    if (FAILED(s->bmp->Lock(&rc, WICBitmapLockRead, &lock)) ||
+        FAILED(lock->GetStride(&pitch)) ||
+        FAILED(lock->GetDataPointer(&len, &src)) || !src) {
+        return 0;
+    }
+    s->read_lock = std::move(lock);
+    s->read_stride = static_cast<uint32_t>(pitch);
+    return H(src);
+}
+uint32_t bd_c2d_native_stride(uint64_t hs) {
+    auto *s = S(hs);
+    if (!s) return 0u;
+    return s->read_stride ? s->read_stride : s->stride;
+}
+void bd_c2d_pixels_unlock(uint64_t hs) {
+    if (auto *s = S(hs)) s->unlock_read();
 }
 void bd_c2d_save(uint64_t hs) {
     auto *s = S(hs); if (!s || s->stack.size() >= 64) return;
@@ -452,7 +589,7 @@ void bd_c2d_set_transform(uint64_t hs, float a, float b, float c, float d, float
 
 void bd_c2d_clear_rect(uint64_t hs, float x, float y, float w, float h) {
     auto *s = S(hs); if (!s || !s->rt) return;
-    if (!w || !h) return;
+    if (!w || !h || s->freshly_cleared) return;
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
     const auto &m = s->st().ctm;
@@ -637,6 +774,8 @@ void bd_c2d_set_shadow(uint64_t hs, float blur, float ox, float oy, float r, flo
 void bd_c2d_put_rgba(uint64_t hs, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *rgba, size_t len) {
     auto *s = S(hs); if (!s || !s->bmp || !rgba || x >= s->w || y >= s->h) return;
     s->end_draw();
+    s->unlock_read();
+    s->freshly_cleared = false;
     uint32_t cw = std::min(w, s->w - x), ch = std::min(h, s->h - y);
     WICRect rc = { static_cast<INT>(x), static_cast<INT>(y), static_cast<INT>(cw), static_cast<INT>(ch) };
     ComPtr<IWICBitmapLock> lock;
@@ -661,6 +800,7 @@ void bd_c2d_put_rgba(uint64_t hs, uint32_t x, uint32_t y, uint32_t w, uint32_t h
 void bd_c2d_draw_surface(uint64_t hdst, uint64_t hsrc, float dx, float dy, float dw, float dh) {
     auto *dst = S(hdst), *src = S(hsrc); if (!dst || !src || !dst->rt || !src->bmp) return;
     src->end_draw();
+    src->unlock_read();
     ComPtr<ID2D1Bitmap> b;
     if (FAILED(dst->rt->CreateBitmapFromWicBitmap(src->bmp.Get(), &b))) return;
     dst->paint([&] {
@@ -729,7 +869,7 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len, float size_
 
 uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len, const uint8_t *data, size_t data_len) {
     (void)alias; (void)alias_len;
-    if (!data || data_len < 4 || !ensure_factories()) return 0u;
+    if (!data || data_len < 4 || !ensure_dwrite()) return 0u;
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_dw5 || !g_mem_loader || !g_font_set_builder) return 0u;
     uint32_t key = ++g_font_key_seq;
@@ -740,12 +880,14 @@ uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len, cons
     ComPtr<IDWriteFontSet> fs;
     if (FAILED(g_font_set_builder->CreateFontSet(&fs))) return 0u;
     g_custom_fonts.Reset();
-    return SUCCEEDED(g_dw5->CreateFontCollectionFromFontSet(fs.Get(), &g_custom_fonts)) ? 1u : 0u;
+    bool ok = SUCCEEDED(g_dw5->CreateFontCollectionFromFontSet(fs.Get(), &g_custom_fonts));
+    g_font_gen.fetch_add(1u, std::memory_order_release);
+    return ok ? 1u : 0u;
 }
 
 uint32_t bd_c2d_register_font_file(const uint8_t *alias, size_t alias_len, const uint8_t *path, size_t path_len) {
     (void)alias; (void)alias_len;
-    if (!path || path_len == 0 || !ensure_factories()) return 0u;
+    if (!path || path_len == 0 || !ensure_dwrite()) return 0u;
     std::wstring wp = utf8_to_wide(path, path_len);
     if (wp.empty()) return 0u;
     (void)AddFontResourceExW(wp.c_str(), FR_PRIVATE, nullptr);
@@ -757,7 +899,9 @@ uint32_t bd_c2d_register_font_file(const uint8_t *alias, size_t alias_len, const
     ComPtr<IDWriteFontSet> fs;
     if (FAILED(g_font_set_builder->CreateFontSet(&fs))) return 0u;
     g_custom_fonts.Reset();
-    return SUCCEEDED(g_dw5->CreateFontCollectionFromFontSet(fs.Get(), &g_custom_fonts)) ? 1u : 0u;
+    bool ok = SUCCEEDED(g_dw5->CreateFontCollectionFromFontSet(fs.Get(), &g_custom_fonts));
+    g_font_gen.fetch_add(1u, std::memory_order_release);
+    return ok ? 1u : 0u;
 }
 
 uint32_t bd_c2d_list_system_fonts(uint8_t *out, size_t out_len) {

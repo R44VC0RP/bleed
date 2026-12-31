@@ -696,6 +696,10 @@ uint64_t bd_c2d_pixels_ptr(uint64_t hs) {
     CGContextFlush(s->ctx);
     return H(s->pixels);
 }
+uint32_t bd_c2d_native_is_bgra(void) { return 0u; }
+uint64_t bd_c2d_pixels_ptr_native(uint64_t hs) { return bd_c2d_pixels_ptr(hs); }
+uint32_t bd_c2d_native_stride(uint64_t hs) { return bd_c2d_stride(hs); }
+void     bd_c2d_pixels_unlock(uint64_t hs) { (void)hs; }
 
 void bd_c2d_save(uint64_t hs) {
     BdC2d *s = P(BdC2d *, hs);

@@ -42,6 +42,9 @@ extern "C" {
 #define BD_DAWN_BIND_ZEROCOPY 1u
 #define BD_DAWN_BIND_READBACK 2u
 
+// Starts Dawn adapter/device creation on a background thread when beneficial
+// (Windows D3D12) so it overlaps native window and font initialization.
+void     bd_dawn_prewarm(void);
 uint64_t bd_dawn_create(uint64_t ui_host);
 void     bd_dawn_destroy(uint64_t ctx);
 uint32_t bd_dawn_max_tex_dim(uint64_t ctx);

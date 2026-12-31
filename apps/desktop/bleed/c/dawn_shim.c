@@ -43,6 +43,11 @@ extern uint64_t blood_mac_set_external_texture(
 #include <dxgi1_6.h>
 extern WGPUInstance bd_dawn_create_instance_win(const WGPUInstanceDescriptor *desc);
 extern int bd_dawn_has_valid_local_dxc_win(void);
+extern int bd_dawn_d3d12_luid_win(void *d3d12_dev, uint32_t *out_low, int32_t *out_high);
+extern int bd_dawn_pick_default_luid_win(uint32_t *out_low, int32_t *out_high);
+extern WGPUFuture bd_dawn_request_adapter_luid_win(
+    WGPUInstance inst, const WGPURequestAdapterOptions *base_opts,
+    uint32_t luid_low, int32_t luid_high, WGPURequestAdapterCallbackInfo cb);
 extern uint64_t blood_win_d3d12_device(uint64_t host);
 extern uint64_t blood_win_set_external_d3d12_handle_synced(
     uint64_t host, uint64_t slot, uint64_t shared_handle,
@@ -102,7 +107,16 @@ typedef struct BdDawn {
     WGPUBuffer      readback_buf;
     uint64_t        readback_cap;
     uint32_t        readback_bpr;
+    int             thread_safe;
+    struct BdPipePool *pipe_pool;
+#if defined(_WIN32)
+    int             has_luid;
+    uint32_t        luid_low;
+    int32_t         luid_high;
+#endif
 } BdDawn;
+
+static void bd_pipe_pool_destroy(struct BdPipePool *pool);
 
 static WGPUTextureFormat map_fmt(uint32_t fmt) {
     switch (fmt) {
@@ -801,7 +815,11 @@ int bd_dawn_fill_cache_desc(void *out_cache_desc) {
     return 1;
 }
 
-uint64_t bd_dawn_create(uint64_t ui_host) {
+static uint64_t bd_dawn_create_impl(uint64_t ui_host, int want_dxgi,
+                                    int have_luid, uint32_t luid_low, int32_t luid_high) {
+#if !defined(_WIN32)
+    (void)want_dxgi; (void)have_luid; (void)luid_low; (void)luid_high;
+#endif
     BdDawn *g = (BdDawn *)calloc(1, sizeof(BdDawn));
     if (!g) return 0;
     g->ui_host = ui_host;
@@ -821,6 +839,7 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
             g->queue = wgpuDeviceGetQueue(dev);
             g->owns_device = 0;
             g->present_mode = BD_DAWN_PRESENT_WGPU_VIEW;
+            g->thread_safe = wgpuDeviceHasFeature(dev, WGPUFeatureName_ImplicitDeviceSynchronization) ? 1 : 0;
             WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
             if (wgpuDeviceGetAdapterInfo(dev, &info) == WGPUStatus_Success) {
                 WGPUStringView name = info.device.length ? info.device : info.description;
@@ -841,6 +860,15 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     idesc.requiredFeatureCount = 1;
     idesc.requiredFeatures = inst_feats;
+#if defined(__APPLE__)
+    // Instance-stage toggle: sets MTLDevice.shouldMaximizeConcurrentCompilation = YES
+    // so cold frame-0 pipelines compile in parallel instead of being throttled.
+    static const char *const k_inst_toggles[1] = { "metal_maximize_concurrent_compilation" };
+    WGPUDawnTogglesDescriptor inst_toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
+    inst_toggles.enabledToggleCount = 1;
+    inst_toggles.enabledToggles = k_inst_toggles;
+    idesc.nextInChain = &inst_toggles.chain;
+#endif
 #if defined(_WIN32)
     g->instance = bd_dawn_create_instance_win(&idesc);
 #else
@@ -858,10 +886,27 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
         .disabledToggles = disabled_toggles,
     };
     int use_dxc = bd_dawn_has_valid_local_dxc_win();
-    if (ui_host != 0) {
+    if (want_dxgi && have_luid) {
         int quiet = 1;
         ao.backendType = WGPUBackendType_D3D12;
-        if (!use_dxc) ao.nextInChain = &toggles.chain;
+        ao.nextInChain = use_dxc ? NULL : &toggles.chain;
+        WGPURequestAdapterCallbackInfo lcb = {
+            .mode = WGPUCallbackMode_WaitAnyOnly,
+            .callback = on_adapter,
+            .userdata1 = &g->adapter,
+            .userdata2 = &quiet,
+        };
+        wait_future(g->instance, bd_dawn_request_adapter_luid_win(g->instance, &ao, luid_low, luid_high, lcb));
+        if (g->adapter) {
+            g->has_luid = 1;
+            g->luid_low = luid_low;
+            g->luid_high = luid_high;
+        }
+    }
+    if (!g->adapter && want_dxgi) {
+        int quiet = 1;
+        ao.backendType = WGPUBackendType_D3D12;
+        ao.nextInChain = use_dxc ? NULL : &toggles.chain;
         WGPURequestAdapterCallbackInfo dcb0 = {
             .mode = WGPUCallbackMode_WaitAnyOnly,
             .callback = on_adapter,
@@ -916,7 +961,7 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
         g->present_mode = BD_DAWN_PRESENT_IOSURFACE;
     }
 #elif defined(_WIN32)
-    if (ui_host != 0 &&
+    if (want_dxgi &&
         wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedTextureMemoryDXGISharedHandle) &&
         wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedFenceDXGISharedHandle)) {
         req_feats[req_feat_count++] = WGPUFeatureName_SharedTextureMemoryDXGISharedHandle;
@@ -924,6 +969,9 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
         g->present_mode = BD_DAWN_PRESENT_DXGI;
     }
 #endif
+    if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_ImplicitDeviceSynchronization)) {
+        req_feats[req_feat_count++] = WGPUFeatureName_ImplicitDeviceSynchronization;
+    }
 
     WGPULimits alim = WGPU_LIMITS_INIT;
     WGPULimits rlim = WGPU_LIMITS_INIT;
@@ -985,6 +1033,7 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
     g->queue = wgpuDeviceGetQueue(g->device);
     if (!g->queue) goto fail;
     g->owns_device = 1;
+    g->thread_safe = wgpuDeviceHasFeature(g->device, WGPUFeatureName_ImplicitDeviceSynchronization) ? 1 : 0;
     fill_limits(g);
     return H(g);
 
@@ -993,9 +1042,93 @@ fail:
     return 0;
 }
 
+#if defined(_WIN32)
+static SRWLOCK  g_prewarm_mu = SRWLOCK_INIT;
+static HANDLE   g_prewarm_thread = NULL;
+static uint64_t g_prewarm_ctx = 0;
+static int      g_prewarm_started = 0;
+static int      g_prewarm_atexit = 0;
+
+static DWORD WINAPI bd_dawn_prewarm_proc(LPVOID arg) {
+    (void)arg;
+    uint32_t low = 0;
+    int32_t high = 0;
+    if (!bd_dawn_pick_default_luid_win(&low, &high)) return 0;
+    uint64_t ctx = bd_dawn_create_impl(0, 1, 1, low, high);
+    AcquireSRWLockExclusive(&g_prewarm_mu);
+    g_prewarm_ctx = ctx;
+    ReleaseSRWLockExclusive(&g_prewarm_mu);
+    return 0;
+}
+
+static uint64_t bd_dawn_take_prewarm(void) {
+    AcquireSRWLockExclusive(&g_prewarm_mu);
+    HANDLE th = g_prewarm_thread;
+    g_prewarm_thread = NULL;
+    ReleaseSRWLockExclusive(&g_prewarm_mu);
+    if (th) {
+        (void)WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+    }
+    AcquireSRWLockExclusive(&g_prewarm_mu);
+    uint64_t ctx = g_prewarm_ctx;
+    g_prewarm_ctx = 0;
+    ReleaseSRWLockExclusive(&g_prewarm_mu);
+    return ctx;
+}
+
+static void bd_dawn_prewarm_cleanup(void) {
+    uint64_t ctx = bd_dawn_take_prewarm();
+    if (ctx) bd_dawn_destroy(ctx);
+}
+#endif
+
+void bd_dawn_prewarm(void) {
+#if defined(_WIN32)
+    AcquireSRWLockExclusive(&g_prewarm_mu);
+    if (!g_prewarm_started) {
+        g_prewarm_started = 1;
+        if (!g_prewarm_atexit) {
+            g_prewarm_atexit = 1;
+            (void)atexit(bd_dawn_prewarm_cleanup);
+        }
+        g_prewarm_thread = CreateThread(NULL, 0, bd_dawn_prewarm_proc, NULL, 0, NULL);
+    }
+    ReleaseSRWLockExclusive(&g_prewarm_mu);
+#endif
+}
+
+uint64_t bd_dawn_create(uint64_t ui_host) {
+#if defined(_WIN32)
+    uint32_t low = 0;
+    int32_t high = 0;
+    int have_luid = 0;
+    if (ui_host != 0) {
+        void *ui_dev = P(void *, blood_win_d3d12_device(ui_host));
+        have_luid = bd_dawn_d3d12_luid_win(ui_dev, &low, &high);
+        uint64_t pre = bd_dawn_take_prewarm();
+        if (pre != 0) {
+            BdDawn *pg = P(BdDawn *, pre);
+            if (have_luid && pg->has_luid && pg->luid_low == low && pg->luid_high == high) {
+                pg->ui_host = ui_host;
+                return pre;
+            }
+            bd_dawn_destroy(pre);
+        }
+    }
+    return bd_dawn_create_impl(ui_host, ui_host != 0, have_luid, low, high);
+#else
+    return bd_dawn_create_impl(ui_host, 0, 0, 0, 0);
+#endif
+}
+
 void bd_dawn_destroy(uint64_t ctx) {
     BdDawn *g = P(BdDawn *, ctx);
     if (!g) return;
+    if (g->pipe_pool) {
+        bd_pipe_pool_destroy(g->pipe_pool);
+        g->pipe_pool = NULL;
+    }
     if (g->queue && g->instance && !atomic_load_explicit(&g->lost, memory_order_acquire)) {
         (void)bd_dawn_wait_idle(ctx);
     }
@@ -1489,13 +1622,254 @@ static void fill_pipe_desc(BdPipeDesc *d, uint64_t pl, uint64_t mod,
     d->pd.fragment = &d->fs;
 }
 
+// Dawn's default AsyncWorkerThreadPool is fixed at 2 threads and sleeps up to
+// 100 ms on teardown. When ImplicitDeviceSynchronization is active,
+// wgpuDeviceCreateRenderPipeline is lock-free across PipelineBase::Initialize
+// and error-scope stacks are per-thread, so compile on a bounded lazy pool of
+// up to 8 workers with immediate shutdown; otherwise fall back to Dawn's async API.
+#define BD_PIPE_POOL_MAX 8u
+
 typedef struct AsyncPipeReq {
+    struct AsyncPipeReq          *next;
+    struct BdPipePool            *pool;
+    WGPUInstance                  inst;
+    WGPUDevice                    dev;
+    WGPUPipelineLayout            pl;
+    WGPUShaderModule              mod;
+    uint32_t                      has_tris_vb;
+    uint32_t                      premul_blend;
+    uint32_t                      fmt;
     WGPUFuture                    fut;
     WGPURenderPipeline            pipe;
     WGPUCreatePipelineAsyncStatus status;
     ErrBuf                        err;
     int                           done;
 } AsyncPipeReq;
+
+typedef struct BdPipePool {
+#if defined(_WIN32)
+    SRWLOCK            mu;
+    CONDITION_VARIABLE work_cv;
+    CONDITION_VARIABLE done_cv;
+    HANDLE             threads[BD_PIPE_POOL_MAX];
+#else
+    pthread_mutex_t    mu;
+    pthread_cond_t     work_cv;
+    pthread_cond_t     done_cv;
+    pthread_t          threads[BD_PIPE_POOL_MAX];
+#endif
+    AsyncPipeReq      *head;
+    AsyncPipeReq      *tail;
+    uint32_t           queued;
+    uint32_t           idle;
+    uint32_t           nthreads;
+    uint32_t           max_threads;
+    int                stop;
+} BdPipePool;
+
+static void bd_pool_lock(BdPipePool *p) {
+#if defined(_WIN32)
+    AcquireSRWLockExclusive(&p->mu);
+#else
+    pthread_mutex_lock(&p->mu);
+#endif
+}
+
+static void bd_pool_unlock(BdPipePool *p) {
+#if defined(_WIN32)
+    ReleaseSRWLockExclusive(&p->mu);
+#else
+    pthread_mutex_unlock(&p->mu);
+#endif
+}
+
+static void bd_pool_run_req(AsyncPipeReq *r) {
+    BdPipeDesc d;
+    fill_pipe_desc(&d, H(r->pl), H(r->mod), r->has_tris_vb, r->premul_blend, r->fmt);
+    wgpuDevicePushErrorScope(r->dev, WGPUErrorFilter_Internal);
+    wgpuDevicePushErrorScope(r->dev, WGPUErrorFilter_Validation);
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(r->dev, &d.pd);
+    ErrBuf val_err = { 0 };
+    ErrBuf int_err = { 0 };
+    WGPUPopErrorScopeCallbackInfo vcb = {
+        .mode = WGPUCallbackMode_WaitAnyOnly,
+        .callback = on_pop_scope,
+        .userdata1 = &val_err,
+    };
+    WGPUPopErrorScopeCallbackInfo icb = {
+        .mode = WGPUCallbackMode_WaitAnyOnly,
+        .callback = on_pop_scope,
+        .userdata1 = &int_err,
+    };
+    WGPUFuture vf = wgpuDevicePopErrorScope(r->dev, vcb);
+    WGPUFuture inf = wgpuDevicePopErrorScope(r->dev, icb);
+    int vok = wait_future(r->inst, vf);
+    int iok = wait_future(r->inst, inf);
+    wgpuShaderModuleRelease(r->mod);
+    wgpuPipelineLayoutRelease(r->pl);
+    r->mod = NULL;
+    r->pl = NULL;
+
+    if (!vok || !iok || int_err.has_err || !pipe) {
+        if (pipe) wgpuRenderPipelineRelease(pipe);
+        r->pipe = NULL;
+        r->status = WGPUCreatePipelineAsyncStatus_InternalError;
+        r->err = int_err.has_err ? int_err : val_err;
+        r->err.has_err = 1;
+    } else if (val_err.has_err) {
+        wgpuRenderPipelineRelease(pipe);
+        r->pipe = NULL;
+        r->status = WGPUCreatePipelineAsyncStatus_ValidationError;
+        r->err = val_err;
+    } else {
+        r->pipe = pipe;
+        r->status = WGPUCreatePipelineAsyncStatus_Success;
+    }
+}
+
+static void bd_pool_worker_loop(BdPipePool *p) {
+    bd_pool_lock(p);
+    for (;;) {
+        while (!p->head && !p->stop) {
+            p->idle++;
+#if defined(_WIN32)
+            SleepConditionVariableSRW(&p->work_cv, &p->mu, INFINITE, 0);
+#else
+            pthread_cond_wait(&p->work_cv, &p->mu);
+#endif
+            p->idle--;
+        }
+        if (!p->head && p->stop) break;
+        AsyncPipeReq *r = p->head;
+        p->head = r->next;
+        if (!p->head) p->tail = NULL;
+        r->next = NULL;
+        p->queued--;
+        bd_pool_unlock(p);
+
+        bd_pool_run_req(r);
+
+        bd_pool_lock(p);
+        r->done = 1;
+#if defined(_WIN32)
+        WakeAllConditionVariable(&p->done_cv);
+#else
+        pthread_cond_broadcast(&p->done_cv);
+#endif
+    }
+    bd_pool_unlock(p);
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI bd_pool_thread_entry(LPVOID arg) {
+    bd_pool_worker_loop((BdPipePool *)arg);
+    return 0;
+}
+#else
+static void *bd_pool_thread_entry(void *arg) {
+    bd_pool_worker_loop((BdPipePool *)arg);
+    return NULL;
+}
+#endif
+
+static uint32_t bd_pool_max_workers(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uint32_t n = (uint32_t)si.dwNumberOfProcessors;
+#else
+    long raw = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t n = raw > 0 ? (uint32_t)raw : 2u;
+#endif
+    if (n < 2u) n = 2u;
+    if (n > BD_PIPE_POOL_MAX) n = BD_PIPE_POOL_MAX;
+    return n;
+}
+
+static BdPipePool *bd_pipe_pool_get(BdDawn *g) {
+    if (g->pipe_pool) return g->pipe_pool;
+    BdPipePool *p = (BdPipePool *)calloc(1, sizeof(BdPipePool));
+    if (!p) return NULL;
+#if defined(_WIN32)
+    InitializeSRWLock(&p->mu);
+    InitializeConditionVariable(&p->work_cv);
+    InitializeConditionVariable(&p->done_cv);
+#else
+    if (pthread_mutex_init(&p->mu, NULL) != 0) { free(p); return NULL; }
+    if (pthread_cond_init(&p->work_cv, NULL) != 0) { pthread_mutex_destroy(&p->mu); free(p); return NULL; }
+    if (pthread_cond_init(&p->done_cv, NULL) != 0) {
+        pthread_cond_destroy(&p->work_cv);
+        pthread_mutex_destroy(&p->mu);
+        free(p);
+        return NULL;
+    }
+#endif
+    p->max_threads = bd_pool_max_workers();
+    g->pipe_pool = p;
+    return p;
+}
+
+static int bd_pipe_pool_submit(BdPipePool *p, AsyncPipeReq *r) {
+    bd_pool_lock(p);
+    if (p->stop) {
+        bd_pool_unlock(p);
+        return 0;
+    }
+    if (p->idle <= p->queued && p->nthreads < p->max_threads) {
+#if defined(_WIN32)
+        HANDLE th = CreateThread(NULL, 0, bd_pool_thread_entry, p, 0, NULL);
+        if (th) p->threads[p->nthreads++] = th;
+#else
+        pthread_t th;
+        if (pthread_create(&th, NULL, bd_pool_thread_entry, p) == 0) {
+            p->threads[p->nthreads++] = th;
+        }
+#endif
+    }
+    if (p->nthreads == 0u) {
+        bd_pool_unlock(p);
+        return 0;
+    }
+    r->pool = p;
+    r->next = NULL;
+    if (p->tail) p->tail->next = r; else p->head = r;
+    p->tail = r;
+    p->queued++;
+#if defined(_WIN32)
+    WakeConditionVariable(&p->work_cv);
+#else
+    pthread_cond_signal(&p->work_cv);
+#endif
+    bd_pool_unlock(p);
+    return 1;
+}
+
+static void bd_pipe_pool_destroy(BdPipePool *p) {
+    if (!p) return;
+    bd_pool_lock(p);
+    p->stop = 1;
+    uint32_t n = p->nthreads;
+#if defined(_WIN32)
+    WakeAllConditionVariable(&p->work_cv);
+#else
+    pthread_cond_broadcast(&p->work_cv);
+#endif
+    bd_pool_unlock(p);
+    for (uint32_t i = 0; i < n; i++) {
+#if defined(_WIN32)
+        (void)WaitForSingleObject(p->threads[i], INFINITE);
+        CloseHandle(p->threads[i]);
+#else
+        (void)pthread_join(p->threads[i], NULL);
+#endif
+    }
+#if !defined(_WIN32)
+    pthread_cond_destroy(&p->done_cv);
+    pthread_cond_destroy(&p->work_cv);
+    pthread_mutex_destroy(&p->mu);
+#endif
+    free(p);
+}
 
 static void on_pipe_async(WGPUCreatePipelineAsyncStatus st, WGPURenderPipeline pipe,
                           WGPUStringView msg, void *u1, void *u2) {
@@ -1523,6 +1897,25 @@ uint64_t bd_dawn_pipeline_create_async(uint64_t ctx, uint64_t pl, uint64_t mod,
     if (!g || !g->device || !pl || !mod) return 0;
     AsyncPipeReq *r = (AsyncPipeReq *)calloc(1, sizeof(AsyncPipeReq));
     if (!r) return 0;
+    if (g->thread_safe && g->instance) {
+        BdPipePool *pool = bd_pipe_pool_get(g);
+        if (pool) {
+            r->inst = g->instance;
+            r->dev = g->device;
+            r->pl = P(WGPUPipelineLayout, pl);
+            r->mod = P(WGPUShaderModule, mod);
+            r->has_tris_vb = has_tris_vb;
+            r->premul_blend = premul_blend;
+            r->fmt = fmt;
+            wgpuPipelineLayoutAddRef(r->pl);
+            wgpuShaderModuleAddRef(r->mod);
+            if (bd_pipe_pool_submit(pool, r)) return H(r);
+            wgpuShaderModuleRelease(r->mod);
+            wgpuPipelineLayoutRelease(r->pl);
+            r->pl = NULL;
+            r->mod = NULL;
+        }
+    }
     BdPipeDesc d;
     fill_pipe_desc(&d, pl, mod, has_tris_vb, premul_blend, fmt);
     WGPUCreateRenderPipelineAsyncCallbackInfo cb = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
@@ -1543,7 +1936,18 @@ uint64_t bd_dawn_pipeline_wait_async(uint64_t ctx, uint64_t req,
     AsyncPipeReq *r = P(AsyncPipeReq *, req);
     if (!r) return 0;
     BdDawn *g = P(BdDawn *, ctx);
-    if (g && g->instance && !r->done) {
+    if (r->pool) {
+        BdPipePool *p = r->pool;
+        bd_pool_lock(p);
+        while (!r->done) {
+#if defined(_WIN32)
+            SleepConditionVariableSRW(&p->done_cv, &p->mu, INFINITE, 0);
+#else
+            pthread_cond_wait(&p->done_cv, &p->mu);
+#endif
+        }
+        bd_pool_unlock(p);
+    } else if (g && g->instance && !r->done) {
         (void)wait_future(g->instance, r->fut);
     }
     WGPURenderPipeline pipe = r->pipe;
@@ -1556,7 +1960,7 @@ uint64_t bd_dawn_pipeline_wait_async(uint64_t ctx, uint64_t req,
         copy_err(&r->err, NULL, err_out, err_cap, err_len_out);
         if (pipe) { wgpuRenderPipelineRelease(pipe); pipe = NULL; }
     }
-    // Only free once Dawn has delivered the callback so instance teardown cannot touch freed memory.
+    // Only free once the worker or Dawn has finished so teardown cannot touch freed memory.
     if (r->done) free(r);
     return H(pipe);
 }
