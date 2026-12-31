@@ -1,6 +1,7 @@
 // bd-seg-webgpu.js — Zero-npm, lazy-loaded U2-Netp int8/int16 WebGPU segmentation for Bleed.
 // Model: U^2-Net (xuebinqin/U-2-Net), Qin et al., Pattern Recognition 2020, Apache-2.0.
 const MAGIC = 0x32554442, SIZE = 320, NPX = SIZE * SIZE, MODEL_URL = "/data/u2netp-q8.bin";
+const MODEL_BYTES = 1342480, MODEL_SHA256 = "38d80cb6437b2015df4912ca9d0766a22fb8ea921abdce75691b9784c41bc481";
 const MEAN = [0.485, 0.456, 0.406], ISTD = [1 / 0.229, 1 / 0.224, 1 / 0.225];
 const f32v = new Float32Array(1), u32v = new Uint32Array(f32v.buffer), noop = () => {};
 
@@ -162,6 +163,15 @@ function preprocess(rgba, w, h, box, pad, dst) {
   }
   return { x: x0, y: y0, w: cw, h: ch };
 }
+async function verifyModelBytes(ab) {
+  if (!ab || ab.byteLength !== MODEL_BYTES) return false;
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== "function") return false;
+  const digest = new Uint8Array(await subtle.digest("SHA-256", ab));
+  let hex = "";
+  for (let i = 0; i < digest.length; i++) hex += digest[i].toString(16).padStart(2, "0");
+  return hex === MODEL_SHA256;
+}
 function parseBdu2(ab) {
   if (!ab || ab.byteLength < 48) return null;
   const [magic, ver, flags, inSz, nSlots, nOps, inSlot, outSlot, wCnt, sbCnt, total, wantCrc] = new Uint32Array(ab, 0, 12);
@@ -189,7 +199,9 @@ export function createSegmenter(defaults = {}) {
     const fail = () => { kill({ dev, ownDev, bufs, dead: false }); return null; };
     try {
       const res = await fetch(url); if (!res.ok) return fail();
-      const m = parseBdu2(await res.arrayBuffer()); if (!m) return fail();
+      const ab = await res.arrayBuffer();
+      if (!(await verifyModelBytes(ab))) return fail();
+      const m = parseBdu2(ab); if (!m) return fail();
       const [[cm, pm, fm], modErrP] = scoped(dev, () => [CONV_WGSL, POOL_WGSL, FUSE_WGSL].map((code) => dev.createShaderModule({ code })));
       if (await modErrP) return fail();
       const mkP = (module, entryPoint) => dev.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint } });

@@ -29,8 +29,10 @@ const F_ACC_INPLACE = 32;
 const FAST_MODULE_URL = "/host/bd-seg-webgpu.js";
 const U2_URL = "/data/u2netp-q8.bin?v=38d80cb6";
 const U2_BYTES = 1342480;
+const FAST_SHA256 = "38d80cb6437b2015df4912ca9d0766a22fb8ea921abdce75691b9784c41bc481";
 const BIREF_URL = "/data/models/birefnet-lite-q8.bin?v=12f0572c";
 const BIREF_BYTES = 45364048;
+const HD_SHA256 = "12f0572c9adc41ac8e2d908cbe358ffa8e03157a3d638572227ea6808ed8db8b";
 
 export const BD_ML_MODELS = Object.freeze({
   fast: Object.freeze({
@@ -40,6 +42,7 @@ export const BD_ML_MODELS = Object.freeze({
     url: U2_URL,
     size: 320,
     bytes: U2_BYTES,
+    sha256: FAST_SHA256,
     license: "Apache-2.0",
   }),
   hd: Object.freeze({
@@ -49,6 +52,7 @@ export const BD_ML_MODELS = Object.freeze({
     url: BIREF_URL,
     size: 512,
     bytes: BIREF_BYTES,
+    sha256: HD_SHA256,
     license: "MIT",
   }),
   ultra: Object.freeze({
@@ -58,9 +62,35 @@ export const BD_ML_MODELS = Object.freeze({
     url: BIREF_URL,
     size: 1024,
     bytes: BIREF_BYTES,
+    sha256: HD_SHA256,
     license: "MIT",
   }),
 });
+
+function requireSubtleCrypto() {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== "function") {
+    const err = new Error("bd-ml: Web Crypto SHA-256 is unavailable; a secure context (HTTPS or localhost) is required to verify model weights");
+    err.code = "NO_SUBTLE_CRYPTO";
+    throw err;
+  }
+  return subtle;
+}
+
+async function verifyModelIntegrity(u8, spec) {
+  const subtle = requireSubtleCrypto();
+  if (!(u8 instanceof Uint8Array) || u8.byteLength !== spec.bytes) {
+    throw new Error(`bd-ml: ${spec.id} model size mismatch (got ${u8?.byteLength ?? 0}, expected ${spec.bytes})`);
+  }
+  const digest = new Uint8Array(await subtle.digest("SHA-256", u8));
+  let hex = "";
+  for (let i = 0; i < digest.length; i++) {
+    hex += digest[i].toString(16).padStart(2, "0");
+  }
+  if (hex !== spec.sha256) {
+    throw new Error(`bd-ml: ${spec.id} model SHA-256 verification failed`);
+  }
+}
 
 /** Deterministic `"auto"` model resolution: `"hd"` if BiRefNet_lite is cached/loaded, else `"fast"`. */
 export function resolveBdMlModel(modelId, { cached = null, loaded = null } = {}) {
@@ -1723,9 +1753,9 @@ async function readStreamWithProgress(resp, expectedTotal, onChunk, signal) {
       if (done) break;
       if (value && value.byteLength) {
         loaded += value.byteLength;
-        if (loaded > MAX_MODEL_BYTES) {
+        if (loaded > MAX_MODEL_BYTES || (expectedTotal > 0 && loaded > expectedTotal)) {
           try { await reader.cancel(); } catch {}
-          throw new Error("bd-ml: model response exceeds size limit");
+          throw new Error(`bd-ml: model response exceeds expected size (${expectedTotal || MAX_MODEL_BYTES} bytes)`);
         }
         chunks.push(value);
         onChunk(loaded, total > 0 ? Math.max(total, loaded) : 0);
@@ -1956,20 +1986,31 @@ export function createBdMl({ getDevice, baseUrl = "", onProgress } = {}) {
   }
 
   async function fetchModelBytes(spec, modelId, signal) {
+    // Fail closed before touching cache or downloading weights when SHA-256 is unavailable.
+    requireSubtleCrypto();
     const url = resolveSameOriginUrl(baseUrl, spec.url);
     const cache = await openCacheSafe();
     if (cache) {
+      let hit = null;
       try {
-        const hit = await cache.match(url);
-        if (hit && hit.ok) {
+        hit = await cache.match(url);
+      } catch (err) {
+        if (err?.name === "AbortError") throw err;
+      }
+      if (hit && hit.ok) {
+        try {
           const ab = await hit.arrayBuffer();
           if (signal?.aborted) throw makeAbortError(signal);
           const u8 = new Uint8Array(ab);
+          await verifyModelIntegrity(u8, spec);
+          if (signal?.aborted) throw makeAbortError(signal);
           emit({ model: modelId, loaded: u8.byteLength, total: u8.byteLength, pct: 100, phase: "download" });
           return { bytes: u8, fromCache: true };
+        } catch (err) {
+          if (err?.name === "AbortError" || err?.code === "NO_SUBTLE_CRYPTO") throw err;
+          // Evict mismatched or unreadable cached weights before re-fetching from network.
+          try { await cache.delete(url); } catch {}
         }
-      } catch (err) {
-        if (err?.name === "AbortError") throw err;
       }
     }
 
@@ -1989,6 +2030,8 @@ export function createBdMl({ getDevice, baseUrl = "", onProgress } = {}) {
       },
       signal,
     );
+    await verifyModelIntegrity(bytes, spec);
+    if (signal?.aborted) throw makeAbortError(signal);
     return { bytes, fromCache: false, cache, url };
   }
 
