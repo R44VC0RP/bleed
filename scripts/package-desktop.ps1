@@ -141,7 +141,7 @@ New-Item -ItemType Directory -Path $cli -Force | Out-Null
 try {
     Copy-Item -LiteralPath (Join-Path $bin 'Bleed.exe') -Destination $stage
     Copy-Item -LiteralPath (Join-Path $bin 'cli\bleed.exe') -Destination $cli
-    Copy-Item -LiteralPath (Join-Path $root 'LICENSE'), (Join-Path $meta 'windows\register-bleed.ps1') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD-PARTY-NOTICES.md'), (Join-Path $meta 'windows\register-bleed.ps1') -Destination $stage
     foreach ($rel in Get-Content -LiteralPath (Join-Path $meta 'public-assets.txt')) {
         $dest = Join-Path $stage "public\$rel"
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null

@@ -116,7 +116,7 @@ if [[ "$platform" == linux ]]; then
     install -m 644 "$root/web/public/brand/app-icon.svg" "$share/icons/hicolor/scalable/apps/bleed.svg"
     install_assets "$share/bleed/public"
     install_dist "$share/bleed/dist"
-    install -m 644 "$root/LICENSE" "$share/bleed/"
+    install -m 644 "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$share/bleed/"
     ln -s ../share/bleed/public "$app/usr/bin/public"
     ln -s usr/share/applications/bleed.desktop "$app/bleed.desktop"
     ln -s usr/share/icons/hicolor/512x512/apps/bleed.png "$app/bleed.png"
@@ -152,7 +152,7 @@ else
     plutil -lint "$contents/Info.plist"
     install_assets "$res/public"
     install_dist "$res/dist"
-    install -m 644 "$root/LICENSE" "$res/"
+    install -m 644 "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$res/"
     for size in 16 32 128 256 512; do
         for scale in 1 2; do
             px=$((size * scale))
