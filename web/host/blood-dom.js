@@ -549,7 +549,7 @@ async function acquireInstance(srcOrBytes) {
   }
 }
 
-export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 65536, imports = null, memoryRef = null, onExtCmd = null, onAfterApply = null } = {}) {
+export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 65536, imports = null, memoryRef = null, onExtCmd = null, onAfterApply = null, onClipboardError = null } = {}) {
   let ex, shared = false, cacheKey = null, cacheEntry = null;
   if (imports) {
     const mod = await loadModule(srcOrBytes);
@@ -850,10 +850,13 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       }
       case 12: { // CMD_CLIPBOARD_WRITE
         const text = td.decode(payload);
+        const fail = () => { if (!closed && onClipboardError) queueMicrotask(() => { if (!closed) onClipboardError(); }); };
         try {
-          const p = win?.navigator?.clipboard?.writeText?.(text);
-          if (p?.catch) p.catch(() => {});
-        } catch {}
+          const wt = win?.navigator?.clipboard?.writeText;
+          if (typeof wt !== "function") { fail(); return; }
+          const p = wt.call(win.navigator.clipboard, text);
+          if (p?.catch) p.catch(fail);
+        } catch { fail(); }
         return;
       }
       case 13: { // CMD_FONTS_READY

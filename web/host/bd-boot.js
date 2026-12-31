@@ -582,9 +582,15 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     },
     "pick.files": (m) => storage.pickFiles(m.accept, m.multiple).then((fs) => sendFiles(fs)).catch(noop), "download.text": (m) => storage.download(m.name, m.text, m.mime),
     "clip.rich": (m) => {
-      const items = {}, cp = navigator.clipboard, fb = () => cp?.writeText?.(m.text || m.svg || "").catch(noop);
+      const items = {}, cp = navigator.clipboard, fail = () => queueMicrotask(() => sendExt({ op: "clip.err" }));
+      const fb = () => {
+        if (typeof cp?.writeText !== "function") return fail();
+        try { Promise.resolve(cp.writeText(m.text || m.svg || "")).catch(fail); } catch { fail(); }
+      };
       for (const [k, v] of [["text/plain", m.text], ["text/html", m.html], ["image/svg+xml", m.svg]]) if (v) items[k] = new Blob([v], { type: k });
-      if (cp?.write && typeof ClipboardItem === "function" && Object.keys(items).length) cp.write([new ClipboardItem(items)]).catch(fb); else fb();
+      if (cp?.write && typeof ClipboardItem === "function" && Object.keys(items).length) {
+        try { Promise.resolve(cp.write([new ClipboardItem(items)])).catch(fb); } catch { fb(); }
+      } else fb();
     },
     "img.ensure": (m) => void img.ensure(m.hash, m.url || ""), "img.decode": (m) => img.decode(m), "img.cancel": (m) => img.cancel(m.reqIds), "img.clear": () => img.clear(),
     "img.rgba": (m) => img.readRgba(m.reqId, m.hash, m.url || "", m.maxDim || 8192),
@@ -679,6 +685,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     app = await mountWasm(wasmUrl, root, {
       state: JSON.stringify(init), initialOutCap: 131072, imports: { env }, memoryRef, onExtCmd,
       onAfterApply: afterApply,
+      onClipboardError: () => sendExt({ op: "clip.err" }),
     });
   } catch (err) {
     destroyPre(); cleanups.forEach((fn) => fn()); text.destroy();
