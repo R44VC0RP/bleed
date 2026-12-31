@@ -154,10 +154,23 @@ try {
     if ($DistDir -and !$hasDist) { throw "Missing app.html or editor.wasm in -DistDir '$DistDir'" }
     if ($hasDist) {
         $cliDist = Join-Path $cli 'dist'
-        foreach ($sub in 'css','host','fonts') { New-Item -ItemType Directory -Force -Path (Join-Path $cliDist $sub) | Out-Null }
+        foreach ($sub in 'css','host','wasm','fonts') { New-Item -ItemType Directory -Force -Path (Join-Path $cliDist $sub) | Out-Null }
+        $reqDist = @(
+            'css\tokens.css', 'css\app.css', 'css\photo.css', 'host\bd-boot.js',
+            'wasm\manifest.json', 'wasm\photo-worker.wasm', 'wasm\raw.wasm',
+            'wasm\codecs.wasm', 'wasm\catalog.wasm', 'wasm\vector-worker.wasm', 'wasm\ml.wasm'
+        )
+        foreach ($req in $reqDist) {
+            $rp = Join-Path $distSrc $req
+            if (!(Test-Path -LiteralPath $rp -PathType Leaf)) { throw "Missing required dist asset '$rp'" }
+        }
         Copy-Item -LiteralPath (Join-Path $distSrc 'app.html'), (Join-Path $distSrc 'editor.wasm') -Destination $cliDist
-        Copy-Item -LiteralPath (Join-Path $distSrc 'css\tokens.css'), (Join-Path $distSrc 'css\app.css') -Destination (Join-Path $cliDist 'css')
+        Get-ChildItem -LiteralPath (Join-Path $distSrc 'css') -Filter '*.css' -File |
+            Where-Object { $_.Name -ne 'landing.css' } |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $cliDist 'css') }
         Get-ChildItem -LiteralPath (Join-Path $distSrc 'host') -Filter '*.js' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $cliDist 'host') }
+        Get-ChildItem -LiteralPath (Join-Path $distSrc 'wasm') -Filter '*.wasm' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $cliDist 'wasm') }
+        Copy-Item -LiteralPath (Join-Path $distSrc 'wasm\manifest.json') -Destination (Join-Path $cliDist 'wasm')
         $mlJs = Join-Path $distSrc 'js\bd-ml.js'
         if (Test-Path -LiteralPath $mlJs) { New-Item -ItemType Directory -Force -Path (Join-Path $cliDist 'js') | Out-Null; Copy-Item -LiteralPath $mlJs -Destination (Join-Path $cliDist 'js') }
         foreach ($wf in 'InterVariable.woff2','InterVariable-Italic.woff2') {

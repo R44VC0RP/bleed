@@ -55,11 +55,13 @@ if (( build && ! dist_explicit )); then
             export BLOOD_PKG_ALLOW_LOCAL=1
         fi
         "$root/scripts/b" pkg fetch
-        "$root/scripts/build.sh" --release --wasm-only --site-only --dist "$dist_src"
+        "$root/scripts/build.sh" --release --wasm-only --workers-only --site-only --dist "$dist_src"
     )
 fi
-for req in app.html editor.wasm css/tokens.css css/app.css host/bd-boot.js; do
-    [[ -f "$dist_src/$req" ]] || die "missing $dist_src/$req; run scripts/build.sh --wasm-only --site-only or pass --dist-dir"
+for req in app.html editor.wasm css/tokens.css css/app.css css/photo.css host/bd-boot.js \
+    wasm/manifest.json wasm/photo-worker.wasm wasm/raw.wasm wasm/codecs.wasm \
+    wasm/catalog.wasm wasm/vector-worker.wasm wasm/ml.wasm; do
+    [[ -f "$dist_src/$req" ]] || die "missing $dist_src/$req; run scripts/build.sh --wasm-only --workers-only --site-only or pass --dist-dir"
 done
 dist_src="$(cd "$dist_src" && pwd)"
 mkdir -p "$out"
@@ -80,12 +82,18 @@ install_assets() {
 # with O_NOFOLLOW (no symlinks and no duplicated assets or landing-page files).
 install_dist() {
     local dest="$1" f
-    mkdir -p "$dest/css" "$dest/host" "$dest/fonts"
+    mkdir -p "$dest/css" "$dest/host" "$dest/wasm" "$dest/fonts"
     install -m 644 "$dist_src/app.html" "$dist_src/editor.wasm" "$dest/"
-    install -m 644 "$dist_src/css/tokens.css" "$dist_src/css/app.css" "$dest/css/"
+    for f in "$dist_src"/css/*.css; do
+        [[ -f "$f" && "${f##*/}" != "landing.css" ]] && install -m 644 "$f" "$dest/css/"
+    done
     for f in "$dist_src"/host/*.js; do
         [[ -f "$f" ]] && install -m 644 "$f" "$dest/host/"
     done
+    for f in "$dist_src"/wasm/*.wasm; do
+        [[ -f "$f" ]] && install -m 644 "$f" "$dest/wasm/"
+    done
+    install -m 644 "$dist_src/wasm/manifest.json" "$dest/wasm/"
     if [[ -f "$dist_src/js/bd-ml.js" ]]; then
         mkdir -p "$dest/js"
         install -m 644 "$dist_src/js/bd-ml.js" "$dest/js/"
