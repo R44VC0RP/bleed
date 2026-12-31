@@ -53,7 +53,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   let canvasEl = null, overlayEl = null, stageEl = null, rxEl = null, ryEl = null, talksEl = null, talksObs = null, ro = null;
   let needStageSync = false, stageSyncQueued = false, stageRaf = 0;
   const stageTransitions = new Set();
-  let rafId = 0, rafChained = false, schedAt = 0, settleTimer = 0, forceNext = false, lastTs = 0, frameCount = 0, lastFrameMs = 0, lastCur = -1, wantCoalesce = false;
+  let rafId = 0, bgFrameTimer = 0, inBgFrame = false, rafChained = false, schedAt = 0, settleTimer = 0, forceNext = false, lastTs = 0, frameCount = 0, lastFrameMs = 0, lastCur = -1, wantCoalesce = false;
   let lastSizeKey = "", tickId = 0, dragCleanup = null, dropDepth = 0, reqSeq = 1, lastDownX = null, lastDownY = null, fontsP = null, fontsTimer = 0;
   const readyPromise = new Promise((ok) => { resolveReady = ok; });
   const u8At = (p, l) => new Uint8Array(memoryRef.memory.buffer, p >>> 0, Number(l));
@@ -111,13 +111,31 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     }
   }
 
+  function clearBgFrame() { if (bgFrameTimer) { win.clearTimeout(bgFrameTimer); bgFrameTimer = 0; } }
+  function armBgFrame() {
+    if (bgFrameTimer || !doc.hidden || destroyed) return;
+    // Browsers pause requestAnimationFrame in hidden tabs; flush one-shot agent/IO frames
+    // via a timer without re-arming continuous shader animations while hidden.
+    bgFrameTimer = win.setTimeout(() => {
+      bgFrameTimer = 0;
+      if (destroyed || !rafId) return;
+      win.cancelAnimationFrame(rafId); rafId = 0;
+      const f = forceNext;
+      lastTs = 0; schedAt = 0; forceNext = false; rafChained = false;
+      inBgFrame = true;
+      try { runFrame(f, 100); } finally { inBgFrame = false; }
+      rafChained = !!rafId;
+    }, 100);
+  }
+  on(doc, "visibilitychange", () => { if (doc.hidden && rafId) armBgFrame(); else if (!doc.hidden) clearBgFrame(); });
+
   function scheduleFrame(force = false) {
     if (destroyed) return;
     if (force) forceNext = true;
     if (!rafId) {
       schedAt = performance.now();
       rafId = win.requestAnimationFrame((ts) => {
-        rafId = 0;
+        rafId = 0; clearBgFrame();
         const now = performance.now();
         let dt = 16.67;
         if (rafChained && lastTs) {
@@ -134,6 +152,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
         rafChained = !!rafId;
       });
     }
+    if (doc.hidden && (force || !inBgFrame)) armBgFrame();
   }
 
   function runFrame(force, dtMs) {
@@ -351,7 +370,15 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const net = createNetShim({
     onBcMsg: (u8) => sendBin(packTag(1, 0, null, u8)),
     onWsOpen: (id) => sendExt({ op: "ws.open", id }),
-    onWsMsg: (id, d) => (typeof d !== "string" ? sendBin(packId(2, id, d)) : (!fontsDone && (d.includes("fonts.") || d.includes("fonts_") || d.includes("font_")) ? void ensureFonts().then(() => sendExt({ op: "ws.msg", id, text: d })) : sendExt({ op: "ws.msg", id, text: d }))),
+    onWsMsg: (id, d) => {
+      if (typeof d !== "string") return sendBin(packId(2, id, d));
+      if (!fontsDone && (d.includes("fonts.") || d.includes("fonts_") || d.includes("font_"))) {
+        let ft = 0;
+        return void Promise.race([ensureFonts(), new Promise((ok) => { ft = win.setTimeout(ok, 10000); })])
+          .finally(() => { if (ft) win.clearTimeout(ft); sendExt({ op: "ws.msg", id, text: d }); });
+      }
+      sendExt({ op: "ws.msg", id, text: d });
+    },
     onWsClose: (id, code, reason) => sendExt({ op: "ws.close", id, code, reason }),
     onRtcOpen: (id) => sendExt({ op: "rtc.open", id }), onRtcClose: (id) => sendExt({ op: "rtc.close", id }),
     onRtcMsg: (id, u8) => sendBin(packId(3, id, u8)),
@@ -610,6 +637,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     onReadPixel: (reqId, r, g, b, a) => sendExt({ op: "pixel.read", reqId, r, g, b, a }),
     onLost: () => sendExt({ op: "gpu.lost" }), onRestored: () => sendExt({ op: "gpu.restored" }),
     onError: (err) => console.error("Bleed GPU:", err?.message || err),
+    onExportError: (reqId) => { exportMeta.delete(reqId); sendExt({ op: "export.done", reqId, ok: false }); },
     async onExport(reqId, blob, w, h, mime) {
       const meta = exportMeta.get(reqId) || { mode: "wasm" };
       exportMeta.delete(reqId);
@@ -626,10 +654,14 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
           return sendExt({ op: "export.done", reqId, ok: false });
         }
       }
-      const mb = te.encode(mime || "image/png"), bytes = new Uint8Array(await blob.arrayBuffer());
-      sendBin(packTag(10, 14 + mb.length, (dv, out) => {
-        dv.setUint32(1, reqId >>> 0, true); dv.setUint32(5, w >>> 0, true); dv.setUint32(9, h >>> 0, true); dv.setUint16(13, mb.length, true); out.set(mb, 15);
-      }, bytes));
+      try {
+        const mb = te.encode(mime || "image/png"), bytes = new Uint8Array(await blob.arrayBuffer());
+        sendBin(packTag(10, 14 + mb.length, (dv, out) => {
+          dv.setUint32(1, reqId >>> 0, true); dv.setUint32(5, w >>> 0, true); dv.setUint32(9, h >>> 0, true); dv.setUint16(13, mb.length, true); out.set(mb, 15);
+        }, bytes));
+      } catch {
+        sendExt({ op: "export.done", reqId, ok: false });
+      }
     },
   };
 
@@ -926,6 +958,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (destroyed) return;
     destroyed = true;
     if (rafId) win.cancelAnimationFrame(rafId);
+    clearBgFrame();
     if (settleTimer) win.clearTimeout(settleTimer);
     if (tickId) win.clearInterval(tickId);
     if (fontsTimer) win.clearTimeout(fontsTimer);

@@ -812,6 +812,7 @@ priv linear struct WsPeer {
     pub close_sent: bool
     pub close_deadline_ms: u64
     pub last_rx_ms: u64
+    pub last_ping_ms: u64 = 0u64
     pub tx_started: bool = false
     pub tx_stall_since_ms: u64 = 0u64
     pub accounted_bytes: u64
@@ -1203,6 +1204,8 @@ priv fn peer_read_rx(
         if n == 0u64 {
             return true
         }
+        // Count partial inbound bytes (e.g. a slow multi-MB render reply) as liveness.
+        p.last_rx_ms = now_ms
         if !(p.kind is .Room) && !peer_sync_agent_budget(state, mut p, now_ms) {
             if !p.registered { p.rx.zeroize() }
             p.rx = std.bytes.Bytes.new()
@@ -1859,7 +1862,7 @@ priv fn reap_dead_peers(
                 let WsPeer {
                     token, kind, key, peer_id, client_ip, fd, rx, tx: _, tx_off: _,
                     frag_opcode: _, frag_buf: _, want_write: _, registered,
-                    expires_ms: _, reg_deadline_ms, last_rx_ms: _, tx_started: _, tx_stall_since_ms: _, closing: _, close_sent: _,
+                    expires_ms: _, reg_deadline_ms, last_rx_ms: _, last_ping_ms: _, tx_started: _, tx_stall_since_ms: _, closing: _, close_sent: _,
                     close_deadline_ms: _, accounted_bytes, dead: _,
                 } = move p
                 if reg_deadline_ms != 0u64 { unregistered += 1u64 }
@@ -2025,6 +2028,9 @@ priv fn sweep_timers(
                     drop_slow_room_peer(mut peers[i])
                 } else {
                     min_wait_ms = br_min_u64(min_wait_ms, deadline - now_ms)
+                    if peers[i].kind is .Browser {
+                        min_wait_ms = br_min_u64(min_wait_ms, ws_keepalive_step(mut peers[i], now_ms))
+                    }
                 }
             } else if now_ms >= peers[i].expires_ms {
                 let sid = peers[i].key.clone()
@@ -2035,6 +2041,7 @@ priv fn sweep_timers(
                 peer_queue_close(mut peers[i], WS_CLOSE_EXPIRED, now_ms)
             } else {
                 min_wait_ms = br_min_u64(min_wait_ms, peers[i].expires_ms - now_ms)
+                min_wait_ms = br_min_u64(min_wait_ms, ws_keepalive_step(mut peers[i], now_ms))
             }
         }
         i += 1u64
@@ -2059,18 +2066,76 @@ priv fn sweep_timers(
     if min_wait_ms < 1u64 { 1u64 } else { min_wait_ms }
 }
 
+/// Sends periodic RFC 6455 `PING` frames on registered `.Agent`/`.Browser` sockets
+/// (answered by the browser's network thread even when JS is busy or backgrounded)
+/// and marks half-open sockets dead once a `PING` goes unanswered for `WS_PONG_TIMEOUT_MS`.
+priv fn ws_keepalive_step(mut p: WsPeer, now_ms: u64) -> u64 {
+    if p.last_ping_ms > p.last_rx_ms {
+        let pong_due = sat_add_u64(p.last_ping_ms, WS_PONG_TIMEOUT_MS)
+        if now_ms >= pong_due {
+            p.dead = true
+            return 1u64
+        }
+        return pong_due - now_ms
+    }
+    let ping_due = sat_add_u64(p.last_rx_ms, WS_PING_INTERVAL_MS)
+    if now_ms >= ping_due {
+        if peer_pending_tx(p) == 0u64 && peer_queue_frame(mut p, http.WS_OPCODE_PING, b"") {
+            p.last_ping_ms = now_ms
+            return WS_PONG_TIMEOUT_MS
+        }
+        return 1_000u64
+    }
+    ping_due - now_ms
+}
+
+/// Completes pending HTTP RPCs cleanly while the HTTP server is draining after SIGTERM,
+/// avoiding raw TCP EOF (502) when `drain_ms` expires.
+priv fn ws_drain_pending_rpcs(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut pending: Vec<PendingRpc>,
+    drain_started_ms: u64,
+    now_ms: u64,
+) -> u64 {
+    let force_all = now_ms >= sat_add_u64(drain_started_ms, WS_DRAIN_RPC_GRACE_MS)
+    let j: u64 = 0u64
+    while j < pending.len() {
+        let waiting = pending[j].gw_mode == MG_WAIT
+        if waiting || force_all {
+            if (try std.Vec.swap_remove(mut pending, j)) is .Ok(pr) {
+                let res: RpcReply = if waiting {
+                    .Ok { body: "" }
+                } else {
+                    .Error { status: 503u16, msg: "server restarting; please retry" }
+                }
+                finish_pending_rpc(state, move pr, move res, now_ms)
+            }
+        } else {
+            j += 1u64
+        }
+    }
+    if force_all || pending.is_empty() {
+        5_000u64
+    } else {
+        sat_add_u64(drain_started_ms, WS_DRAIN_RPC_GRACE_MS) - now_ms
+    }
+}
+
 /// Runs the dedicated single-thread WebSocket reactor until `ws_ch` closes or receives `WsCmd.Stop`.
 priv fn run_ws_reactor(
     move poller: std.sys.Poller,
     ws_ch: std.sync.Channel<WsCmd>,
     state: std.sync.Shared<std.sync.Mutex<HubState>>,
     blobs: std.sync.Shared<std.sync.Mutex<BlobRelay>>,
+    move stop_handle: Option<http.ServerHandle>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let peers: Vec<WsPeer> = Vec.new_linear<WsPeer>()
     let pending: Vec<PendingRpc> = Vec.new_linear<PendingRpc>()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
     let next_token: u64 = 1u64
     let last_blob_prune_ms: u64 = 0u64
+    let sh_slot: Option<http.ServerHandle> = move stop_handle
+    let drain_started_ms: u64 = 0u64
     let running = true
 
     while running {
@@ -2139,6 +2204,12 @@ priv fn run_ws_reactor(
                                         err_status = 503u16
                                         err_msg = "server memory budget busy"
                                     } else if peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, payload) {
+                                        if now_ms >= sat_add_u64(peers[pi].last_rx_ms, WS_RPC_PING_AFTER_MS)
+                                            && peers[pi].last_ping_ms <= peers[pi].last_rx_ms
+                                            && peer_pending_tx(peers[pi]) <= 1_048_576u64
+                                            && peer_queue_frame(mut peers[pi], http.WS_OPCODE_PING, b"") {
+                                            peers[pi].last_ping_ms = now_ms
+                                        }
                                         peers[pi].accounted_bytes += need
                                         let _ = peer_sync_agent_budget(state, mut peers[pi], now_ms)
                                         sent_ok = true
@@ -2170,6 +2241,21 @@ priv fn run_ws_reactor(
 
         // 2. Sweep session expiries, unregistered timeouts, closing deadlines, RPC timeouts, and ephemeral blobs.
         let wait_ms = sweep_timers(state, mut peers, mut pending, now_ms)
+        let is_stopping = false
+        let has_stop = false
+        if std.mem.replace(mut sh_slot, .None) is .Some(sh) {
+            has_stop = true
+            is_stopping = sh.is_stopping()
+            if std.mem.replace(mut sh_slot, .Some(move sh)) is .Some(old_sh) {
+                http.ServerHandle.release(move old_sh)
+            }
+        }
+        if is_stopping {
+            if drain_started_ms == 0u64 { drain_started_ms = if now_ms > 0u64 { now_ms } else { 1u64 } }
+            wait_ms = br_min_u64(wait_ms, ws_drain_pending_rpcs(state, mut pending, drain_started_ms, now_ms))
+        } else if !pending.is_empty() && has_stop {
+            wait_ms = br_min_u64(wait_ms, 500u64)
+        }
         if now_ms < last_blob_prune_ms || now_ms - last_blob_prune_ms >= WS_BLOB_PRUNE_INTERVAL_MS {
             last_blob_prune_ms = now_ms
             std.sync.Shared.with_mutex(state) { mut st =>
@@ -2256,6 +2342,9 @@ priv fn run_ws_reactor(
         reap_dead_peers(state, blobs, mut poller, mut peers, mut pending, ev_now)
     }
 
+    if move sh_slot is .Some(sh) {
+        http.ServerHandle.release(move sh)
+    }
     // Shutdown: wake and fail all pending HTTP RPC waiters, send best-effort 1001 Going Away, close every WS fd.
     std.Vec.drain_with(move pending) { move pr =>
         let req_id = pr.req_id
@@ -2272,7 +2361,7 @@ priv fn run_ws_reactor(
         let WsPeer {
             token, kind, key, peer_id: _, client_ip, fd, rx, tx: _, tx_off: _,
             frag_opcode: _, frag_buf: _, want_write: _, registered,
-            expires_ms: _, reg_deadline_ms: _, last_rx_ms: _, tx_started: _, tx_stall_since_ms: _, closing: _, close_sent: _,
+            expires_ms: _, reg_deadline_ms: _, last_rx_ms: _, last_ping_ms: _, tx_started: _, tx_stall_since_ms: _, closing: _, close_sent: _,
             close_deadline_ms: _, accounted_bytes, dead: _,
         } = move cur
         if !(kind is .Room) && !registered && !rx.is_empty() {
@@ -2621,6 +2710,34 @@ test "browser first frame, tab replacement, focus routing, offline reservation a
         assert revoked
         let outcome = std.sync.Shared.with_mutex(state) { mut st => mg_register_browser(mut st, bid, spec, 13u64, "ip", 22u64) }
         assert outcome is .Revoked
+
+        // Registered agent peer gets RFC 6455 PING after WS_PING_INTERVAL_MS, stays alive on PONG,
+        // and is marked dead once a PING goes unanswered for WS_PONG_TIMEOUT_MS.
+        let (afd, acli) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move acli)
+        let ai = peers.len()
+        peers.push_linear(WsPeer {
+            kind: .Agent, key: "ka_sid", peer_id: "", client_ip: "ip", token: 900u64, fd: move afd,
+            rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_off: 0u64, want_write: false,
+            registered: true, last_rx_ms: 1_000u64, reg_deadline_ms: 0u64,
+            frag_opcode: 0u8, frag_buf: std.bytes.Bytes.new(), expires_ms: 1_000_000u64, closing: false,
+            close_sent: false, close_deadline_ms: 0u64, accounted_bytes: 0u64, dead: false,
+        })
+        let t_ping = 1_000u64 + WS_PING_INTERVAL_MS
+        let _ = sweep_timers(state, mut peers, mut calls, t_ping)
+        assert !peers[ai].dead && peers[ai].last_ping_ms == t_ping
+        let .Frame { frame: pf, .. } = http.ws_decode_frame(peers[ai].tx.view_of(), 64u64) else { assert false; return }
+        assert pf.opcode == http.WS_OPCODE_PING
+        peers[ai].tx = std.bytes.Bytes.new()
+        peers[ai].tx_off = 0u64
+        peers[ai].last_rx_ms = t_ping + 50u64
+        let _ = sweep_timers(state, mut peers, mut calls, t_ping + WS_PONG_TIMEOUT_MS)
+        assert !peers[ai].dead
+        let t_ping2 = t_ping + 50u64 + WS_PING_INTERVAL_MS
+        let _ = sweep_timers(state, mut peers, mut calls, t_ping2)
+        assert !peers[ai].dead && peers[ai].last_ping_ms == t_ping2
+        let _ = sweep_timers(state, mut peers, mut calls, t_ping2 + WS_PONG_TIMEOUT_MS)
+        assert peers[ai].dead
     }
 }
 

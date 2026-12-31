@@ -53,7 +53,7 @@ async function encodeBlob(rgba, w, h, mime, quality, cs) {
 
 export async function createWebGl2Rhi(
   canvas,
-  { bitmaps, onShaderError, onPipelineReady, onReadPixel, onExport, onLost, onRestored, onError } = {},
+  { bitmaps, onShaderError, onPipelineReady, onReadPixel, onExport, onExportError, onLost, onRestored, onError } = {},
 ) {
   const gl = canvas && safe(() => canvas.getContext("webgl2", {
     alpha: true, premultipliedAlpha: true, antialias: false, depth: false,
@@ -674,16 +674,22 @@ export async function createWebGl2Rhi(
         }
         case 20: { // RHI_EXPORT_TEX
           const tid = u32(), w = u32(), h = u32(), fmt = u8(), q = u8(), reqId = u32(), e = texs.get(tid);
-          if (!e || e.fmt === 1) break;
+          const failExp = (err) => queueMicrotask(() => { if (!destroyed) safe(() => onExportError?.(reqId, err)); });
+          if (!e || e.fmt === 1) { failExp(); break; }
           const ew = Math.min(w || e.w, e.w), eh = Math.min(h || e.h, e.h);
-          if (ew <= 0 || eh <= 0) break;
-          const raw = new Uint8Array(ew * eh * 4);
-          readFbo(e, 0, 0, ew, eh, raw);
-          unpremulInPlace(raw);
-          const mime = EXP_MIMES[fmt] || "image/png", quality = Math.max(0.01, Math.min(1, (q || 92) / 100));
-          encodeBlob(new Uint8ClampedArray(raw.buffer), ew, eh, mime, quality, curCs)
-            .then((blob) => { if (!destroyed) safe(() => onExport?.(reqId, blob, ew, eh, mime)); })
-            .catch((err) => { if (!destroyed) report(err); });
+          if (ew <= 0 || eh <= 0) { failExp(); break; }
+          try {
+            const raw = new Uint8Array(ew * eh * 4);
+            readFbo(e, 0, 0, ew, eh, raw);
+            unpremulInPlace(raw);
+            const mime = EXP_MIMES[fmt] || "image/png", quality = Math.max(0.01, Math.min(1, (q || 92) / 100));
+            encodeBlob(new Uint8ClampedArray(raw.buffer), ew, eh, mime, quality, curCs)
+              .then((blob) => { if (!destroyed) safe(() => onExport?.(reqId, blob, ew, eh, mime)); })
+              .catch((err) => { if (!destroyed) { safe(() => onExportError?.(reqId, err)); report(err); } });
+          } catch (err) {
+            failExp(err);
+            if (!destroyed) report(err);
+          }
           break;
         }
         default: throw new Error(`bd-rhi-webgl2: unknown BDGP opcode ${op}`);

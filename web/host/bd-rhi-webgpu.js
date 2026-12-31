@@ -183,7 +183,7 @@ export async function probeWebGpu() {
 
 export async function createWebGpuRhi(
   canvas,
-  { bitmaps, onShaderError, onPipelineReady, onReadPixel, onExport, onLost, onError, preloaded } = {},
+  { bitmaps, onShaderError, onPipelineReady, onReadPixel, onExport, onExportError, onLost, onError, preloaded } = {},
 ) {
   if (!canvas || typeof navigator === "undefined" || !navigator.gpu) return null;
   const got = preloaded ? await Promise.resolve(preloaded).catch(() => null) : await probeWebGpu();
@@ -754,7 +754,45 @@ export async function createWebGpuRhi(
         const blob = await encodeBlob(rgba, r.w, r.h, r.mime, r.quality, cs);
         if (waitChecks) await waitChecks;
         if (!destroyed) safe(() => onExport?.(r.reqId, blob, r.w, r.h, r.mime));
-      }).catch((err) => { safe(() => r.rb.destroy()); if (!destroyed) report(err); });
+      }).catch((err) => {
+        safe(() => r.rb.destroy());
+        if (!destroyed) {
+          if (r.mime) safe(() => onExportError?.(r.reqId, err));
+          report(err);
+        }
+      });
+    }
+  }
+
+  function failExport(reqId, err) {
+    if (destroyed) return;
+    queueMicrotask(() => { if (!destroyed) safe(() => onExportError?.(reqId, err)); });
+  }
+
+  function failExportsIn(cmdsU8) {
+    if (destroyed || !onExportError || !cmdsU8 || cmdsU8.byteLength < 16) return;
+    const dv = new DataView(cmdsU8.buffer, cmdsU8.byteOffset, cmdsU8.byteLength);
+    if (dv.getUint32(0, true) !== BDGP_MAGIC || dv.getUint16(4, true) !== 1) return;
+    const opCnt = dv.getUint32(8, true), end = Math.min(cmdsU8.byteLength, 16 + dv.getUint32(12, true));
+    let pos = 16;
+    for (let i = 0; i < opCnt && pos < end; i++) {
+      const op = cmdsU8[pos++];
+      if (op === 20) { if (pos + 18 <= end) failExport(dv.getUint32(pos + 14, true)); pos += 18; }
+      else if (op === 2) { if (pos + 12 > end) break; pos += 8; const la = dv.getUint32(pos, true); pos += 4 + la; if (pos + 4 > end) break; pos += 4 + dv.getUint32(pos, true); }
+      else if (op === 12) {}
+      else if (op === 3 || op === 8 || op === 10) pos += 4;
+      else if (op === 15) pos += 8;
+      else if (op === 1) pos += 9;
+      else if (op === 6) pos += 10;
+      else if (op === 4) pos += 13;
+      else if (op === 13 || op === 14 || op === 17 || op === 19) pos += 16;
+      else if (op === 18) pos += 20;
+      else if (op === 11) pos += 21;
+      else if (op === 16) pos += 26;
+      else if (op === 9) pos += 32;
+      else if (op === 5) { if (pos + 25 > end) break; pos += 21; pos += 4 + dv.getUint32(pos, true); }
+      else if (op === 7) { if (pos + 16 > end) break; pos += 12; pos += 4 + dv.getUint32(pos, true); }
+      else break;
     }
   }
 
@@ -820,32 +858,46 @@ export async function createWebGpuRhi(
   async function drainQueue() {
     if (draining) return;
     draining = true;
+    let cur = null;
     try {
       while (opQueue.length && !destroyed && !lost) {
         const item = opQueue.shift();
-        if (item.k === "buf") { uploadBufNow(item.slot, item.data); continue; }
-        if (item.k === "tex") { uploadTexNow(item.texId, item.fmt, item.x, item.y, item.w, item.h, item.data); continue; }
+        cur = item;
+        if (item.k === "buf") { uploadBufNow(item.slot, item.data); cur = null; continue; }
+        if (item.k === "tex") { uploadTexNow(item.texId, item.fmt, item.x, item.y, item.w, item.h, item.data); cur = null; continue; }
         const dv = new DataView(item.cmds.buffer, item.cmds.byteOffset, item.cmds.byteLength);
         const flags = dv.getUint16(6, true);
         const opCnt = dv.getUint32(8, true), end = 16 + dv.getUint32(12, true);
         const prep = item.prep || ((flags & 1) !== 0 ? scanCustomWaits(item.cmds, dv, opCnt, end) : null);
         if (prep?.waits.length) {
-          await Promise.allSettled(prep.waits);
-          if (destroyed || lost) break;
+          // Bound shader-compile wait so a stalled driver never wedges subsequent exports.
+          let wt = 0;
+          await Promise.race([
+            Promise.allSettled(prep.waits),
+            new Promise((ok) => { wt = setTimeout(ok, 10000); }),
+          ]);
+          if (wt) clearTimeout(wt);
+          if (destroyed || lost) { failExportsIn(item.cmds); cur = null; break; }
         }
         execSubmit(item.cmds, item.ubo, dv, opCnt, end, prep?.skipOps || null);
+        cur = null;
       }
     } catch (err) {
+      if (cur?.k === "sub") failExportsIn(cur.cmds);
       if (!destroyed) report(err);
     } finally {
-      if (destroyed || lost) opQueue.length = 0;
+      if (destroyed || lost) {
+        for (const q of opQueue) { if (q.k === "sub") failExportsIn(q.cmds); }
+        opQueue.length = 0;
+      }
       draining = false;
       if (opQueue.length && !destroyed && !lost) void drainQueue();
     }
   }
 
   function submit(cmdsU8, uboU8) {
-    if (destroyed || lost || !cmdsU8 || cmdsU8.byteLength < 16) return;
+    if (destroyed || !cmdsU8 || cmdsU8.byteLength < 16) return;
+    if (lost) { failExportsIn(cmdsU8); return; }
     const dv = new DataView(cmdsU8.buffer, cmdsU8.byteOffset, cmdsU8.byteLength);
     if (dv.getUint32(0, true) !== BDGP_MAGIC || dv.getUint16(4, true) !== 1) throw new Error("bd-rhi-webgpu: bad BDGP");
     const flags = dv.getUint16(6, true);
@@ -1044,12 +1096,20 @@ export async function createWebGpuRhi(
         }
         case 20: { // RHI_EXPORT_TEX
           const tid = u32(), w = u32(), h = u32(), fmt = u8(), q = u8(), reqId = u32(), e = texs.get(tid);
-          if (!e || e.fmt === 1) break;
+          if (!e || e.fmt === 1) { failExport(reqId); break; }
           const ew = Math.min(w || e.w, e.w), eh = Math.min(h || e.h, e.h), bpr = (ew * 4 + 255) & ~255;
-          if (ew <= 0 || eh <= 0) break;
+          if (ew <= 0 || eh <= 0) { failExport(reqId); break; }
           endPass();
-          const rb = device.createBuffer({ size: bpr * eh, usage: BU.MAP_READ | BU.COPY_DST });
-          getEnc().copyTextureToBuffer({ texture: e.tex }, { buffer: rb, bytesPerRow: bpr, rowsPerImage: eh }, [ew, eh, 1]);
+          let rb = null;
+          try {
+            rb = device.createBuffer({ size: bpr * eh, usage: BU.MAP_READ | BU.COPY_DST });
+            getEnc().copyTextureToBuffer({ texture: e.tex }, { buffer: rb, bytesPerRow: bpr, rowsPerImage: eh }, [ew, eh, 1]);
+          } catch (err) {
+            if (rb) safe(() => rb.destroy());
+            failExport(reqId, err);
+            report(err);
+            break;
+          }
           hasRec = true; usedTex.add(tid);
           const mime = EXP_MIMES[fmt] || "image/png", quality = Math.max(0.01, Math.min(1, (q || 92) / 100));
           reads.push({ rb, reqId, bpr, w: ew, h: eh, mime, quality });
