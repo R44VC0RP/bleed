@@ -163,7 +163,7 @@ rm -f "$archive"
 trap - EXIT
 # Prevent git from walking up into the enclosing repo (which causes git apply to
 # skip paths that do not start with the stage subdirectory prefix).
-for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch pkg-ui-dawn-cache.patch pkg-ui-startup.patch; do
+for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch pkg-ui-dawn-cache.patch pkg-ui-startup.patch pkg-ui-linux-trackpad.patch; do
     GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "${ROOT}/apps/desktop/patches/${patch_name}"
 done
 grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
@@ -196,6 +196,10 @@ grep -q "bd_dawn_fill_cache_desc" "${STAGE_ABS}/pkg/ui/linux/wgpu_linux.c" || {
 }
 grep -q "flush_pending_uploads" "${STAGE_ABS}/pkg/ui/win/d3d12_win.c" || {
     echo "error: pkg-ui-startup.patch did not apply cleanly" >&2
+    exit 1
+}
+grep -q "zwp_pointer_gesture_pinch_v1" "${STAGE_ABS}/pkg/ui/linux/wayland_linux.c" && grep -q "key_up_sym" "${STAGE_ABS}/pkg/ui/linux/shell_linux.c" || {
+    echo "error: pkg-ui-linux-trackpad.patch did not apply cleanly" >&2
     exit 1
 }
 

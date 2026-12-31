@@ -153,7 +153,8 @@ $patches = @(
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-cursor.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-open-urls.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-dawn-cache.patch'),
-    (Join-Path $Root 'apps\desktop\patches\pkg-ui-startup.patch')
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-startup.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-linux-trackpad.patch')
 )
 $stageAbs = [System.IO.Path]::GetFullPath($StageDir)
 $prevCeil = $env:GIT_CEILING_DIRECTORIES
@@ -190,6 +191,10 @@ if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\wgpu_
 }
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\win\d3d12_win.c') -SimpleMatch 'flush_pending_uploads')) {
     throw 'build-desktop: UI startup patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\wayland_linux.c') -SimpleMatch 'zwp_pointer_gesture_pinch_v1') -or
+    !(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\shell_linux.c') -SimpleMatch 'key_up_sym')) {
+    throw 'build-desktop: UI linux-trackpad patch was skipped'
 }
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)
