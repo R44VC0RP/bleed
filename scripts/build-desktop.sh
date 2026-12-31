@@ -120,6 +120,7 @@ for app in editor server site_build; do
     mkdir -p "${STAGE_DIR}/apps/${app}"
     cp "${ROOT}/apps/${app}"/*.blood "${STAGE_DIR}/apps/${app}/"
 done
+cp -R "${ROOT}/apps/workers" "${STAGE_DIR}/apps/workers"
 # Swap editor's manifest for the native desktop variant and add the desktop bridge API.
 cp "${ROOT}/apps/desktop/bleed/stage/editor.package.blood" "${STAGE_DIR}/apps/editor/package.blood"
 cp "${ROOT}/apps/desktop/bleed/stage/editor_desktop_api.blood" "${STAGE_DIR}/apps/editor/editor_desktop_api.blood"
@@ -163,7 +164,7 @@ rm -f "$archive"
 trap - EXIT
 # Prevent git from walking up into the enclosing repo (which causes git apply to
 # skip paths that do not start with the stage subdirectory prefix).
-for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch pkg-ui-dawn-cache.patch pkg-ui-startup.patch pkg-ui-linux-trackpad.patch; do
+for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch pkg-ui-dawn-cache.patch pkg-ui-startup.patch pkg-ui-linux-trackpad.patch pkg-ui-a11y-roles.patch pkg-ui-pen.patch; do
     GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "${ROOT}/apps/desktop/patches/${patch_name}"
 done
 grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
@@ -202,6 +203,14 @@ grep -q "zwp_pointer_gesture_pinch_v1" "${STAGE_ABS}/pkg/ui/linux/wayland_linux.
     echo "error: pkg-ui-linux-trackpad.patch did not apply cleanly" >&2
     exit 1
 }
+grep -q "UI_A11Y_ROLE_RADIO_GROUP" "${STAGE_ABS}/pkg/ui/ui_host_abi.h" || {
+    echo "error: pkg-ui-a11y-roles.patch did not apply cleanly" >&2
+    exit 1
+}
+grep -q "UI_EV_PEN" "${STAGE_ABS}/pkg/ui/ui_host_abi.h" || {
+    echo "error: pkg-ui-pen.patch did not apply cleanly" >&2
+    exit 1
+}
 
 # Point staged pkg/ui and pkg/svg at the already-locked .Blood deps (color, motion, xml)
 # and drop pkg/ui's test-only verify dep so package.lock stays exact.
@@ -227,9 +236,22 @@ if host_os == "Linux":
         'include_dirs: ["linux", "linux/third_party", "mac"]',
         'include_dirs: ["linux", "linux/third_party", "mac", "third_party/dawn/include"]',
     )
+    dbus_flags = []
+    import shutil, subprocess
+    if shutil.which("pkg-config"):
+        pc = subprocess.run(
+            ["pkg-config", "--cflags-only-I", "dbus-1"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False,
+        )
+        if pc.returncode == 0:
+            for tok in pc.stdout.split():
+                if tok.startswith("-I") and len(tok) > 2 and '"' not in tok and "\\" not in tok and os.path.isdir(tok[2:]):
+                    if tok not in dbus_flags:
+                        dbus_flags.append(tok)
+    extra_c = "".join(f', "{f}"' for f in dbus_flags)
     s = s.replace(
         'c_flags: ["-std=c23", "-I/usr/include/freetype2"',
-        'c_flags: ["-std=c23", "-DUI_LINUX_USE_DAWN=1", "-I/usr/include/freetype2"',
+        f'c_flags: ["-std=c23", "-DUI_LINUX_USE_DAWN=1", "-I/usr/include/freetype2"{extra_c}',
     )
     s = s.replace('                "optional=wgpu_native",\n', '')
 open(ui_pkg, "w", encoding="utf-8").write(s)

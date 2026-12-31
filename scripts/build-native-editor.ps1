@@ -50,6 +50,7 @@ try {
         New-Item -ItemType Directory -Path "apps\$app" | Out-Null
         Copy-Item "$root\apps\$app\*.blood" "apps\$app"
     }
+    Copy-Item "$root\apps\workers" "apps\workers" -Recurse
     Copy-Item "$native\bd_host.blood", "$native\bd_host_shim.c", "$native\bd_host_shim.h" apps\editor
     Copy-Item "$native\editor.package.blood" apps\editor\package.blood -Force
     & $blood pkg fetch | ForEach-Object { [Console]::Error.WriteLine($_) }

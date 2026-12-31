@@ -1,0 +1,3020 @@
+/// Streaming `.psd` (8BPS v1) and `.psb` (8BPS v2) writer over
+/// `worker_proto.ByteStore`, plus standalone Section 3 image resource and
+/// embedded tagged-block writers for TIFF `0x8649` / `0x935C`.
+///
+/// Writes metadata headers with reserved length placeholders, streams every
+/// layer channel and Section 5 composite plane in bounded-RAM 256-row tile
+/// bands from `TileSource` (emitting `Lr16`/`Lr32` for 16/32-bit layers,
+/// `Mtrn`/`Mt16`/`Mt32` and negative `layer_count` for merged transparency,
+/// white-matting and single-stream plane-by-plane ZIP for Section 5 per B-M22,
+/// and `8B64` + `u64` lengths in PSB preserving `extd`/`extn` width), and
+/// backpatches exact lengths before truncating and flushing.
+namespace codec_psd
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn wr_write_var_len_placeholder(
+    mut sw: StoreWriter,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+) -> Result<u64, PsdError> needs { worker_proto.ByteStore } {
+    let off = sw.pos
+    if version is .V2 {
+        sw.write_u64_ord(order, 0u64)?
+    } else {
+        sw.write_u32_ord(order, 0u32)?
+    }
+    .Ok(off)
+}
+
+priv fn wr_patch_var_len(
+    mut sw: StoreWriter,
+    off: u64,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    val: u64,
+    what: str,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if version is .V2 {
+        sw.patch_u64_ord(off, order, val)
+    } else {
+        if val > codec_io.U32_MAX_U64 {
+            return .Err(PsdError.limit("psd.v1_len_overflow", what))
+        }
+        sw.patch_u32_ord(off, order, val.to_u32())
+    }
+}
+
+priv fn wr_write_ali_bytes(
+    mut sw: StoreWriter,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    key: [u8; 4],
+    payload: [u8],
+    ext_align: u64,
+    orig_is_8b64: bool = false,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    // Per 8BPS, per-layer ALI (`ext_align == 2`) rounds the declared length up
+    // to an even byte count so readers that do not skip an external pad byte
+    // stay aligned on the next `8BIM` signature. Global ALI (`ext_align == 4`)
+    // keeps its unpadded declared length with external 4-byte padding.
+    let in_pad = if ext_align == 2u64 { codec_io.pad_len_u64(payload.len(), 2u64) } else { 0u64 }
+    let wire_len = psd_add_u64(payload.len(), in_pad, "ALI padded length")?
+    let use64 = version is .V2 && should_write_psb_u64(key, orig_is_8b64, wire_len)
+    if use64 {
+        sw.write_fourcc_ord(order, ['8', 'B', '6', '4'])?
+        sw.write_fourcc_ord(order, key)?
+        sw.write_u64_ord(order, wire_len)?
+    } else {
+        if wire_len > codec_io.U32_MAX_U64 {
+            return .Err(PsdError.limit("psd.ali_len_overflow", "ALI payload exceeds u32"))
+        }
+        sw.write_fourcc_ord(order, ['8', 'B', 'I', 'M'])?
+        sw.write_fourcc_ord(order, key)?
+        sw.write_u32_ord(order, wire_len.to_u32())?
+    }
+    let start = sw.pos
+    sw.write_bytes(payload)?
+    let _ = sw.pad_from(start, ext_align)?
+    .Ok(())
+}
+
+priv fn wr_write_foreign_payload(
+    mut sw: StoreWriter,
+    block: doc.ForeignBlock,
+    expected_len: u64,
+    verify_sha: bool,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, BlobSource } {
+    if block.blob_hash.is_empty() || !block.inline_bytes.is_empty() {
+        if block.inline_bytes.len() != expected_len {
+            return .Err(PsdError.invalid_foreign("inline foreign payload length changed"))
+        }
+        return sw.write_bytes(block.inline_bytes.view_of())
+    }
+    let hasher = std.crypto.Sha256.new()
+    let cap = if expected_len < FOREIGN_STREAM_CHUNK { expected_len } else { FOREIGN_STREAM_CHUNK }
+    let buf = if cap > 0u64 { Vec.zeroed_u8(cap) } else { [] }
+    let done: u64 = 0u64
+    while done < expected_len {
+        let rem = expected_len - done
+        let take = if rem < cap { rem } else { cap }
+        let got = {
+            let sl = buf.slice_mut(0u64, take)
+            match BlobSource.read_blob_at(block.blob_hash, done, mut sl) {
+                .Ok(n) => n
+                .Err(m) => return .Err(PsdError.source(m))
+            }
+        }
+        if got == 0u64 || got > take {
+            return .Err(PsdError.invalid_foreign("short or invalid read from BlobSource"))
+        }
+        let view = buf.view_of()[0u64..got]
+        if verify_sha { hasher.update(view) }
+        sw.write_bytes(view)?
+        done += got
+    }
+    if verify_sha {
+        let actual = std.enc.hex_32(hasher.finish())
+        if actual != block.blob_hash {
+            return .Err(PsdError.invalid_foreign("external foreign blob SHA-256 mismatch on export"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn wr_write_foreign_ali(
+    mut sw: StoreWriter,
+    block: doc.ForeignBlock,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    ext_align: u64,
+    options: PsdWriteOptions,
+    mut written: u32,
+    mut skipped: u32,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, BlobSource } {
+    let plen = match validate_foreign_for_write(block, version) {
+        .Ok(n) => n
+        .Err(e) => {
+            if options.strict_foreign { return .Err(e) }
+            skipped += 1u32
+            return .Ok(())
+        }
+    }
+    let .Ok(key) = codec_io.fourcc_from_str(block.key4) else {
+        skipped += 1u32
+        return .Ok(())
+    }
+    // Per 8BPS, per-layer ALI (`ext_align == 2`) rounds the declared length up
+    // to an even byte count (matching `wr_write_ali_bytes`) so readers that do
+    // not skip an external pad byte stay aligned on the next `8BIM` signature.
+    // Global ALI (`ext_align == 4`) keeps its unpadded declared length with
+    // external 4-byte padding; `wr_write_foreign_payload` still hashes `plen`.
+    let in_pad = if ext_align == 2u64 { codec_io.pad_len_u64(plen, 2u64) } else { 0u64 }
+    let wire_len = match psd_add_u64(plen, in_pad, "foreign ALI padded length") {
+        .Ok(n) => n
+        .Err(e) => {
+            if options.strict_foreign { return .Err(e) }
+            skipped += 1u32
+            return .Ok(())
+        }
+    }
+    let orig64 = block.sig4 == "8B64"
+    let use64 = version is .V2 && should_write_psb_u64(key, orig64, wire_len)
+    if use64 {
+        sw.write_fourcc_ord(order, ['8', 'B', '6', '4'])?
+        sw.write_fourcc_ord(order, key)?
+        sw.write_u64_ord(order, wire_len)?
+    } else {
+        if wire_len > codec_io.U32_MAX_U64 {
+            if options.strict_foreign {
+                return .Err(PsdError.invalid_foreign("foreign ALI exceeds u32 length"))
+            }
+            skipped += 1u32
+            return .Ok(())
+        }
+        sw.write_fourcc_ord(order, ['8', 'B', 'I', 'M'])?
+        sw.write_fourcc_ord(order, key)?
+        sw.write_u32_ord(order, wire_len.to_u32())?
+    }
+    let start = sw.pos
+    wr_write_foreign_payload(mut sw, block, plen, options.verify_foreign_sha256)?
+    let _ = sw.pad_from(start, ext_align)?
+    written += 1u32
+    .Ok(())
+}
+
+priv fn wr_write_resource_raw(
+    mut sw: StoreWriter,
+    order: codec_io.ByteOrder,
+    id: u16,
+    name: str,
+    payload: [u8],
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let bw = codec_io.BinWriter.new(order)
+    bw.write_fourcc(['8', 'B', 'I', 'M'])
+    bw.write_u16(id)
+    let nb = to_pascal_ascii_bytes(name)
+    match bw.write_pascal_bytes(nb.view_of(), 2u64) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(PsdError.malformed("psd.bad_resource_name", m))
+    }
+    if payload.len() > codec_io.U32_MAX_U64 {
+        return .Err(PsdError.limit("psd.resource_len_overflow", "image resource exceeds u32"))
+    }
+    bw.write_u32(payload.len().to_u32())
+    sw.write_bytes(bw.view_of())?
+    let start = sw.pos
+    sw.write_bytes(payload)?
+    let _ = sw.pad_from(start, 2u64)?
+    .Ok(())
+}
+
+priv fn wr_copy_keys(src: [[u8; 4]]) -> Vec<[u8; 4]> {
+    let out: Vec<[u8; 4]> = []
+    let i: u64 = 0u64
+    while i < src.len() { out.push(src[i]); i += 1u64 }
+    out
+}
+
+priv fn wr_copy_u16s(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < src.len() { out.push(src[i]); i += 1u64 }
+    out
+}
+
+priv fn wr_has_resource_fb(blocks: [doc.ForeignBlock], id: u16, fopts: ForeignFilterOptions) -> bool {
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        if blocks[i].scope is .DocResource && blocks[i].resource_id == id && should_emit_foreign(blocks[i], fopts) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wr_blend_key(mode: doc.BlendMode, raw: [u8; 4]) -> [u8; 4] {
+    if mode is .Normal && blend_mode_from_fourcc(raw) is .None && is_printable_fourcc(raw) {
+        return raw
+    }
+    blend_mode_to_fourcc(mode)
+}
+
+priv fn wr_layer_flags(l: PsdLayerMeta) -> u8 {
+    let f = l.flags & (0xFFu8 ^ (LF_HIDDEN | LF_TRANSPARENCY_PROTECTED | LF_PIXEL_DATA_IRRELEVANT))
+    if !l.visible { f = f | LF_HIDDEN }
+    if l.transparency_protected { f = f | LF_TRANSPARENCY_PROTECTED }
+    if l.pixel_data_irrelevant { f = f | LF_BIT4_USEFUL | LF_PIXEL_DATA_IRRELEVANT }
+    f
+}
+
+priv fn wr_layer_has_m2(l: PsdLayerMeta) -> bool {
+    l.mask.primary is .Some(_) && (l.has_mask_channel || l.mask_surface_tag != 0u32 || l.channels.is_empty())
+}
+
+priv fn wr_layer_has_m3(l: PsdLayerMeta) -> bool {
+    wr_layer_has_m2(l)
+        && l.mask.real is .Some(_)
+        && (l.has_real_mask_channel || l.real_mask_surface_tag != 0u32 || l.channels.is_empty())
+}
+
+priv fn wr_layer_has_trans(l: PsdLayerMeta) -> bool {
+    l.has_transparency || l.alpha_surface_tag != 0u32
+}
+
+priv fn wr_doc_has_merged_alpha(d: PsdDocument, h: PsdHeader) -> bool {
+    let base = h.color_mode.base_color_channels(h.channels)
+    (d.has_merged_transparency || d.composite_has_merged_alpha || d.negative_layer_count || d.has_mtrn_marker)
+        && h.color_mode.supports_merged_alpha()
+        && h.channels > base
+}
+
+// ---------------------------------------------------------------------------
+// Section 3 writer (also reusable for TIFF tag `0x8649`)
+// ---------------------------------------------------------------------------
+
+priv fn wr_write_resources_inner(
+    mut sw: StoreWriter,
+    d: PsdDocument,
+    version: PsdVersion,
+    options: PsdWriteOptions,
+    order: codec_io.ByteOrder,
+    mut written: u32,
+    mut skipped: u32,
+    mut blocks_written: u32,
+    mut icc_omitted: bool,
+) -> Result<u64, PsdError> needs { worker_proto.ByteStore, BlobSource } {
+    let start = sw.pos
+    let skip_ids = wr_copy_u16s(options.skip_resource_ids.view_of())
+    if options.icc_embed_policy is .EmbedNever {
+        skip_ids.push(RES_ICC_PROFILE)
+        let ci: u64 = 0u64
+        while ci < d.foreign_blocks.len() {
+            if d.foreign_blocks[ci].scope is .DocResource && d.foreign_blocks[ci].resource_id == RES_ICC_PROFILE {
+                icc_omitted = true
+                break
+            }
+            ci += 1u64
+        }
+    }
+    let emit_ver = !options.include_composite || options.write_version_info
+    if emit_ver {
+        let vw = codec_io.BinWriter.new(order)
+        vw.write_u32(1u32)
+        vw.write_u8(if options.include_composite { 1u8 } else { 0u8 })
+        match vw.write_ustring(doc.BRAND_NAME, .Always) {
+            .Ok(()) => {}
+            .Err(m) => return .Err(PsdError.malformed("psd.version_info", m))
+        }
+        match vw.write_ustring(doc.BRAND_NAME, .Always) {
+            .Ok(()) => {}
+            .Err(m) => return .Err(PsdError.malformed("psd.version_info", m))
+        }
+        vw.write_u32(1u32)
+        wr_write_resource_raw(mut sw, order, RES_VERSION_INFO, "", vw.view_of())?
+        skip_ids.push(RES_VERSION_INFO)
+    }
+
+    if options.emit_parsed_blocks && d.resources is .Some(rb) && !rb.is_empty() {
+        let prefer_ids: Vec<u16> = []
+        if options.prefer_foreign_unedited {
+            let pfopts = ForeignFilterOptions {
+                version,
+                for_share: options.for_share,
+                keep_icc_on_share: options.keep_icc_on_share,
+                strip_metadata: options.strip_metadata,
+                doc_geom_edited: options.doc_geom_edited,
+                check_node_rev: false,
+                skip_resource_ids: wr_copy_u16s(skip_ids.view_of()),
+            }
+            let pi: u64 = 0u64
+            while pi < d.foreign_blocks.len() {
+                let fb = d.foreign_blocks[pi]
+                if fb.scope is .DocResource && should_emit_foreign(fb, pfopts) {
+                    prefer_ids.push(fb.resource_id)
+                }
+                pi += 1u64
+            }
+        }
+        write_parsed_resources_to(mut sw, rb.view(), options, order, mut skip_ids, mut blocks_written, mut icc_omitted, prefer_ids.view_of())?
+    }
+
+    let fopts = ForeignFilterOptions {
+        version,
+        for_share: options.for_share,
+        keep_icc_on_share: options.keep_icc_on_share,
+        strip_metadata: options.strip_metadata,
+        doc_geom_edited: options.doc_geom_edited,
+        check_node_rev: false,
+        skip_resource_ids: move skip_ids,
+    }
+
+    // Emit Indexed palette count / transparent index if set and not already in passthrough.
+    if d.header.color_mode is .Indexed {
+        if d.indexed_count is .Some(cnt) && !wr_has_resource_fb(d.foreign_blocks.view_of(), RES_INDEXED_COUNT, fopts) {
+            let b: [u8; 2] = [0u8; 2]
+            order.store_u16(mut b, 0u64, cnt)
+            wr_write_resource_raw(mut sw, order, RES_INDEXED_COUNT, "", b)?
+        }
+        if d.indexed_transparent >= 0i16 && d.indexed_transparent < 256i16
+            && !wr_has_resource_fb(d.foreign_blocks.view_of(), RES_INDEXED_TRANS, fopts)
+        {
+            let b: [u8; 2] = [0u8; 2]
+            order.store_u16(mut b, 0u64, d.indexed_transparent.to_u16())
+            wr_write_resource_raw(mut sw, order, RES_INDEXED_TRANS, "", b)?
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < d.foreign_blocks.len() {
+        let fb = d.foreign_blocks[i]
+        if fb.scope is .DocResource {
+            if !should_emit_foreign(fb, fopts) {
+                skipped += 1u32
+            } else {
+                let plen_res = validate_foreign_for_write(fb, version)
+                match plen_res {
+                    .Err(e) => {
+                        if options.strict_foreign { return .Err(e) }
+                        skipped += 1u32
+                    }
+                    .Ok(plen) => {
+                        let hw = codec_io.BinWriter.new(order)
+                        hw.write_fourcc(['8', 'B', 'I', 'M'])
+                        hw.write_u16(fb.resource_id)
+                        let nb = to_pascal_ascii_bytes(fb.name)
+                        match hw.write_pascal_bytes(nb.view_of(), 2u64) {
+                            .Ok(()) => {}
+                            .Err(m) => return .Err(PsdError.malformed("psd.bad_resource_name", m))
+                        }
+                        hw.write_u32(plen.to_u32())
+                        sw.write_bytes(hw.view_of())?
+                        let ds = sw.pos
+                        wr_write_foreign_payload(mut sw, fb, plen, options.verify_foreign_sha256)?
+                        let _ = sw.pad_from(ds, 2u64)?
+                        written += 1u32
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(sw.pos - start)
+}
+
+/// Writes Section 3 image resources (without the leading `u32` section length)
+/// into `sw` (e.g. for TIFF tag `0x8649`). Returns bytes written.
+pub fn write_image_resources_to(
+    mut sw: StoreWriter,
+    doc_meta: PsdDocument,
+    options: PsdWriteOptions,
+    order: codec_io.ByteOrder,
+) -> Result<u64, PsdError> needs { worker_proto.ByteStore, BlobSource } {
+    let w: u32 = 0u32
+    let s: u32 = 0u32
+    let bw: u32 = 0u32
+    let io_om = false
+    wr_write_resources_inner(mut sw, doc_meta, doc_meta.header.version, options, order, mut w, mut s, mut bw, mut io_om)
+}
+
+// ---------------------------------------------------------------------------
+// Layer Info body writer (used for Sec 4.1, `Lr16`, `Lr32`, and TIFF `0x935C`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct WrChSlot {
+    id: i16
+    len_off: u64
+}
+
+priv fn wr_encode_layer_channel(
+    mut sw: StoreWriter,
+    spec: PlaneExtractSpec,
+    comp: PsdCompression,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    options: PsdWriteOptions,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, TileSource } {
+    if spec.width == 0u32 || spec.height == 0u32 {
+        // Empty channels always write 2-byte Raw compression code (0 payload bytes).
+        return sw.write_u16_ord(order, PsdCompression.Raw.to_u16())
+    }
+    sw.write_u16_ord(order, comp.to_u16())?
+    match comp {
+        .Raw => {
+            let rw = ChannelRowWriter.new_raw(spec.width, spec.depth)?
+            encode_plane_from_tiles(spec, options.band_ram_bytes, mut rw, mut sw)?
+            rw.finish(mut sw)
+        }
+        .Rle => {
+            let table_off = sw.pos
+            let tbytes = psd_mul_u64(spec.height.to_u64(), version.rle_count_bytes(), "RLE table bytes")?
+            sw.write_zeros(tbytes)?
+            let rw = ChannelRowWriter.new_rle(spec.width, spec.depth, version, order, table_off)?
+            encode_plane_from_tiles(spec, options.band_ram_bytes, mut rw, mut sw)?
+            rw.finish(mut sw)
+        }
+        .Zip | .ZipPredict => {
+            let rw = ChannelRowWriter.new_zip(spec.width, spec.depth, comp is .ZipPredict, options.zlib_level)?
+            encode_plane_from_tiles(spec, options.band_ram_bytes, mut rw, mut sw)?
+            rw.finish(mut sw)
+        }
+    }
+}
+
+priv fn wr_write_layer_info_body(
+    mut sw: StoreWriter,
+    d: PsdDocument,
+    h: PsdHeader,
+    groups: PsdGroupTree,
+    neg_count: bool,
+    order: codec_io.ByteOrder,
+    options: PsdWriteOptions,
+    mut f_written: u32,
+    mut f_skipped: u32,
+    mut blocks_written: u32,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, TileSource, BlobSource } {
+    let body_start = sw.pos
+    let n = d.layers.len()
+    if n > PSD_MAX_WRITE_LAYERS {
+        return .Err(PsdError.limit("psd.layer_limit", "layer count exceeds i16 max (32767)"))
+    }
+    let raw_cnt: i16 = if neg_count && n > 0u64 {
+        (0i32 - n.to_i32()).to_i16()
+    } else {
+        n.to_i16()
+    }
+    sw.write_i16_ord(order, raw_cnt)?
+
+    let base_ch = h.color_mode.base_color_channels(h.channels)
+    let max_dim = h.version.max_dim()
+    let all_slots: Vec<Vec<WrChSlot>> = []
+
+    // 1. Write all layer records, recording channel data_len backpatch offsets.
+    let li: u64 = 0u64
+    while li < n {
+        let l = d.layers[li]
+        let _ = l.rect.dims_checked(max_dim)?
+        let has_t = wr_layer_has_trans(l) && !(h.color_mode is .Multichannel)
+        if l.mask.real is .Some(_) && l.mask.primary is .None {
+            return .Err(PsdError.malformed("psd.missing_primary_mask", "real mask requires primary mask"))
+        }
+        let has_m2 = wr_layer_has_m2(l)
+        let has_m3 = wr_layer_has_m3(l)
+        let nch = base_ch + (if has_t { 1u16 } else { 0u16 }) + (if has_m2 { 1u16 } else { 0u16 }) + (if has_m3 { 1u16 } else { 0u16 })
+        if nch > PSD_MAX_LAYER_CHANNELS {
+            return .Err(PsdError.limit("psd.layer_channel_limit", "layer channel count exceeds 64"))
+        }
+
+        sw.write_i32_ord(order, l.rect.top)?
+        sw.write_i32_ord(order, l.rect.left)?
+        sw.write_i32_ord(order, l.rect.bottom)?
+        sw.write_i32_ord(order, l.rect.right)?
+        sw.write_u16_ord(order, nch)?
+
+        let slots: Vec<WrChSlot> = []
+        if has_t {
+            sw.write_i16_ord(order, CH_TRANSPARENCY)?
+            let lo = wr_write_var_len_placeholder(mut sw, h.version, order)?
+            slots.push(WrChSlot { id: CH_TRANSPARENCY, len_off: lo })
+        }
+        let c: u16 = 0u16
+        while c < base_ch {
+            sw.write_i16_ord(order, c.to_i16())?
+            let lo = wr_write_var_len_placeholder(mut sw, h.version, order)?
+            slots.push(WrChSlot { id: c.to_i16(), len_off: lo })
+            c += 1u16
+        }
+        if has_m2 {
+            sw.write_i16_ord(order, CH_USER_MASK)?
+            let lo = wr_write_var_len_placeholder(mut sw, h.version, order)?
+            slots.push(WrChSlot { id: CH_USER_MASK, len_off: lo })
+        }
+        if has_m3 {
+            sw.write_i16_ord(order, CH_REAL_MASK)?
+            let lo = wr_write_var_len_placeholder(mut sw, h.version, order)?
+            slots.push(WrChSlot { id: CH_REAL_MASK, len_off: lo })
+        }
+        all_slots.push(move slots)
+
+        sw.write_fourcc_ord(order, ['8', 'B', 'I', 'M'])?
+        sw.write_fourcc_ord(order, wr_blend_key(l.blend_mode, l.blend_key))?
+        sw.write_u8(l.opacity)?
+        sw.write_u8(if l.clipped { 1u8 } else { 0u8 })?
+        sw.write_u8(wr_layer_flags(l))?
+        sw.write_u8(0u8)? // filler
+
+        let extra_len_off = sw.pos
+        sw.write_u32_ord(order, 0u32)?
+        let extra_start = sw.pos
+
+        // Mask data + blend ranges + 4-byte-padded Pascal name.
+        let ew = codec_io.BinWriter.new(order)
+        encode_mask_data(l.mask, has_m3, max_dim, mut ew)?
+        if l.blend_ranges.len() > PSD_MAX_BLEND_RANGE_PAIRS.to_u64() {
+            return .Err(PsdError.limit("psd.blend_ranges_limit", "too many Blend If pairs"))
+        }
+        ew.write_u32((l.blend_ranges.len() * 8u64).to_u32())
+        let bi: u64 = 0u64
+        while bi < l.blend_ranges.len() {
+            ew.write_raw4(l.blend_ranges[bi].src)
+            ew.write_raw4(l.blend_ranges[bi].dst)
+            bi += 1u64
+        }
+        let pname_src = if !l.name.is_empty() { l.name } else { l.pascal_name }
+        let pbytes = to_pascal_ascii_bytes(pname_src)
+        match ew.write_pascal_bytes(pbytes.view_of(), 4u64) {
+            .Ok(()) => {}
+            .Err(m) => return .Err(PsdError.malformed("psd.bad_layer_name", m))
+        }
+        sw.write_bytes(ew.view_of())?
+
+        // Core per-layer ALI blocks (padded to 4 B internally for luni/fixed-size,
+        // 2 B externally per spec).
+        if l.has_unicode_name || !l.name.is_empty() {
+            let uw = codec_io.BinWriter.new(order)
+            let clean = codec_io.sanitize_display_name(l.name)
+            match uw.write_ustring(clean, .None) {
+                .Ok(()) => {}
+                .Err(m) => return .Err(PsdError.malformed("psd.bad_luni", m))
+            }
+            let _ = uw.pad_to(4u64)
+            wr_write_ali_bytes(mut sw, h.version, order, ['l', 'u', 'n', 'i'], uw.view_of(), 2u64)?
+        }
+        if l.name_source is .Some(ns) {
+            let nw = codec_io.BinWriter.new(order)
+            nw.write_fourcc(ns)
+            wr_write_ali_bytes(mut sw, h.version, order, ['l', 'n', 's', 'r'], nw.view_of(), 2u64)?
+        }
+        if l.layer_id is .Some(lid) {
+            let b: [u8; 4] = [0u8; 4]
+            order.store_u32(mut b, 0u64, lid)
+            wr_write_ali_bytes(mut sw, h.version, order, ['l', 'y', 'i', 'd'], b, 2u64)?
+        }
+        if l.has_fill_opacity || l.fill_opacity != 255u8 {
+            let b: [u8; 4] = [l.fill_opacity, 0u8, 0u8, 0u8]
+            wr_write_ali_bytes(mut sw, h.version, order, ['i', 'O', 'p', 'a'], b, 2u64)?
+        }
+        if l.has_tsly || !l.transparency_shapes_layer {
+            let b: [u8; 4] = [if l.transparency_shapes_layer { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8]
+            wr_write_ali_bytes(mut sw, h.version, order, ['t', 's', 'l', 'y'], b, 2u64)?
+        }
+        if l.has_knko || !(l.knockout is .None) {
+            let kv: u8 = match l.knockout { .None => 0u8, .Shallow => 1u8, .Deep => 2u8 }
+            let b: [u8; 4] = [kv, 0u8, 0u8, 0u8]
+            wr_write_ali_bytes(mut sw, h.version, order, ['k', 'n', 'k', 'o'], b, 2u64)?
+        }
+        if l.has_clbl || !l.blend_clipped {
+            let b: [u8; 4] = [if l.blend_clipped { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8]
+            wr_write_ali_bytes(mut sw, h.version, order, ['c', 'l', 'b', 'l'], b, 2u64)?
+        }
+        if l.has_infx || l.blend_interior_fx {
+            let b: [u8; 4] = [if l.blend_interior_fx { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8]
+            wr_write_ali_bytes(mut sw, h.version, order, ['i', 'n', 'f', 'x'], b, 2u64)?
+        }
+        if l.has_lmgm || l.layer_mask_hides_fx {
+            let b: [u8; 4] = [if l.layer_mask_hides_fx { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8]
+            wr_write_ali_bytes(mut sw, h.version, order, ['l', 'm', 'g', 'm'], b, 2u64)?
+        }
+        if l.has_vmgm || l.vector_mask_hides_fx {
+            let b: [u8; 4] = [if l.vector_mask_hides_fx { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8]
+            wr_write_ali_bytes(mut sw, h.version, order, ['v', 'm', 'g', 'm'], b, 2u64)?
+        }
+        if l.has_lclr || !(l.color_label is .None) || l.color_label_raw != 0u16 {
+            let cv = if l.color_label is .None && l.color_label_raw != 0u16 {
+                l.color_label_raw
+            } else {
+                l.color_label.to_u16()
+            }
+            let b: [u8; 8] = [0u8; 8]
+            order.store_u16(mut b, 0u64, cv)
+            wr_write_ali_bytes(mut sw, h.version, order, ['l', 'c', 'l', 'r'], b, 2u64)?
+        }
+        if l.has_lspf || l.protection_flags != 0u32 || l.locks.bits != 0u8 {
+            let bits = l.protection_flags | layer_locks_to_lspf(l.locks)
+            let b: [u8; 4] = [0u8; 4]
+            order.store_u32(mut b, 0u64, bits)
+            wr_write_ali_bytes(mut sw, h.version, order, ['l', 's', 'p', 'f'], b, 2u64)?
+        }
+        if l.divider is .Some(div) {
+            let dw = codec_io.BinWriter.new(order)
+            dw.write_u32(div.kind.to_u32())
+            if div.has_blend || div.sub_type is .Some(_) {
+                dw.write_fourcc(['8', 'B', 'I', 'M'])
+                dw.write_fourcc(wr_blend_key(div.blend_mode, div.blend_key))
+            }
+            if div.sub_type is .Some(st) {
+                dw.write_u32(st)
+            }
+            let depth = if li < groups.depth_of.len() { groups.depth_of[li] } else { 0u32 }
+            let use_lsdk = div.is_nested_lsdk || depth >= 5u32
+            let dkey: [u8; 4] = if use_lsdk { ['l', 's', 'd', 'k'] } else { ['l', 's', 'c', 't'] }
+            wr_write_ali_bytes(mut sw, h.version, order, dkey, dw.view_of(), 2u64)?
+        }
+        let wrote_shmd = false
+        if !l.metadata_items.is_empty() {
+            let strip = options.for_share || options.strip_metadata
+            let keep_cnt: u32 = 0u32
+            let mi: u64 = 0u64
+            while mi < l.metadata_items.len() {
+                let keep = !strip || codec_io.fourcc_eq(l.metadata_items[mi].key, "cmls")
+                if keep { keep_cnt += 1u32 }
+                mi += 1u64
+            }
+            if keep_cnt > 0u32 {
+                let mw = codec_io.BinWriter.new(order)
+                mw.write_u32(keep_cnt)
+                let mj: u64 = 0u64
+                while mj < l.metadata_items.len() {
+                    let it = l.metadata_items[mj]
+                    let keep = !strip || codec_io.fourcc_eq(it.key, "cmls")
+                    if keep {
+                        if it.data.len() > codec_io.U32_MAX_U64 {
+                            return .Err(PsdError.limit("psd.shmd_limit", "shmd item exceeds u32"))
+                        }
+                        if !codec_io.fourcc_eq(it.sig, "8BIM") && !codec_io.fourcc_eq(it.sig, "8ELE") {
+                            return .Err(PsdError.malformed("psd.bad_shmd_sig", "shmd item signature is not 8BIM or 8ELE"))
+                        }
+                        mw.write_fourcc(it.sig)
+                        mw.write_fourcc(it.key)
+                        mw.write_u8(it.copy_on_dup)
+                        mw.write_zeros(3u64)
+                        mw.write_u32(it.data.len().to_u32())
+                        mw.write_bytes(it.data.view_of())
+                    }
+                    mj += 1u64
+                }
+                wr_write_ali_bytes(mut sw, h.version, order, ['s', 'h', 'm', 'd'], mw.view_of(), 2u64)?
+                wrote_shmd = true
+            }
+        }
+
+        // Emit W4.7 parsed per-layer tagged blocks and record their keys so
+        // matching `ForeignBlock`s are never duplicated.
+        let layer_skip = wr_copy_keys(options.skip_layer_ali_keys.view_of())
+        if options.emit_parsed_blocks && l.blocks is .Some(bb) && !bb.is_empty() {
+            wr_write_layer_parsed_blocks(mut sw, l, bb.view(), h.version, order, options, mut layer_skip, mut blocks_written)?
+        }
+
+        // Filtered per-layer ForeignBlock passthrough.
+        if !l.foreign_blocks.is_empty() {
+            let lfopts = ForeignFilterOptions {
+                version: h.version,
+                for_share: options.for_share,
+                keep_icc_on_share: options.keep_icc_on_share,
+                strip_metadata: options.strip_metadata,
+                doc_geom_edited: options.doc_geom_edited,
+                check_node_rev: options.check_node_rev,
+                current_node_rev: l.node_rev,
+                skip_shmd: wrote_shmd,
+                skip_ali_keys: move layer_skip,
+            }
+            let fi: u64 = 0u64
+            while fi < l.foreign_blocks.len() {
+                let fb = l.foreign_blocks[fi]
+                if fb.scope is .LayerAli {
+                    if should_emit_foreign(fb, lfopts) {
+                        wr_write_foreign_ali(mut sw, fb, h.version, order, 2u64, options, mut f_written, mut f_skipped)?
+                    } else {
+                        f_skipped += 1u32
+                    }
+                }
+                fi += 1u64
+            }
+        }
+
+        let extra_len = sw.pos - extra_start
+        if extra_len > codec_io.U32_MAX_U64 {
+            return .Err(PsdError.limit("psd.extra_len_overflow", "layer extra_data_len exceeds u32"))
+        }
+        sw.patch_u32_ord(extra_len_off, order, extra_len.to_u32())?
+        li += 1u64
+    }
+
+    // 2. Stream channel image data for every layer and backpatch each data_len.
+    let fmt = surface_pixel_format(h.color_mode, h.depth)?
+    let mfmt = mask_pixel_format(h.depth)?
+    let def_c = default_pixel_for(fmt, 0u8)
+    let def_m = default_pixel_for(mfmt, 0u8)
+    let li2: u64 = 0u64
+    while li2 < n {
+        let l = d.layers[li2]
+        let (lw, lh) = l.rect.dims_checked(max_dim)?
+        let si: u64 = 0u64
+        while si < all_slots[li2].len() {
+            let slot = all_slots[li2][si]
+            let ch_start = sw.pos
+            let spec = if slot.id == CH_TRANSPARENCY {
+                if fmt.has_inline_alpha() {
+                    PlaneExtractSpec {
+                        width: lw, height: lh, depth: h.depth, mode: h.color_mode,
+                        fmt, surface_tag: l.surface_tag, default_px: def_c, component: 3u8,
+                    }
+                } else {
+                    let af = match fmt.alpha_plane_format() { .Some(f) => f, .None => mfmt }
+                    PlaneExtractSpec {
+                        width: lw, height: lh, depth: h.depth, mode: h.color_mode,
+                        fmt: af, surface_tag: l.alpha_surface_tag, default_px: def_m, component: 0u8,
+                    }
+                }
+            } else if slot.id == CH_USER_MASK {
+                let .Some(pm) = l.mask.primary else {
+                    return .Err(PsdError.malformed("psd.missing_primary_mask", "missing primary mask"))
+                }
+                let (mw, mh) = pm.rect.dims_checked(max_dim)?
+                PlaneExtractSpec {
+                    width: mw, height: mh, depth: h.depth, mode: h.color_mode,
+                    fmt: mfmt, surface_tag: l.mask_surface_tag,
+                    default_px: default_pixel_for(mfmt, pm.default_color), component: 0u8,
+                }
+            } else if slot.id == CH_REAL_MASK {
+                let .Some(rm) = l.mask.real else {
+                    return .Err(PsdError.malformed("psd.missing_real_mask", "missing real mask"))
+                }
+                let (rw, rh) = rm.rect.dims_checked(max_dim)?
+                PlaneExtractSpec {
+                    width: rw, height: rh, depth: h.depth, mode: h.color_mode,
+                    fmt: mfmt, surface_tag: l.real_mask_surface_tag,
+                    default_px: default_pixel_for(mfmt, rm.default_color), component: 0u8,
+                }
+            } else if h.color_mode is .Multichannel {
+                let pidx = slot.id.to_u64()
+                let ptag = if pidx < l.plate_surface_tags.len() { l.plate_surface_tags[pidx] } else { 0u32 }
+                PlaneExtractSpec {
+                    width: lw, height: lh, depth: h.depth, mode: h.color_mode,
+                    fmt: mfmt, surface_tag: ptag, default_px: def_m, component: 0u8, invert: true,
+                }
+            } else {
+                PlaneExtractSpec {
+                    width: lw, height: lh, depth: h.depth, mode: h.color_mode,
+                    fmt, surface_tag: l.surface_tag, default_px: def_c,
+                    component: slot.id.to_u8(), invert: h.color_mode is .Cmyk,
+                }
+            }
+            wr_encode_layer_channel(mut sw, spec, options.layer_compression, h.version, order, options)?
+            let actual = sw.pos - ch_start
+            wr_patch_var_len(mut sw, slot.len_off, h.version, order, actual, "layer channel data_len exceeds u32")?
+            si += 1u64
+        }
+        li2 += 1u64
+    }
+
+    // Pad Layer Info body to an even byte length (included in li_len).
+    let _ = sw.pad_from(body_start, 2u64)?
+    .Ok(())
+}
+
+priv fn wr_has_live_layer_fb(l: PsdLayerMeta, key: [u8; 4], version: PsdVersion, options: PsdWriteOptions) -> bool {
+    if !options.prefer_foreign_unedited { return false }
+    let fopts = ForeignFilterOptions {
+        version,
+        for_share: options.for_share,
+        keep_icc_on_share: options.keep_icc_on_share,
+        strip_metadata: options.strip_metadata,
+        doc_geom_edited: options.doc_geom_edited,
+        check_node_rev: options.check_node_rev,
+        current_node_rev: l.node_rev,
+    }
+    let ks = codec_io.fourcc_to_str_lossy(key)
+    let i: u64 = 0u64
+    while i < l.foreign_blocks.len() {
+        let fb = l.foreign_blocks[i]
+        if fb.scope is .LayerAli && fb.key4 == ks && should_emit_foreign(fb, fopts) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wr_write_layer_parsed_blocks(
+    mut sw: StoreWriter,
+    l: PsdLayerMeta,
+    b: PsdLayerBlocks,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    options: PsdWriteOptions,
+    mut skip: Vec<[u8; 4]>,
+    mut blocks_written: u32,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let strip = options.strip_metadata || options.for_share
+    let ai: u64 = 0u64
+    while ai < b.adjustments.len() {
+        let adj = b.adjustments[ai]
+        let k = adj.key()
+        let has_legacy_hue = match adj {
+            .HueSat(h) => h.from_legacy_v4 && wr_has_live_layer_fb(l, ['h', 'u', 'e', ' '], version, options)
+            _ => false
+        }
+        if !has_legacy_hue && !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_adjustment_block(adj, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            if codec_io.fourcc_eq(k, "hue2") { skip.push(['h', 'u', 'e', ' ']) }
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+        ai += 1u64
+    }
+    if b.fill is .Some(f) {
+        let k = f.key()
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_fill_block(f, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(['S', 'o', 'C', 'o']); skip.push(['G', 'd', 'F', 'l']); skip.push(['P', 't', 'F', 'l'])
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.channel_restrictions is .Some(br) {
+        let k: [u8; 4] = ['b', 'r', 's', 't']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_brst(br, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.frame is .Some(fr) {
+        let k: [u8; 4] = if is_layer_frame_key(fr.key) { fr.key } else { ['a', 'r', 't', 'b'] }
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_frame_block(fr, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if !strip && b.annotations is .Some(an) && !an.notes.is_empty() {
+        let k: [u8; 4] = ['A', 'n', 'n', 'o']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_anno(an, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.effects is .Some(fx) {
+        let k = fx.export_key()
+        if !wr_has_live_layer_fb(l, k, version, options) && !wr_has_live_layer_fb(l, fx.source_key, version, options) {
+            let pay = encode_lfx2(fx, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(['l', 'f', 'x', '2']); skip.push(['l', 'm', 'f', 'x']); skip.push(['l', 'r', 'F', 'X'])
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.effects_lfxs is .Some(fx) {
+        let k: [u8; 4] = ['l', 'f', 'x', 's']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_lfx2(fx, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.fx_ref_point is .Some(rp) {
+        let k: [u8; 4] = ['f', 'x', 'r', 'p']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_fxrp(rp, order)
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.vector_mask is .Some(vm) {
+        let k: [u8; 4] = if is_vmsk_key(vm.source_key) { vm.source_key } else { ['v', 'm', 's', 'k'] }
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_vmsk(vm, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(['v', 'm', 's', 'k']); skip.push(['v', 's', 'm', 's'])
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.vector_stroke is .Some(vs) {
+        let k: [u8; 4] = ['v', 's', 't', 'k']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_vstk(vs, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.vector_stroke_content is .Some(vc) {
+        let k: [u8; 4] = ['v', 's', 'c', 'g']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_vscg(vc, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.vector_origination is .Some(vo) {
+        let k: [u8; 4] = ['v', 'o', 'g', 'k']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_vogk(vo, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.vector_stroke_extra is .Some(ve) && ve.raw_order == order {
+        let k: [u8; 4] = ['v', 's', 'f', 'e']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_vsfe(ve)
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.text is .Some(tl) {
+        let k: [u8; 4] = ['T', 'y', 'S', 'h']
+        if tl.edited || !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_tysh(tl, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k); skip.push(['t', 'y', 'S', 'h'])
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.source_layer is .Some(sl) && !sl.excluded_generative {
+        let k: [u8; 4] = if codec_io.fourcc_eq(sl.source_key, "SoLE") { ['S', 'o', 'L', 'E'] } else { ['S', 'o', 'L', 'd'] }
+        let keep_fb = wr_has_live_layer_fb(l, k, version, options) || wr_has_live_layer_fb(l, sl.source_key, version, options)
+        if sl.edited || !keep_fb {
+            let pay = encode_sold(sl, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(['S', 'o', 'L', 'd']); skip.push(['S', 'o', 'L', 'E'])
+            skip.push(['P', 'l', 'L', 'd']); skip.push(['p', 'l', 'L', 'd'])
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.filter_mask is .Some(fm) {
+        let k: [u8; 4] = ['F', 'M', 's', 'k']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_fmsk(fm, order)
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if b.user_mask is .Some(lm) {
+        let k: [u8; 4] = ['L', 'M', 's', 'k']
+        if !wr_has_live_layer_fb(l, k, version, options) {
+            let pay = encode_lmsk(lm, order)
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 2u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    let ei: u64 = 0u64
+    while ei < b.ext_blocks.len() {
+        let eb = b.ext_blocks[ei]
+        if !eb.backed_by_foreign && is_ext_key(eb.key) && !wr_has_live_layer_fb(l, eb.key, version, options) {
+            wr_write_ali_bytes(mut sw, version, order, eb.key, eb.data.view_of(), 2u64, eb.is_u64_len || eb.is_8b64)?
+            skip.push(eb.key)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+        ei += 1u64
+    }
+    .Ok(())
+}
+
+priv fn wr_any_text_edited(d: PsdDocument, options: PsdWriteOptions) -> bool {
+    if options.text_edited { return true }
+    let i: u64 = 0u64
+    while i < d.layers.len() {
+        let l = d.layers[i]
+        if l.blocks is .Some(bb) && !bb.is_empty() {
+            if bb.view().text is .Some(tl) && tl.edited { return true }
+        }
+        if options.check_node_rev {
+            let fi: u64 = 0u64
+            while fi < l.foreign_blocks.len() {
+                let fb = l.foreign_blocks[fi]
+                if fb.scope is .LayerAli && (fb.key4 == "TySh" || fb.key4 == "tySh") && fb.captured_rev != l.node_rev {
+                    return true
+                }
+                fi += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wr_collect_edited_placed_ids(d: PsdDocument) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < d.layers.len() {
+        let l = d.layers[i]
+        if l.blocks is .Some(bb) && !bb.is_empty() {
+            if bb.view().source_layer is .Some(sl) && sl.edited && !sl.placed_id.is_empty() {
+                out.push(sl.placed_id.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn wr_has_global_fb_key(d: PsdDocument, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < d.foreign_blocks.len() {
+        if d.foreign_blocks[i].scope is .GlobalAli && d.foreign_blocks[i].key4 == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wr_has_live_global_fb(d: PsdDocument, key: [u8; 4], version: PsdVersion, options: PsdWriteOptions) -> bool {
+    if !options.prefer_foreign_unedited { return false }
+    let fopts = ForeignFilterOptions {
+        version,
+        for_share: options.for_share,
+        keep_icc_on_share: options.keep_icc_on_share,
+        strip_metadata: options.strip_metadata,
+        doc_geom_edited: options.doc_geom_edited,
+        check_node_rev: false,
+    }
+    let ks = codec_io.fourcc_to_str_lossy(key)
+    let i: u64 = 0u64
+    while i < d.foreign_blocks.len() {
+        let fb = d.foreign_blocks[i]
+        if fb.scope is .GlobalAli && fb.key4 == ks && should_emit_foreign(fb, fopts) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wr_write_global_parsed_blocks(
+    mut sw: StoreWriter,
+    d: PsdDocument,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    options: PsdWriteOptions,
+    text_edited: bool,
+    mut skip: Vec<[u8; 4]>,
+    mut blocks_written: u32,
+    mut txt2_dropped: bool,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, BlobSource } {
+    if text_edited {
+        skip.push(['T', 'x', 't', '2'])
+        if wr_has_global_fb_key(d, "Txt2") { txt2_dropped = true }
+    }
+    if !options.emit_parsed_blocks || options.for_share { return .Ok(()) }
+    let .Some(gbb) = d.global_blocks else { return .Ok(()) }
+    if gbb.is_empty() { return .Ok(()) }
+    let gb = gbb.view()
+    let strip = options.strip_metadata
+
+    if !gb.patterns.is_empty() {
+        let keep_pat = options.prefer_foreign_unedited
+        let pi: u64 = 0u64
+        while keep_pat && pi < gb.patterns.len() {
+            if !wr_has_live_global_fb(d, gb.patterns[pi].source_key, version, options) { keep_pat = false }
+            pi += 1u64
+        }
+        if !keep_pat {
+            let k: [u8; 4] = if is_pattern_key(gb.pattern_key) { gb.pattern_key } else { ['P', 'a', 't', 't'] }
+            let pay = encode_patterns(gb.patterns.view_of(), order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 4u64)?
+            skip.push(['P', 'a', 't', 't']); skip.push(['P', 'a', 't', '2']); skip.push(['P', 'a', 't', '3'])
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if !gb.linked_assets.is_empty() {
+        let keep_lnk = options.prefer_foreign_unedited && !strip
+        let li: u64 = 0u64
+        while keep_lnk && li < gb.linked_assets.len() {
+            let la = gb.linked_assets[li]
+            if la.embed_policy is .EmbedNever || !wr_has_live_global_fb(d, la.source_key, version, options) {
+                keep_lnk = false
+            }
+            li += 1u64
+        }
+        if !keep_lnk {
+            let k: [u8; 4] = if is_lnk_key(gb.linked_key) { gb.linked_key } else { ['l', 'n', 'k', '2'] }
+            let use64 = version is .V2 && should_write_psb_u64(k, false, 0u64)
+            if use64 {
+                sw.write_fourcc_ord(order, ['8', 'B', '6', '4'])?
+            } else {
+                sw.write_fourcc_ord(order, ['8', 'B', 'I', 'M'])?
+            }
+            sw.write_fourcc_ord(order, k)?
+            let len_off = sw.pos
+            if use64 { sw.write_u64_ord(order, 0u64)? } else { sw.write_u32_ord(order, 0u32)? }
+            let bstart = sw.pos
+            let blen = write_lnk_body_to(mut sw, gb.linked_assets.view_of(), order, PsdLnkWriteOptions { verify_sha: options.verify_foreign_sha256, strip_external_paths: strip })?
+            if use64 {
+                sw.patch_u64_ord(len_off, order, blen)?
+            } else {
+                if blen > codec_io.U32_MAX_U64 {
+                    return .Err(PsdError.limit("psd.lnk_len_overflow", "lnk block exceeds u32 in PSD v1"))
+                }
+                sw.patch_u32_ord(len_off, order, blen.to_u32())?
+            }
+            let _ = sw.pad_from(bstart, 4u64)?
+            skip.push(['l', 'n', 'k', '2']); skip.push(['l', 'n', 'k', '3'])
+            skip.push(['l', 'n', 'k', 'D']); skip.push(['l', 'n', 'k', 'E'])
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if !gb.filter_effects.is_empty() && !options.doc_geom_edited {
+        let drop_ids = wr_collect_edited_placed_ids(d)
+        let fi: u64 = 0u64
+        while fi < gb.filter_effects.len() {
+            let fe = gb.filter_effects[fi]
+            let k: [u8; 4] = if is_feid_key(fe.source_key) { fe.source_key } else { ['F', 'E', 'i', 'd'] }
+            if !drop_ids.is_empty() || !wr_has_live_global_fb(d, k, version, options) {
+                let pay = encode_feid(fe, order, drop_ids.view_of())?
+                if pay.len() > 4u64 {
+                    wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 4u64)?
+                    blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+                }
+                skip.push(k)
+            }
+            fi += 1u64
+        }
+    }
+    if gb.txt2 is .Some(t2) {
+        if text_edited || options.doc_geom_edited {
+            txt2_dropped = true
+            skip.push(['T', 'x', 't', '2'])
+        } else if !wr_has_live_global_fb(d, ['T', 'x', 't', '2'], version, options) {
+            wr_write_ali_bytes(mut sw, version, order, ['T', 'x', 't', '2'], t2.raw.view_of(), 4u64)?
+            skip.push(['T', 'x', 't', '2'])
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if gb.frame_settings is .Some(gs) && !options.doc_geom_edited {
+        let k: [u8; 4] = ['a', 'r', 't', 'd']
+        if !wr_has_live_global_fb(d, k, version, options) {
+            let pay = encode_global_artd(gs, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 4u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if !strip && gb.annotations is .Some(an) && !an.notes.is_empty() {
+        let k: [u8; 4] = ['A', 'n', 'n', 'o']
+        if !wr_has_live_global_fb(d, k, version, options) {
+            let pay = encode_anno(an, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 4u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if gb.compositor_info is .Some(ci) && !options.doc_geom_edited {
+        let k: [u8; 4] = ['c', 'i', 'n', 'f']
+        if !wr_has_live_global_fb(d, k, version, options) {
+            let pay = encode_cinf(ci, order)?
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 4u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if gb.paths_info is .Some(pi) && !options.doc_geom_edited && pi.raw_order == order {
+        let k: [u8; 4] = ['p', 't', 'h', 's']
+        if !wr_has_live_global_fb(d, k, version, options) {
+            let pay = encode_pths(pi)
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 4u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if gb.filter_mask is .Some(fm) {
+        let k: [u8; 4] = ['F', 'M', 's', 'k']
+        if !wr_has_live_global_fb(d, k, version, options) {
+            let pay = encode_fmsk(fm, order)
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 4u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    if gb.user_mask is .Some(lm) {
+        let k: [u8; 4] = ['L', 'M', 's', 'k']
+        if !wr_has_live_global_fb(d, k, version, options) {
+            let pay = encode_lmsk(lm, order)
+            wr_write_ali_bytes(mut sw, version, order, k, pay.view_of(), 4u64)?
+            skip.push(k)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+    }
+    let ei: u64 = 0u64
+    while ei < gb.ext_blocks.len() {
+        let eb = gb.ext_blocks[ei]
+        if !eb.backed_by_foreign && is_ext_key(eb.key) && !wr_has_live_global_fb(d, eb.key, version, options) {
+            // Preserve exact 32-bit vs 64-bit length width (B-m13).
+            wr_write_ali_bytes(mut sw, version, order, eb.key, eb.data.view_of(), 4u64, eb.is_u64_len || eb.is_8b64)?
+            skip.push(eb.key)
+            blocks_written = std.u32.saturating_add(blocks_written, 1u32)
+        }
+        ei += 1u64
+    }
+    .Ok(())
+}
+
+/// Appends structured export warnings from `PsdWriteSummary` (`text.txt2_dropped`,
+/// `psd.icc_omitted_embed_never`) into `issues`.
+pub fn collect_write_issues(summary: PsdWriteSummary, mut issues: Vec<doc.ImportIssue>) {
+    if summary.txt2_dropped {
+        push_psd_issue(mut issues, .Warning, "text.txt2_dropped", "Txt2")
+    }
+    if summary.icc_omitted_by_policy {
+        push_psd_issue(mut issues, .Info, "psd.icc_omitted_embed_never", "040F")
+    }
+}
+
+priv fn wr_write_wrapped_layer_ali(
+    mut sw: StoreWriter,
+    key: [u8; 4],
+    d: PsdDocument,
+    h: PsdHeader,
+    groups: PsdGroupTree,
+    neg_count: bool,
+    order: codec_io.ByteOrder,
+    options: PsdWriteOptions,
+    mut f_written: u32,
+    mut f_skipped: u32,
+    mut blocks_written: u32,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, TileSource, BlobSource } {
+    if h.version is .V2 {
+        sw.write_fourcc_ord(order, ['8', 'B', '6', '4'])?
+    } else {
+        sw.write_fourcc_ord(order, ['8', 'B', 'I', 'M'])?
+    }
+    sw.write_fourcc_ord(order, key)?
+    let len_off = wr_write_var_len_placeholder(mut sw, h.version, order)?
+    let start = sw.pos
+    wr_write_layer_info_body(mut sw, d, h, groups, neg_count, order, options, mut f_written, mut f_skipped, mut blocks_written)?
+    let blen = sw.pos - start
+    wr_patch_var_len(mut sw, len_off, h.version, order, blen, "Lr16/Lr32/Layr length exceeds u32")?
+    let _ = sw.pad_from(start, 4u64)?
+    .Ok(())
+}
+
+priv fn wr_write_global_foreign(
+    mut sw: StoreWriter,
+    d: PsdDocument,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    options: PsdWriteOptions,
+    move skip_keys: Vec<[u8; 4]>,
+    mut f_written: u32,
+    mut f_skipped: u32,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, BlobSource } {
+    let gfopts = ForeignFilterOptions {
+        version,
+        for_share: options.for_share,
+        keep_icc_on_share: options.keep_icc_on_share,
+        strip_metadata: options.strip_metadata,
+        doc_geom_edited: options.doc_geom_edited,
+        check_node_rev: false,
+        skip_ali_keys: move skip_keys,
+    }
+    let i: u64 = 0u64
+    while i < d.foreign_blocks.len() {
+        let fb = d.foreign_blocks[i]
+        if fb.scope is .GlobalAli {
+            if should_emit_foreign(fb, gfopts) {
+                wr_write_foreign_ali(mut sw, fb, version, order, 4u64, options, mut f_written, mut f_skipped)?
+            } else {
+                f_skipped += 1u32
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn wr_has_any_global_foreign(d: PsdDocument, version: PsdVersion, options: PsdWriteOptions) -> bool {
+    let gfopts = ForeignFilterOptions {
+        version,
+        for_share: options.for_share,
+        keep_icc_on_share: options.keep_icc_on_share,
+        strip_metadata: options.strip_metadata,
+        doc_geom_edited: options.doc_geom_edited,
+        check_node_rev: false,
+        skip_ali_keys: wr_copy_keys(options.skip_global_ali_keys.view_of()),
+    }
+    let i: u64 = 0u64
+    while i < d.foreign_blocks.len() {
+        if d.foreign_blocks[i].scope is .GlobalAli && should_emit_foreign(d.foreign_blocks[i], gfopts) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Section 5 composite writer (real + compact solid-white placeholder)
+// ---------------------------------------------------------------------------
+
+priv fn wr_composite_plane_spec(
+    d: PsdDocument,
+    h: PsdHeader,
+    ch_idx: u64,
+    has_ma: bool,
+    matte: bool,
+) -> Result<PlaneExtractSpec, PsdError> {
+    let fmt = surface_pixel_format(h.color_mode, h.depth)?
+    let mfmt = mask_pixel_format(h.depth)?
+    let def_c = default_pixel_for(fmt, 0u8)
+    let def_m = default_pixel_for(mfmt, 0u8)
+    if h.color_mode is .Multichannel {
+        let tag = if ch_idx < d.composite_plate_tags.len() { d.composite_plate_tags[ch_idx] } else { 0u32 }
+        return .Ok(PlaneExtractSpec {
+            width: h.width, height: h.height, depth: h.depth, mode: h.color_mode,
+            fmt: mfmt, surface_tag: tag, default_px: def_m, component: 0u8, invert: true,
+        })
+    }
+    let base = h.color_mode.min_channels().to_u64()
+    if ch_idx < base {
+        let af_opt: Option<doc.PixelFormat> = if has_ma && !fmt.has_inline_alpha() {
+            .Some(match fmt.alpha_plane_format() { .Some(f) => f, .None => mfmt })
+        } else {
+            .None
+        }
+        return .Ok(PlaneExtractSpec {
+            width: h.width, height: h.height, depth: h.depth, mode: h.color_mode,
+            fmt, surface_tag: d.composite_surface_tag, default_px: def_c,
+            component: ch_idx.to_u8(),
+            invert: h.color_mode is .Cmyk,
+            matte_white: has_ma && matte,
+            alpha_fmt: af_opt,
+            alpha_surface_tag: if has_ma { d.composite_alpha_surface_tag } else { 0u32 },
+            alpha_default_px: def_m,
+        })
+    }
+    if has_ma && ch_idx == base {
+        if fmt.has_inline_alpha() {
+            return .Ok(PlaneExtractSpec {
+                width: h.width, height: h.height, depth: h.depth, mode: h.color_mode,
+                fmt, surface_tag: d.composite_surface_tag, default_px: def_c, component: 3u8,
+            })
+        }
+        let af = match fmt.alpha_plane_format() { .Some(f) => f, .None => mfmt }
+        return .Ok(PlaneExtractSpec {
+            width: h.width, height: h.height, depth: h.depth, mode: h.color_mode,
+            fmt: af, surface_tag: d.composite_alpha_surface_tag, default_px: def_m, component: 0u8,
+        })
+    }
+    let ei = ch_idx - (base + (if has_ma { 1u64 } else { 0u64 }))
+    let etag = if ei < d.extra_channel_tags.len() { d.extra_channel_tags[ei] } else { 0u32 }
+    .Ok(PlaneExtractSpec {
+        width: h.width, height: h.height, depth: h.depth, mode: h.color_mode,
+        fmt: mfmt, surface_tag: etag, default_px: def_m, component: 0u8,
+    })
+}
+
+priv fn wr_write_placeholder_composite(
+    mut sw: StoreWriter,
+    h: PsdHeader,
+    order: codec_io.ByteOrder,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let n_ch = h.channels.to_u64()
+    if h.depth == 32u16 {
+        // 1.0f32 BE is 0x3F800000; ZipPredict compresses it cleanly and never
+        // overflows v1's u16 RLE row-count ceiling at width = 30,000.
+        sw.write_u16_ord(order, PsdCompression.ZipPredict.to_u16())?
+        let rw = ChannelRowWriter.new_zip(h.width, 32u16, true, 1u8)?
+        let rb = h.width.to_u64() * 4u64
+        let row = Vec.zeroed_u8(rb)
+        {
+            let sl = row.slice_mut(0u64, rb)
+            let x: u64 = 0u64
+            while x < h.width.to_u64() {
+                std.bytes.store_u32_be_slice(mut sl, x * 4u64, 0x3F80_0000u32)
+                x += 1u64
+            }
+        }
+        let c: u64 = 0u64
+        while c < n_ch {
+            let y: u64 = 0u64
+            while y < h.height.to_u64() {
+                rw.write_row(mut sw, row.view_of())?
+                y += 1u64
+            }
+            c += 1u64
+        }
+        return rw.finish(mut sw)
+    }
+    sw.write_u16_ord(order, PsdCompression.Rle.to_u16())?
+    let cb = h.version.rle_count_bytes()
+    let t_per = psd_mul_u64(h.height.to_u64(), cb, "placeholder RLE table")?
+    let t_total = psd_mul_u64(t_per, n_ch, "placeholder RLE total")?
+    let table_off = sw.pos
+    sw.write_zeros(t_total)?
+    let c: u64 = 0u64
+    while c < n_ch {
+        let val: u8 = match h.color_mode {
+            .Bitmap | .Indexed => 0x00u8
+            .Lab => if c == 1u64 || c == 2u64 { 0x80u8 } else { 0xFFu8 }
+            _ => 0xFFu8
+        }
+        let rw = ChannelRowWriter.new_rle(h.width, h.depth, h.version, order, table_off + c * t_per)?
+        let y: u64 = 0u64
+        while y < h.height.to_u64() {
+            rw.write_solid_row(mut sw, val)?
+            y += 1u64
+        }
+        rw.finish(mut sw)?
+        c += 1u64
+    }
+    .Ok(())
+}
+
+priv fn wr_write_composite(
+    mut sw: StoreWriter,
+    d: PsdDocument,
+    h: PsdHeader,
+    has_ma: bool,
+    order: codec_io.ByteOrder,
+    options: PsdWriteOptions,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, TileSource } {
+    if !options.include_composite {
+        return wr_write_placeholder_composite(mut sw, h, order)
+    }
+    let comp = options.composite_compression
+    let n_ch = h.channels.to_u64()
+    sw.write_u16_ord(order, comp.to_u16())?
+    match comp {
+        .Raw => {
+            let c: u64 = 0u64
+            while c < n_ch {
+                let spec = wr_composite_plane_spec(d, h, c, has_ma, options.matte_composite)?
+                let rw = ChannelRowWriter.new_raw(h.width, h.depth)?
+                encode_plane_from_tiles(spec, options.band_ram_bytes, mut rw, mut sw)?
+                rw.finish(mut sw)?
+                c += 1u64
+            }
+        }
+        .Rle => {
+            let cb = h.version.rle_count_bytes()
+            let t_per = psd_mul_u64(h.height.to_u64(), cb, "Sec 5 RLE plane table")?
+            let t_total = psd_mul_u64(t_per, n_ch, "Sec 5 RLE total table")?
+            let table_off = sw.pos
+            sw.write_zeros(t_total)?
+            let c: u64 = 0u64
+            while c < n_ch {
+                let spec = wr_composite_plane_spec(d, h, c, has_ma, options.matte_composite)?
+                let rw = ChannelRowWriter.new_rle(h.width, h.depth, h.version, order, table_off + c * t_per)?
+                encode_plane_from_tiles(spec, options.band_ram_bytes, mut rw, mut sw)?
+                rw.finish(mut sw)?
+                c += 1u64
+            }
+        }
+        .Zip | .ZipPredict => {
+            // B-M22: ONE continuous RFC 1950 zlib stream covering all planes in order.
+            let rw = ChannelRowWriter.new_zip(h.width, h.depth, comp is .ZipPredict, options.zlib_level)?
+            let c: u64 = 0u64
+            while c < n_ch {
+                let spec = wr_composite_plane_spec(d, h, c, has_ma, options.matte_composite)?
+                encode_plane_from_tiles(spec, options.band_ram_bytes, mut rw, mut sw)?
+                c += 1u64
+            }
+            rw.finish(mut sw)?
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Public writer entry points
+// ---------------------------------------------------------------------------
+
+/// Writes 4-byte-aligned embedded layer tagged blocks (for TIFF tag `0x935C` /
+/// 37724, after the caller emits the 36-byte ASCII header) starting at
+/// `start_offset`. Returns the number of bytes written.
+pub fn write_embedded_layer_blocks(
+    file_id: u32,
+    start_offset: u64,
+    doc_meta: PsdDocument,
+    options: PsdWriteOptions,
+    order: codec_io.ByteOrder,
+) -> Result<u64, PsdError> needs { worker_proto.ByteStore, TileSource, BlobSource } {
+    let writable = match worker_proto.ByteStore.is_writable(file_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(PsdError.io(e, "checking output writability"))
+    }
+    if !writable {
+        return .Err(PsdError.new(.ReadOnly, "psd.io_read_only", "output file_id is read-only"))
+    }
+    let h = doc_meta.header
+    validate_header(h)?
+    if h.color_mode is .Bitmap && !doc_meta.layers.is_empty() {
+        return .Err(PsdError.unsupported("psd.bitmap_layers", "Bitmap color mode does not support layers"))
+    }
+    let groups = validate_group_hierarchy(doc_meta.layers.view_of(), PSD_MAX_GROUP_DEPTH)?
+    let has_ma = wr_doc_has_merged_alpha(doc_meta, h)
+    let sw = StoreWriter.new_at(file_id, start_offset, options.max_file_bytes)
+    let fw: u32 = 0u32
+    let fs: u32 = 0u32
+    let bw: u32 = 0u32
+    let t2d = false
+    let text_ed = wr_any_text_edited(doc_meta, options)
+    if !doc_meta.layers.is_empty() {
+        let key: [u8; 4] = if h.depth == 16u16 {
+            ['L', 'r', '1', '6']
+        } else if h.depth == 32u16 {
+            ['L', 'r', '3', '2']
+        } else {
+            ['L', 'a', 'y', 'r']
+        }
+        wr_write_wrapped_layer_ali(mut sw, key, doc_meta, h, groups, has_ma, order, options, mut fw, mut fs, mut bw)?
+    }
+    if has_ma {
+        let mkey: [u8; 4] = if h.depth == 16u16 {
+            ['M', 't', '1', '6']
+        } else if h.depth == 32u16 {
+            ['M', 't', '3', '2']
+        } else {
+            ['M', 't', 'r', 'n']
+        }
+        wr_write_ali_bytes(mut sw, h.version, order, mkey, [], 4u64)?
+    }
+    let gskip = wr_copy_keys(options.skip_global_ali_keys.view_of())
+    wr_write_global_parsed_blocks(mut sw, doc_meta, h.version, order, options, text_ed, mut gskip, mut bw, mut t2d)?
+    wr_write_global_foreign(mut sw, doc_meta, h.version, order, options, move gskip, mut fw, mut fs)?
+    sw.flush()?
+    .Ok(sw.pos - start_offset)
+}
+
+/// Streams a complete `.psd` (v1) or `.psb` (v2) file to `file_id`.
+pub fn write_psd(
+    file_id: u32,
+    doc_meta: PsdDocument,
+    options: PsdWriteOptions,
+) -> Result<PsdWriteSummary, PsdError> needs { worker_proto.ByteStore, TileSource, BlobSource } {
+    let writable = match worker_proto.ByteStore.is_writable(file_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(PsdError.io(e, "checking output writability"))
+    }
+    if !writable {
+        return .Err(PsdError.new(.ReadOnly, "psd.io_read_only", "output file_id is read-only"))
+    }
+    let h = doc_meta.header
+    if options.auto_upgrade_psb && h.version is .V1 && (h.width > PSD_V1_MAX_DIM || h.height > PSD_V1_MAX_DIM) {
+        h.version = .V2
+    }
+    validate_header(h)?
+    if h.color_mode is .Bitmap && !doc_meta.layers.is_empty() {
+        return .Err(PsdError.unsupported("psd.bitmap_layers", "Bitmap color mode does not support layers"))
+    }
+    if doc_meta.layers.len() > PSD_MAX_WRITE_LAYERS {
+        return .Err(PsdError.limit("psd.layer_limit", "layer count exceeds i16 max (32767)"))
+    }
+    let groups = validate_group_hierarchy(doc_meta.layers.view_of(), PSD_MAX_GROUP_DEPTH)?
+    let order = options.order
+    let max_bytes = if h.version is .V1 {
+        if options.max_file_bytes > 0u64 && options.max_file_bytes < PSD_V1_MAX_FILE_BYTES {
+            options.max_file_bytes
+        } else {
+            PSD_V1_MAX_FILE_BYTES
+        }
+    } else {
+        options.max_file_bytes
+    }
+    let sw = StoreWriter.new(file_id, max_bytes)
+    let f_written: u32 = 0u32
+    let f_skipped: u32 = 0u32
+    let blocks_written: u32 = 0u32
+    let txt2_dropped = false
+    let icc_omitted = false
+    let text_ed = wr_any_text_edited(doc_meta, options)
+
+    // Section 1: 26-byte Header.
+    let hbytes = encode_header(h, order)?
+    sw.write_bytes(hbytes)?
+
+    // Section 2: Color Mode Data.
+    match h.color_mode {
+        .Indexed => {
+            sw.write_u32_ord(order, 768u32)?
+            if doc_meta.indexed_rgb_planar.len() == PSD_INDEXED_PALETTE_BYTES {
+                sw.write_bytes(doc_meta.indexed_rgb_planar.view_of())?
+            } else {
+                let pal = Vec.zeroed_u8(PSD_INDEXED_PALETTE_BYTES)
+                let cnt = if doc_meta.indexed_palette.len() < 256u64 { doc_meta.indexed_palette.len() } else { 256u64 }
+                let i: u64 = 0u64
+                while i < cnt {
+                    let col = doc_meta.indexed_palette[i]
+                    let r = (geom.clamp_f32(col.r, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32().to_u8()
+                    let g = (geom.clamp_f32(col.g, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32().to_u8()
+                    let b = (geom.clamp_f32(col.b, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32().to_u8()
+                    pal[i] = r
+                    pal[256u64 + i] = g
+                    pal[512u64 + i] = b
+                    i += 1u64
+                }
+                sw.write_bytes(pal.view_of())?
+            }
+        }
+        .Duotone => {
+            if !doc_meta.color_mode_data.is_empty() {
+                if doc_meta.color_mode_data.len() > codec_io.U32_MAX_U64 {
+                    return .Err(PsdError.limit("psd.cm_len_overflow", "Duotone color mode data exceeds u32"))
+                }
+                sw.write_u32_ord(order, doc_meta.color_mode_data.len().to_u32())?
+                sw.write_bytes(doc_meta.color_mode_data.view_of())?
+            } else {
+                let wrote_cm = false
+                let i: u64 = 0u64
+                while i < doc_meta.foreign_blocks.len() {
+                    let fb = doc_meta.foreign_blocks[i]
+                    if fb.scope is .ColorModeData {
+                        let plen = validate_foreign_for_write(fb, h.version)?
+                        sw.write_u32_ord(order, plen.to_u32())?
+                        wr_write_foreign_payload(mut sw, fb, plen, options.verify_foreign_sha256)?
+                        f_written += 1u32
+                        wrote_cm = true
+                        break
+                    }
+                    i += 1u64
+                }
+                if !wrote_cm { sw.write_u32_ord(order, 0u32)? }
+            }
+        }
+        _ => {
+            if h.depth == 32u16 && !doc_meta.color_mode_data.is_empty() {
+                let cmv = doc_meta.color_mode_data.view_of()
+                if cmv.len() > doc.MAX_COLOR_MODE_DATA_BYTES {
+                    return .Err(PsdError.limit("psd.cm_len_overflow", "32-bit HDR toning data exceeds maximum size"))
+                }
+                if cmv.len() < 4u64 || !codec_io.fourcc_eq(order.load_fourcc(cmv, 0u64), "hdrt") {
+                    return .Err(PsdError.malformed("psd.unexpected_color_mode_data", "32-bit Section 2 data must begin with hdrt"))
+                }
+                sw.write_u32_ord(order, cmv.len().to_u32())?
+                sw.write_bytes(cmv)?
+            } else if h.depth == 32u16 {
+                let wrote_cm = false
+                let i: u64 = 0u64
+                while i < doc_meta.foreign_blocks.len() {
+                    let fb = doc_meta.foreign_blocks[i]
+                    if fb.scope is .ColorModeData {
+                        let plen = validate_foreign_for_write(fb, h.version)?
+                        if plen > doc.MAX_COLOR_MODE_DATA_BYTES {
+                            return .Err(PsdError.limit("psd.cm_len_overflow", "32-bit HDR toning data exceeds maximum size"))
+                        }
+                        sw.write_u32_ord(order, plen.to_u32())?
+                        wr_write_foreign_payload(mut sw, fb, plen, options.verify_foreign_sha256)?
+                        f_written += 1u32
+                        wrote_cm = true
+                        break
+                    }
+                    i += 1u64
+                }
+                if !wrote_cm { sw.write_u32_ord(order, 0u32)? }
+            } else {
+                sw.write_u32_ord(order, 0u32)?
+            }
+        }
+    }
+
+    // Section 3: Image Resources.
+    let sec3_len_off = sw.pos
+    sw.write_u32_ord(order, 0u32)?
+    let sec3_len = wr_write_resources_inner(mut sw, doc_meta, h.version, options, order, mut f_written, mut f_skipped, mut blocks_written, mut icc_omitted)?
+    if sec3_len > codec_io.U32_MAX_U64 {
+        return .Err(PsdError.limit("psd.sec3_len_overflow", "Section 3 exceeds u32"))
+    }
+    sw.patch_u32_ord(sec3_len_off, order, sec3_len.to_u32())?
+
+    // Section 4: Layer and Mask Info.
+    let has_ma = wr_doc_has_merged_alpha(doc_meta, h)
+    let has_layers = !doc_meta.layers.is_empty()
+    let use_lr_tag = has_layers && (h.depth == 16u16 || h.depth == 32u16)
+    let has_gfb = wr_has_any_global_foreign(doc_meta, h.version, options)
+    let has_gpb = options.emit_parsed_blocks && !options.for_share
+        && match doc_meta.global_blocks { .Some(gb) => !gb.is_empty() && !gb.view().is_empty(), .None => false }
+    let need_sec4 = has_layers || doc_meta.global_mask is .Some(_) || has_ma || has_gfb || has_gpb
+    if !need_sec4 {
+        let _ = wr_write_var_len_placeholder(mut sw, h.version, order)?
+        // Still count skipped GlobalAli blocks for summary accuracy.
+        let gi: u64 = 0u64
+        while gi < doc_meta.foreign_blocks.len() {
+            if doc_meta.foreign_blocks[gi].scope is .GlobalAli { f_skipped += 1u32 }
+            gi += 1u64
+        }
+    } else {
+        let sec4_len_off = wr_write_var_len_placeholder(mut sw, h.version, order)?
+        let sec4_start = sw.pos
+
+        // 4.1 Layer Info (0 when 16/32-bit layers go into Lr16/Lr32).
+        let li_len_off = wr_write_var_len_placeholder(mut sw, h.version, order)?
+        if has_layers && !use_lr_tag {
+            let li_start = sw.pos
+            wr_write_layer_info_body(mut sw, doc_meta, h, groups, has_ma, order, options, mut f_written, mut f_skipped, mut blocks_written)?
+            let li_len = sw.pos - li_start
+            wr_patch_var_len(mut sw, li_len_off, h.version, order, li_len, "Section 4.1 layer info exceeds u32")?
+        }
+
+        // 4.2 Global Layer Mask Info (always u32 length).
+        if doc_meta.global_mask is .Some(gm) {
+            sw.write_u32_ord(order, 16u32)?
+            let cb = gm.overlay_color.to_bytes(order)
+            sw.write_bytes(cb)?
+            sw.write_u16_ord(order, gm.opacity)?
+            sw.write_u8(gm.kind)?
+            sw.write_zeros(3u64)?
+        } else {
+            sw.write_u32_ord(order, 0u32)?
+        }
+
+        // 4.3 Global trailing ALI (4-byte aligned).
+        if use_lr_tag {
+            let key: [u8; 4] = if h.depth == 16u16 { ['L', 'r', '1', '6'] } else { ['L', 'r', '3', '2'] }
+            wr_write_wrapped_layer_ali(mut sw, key, doc_meta, h, groups, has_ma, order, options, mut f_written, mut f_skipped, mut blocks_written)?
+        }
+        if has_ma {
+            let mkey: [u8; 4] = if h.depth == 16u16 {
+                ['M', 't', '1', '6']
+            } else if h.depth == 32u16 {
+                ['M', 't', '3', '2']
+            } else {
+                ['M', 't', 'r', 'n']
+            }
+            wr_write_ali_bytes(mut sw, h.version, order, mkey, [], 4u64)?
+        }
+        let gskip = wr_copy_keys(options.skip_global_ali_keys.view_of())
+        wr_write_global_parsed_blocks(mut sw, doc_meta, h.version, order, options, text_ed, mut gskip, mut blocks_written, mut txt2_dropped)?
+        wr_write_global_foreign(mut sw, doc_meta, h.version, order, options, move gskip, mut f_written, mut f_skipped)?
+
+        let sec4_len = sw.pos - sec4_start
+        wr_patch_var_len(mut sw, sec4_len_off, h.version, order, sec4_len, "Section 4 exceeds u32")?
+    }
+
+    // Section 5: Composite Image Data.
+    wr_write_composite(mut sw, doc_meta, h, has_ma, order, options)?
+
+    sw.flush()?
+    let total = sw.pos
+    match worker_proto.ByteStore.truncate(file_id, total) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(PsdError.io(e, "truncating output file"))
+    }
+    match worker_proto.ByteStore.flush(file_id) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(PsdError.io(e, "flushing output file"))
+    }
+    .Ok(PsdWriteSummary {
+        version: h.version,
+        total_bytes: total,
+        layer_count: doc_meta.layers.len().to_u32(),
+        foreign_written: f_written,
+        foreign_skipped: f_skipped,
+        used_lr16_or_lr32: use_lr_tag,
+        wrote_real_composite: options.include_composite,
+        blocks_written,
+        txt2_dropped,
+        icc_omitted_by_policy: icc_omitted,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Inline end-to-end round-trip & >2 GiB sparse PSB tests
+// ---------------------------------------------------------------------------
+
+priv fn wr_test_decode_tile(ts: MemTileStore, tag: u32, tx: i32, ty: i32) -> Option<Vec<u8>> {
+    let .Some(blob) = ts.get(tag, tx, ty) else { return .None }
+    let .Ok((_m, raw)) = photo.decode_bdt2(blob.view_of()) else { return .None }
+    .Some(move raw)
+}
+
+test "codec_psd.roundtrip: 1/8/16/32f across all 4 compressions, Lr16/Lr32, and f32 NaN/Inf" {
+    let comps: [PsdCompression; 4] = [.Raw, .Rle, .Zip, .ZipPredict]
+
+    // --- 1-bit Bitmap (13x5, non-byte-aligned width) ---
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let bs = worker_proto.MemByteStore.new()
+        assert bs.put_rw(1u32, []) is .Ok(())
+        let src = MemTileStore.new()
+        let dst = MemTileStore.new()
+        let raw1 = Vec.zeroed_u8(doc.PixelFormat.Bitmap1.tile_bytes())
+        // Row 0: 0b10110011, 0b10101_000 (13 bits, trailing 3 bits 0).
+        raw1[0u64] = 0xB3u8; raw1[1u64] = 0xA8u8
+        raw1[32u64 * 4u64] = 0xFFu8; raw1[32u64 * 4u64 + 1u64] = 0xF8u8
+        assert src.put_raw(1u32, 0i32, 0i32, .Bitmap1, .Opaque, raw1.view_of()) is .Ok(())
+        let dm = PsdDocument {
+            header: PsdHeader { version: .V1, channels: 1u16, height: 5u32, width: 13u32, depth: 1u16, color_mode: .Bitmap },
+            composite_surface_tag: 1u32,
+        }
+        let wopts = PsdWriteOptions { composite_compression: comps[ci] }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+            assert write_psd(1u32, dm, wopts) is .Ok(_)
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+            let .Ok(rd) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+            let .Some(got) = wr_test_decode_tile(dst, rd.composite_surface_tag, 0i32, 0i32) else { assert false; return }
+            assert got == raw1
+        }
+        assert src.close() && dst.close() && bs.close()
+        ci += 1u64
+    }
+
+    // --- 8-bit, 16-bit full-range (0..65535), 32-bit HDR float RGB+A layers (v1 & v2) ---
+    let depths: [u16; 3] = [8u16, 16u16, 32u16]
+    let di: u64 = 0u64
+    while di < 3u64 {
+        let depth = depths[di]
+        let .Ok(fmt) = surface_pixel_format(.Rgb, depth) else { assert false; return }
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let bs = worker_proto.MemByteStore.new()
+            assert bs.put_rw(1u32, []) is .Ok(())
+            assert bs.put_rw(2u32, []) is .Ok(()) // scratch for Sec 5 ZIP
+            let src = MemTileStore.new()
+            let dst = MemTileStore.new()
+            let raw = Vec.zeroed_u8(fmt.tile_bytes())
+            let w: u32 = 9u32
+            let h: u32 = 7u32
+            {
+                let sl = raw.view_of_mut()
+                let y: u64 = 0u64
+                while y < h.to_u64() {
+                    let x: u64 = 0u64
+                    while x < w.to_u64() {
+                        if depth == 8u16 {
+                            let o = (y * 256u64 + x) * 4u64
+                            sl[o] = ((x * 29u64 + y * 7u64) & 255u64).to_u8()
+                            sl[o + 1u64] = ((x * 13u64 + y * 31u64) & 255u64).to_u8()
+                            sl[o + 2u64] = ((255u64 - x * 17u64) & 255u64).to_u8()
+                            sl[o + 3u64] = if x == 0u64 { 0u8 } else { ((x * 28u64) & 255u64).to_u8() }
+                        } else if depth == 16u16 {
+                            // Full-range 0..65535 including > 32768 (proves NO /32768 scaling!).
+                            let o = (y * 256u64 + x) * 8u64
+                            let r: u16 = if x == 0u64 { 0u16 } else if x == 1u64 { 32768u16 } else if x == 2u64 { 32769u16 } else if x == 3u64 { 65535u16 } else { (40000u64 + x * 1111u64 + y * 333u64).to_u16() }
+                            std.bytes.store_u16_le_slice(mut sl, o, r)
+                            std.bytes.store_u16_le_slice(mut sl, o + 2u64, 65535u16 - r)
+                            std.bytes.store_u16_le_slice(mut sl, o + 4u64, 54321u16)
+                            std.bytes.store_u16_le_slice(mut sl, o + 6u64, if y == 0u64 { 65535u16 } else { 12345u16 })
+                        } else {
+                            // HDR 32f including < 0.0, > 1.0, and -0.0.
+                            let o = (y * 256u64 + x) * 16u64
+                            let rf: f32 = (x.to_f32() - 2.0f32) * 1.375f32
+                            let gf: f32 = y.to_f32() * 0.25f32 + 0.001f32
+                            let bf: f32 = 12.5f32
+                            let af: f32 = if x == 0u64 { 0.0f32 } else { 0.75f32 }
+                            std.bytes.store_u32_le_slice(mut sl, o, rf.to_bits())
+                            std.bytes.store_u32_le_slice(mut sl, o + 4u64, gf.to_bits())
+                            std.bytes.store_u32_le_slice(mut sl, o + 8u64, bf.to_bits())
+                            std.bytes.store_u32_le_slice(mut sl, o + 12u64, af.to_bits())
+                        }
+                        x += 1u64
+                    }
+                    y += 1u64
+                }
+            }
+            assert src.put_raw(1u32, 0i32, 0i32, fmt, .Straight, raw.view_of()) is .Ok(())
+            let ver: PsdVersion = if (di + k) % 2u64 == 0u64 { .V1 } else { .V2 }
+            let layer = PsdLayerMeta {
+                rect: PsdRect { top: -2i32, left: 3i32, bottom: 5i32, right: 12i32 }, // 9x7, negative top!
+                name: "Layer αβγ",
+                has_transparency: true,
+                surface_tag: 1u32,
+                blend_mode: .LinearDodge,
+                opacity: 210u8,
+                clipped: true,
+                fill_opacity: 180u8,
+                transparency_shapes_layer: false,
+                knockout: .Shallow,
+                blend_clipped: false,
+                blend_interior_fx: true,
+                color_label: .Fuchsia,
+                locks: doc.LayerLocks { bits: doc.LOCK_TRANSPARENCY | doc.LOCK_POSITION },
+                layer_id: .Some(42u32),
+                name_source: .Some(['l', 'a', 'y', 'r']),
+                blend_ranges: [PsdBlendRange { src: [10u8, 20u8, 230u8, 240u8], dst: [5u8, 15u8, 200u8, 250u8] }],
+                metadata_items: [PsdShmdItem { key: ['c', 'u', 's', 't'], copy_on_dup: 1u8, data: [9u8, 8u8, 7u8] }],
+            }
+            let dm = PsdDocument {
+                header: PsdHeader { version: ver, channels: 4u16, height: 10u32, width: 16u32, depth, color_mode: .Rgb },
+                has_merged_transparency: true,
+                layers: [move layer],
+                global_mask: .Some(PsdGlobalMaskInfo { opacity: 75u16, kind: 128u8 }),
+            }
+            let wopts = PsdWriteOptions {
+                layer_compression: comps[k],
+                composite_compression: comps[k],
+                include_composite: false,
+            }
+            provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+                let .Ok(sum) = write_psd(1u32, dm, wopts) else { assert false; return }
+                assert sum.used_lr16_or_lr32 == (depth != 8u16)
+                assert !sum.wrote_real_composite
+            }
+            let ropts = PsdReadOptions.browser()
+            ropts.scratch_file_id = .Some(2u32)
+            provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+                let .Ok(rd) = read_psd(1u32, ropts) else { assert false; return }
+                assert !rd.has_real_merged_data
+                assert rd.has_merged_transparency && rd.has_mtrn_marker && rd.negative_layer_count
+                if depth == 8u16 { assert rd.layer_info_source is .Section4 }
+                if depth == 16u16 { assert rd.layer_info_source is .Lr16 }
+                if depth == 32u16 { assert rd.layer_info_source is .Lr32 }
+                assert rd.global_mask is .Some(_)
+                assert rd.layers.len() == 1u64
+                let rl = rd.layers[0u64]
+                assert rl.name == "Layer αβγ" && rl.has_unicode_name
+                assert rl.rect == PsdRect { top: -2i32, left: 3i32, bottom: 5i32, right: 12i32 }
+                assert rl.blend_mode is .LinearDodge && rl.opacity == 210u8 && rl.clipped
+                assert rl.fill_opacity == 180u8 && !rl.transparency_shapes_layer
+                assert rl.knockout is .Shallow && !rl.blend_clipped && rl.blend_interior_fx
+                assert rl.color_label is .Fuchsia
+                assert rl.locks.has(doc.LOCK_TRANSPARENCY) && rl.locks.has(doc.LOCK_POSITION)
+                assert rl.layer_id == .Some(42u32) && rl.name_source == .Some(['l', 'a', 'y', 'r'])
+                assert rl.blend_ranges.len() == 1u64 && rl.blend_ranges[0u64].src[0] == 10u8
+                assert rl.metadata_items.len() == 1u64 && rl.metadata_items[0u64].data == [9u8, 8u8, 7u8]
+                let .Some(got) = wr_test_decode_tile(dst, rl.surface_tag, 0i32, 0i32) else { assert false; return }
+                assert got == raw
+            }
+            assert src.close() && dst.close() && bs.close()
+            k += 1u64
+        }
+        di += 1u64
+    }
+
+    // --- 32f NaN/Inf sanitization on read (ZeroNonFinite, ClampNonFinite, Reject) ---
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_rw(1u32, []) is .Ok(())
+    let src = MemTileStore.new()
+    let rawf = Vec.zeroed_u8(doc.PixelFormat.Gray32F.tile_bytes())
+    {
+        let sl = rawf.view_of_mut()
+        std.bytes.store_u32_le_slice(mut sl, 0u64, 0x7FC0_0001u32) // NaN
+        std.bytes.store_u32_le_slice(mut sl, 4u64, 0x7F80_0000u32) // +Inf
+        std.bytes.store_u32_le_slice(mut sl, 8u64, 0xFF80_0000u32) // -Inf
+        std.bytes.store_u32_le_slice(mut sl, 12u64, 2.5f32.to_bits())
+    }
+    assert src.put_raw(1u32, 0i32, 0i32, .Gray32F, .Opaque, rawf.view_of()) is .Ok(())
+    let dmf = PsdDocument {
+        header: PsdHeader { version: .V2, channels: 1u16, height: 1u32, width: 4u32, depth: 32u16, color_mode: .Grayscale },
+        composite_surface_tag: 1u32,
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+        assert write_psd(1u32, dmf, PsdWriteOptions { composite_compression: .ZipPredict }) is .Ok(_)
+    }
+    let dst_c = MemTileStore.new()
+    let ro_c = PsdReadOptions.browser()
+    ro_c.float_sanitize = .ClampNonFinite
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst_c), DiscardBlobSinkLayer } {
+        let .Ok(rd) = read_psd(1u32, ro_c) else { assert false; return }
+        assert rd.non_finite_float_count == 3u64 && has_psd_issue(rd.issues.view_of(), "psd.non_finite_float")
+        let .Some(got) = wr_test_decode_tile(dst_c, rd.composite_surface_tag, 0i32, 0i32) else { assert false; return }
+        assert std.bytes.load_u32_le(got.view_of(), 0u64) == 0u32
+        assert std.bytes.load_u32_le(got.view_of(), 4u64) == 0x7F7F_FFFFu32
+        assert std.bytes.load_u32_le(got.view_of(), 8u64) == 0xFF7F_FFFFu32
+        assert std.bytes.load_u32_le(got.view_of(), 12u64) == 2.5f32.to_bits()
+        let ro_r = PsdReadOptions.browser()
+        ro_r.float_sanitize = .Reject
+        let .Err(fe) = read_psd(1u32, ro_r) else { assert false; return }
+        assert fe.kind is .NonFiniteFloat
+    }
+    assert src.close() && dst_c.close() && bs.close()
+}
+
+test "codec_psd.roundtrip: all 8 color modes (CMYK/Multichannel invert, Indexed 768B, Duotone, Lab, Gray+alpha)" {
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_rw(1u32, []) is .Ok(())
+    assert bs.put_rw(2u32, []) is .Ok(())
+
+    // 1. Indexed (planar 768 B palette + 0x0416/0x0417).
+    {
+        let src = MemTileStore.new(); let dst = MemTileStore.new()
+        let pal = Vec.zeroed_u8(768u64)
+        pal[3u64] = 10u8; pal[256u64 + 3u64] = 200u8; pal[512u64 + 3u64] = 50u8
+        let raw = Vec.zeroed_u8(doc.PixelFormat.Indexed8.tile_bytes())
+        raw[0u64] = 3u8; raw[1u64] = 7u8
+        assert src.put_raw(1u32, 0i32, 0i32, .Indexed8, .Opaque, raw.view_of()) is .Ok(())
+        let dm = PsdDocument {
+            header: PsdHeader { version: .V1, channels: 1u16, height: 1u32, width: 2u32, depth: 8u16, color_mode: .Indexed },
+            indexed_rgb_planar: move pal,
+            indexed_count: .Some(16u16),
+            indexed_transparent: 7i16,
+            composite_surface_tag: 1u32,
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+            assert write_psd(1u32, dm, PsdWriteOptions {}) is .Ok(_)
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+            let .Ok(rd) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+            assert rd.indexed_rgb_planar[3u64] == 10u8 && rd.indexed_rgb_planar[259u64] == 200u8 && rd.indexed_rgb_planar[515u64] == 50u8
+            assert rd.indexed_count == .Some(16u16) && rd.indexed_transparent == 7i16
+            assert rd.indexed_palette[7u64].a == 0.0f32
+            assert wr_test_decode_tile(dst, rd.composite_surface_tag, 0i32, 0i32) == .Some(raw)
+        }
+        assert src.close() && dst.close()
+    }
+
+    // 2. CMYK 8-bit & 16-bit (verify inverted on wire: ink 0 -> wire 255, ink 200 -> wire 55) + separate alpha plane.
+    {
+        let src = MemTileStore.new(); let dst = MemTileStore.new()
+        let raw = Vec.zeroed_u8(doc.PixelFormat.Cmyk8.tile_bytes())
+        raw[0u64] = 200u8; raw[1u64] = 0u8; raw[2u64] = 100u8; raw[3u64] = 255u8
+        let araw = Vec.zeroed_u8(doc.PixelFormat.Mask8.tile_bytes())
+        araw[0u64] = 255u8
+        assert src.put_raw(1u32, 0i32, 0i32, .Cmyk8, .Opaque, raw.view_of()) is .Ok(())
+        assert src.put_raw(2u32, 0i32, 0i32, .Mask8, .Opaque, araw.view_of()) is .Ok(())
+        let dm = PsdDocument {
+            header: PsdHeader { version: .V1, channels: 4u16, height: 1u32, width: 1u32, depth: 8u16, color_mode: .Cmyk },
+            layers: [PsdLayerMeta {
+                rect: PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 1i32 },
+                has_transparency: true,
+                surface_tag: 1u32,
+                alpha_surface_tag: 2u32,
+            }],
+            composite_surface_tag: 1u32,
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+            assert write_psd(1u32, dm, PsdWriteOptions { layer_compression: .Raw, composite_compression: .Raw }) is .Ok(_)
+        }
+        // Last 4 bytes of file are Sec 5 raw C, M, Y, K -> must be inverted!
+        let .Some(fb) = bs.get_bytes(1u32) else { assert false; return }
+        let fl = fb.len()
+        assert fb[fl - 4u64] == 55u8 && fb[fl - 3u64] == 255u8 && fb[fl - 2u64] == 155u8 && fb[fl - 1u64] == 0u8
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+            let .Ok(rd) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+            assert has_psd_issue(rd.issues.view_of(), "psd.cmyk_untagged")
+            assert wr_test_decode_tile(dst, rd.layers[0u64].surface_tag, 0i32, 0i32) == .Some(raw)
+            assert wr_test_decode_tile(dst, rd.layers[0u64].alpha_surface_tag, 0i32, 0i32) == .Some(araw)
+        }
+        assert src.close() && dst.close()
+    }
+
+    // 3. Multichannel 16-bit (3 independent inverted ink plates, ZIP composite).
+    {
+        let src = MemTileStore.new(); let dst = MemTileStore.new()
+        let p0 = Vec.zeroed_u8(doc.PixelFormat.Mask16U.tile_bytes())
+        let p1 = Vec.zeroed_u8(doc.PixelFormat.Mask16U.tile_bytes())
+        let p2 = Vec.zeroed_u8(doc.PixelFormat.Mask16U.tile_bytes())
+        { let s = p0.view_of_mut(); std.bytes.store_u16_le_slice(mut s, 0u64, 1000u16) }
+        { let s = p1.view_of_mut(); std.bytes.store_u16_le_slice(mut s, 0u64, 50000u16) }
+        { let s = p2.view_of_mut(); std.bytes.store_u16_le_slice(mut s, 0u64, 65535u16) }
+        assert src.put_raw(1u32, 0i32, 0i32, .Mask16U, .Opaque, p0.view_of()) is .Ok(())
+        assert src.put_raw(2u32, 0i32, 0i32, .Mask16U, .Opaque, p1.view_of()) is .Ok(())
+        assert src.put_raw(3u32, 0i32, 0i32, .Mask16U, .Opaque, p2.view_of()) is .Ok(())
+        let dm = PsdDocument {
+            header: PsdHeader { version: .V2, channels: 3u16, height: 1u32, width: 1u32, depth: 16u16, color_mode: .Multichannel },
+            composite_plate_tags: [1u32, 2u32, 3u32],
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+            assert write_psd(1u32, dm, PsdWriteOptions { composite_compression: .ZipPredict }) is .Ok(_)
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+            let .Ok(rd) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+            assert rd.composite_plate_tags.len() == 3u64
+            assert wr_test_decode_tile(dst, rd.composite_plate_tags[0u64], 0i32, 0i32) == .Some(p0)
+            assert wr_test_decode_tile(dst, rd.composite_plate_tags[1u64], 0i32, 0i32) == .Some(p1)
+            assert wr_test_decode_tile(dst, rd.composite_plate_tags[2u64], 0i32, 0i32) == .Some(p2)
+        }
+        assert src.close() && dst.close()
+    }
+
+    // 4. Duotone 8-bit (opaque Sec 2 preserved verbatim + ForeignBlock).
+    {
+        let src = MemTileStore.new(); let dst = MemTileStore.new()
+        let raw = Vec.zeroed_u8(doc.PixelFormat.Gray8.tile_bytes())
+        raw[0u64] = 177u8
+        assert src.put_raw(1u32, 0i32, 0i32, .Gray8, .Opaque, raw.view_of()) is .Ok(())
+        let dm = PsdDocument {
+            header: PsdHeader { version: .V1, channels: 1u16, height: 1u32, width: 1u32, depth: 8u16, color_mode: .Duotone },
+            color_mode_data: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8],
+            composite_surface_tag: 1u32,
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+            assert write_psd(1u32, dm, PsdWriteOptions {}) is .Ok(_)
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+            let .Ok(rd) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+            assert rd.color_mode_data == [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8]
+            assert has_psd_issue(rd.issues.view_of(), "psd.duotone_preview_gray")
+            assert wr_test_decode_tile(dst, rd.composite_surface_tag, 0i32, 0i32) == .Some(raw)
+        }
+        assert src.close() && dst.close()
+    }
+
+    // 5. Lab 16-bit (ICC v4 0x8080 neutral padding, exact 0-LSB round-trip).
+    {
+        let src = MemTileStore.new(); let dst = MemTileStore.new()
+        let raw = Vec.zeroed_u8(doc.PixelFormat.Lab16U.tile_bytes())
+        {
+            let sl = raw.view_of_mut()
+            assert photo.fill_solid_tile(mut sl, .Lab16U, default_pixel_for(.Lab16U, 0u8))
+            std.bytes.store_u16_le_slice(mut sl, 0u64, 0xFFFFu16)
+            std.bytes.store_u16_le_slice(mut sl, 2u64, 0x9000u16)
+            std.bytes.store_u16_le_slice(mut sl, 4u64, 0x7000u16)
+            std.bytes.store_u16_le_slice(mut sl, 6u64, 0xFFFFu16)
+        }
+        assert src.put_raw(1u32, 0i32, 0i32, .Lab16U, .Opaque, raw.view_of()) is .Ok(())
+        let dm = PsdDocument {
+            header: PsdHeader { version: .V1, channels: 3u16, height: 1u32, width: 1u32, depth: 16u16, color_mode: .Lab },
+            composite_surface_tag: 1u32,
+        }
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+            assert write_psd(1u32, dm, PsdWriteOptions { composite_compression: .Zip }) is .Ok(_)
+        }
+        let ro = PsdReadOptions.browser()
+        ro.scratch_file_id = .Some(2u32)
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+            let .Ok(rd) = read_psd(1u32, ro) else { assert false; return }
+            assert wr_test_decode_tile(dst, rd.composite_surface_tag, 0i32, 0i32) == .Some(raw)
+        }
+        assert src.close() && dst.close()
+    }
+
+    assert bs.close()
+}
+
+test "codec_psd.roundtrip: ch -2 and ch -3 (B-M21), Sec 5 white-matte/unmatte + ZIP scratch (B-M22), LE/BE, ForeignBlock, BDT2 Solid" {
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_rw(1u32, []) is .Ok(())
+    assert bs.put_rw(2u32, []) is .Ok(()) // scratch
+    assert bs.put_rw(3u32, []) is .Ok(()) // embedded LE TIFF 0x935C
+    let src = MemTileStore.new()
+    let blobs_in = MemBlobStore.new()
+
+    // 1. Layer with BOTH ch -2 (default 0) and ch -3 (default 255) + density/feather,
+    //    plus a second layer with a 36 B single-mask-with-params (NO ch -3!),
+    //    plus a 0-dim empty layer, plus a nested group (depth 6 -> lsdk).
+    let lraw = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    lraw[0u64] = 10u8; lraw[1u64] = 20u8; lraw[2u64] = 30u8; lraw[3u64] = 255u8
+    let m2 = Vec.zeroed_u8(doc.PixelFormat.Mask8.tile_bytes())
+    m2[0u64] = 111u8; m2[1u64] = 222u8
+    let m3 = Vec.zeroed_u8(doc.PixelFormat.Mask8.tile_bytes())
+    { let s = m3.view_of_mut(); assert photo.fill_solid_tile(mut s, .Mask8, default_pixel_for(.Mask8, 255u8)) }
+    m3[0u64] = 33u8; m3[1u64] = 66u8; m3[2u64] = 99u8
+    // Composite 4x1 RGBA8 with semi-transparent, transparent, and opaque pixels + 1 extra alpha channel!
+    let craw = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    // px 0: (0, 100, 200, 128) -> matted over white: (127, 177, 227)
+    craw[0u64] = 0u8; craw[1u64] = 100u8; craw[2u64] = 200u8; craw[3u64] = 128u8
+    // px 1: (0, 0, 0, 0) -> matted over white: (255, 255, 255)
+    // px 2: (12, 34, 56, 255) -> unchanged
+    craw[8u64] = 12u8; craw[9u64] = 34u8; craw[10u64] = 56u8; craw[11u64] = 255u8
+    let eraw = Vec.zeroed_u8(doc.PixelFormat.Mask8.tile_bytes())
+    eraw[0u64] = 77u8; eraw[1u64] = 88u8; eraw[2u64] = 99u8; eraw[3u64] = 11u8
+
+    assert src.put_raw(1u32, 0i32, 0i32, .Rgba8, .Straight, lraw.view_of()) is .Ok(())
+    assert src.put_raw(2u32, 0i32, 0i32, .Mask8, .Opaque, m2.view_of()) is .Ok(())
+    assert src.put_raw(3u32, 0i32, 0i32, .Mask8, .Opaque, m3.view_of()) is .Ok(())
+    assert src.put_raw(4u32, 0i32, 0i32, .Rgba8, .Straight, craw.view_of()) is .Ok(())
+    assert src.put_raw(5u32, 0i32, 0i32, .Mask8, .Opaque, eraw.view_of()) is .Ok(())
+
+    let big_fb = Vec.zeroed_u8(6_000u64)
+    big_fb[0u64] = 0xCAu8; big_fb[5_999u64] = 0xFEu8
+    let .Ok(big_hash) = blobs_in.put(codec_io.BLOB_FOREIGN, big_fb.view_of()) else { assert false; return }
+
+    let l_dual = PsdLayerMeta {
+        rect: PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 2i32 },
+        name: "DualMask",
+        has_transparency: true,
+        surface_tag: 1u32,
+        mask_surface_tag: 2u32,
+        real_mask_surface_tag: 3u32,
+        mask: PsdMaskData {
+            primary: .Some(PsdMaskRect { rect: PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 2i32 }, default_color: 0u8, flags: MF_FROM_OTHER_DATA }),
+            real: .Some(PsdMaskRect { rect: PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 3i32 }, default_color: 255u8, flags: 0u8 }),
+            params: PsdMaskParams { has_user_density: true, user_density: 190u8, has_user_feather: true, user_feather: 4.5 },
+        },
+        foreign_blocks: [
+            doc.ForeignBlock { scope: .LayerAli, key4: "xOdd", inline_bytes: [1u8, 2u8, 3u8], byte_len: 3u64 },
+            doc.ForeignBlock { scope: .LayerAli, key4: "lfx2", captured_rev: 0u64, policy: .DropOnNodeEdit, inline_bytes: [5u8, 6u8], byte_len: 2u64 },
+            // Stale-length block must be skipped (never emitted!).
+            doc.ForeignBlock { scope: .LayerAli, key4: "xBad", inline_bytes: [1u8], byte_len: 99u64 },
+        ],
+    }
+    let l_single36 = PsdLayerMeta {
+        rect: PsdRect { top: 0i32, left: 0i32, bottom: 0i32, right: 0i32 }, // 0-dim layer!
+        name: "Single36",
+        mask_surface_tag: 2u32,
+        mask: PsdMaskData {
+            primary: .Some(PsdMaskRect { rect: PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 2i32 }, default_color: 0u8, flags: MF_HAS_PARAMS }),
+            params: PsdMaskParams { has_user_density: true, user_density: 100u8, has_user_feather: true, user_feather: 2.0, has_vec_feather: true, vec_feather: 6.0 },
+        },
+    }
+    let dm = PsdDocument {
+        header: PsdHeader { version: .V2, channels: 5u16, height: 1u32, width: 4u32, depth: 8u16, color_mode: .Rgb },
+        has_merged_transparency: true,
+        layers: [move l_dual, move l_single36],
+        foreign_blocks: [
+            doc.ForeignBlock { scope: .DocResource, resource_id: 0x0555u16, name: "Custom", inline_bytes: [0xAAu8, 0xBBu8, 0xCCu8], byte_len: 3u64 },
+            doc.ForeignBlock { scope: .DocResource, resource_id: RES_THUMB_V5, inline_bytes: [0xFFu8], byte_len: 1u64 }, // never replayed!
+            doc.ForeignBlock { scope: .DocResource, resource_id: RES_XMP, policy: .DropOnStripMeta, inline_bytes: [0x3Cu8], byte_len: 1u64 },
+            doc.ForeignBlock { scope: .GlobalAli, sig4: "8B64", key4: "extd", blob_hash: big_hash.clone(), byte_len: 6_000u64 },
+            doc.ForeignBlock { scope: .GlobalAli, sig4: "8BIM", key4: "extn", inline_bytes: [7u8, 8u8], byte_len: 2u64 },
+        ],
+        composite_surface_tag: 4u32,
+        extra_channel_tags: [5u32],
+    }
+
+    // First verify raw wire bytes of Sec 5 are white-matted!
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), MemBlobSourceLayer(blobs_in) } {
+        let .Ok(sum) = write_psd(1u32, dm, PsdWriteOptions { layer_compression: .Rle, composite_compression: .Raw }) else {
+            assert false; return
+        }
+        assert sum.foreign_skipped >= 2u32 // xBad + RES_THUMB_V5
+    }
+    let .Some(raw_file) = bs.get_bytes(1u32) else { assert false; return }
+    let rf_len = raw_file.len()
+    // Last 20 bytes = 5 planes * 4 px: R[0..4], G[4..8], B[8..12], A[12..16], Extra[16..20].
+    let s5 = rf_len - 20u64
+    assert raw_file[s5 + 0u64] == 127u8 && raw_file[s5 + 1u64] == 255u8 && raw_file[s5 + 2u64] == 12u8
+    assert raw_file[s5 + 4u64] == 177u8 && raw_file[s5 + 5u64] == 255u8 && raw_file[s5 + 6u64] == 34u8
+    assert raw_file[s5 + 8u64] == 227u8 && raw_file[s5 + 9u64] == 255u8 && raw_file[s5 + 10u64] == 56u8
+    assert raw_file[s5 + 12u64] == 128u8 && raw_file[s5 + 13u64] == 0u8 && raw_file[s5 + 14u64] == 255u8
+
+    // Now write with Sec 5 ZipPredict (single stream!) and read back via scratch (B-M22).
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), MemBlobSourceLayer(blobs_in) } {
+        assert write_psd(1u32, dm, PsdWriteOptions { layer_compression: .ZipPredict, composite_compression: .ZipPredict }) is .Ok(_)
+    }
+    let dst = MemTileStore.new()
+    let blobs_out = MemBlobStore.new()
+    let ro = PsdReadOptions.browser()
+    ro.scratch_file_id = .Some(2u32)
+    ro.composite_mode = .Always
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), MemBlobSinkLayer(blobs_out) } {
+        let .Ok(rd) = inspect_psd(1u32, ro) else { assert false; return }
+        let .Ok(_) = decode_psd_layer(1u32, mut rd, 0u64, ro) else { assert false; return }
+        let .Ok(_) = decode_psd_layer(1u32, mut rd, 1u64, ro) else { assert false; return }
+        let .Ok(cst) = decode_psd_composite(1u32, mut rd, ro) else { assert false; return }
+        assert cst.used_scratch // B-M22 plane-by-plane ZIP went through scratch!
+
+        // Verify ch -2 & ch -3 (B-M21) and 36 B single-mask layer.
+        assert rd.layers[0u64].has_mask_channel && rd.layers[0u64].has_real_mask_channel
+        assert rd.layers[0u64].mask.params.user_density == 190u8
+        assert rd.layers[0u64].mask.params.user_feather == 4.5
+        assert wr_test_decode_tile(dst, rd.layers[0u64].mask_surface_tag, 0i32, 0i32) == .Some(m2)
+        assert wr_test_decode_tile(dst, rd.layers[0u64].real_mask_surface_tag, 0i32, 0i32) == .Some(m3)
+        assert rd.layers[1u64].mask.real is .None && !rd.layers[1u64].has_real_mask_channel
+        assert rd.layers[1u64].mask.params.user_density == 100u8 && rd.layers[1u64].mask.params.vec_feather == 6.0
+
+        // Verify white-unmatted composite + extra alpha channel.
+        let .Some(cg) = wr_test_decode_tile(dst, rd.composite_surface_tag, 0i32, 0i32) else { assert false; return }
+        assert cg[0u64] == 0u8 && cg[1u64] == 100u8 && cg[2u64] >= 199u8 && cg[2u64] <= 201u8 && cg[3u64] == 128u8
+        assert cg[4u64] == 0u8 && cg[5u64] == 0u8 && cg[6u64] == 0u8 && cg[7u64] == 0u8
+        assert cg[8u64] == 12u8 && cg[9u64] == 34u8 && cg[10u64] == 56u8 && cg[11u64] == 255u8
+        assert wr_test_decode_tile(dst, rd.extra_channel_tags[0u64], 0i32, 0i32) == .Some(eraw)
+
+        // Verify ForeignBlock round-trip + extd (8B64) vs extn (8BIM) width preservation (B-m13).
+        assert blobs_out.get(big_hash) == .Some(big_fb)
+        assert rd.layers[0u64].foreign_blocks.len() == 2u64 // xOdd + lfx2 (xBad skipped!)
+        // Odd per-layer ALI declared wire_len includes its 1-byte even pad; lfx2 stays aligned.
+        assert rd.layers[0u64].foreign_blocks[0u64].key4 == "xOdd"
+        assert rd.layers[0u64].foreign_blocks[0u64].byte_len == 4u64
+        assert rd.layers[0u64].foreign_blocks[0u64].inline_bytes == [1u8, 2u8, 3u8, 0u8]
+        assert rd.layers[0u64].foreign_blocks[1u64].key4 == "lfx2"
+        assert rd.layers[0u64].foreign_blocks[1u64].inline_bytes == [5u8, 6u8]
+        let saw_extd_64 = false
+        let saw_extn_32 = false
+        let fi: u64 = 0u64
+        while fi < rd.global_ali_spans.len() {
+            if codec_io.fourcc_eq(rd.global_ali_spans[fi].key, "extd") && rd.global_ali_spans[fi].is_u64_len { saw_extd_64 = true }
+            if codec_io.fourcc_eq(rd.global_ali_spans[fi].key, "extn") && !rd.global_ali_spans[fi].is_u64_len { saw_extn_32 = true }
+            fi += 1u64
+        }
+        assert saw_extd_64 && saw_extn_32
+    }
+
+    // 2. Verify for_share strips foreign blocks on export, and node_rev bump drops lfx2.
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), MemBlobSourceLayer(blobs_in) } {
+        assert write_psd(1u32, dm, PsdWriteOptions { for_share: true }) is .Ok(_)
+    }
+    let dst_s = MemTileStore.new()
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst_s), DiscardBlobSinkLayer } {
+        let .Ok(rds) = inspect_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+        assert rds.foreign_blocks.is_empty() && rds.layers[0u64].foreign_blocks.is_empty()
+    }
+    assert dst_s.close()
+
+    // 3. B-C6: Little-endian embedded TIFF 0x935C 16-bit layer block:
+    //    structural fields + 4CCs + UTF-16 luni are LE (`MIB8`/`61rL`),
+    //    while 16-bit pixel samples remain BIG-ENDIAN!
+    let src16 = MemTileStore.new(); let dst16 = MemTileStore.new()
+    let r16 = Vec.zeroed_u8(doc.PixelFormat.Gray16U.tile_bytes())
+    { let s = r16.view_of_mut(); std.bytes.store_u16_le_slice(mut s, 0u64, 0x1234u16); std.bytes.store_u16_le_slice(mut s, 2u64, 0xABCDu16) }
+    assert src16.put_raw(1u32, 0i32, 0i32, .Gray16U, .Opaque, r16.view_of()) is .Ok(())
+    let h16 = PsdHeader { version: .V1, channels: 1u16, height: 1u32, width: 2u32, depth: 16u16, color_mode: .Grayscale }
+    let dm16 = PsdDocument {
+        header: h16,
+        layers: [PsdLayerMeta {
+            rect: PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 2i32 },
+            name: "LE-é",
+            surface_tag: 1u32,
+        }],
+    }
+    let emb_len: u64 = 0u64
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src16), EmptyBlobSourceLayer } {
+        let .Ok(n) = write_embedded_layer_blocks(3u32, 0u64, dm16, PsdWriteOptions { layer_compression: .Raw }, .Little) else {
+            assert false; return
+        }
+        emb_len = n
+    }
+    let .Some(eb) = bs.get_bytes(3u32) else { assert false; return }
+    assert eb[0u64] == 'M' && eb[1u64] == 'I' && eb[2u64] == 'B' && eb[3u64] == '8'
+    assert eb[4u64] == '6' && eb[5u64] == '1' && eb[6u64] == 'r' && eb[7u64] == 'L'
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst16), DiscardBlobSinkLayer } {
+        let .Ok(ed) = read_embedded_layer_blocks(3u32, 0u64, emb_len, h16, .Little, PsdReadOptions.browser()) else {
+            assert false; return
+        }
+        assert ed.layers[0u64].name == "LE-é"
+        // Confirm wire sample bytes at channel offset + 2 are BE [0x12, 0x34, 0xAB, 0xCD]!
+        let co = ed.layers[0u64].channels[0u64].file_offset + 2u64
+        assert eb[co] == 0x12u8 && eb[co + 1u64] == 0x34u8 && eb[co + 2u64] == 0xABu8 && eb[co + 3u64] == 0xCDu8
+        assert decode_psd_layer(3u32, mut ed, 0u64, PsdReadOptions.browser()) is .Ok(_)
+        assert wr_test_decode_tile(dst16, ed.layers[0u64].surface_tag, 0i32, 0i32) == .Some(r16)
+    }
+    assert src16.close() && dst16.close()
+
+    // 4. BDT2 Solid + Raw + ultra-wide scratch spill (512x256: tile 0 solid red, tile 1 mixed, band_ram = 256 KiB).
+    let src_s = MemTileStore.new(); let dst_s2 = MemTileStore.new()
+    let red_px: [u8; 16] = [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let .Ok(red_blob) = photo.encode_bdt2_solid(.Rgba8, .Straight, red_px, false, false, 0u8) else { assert false; return }
+    assert src_s.put(1u32, 0i32, 0i32, red_blob.view_of()) is .Ok(())
+    let mix = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    mix[0u64] = 9u8; mix[3u64] = 255u8; mix[1024u64] = 44u8; mix[1027u64] = 255u8
+    assert src_s.put_raw(1u32, 1i32, 0i32, .Rgba8, .Straight, mix.view_of()) is .Ok(())
+    let mix2 = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    mix2[4u64] = 77u8; mix2[7u64] = 255u8
+    assert src_s.put_raw(1u32, 2i32, 0i32, .Rgba8, .Straight, mix2.view_of()) is .Ok(())
+    let dms = PsdDocument {
+        header: PsdHeader { version: .V2, channels: 4u16, height: 256u32, width: 768u32, depth: 8u16, color_mode: .Rgb },
+        has_merged_transparency: true,
+        layers: [PsdLayerMeta {
+            rect: PsdRect { top: 0i32, left: 0i32, bottom: 256i32, right: 768i32 },
+            has_transparency: true,
+            surface_tag: 1u32,
+        }],
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src_s), EmptyBlobSourceLayer } {
+        // Force ultra-wide encoder sub-band path with 256 KiB band_ram_bytes!
+        assert write_psd(1u32, dms, PsdWriteOptions { include_composite: false, band_ram_bytes: 262_144u64 }) is .Ok(_)
+    }
+    let ro_sp = PsdReadOptions.browser()
+    ro_sp.band_ram_bytes = 262_144u64 // fits only 1 non-solid Rgba8 tile -> tile 2 spills to scratch!
+    ro_sp.scratch_file_id = .Some(2u32)
+    ro_sp.bdt_codec = .Raw
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst_s2), DiscardBlobSinkLayer } {
+        let .Ok(rds) = inspect_psd(1u32, ro_sp) else { assert false; return }
+        let .Ok(lst) = decode_psd_layer(1u32, mut rds, 0u64, ro_sp) else { assert false; return }
+        assert lst.used_scratch
+        assert lst.solid_tiles == 1u64 && lst.emitted_tiles == 3u64
+        let t0 = dst_s2.get(rds.layers[0u64].surface_tag, 0i32, 0i32)
+        assert t0 is .Some(_)
+        if t0 is .Some(tb0) { assert tb0.len() == 28u64 } // 24 B header + 4 B Solid Rgba8!
+        assert wr_test_decode_tile(dst_s2, rds.layers[0u64].surface_tag, 1i32, 0i32) == .Some(mix)
+        assert wr_test_decode_tile(dst_s2, rds.layers[0u64].surface_tag, 2i32, 0i32) == .Some(mix2)
+    }
+    assert src_s.close() && dst_s2.close()
+
+    assert dst.close() && blobs_out.close() && blobs_in.close() && src.close() && bs.close()
+}
+
+
+priv struct WrJobSinkState {
+    frames: Vec<Vec<u8>> = []
+}
+
+priv layer WrTestJobSinkLayer(h: u64): worker_proto.JobSink {
+    fn now_ms() -> f64 { 0.0 }
+    fn rand_u64() -> u64 { 1u64 }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, _job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        if kind != worker_proto.BDW_EMIT_SCRATCH_PUT { return .Err }
+        let .Some(st) = std.hot.try_box_take<WrJobSinkState>(h) else { return .Err }
+        let copy = Vec.zeroed_u8(payload.len())
+        copy.copy_from_slice(0u64, payload, 0u64, payload.len())
+        st.frames.push(move copy)
+        let _ = std.hot.try_box_put<WrJobSinkState>(h, move st)
+        .Ok
+    }
+}
+
+test "codec_psd.roundtrip: lsct/lsdk depth 7, Layr LE+BE, 0x8649 resources, Mtrn vs extra alpha, invalidation, and ScratchPut" {
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_rw(1u32, []) is .Ok(())
+    assert bs.put_rw(2u32, []) is .Ok(())
+    let src = MemTileStore.new()
+
+    // 1. 7-deep nested group round-trip (outer uses lsct, depth >= 5 uses lsdk) + invalidation policies.
+    let layers: Vec<PsdLayerMeta> = []
+    let d: u32 = 0u32
+    while d < 7u32 {
+        layers.push(PsdLayerMeta {
+            name: "</Layer group>",
+            divider: .Some(PsdSectionDivider { kind: .BoundingDivider }),
+        })
+        d += 1u32
+    }
+    layers.push(PsdLayerMeta {
+        name: "Leaf",
+        node_rev: 2u64, // bumped past captured_rev = 1 -> lfx2 must be dropped!
+        foreign_blocks: [
+            doc.ForeignBlock { scope: .LayerAli, key4: "lfx2", captured_rev: 1u64, policy: .DropOnNodeEdit, inline_bytes: [1u8, 2u8], byte_len: 2u64 },
+            doc.ForeignBlock { scope: .LayerAli, key4: "Anno", policy: .DropOnStripMeta, inline_bytes: [3u8], byte_len: 1u64 },
+            doc.ForeignBlock { scope: .LayerAli, key4: "xKep", policy: .KeepAlways, inline_bytes: [4u8, 5u8], byte_len: 2u64 },
+        ],
+    })
+    let c: u32 = 0u32
+    while c < 7u32 {
+        layers.push(PsdLayerMeta {
+            name: "Group $c",
+            divider: .Some(PsdSectionDivider {
+                kind: if c % 2u32 == 0u32 { .OpenFolder } else { .ClosedFolder },
+                has_blend: true,
+                blend_mode: .PassThrough,
+                sub_type: .Some(0u32),
+            }),
+        })
+        c += 1u32
+    }
+    let dm = PsdDocument {
+        header: PsdHeader { version: .V1, channels: 3u16, height: 2u32, width: 2u32, depth: 8u16, color_mode: .Rgb },
+        layers: move layers,
+        foreign_blocks: [
+            doc.ForeignBlock { scope: .GlobalAli, key4: "cinf", policy: .DropOnDocGeomEdit, inline_bytes: [9u8, 9u8], byte_len: 2u64 },
+            doc.ForeignBlock { scope: .GlobalAli, key4: "xGlb", policy: .KeepAlways, inline_bytes: [8u8, 8u8], byte_len: 2u64 },
+            doc.ForeignBlock { scope: .DocResource, resource_id: 0x0510u16, name: "Note", inline_bytes: [0x42u8], byte_len: 1u64 },
+        ],
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), EmptyTileSourceLayer, EmptyBlobSourceLayer } {
+        let wo = PsdWriteOptions { strip_metadata: true, doc_geom_edited: true, check_node_rev: true }
+        assert write_psd(1u32, dm, wo) is .Ok(_)
+    }
+    let dst = MemTileStore.new()
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+        let .Ok(rd) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+        assert rd.groups.max_depth_seen == 7u32 && !rd.groups.unbalanced
+        // Innermost folder (index 8, depth 6) must have been written as lsdk; outermost (index 14, depth 0) as lsct.
+        let .Some(inner_div) = rd.layers[8u64].divider else { assert false; return }
+        let .Some(outer_div) = rd.layers[14u64].divider else { assert false; return }
+        assert inner_div.is_nested_lsdk && inner_div.has_blend && inner_div.blend_mode is .PassThrough && inner_div.sub_type == .Some(0u32)
+        assert !outer_div.is_nested_lsdk
+        // Only xKep survived on Leaf (lfx2 dropped on rev, Anno dropped on strip_metadata).
+        assert rd.layers[7u64].foreign_blocks.len() == 1u64 && rd.layers[7u64].foreign_blocks[0u64].key4 == "xKep"
+        // Only xGlb survived among GlobalAli (cinf dropped on doc_geom_edited).
+        assert rd.global_ali_spans.len() == 1u64 && codec_io.fourcc_eq(rd.global_ali_spans[0u64].key, "xGlb")
+    }
+    assert dst.close()
+
+    // 2. Standalone TIFF 0x8649 image resources round-trip (BE).
+    provide { worker_proto.MemByteStoreLayer(bs), EmptyBlobSourceLayer, DiscardBlobSinkLayer } {
+        let sw = StoreWriter.new(2u32, 0u64)
+        let .Ok(rlen) = write_image_resources_to(mut sw, dm, PsdWriteOptions {}, .Big) else { assert false; return }
+        assert sw.flush() is .Ok(())
+        let bud = ForeignBudget.new(4096u64, 16u64)
+        let iss: Vec<doc.ImportIssue> = []
+        let .Ok(rs) = read_image_resources_span(2u32, 0u64, rlen, .Big, PsdReadOptions.browser(), mut bud, mut iss) else {
+            assert false; return
+        }
+        assert rs.spans.len() == 1u64 && rs.spans[0u64].resource_id == 0x0510u16 && rs.spans[0u64].name == "Note"
+    }
+
+    // 3. Flat 4-channel RGB WITHOUT Mtrn treats ch 3 as extra alpha (NO white-unmatte!).
+    //    Also test Sec 5 ZIP without scratch when stage_bytes > band_ram_bytes -> LimitExceeded,
+    //    and JobSinkTileLayer ScratchPut framing!
+    let craw = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    craw[0u64] = 177u8; craw[1u64] = 177u8; craw[2u64] = 177u8; craw[3u64] = 255u8
+    let eraw = Vec.zeroed_u8(doc.PixelFormat.Mask8.tile_bytes())
+    eraw[0u64] = 128u8
+    assert src.put_raw(1u32, 0i32, 0i32, .Rgba8, .Opaque, craw.view_of()) is .Ok(())
+    assert src.put_raw(2u32, 0i32, 0i32, .Mask8, .Opaque, eraw.view_of()) is .Ok(())
+    let dm_flat = PsdDocument {
+        header: PsdHeader { version: .V1, channels: 4u16, height: 1u32, width: 1u32, depth: 8u16, color_mode: .Rgb },
+        has_merged_transparency: false,
+        composite_surface_tag: 1u32,
+        extra_channel_tags: [2u32],
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+        assert write_psd(1u32, dm_flat, PsdWriteOptions { composite_compression: .Zip }) is .Ok(_)
+    }
+    let jh = std.hot.box_new<WrJobSinkState>(WrJobSinkState {})
+    provide { worker_proto.MemByteStoreLayer(bs), WrTestJobSinkLayer(jh), DiscardBlobSinkLayer } {
+        provide { JobSinkTileLayer(7u32) } {
+            let .Ok(rf) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+            assert !rf.composite_has_merged_alpha && rf.extra_channel_tags.len() == 1u64
+        }
+    }
+    let .Some(jst) = std.hot.try_box_into_inner<WrJobSinkState>(jh) else { assert false; return }
+    assert jst.frames.len() == 2u64
+    let .Ok(sp0) = worker_proto.decode_scratch_put(jst.frames[1u64].view_of()) else { assert false; return }
+    let .Ok((_m0, raw0)) = photo.decode_bdt2(sp0.bdt2.view_of()) else { assert false; return }
+    // Color frame is emitted after extra channel when staged in-RAM; verify RGB stayed 177 (not unmatted to 100!).
+    assert raw0[0u64] == 177u8 && raw0[3u64] == 255u8
+
+    // Oversized Sec 5 ZIP (200x200 RGB = 120,000 B > 65,536 B band_ram) with no scratch -> rejected.
+    let dm_bigz = PsdDocument {
+        header: PsdHeader { version: .V1, channels: 3u16, height: 200u32, width: 200u32, depth: 8u16, color_mode: .Rgb },
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), EmptyTileSourceLayer, EmptyBlobSourceLayer } {
+        assert write_psd(1u32, dm_bigz, PsdWriteOptions { composite_compression: .Zip }) is .Ok(_)
+    }
+    let cs = CountingTileSink.new()
+    let ro_tiny = PsdReadOptions.browser()
+    ro_tiny.band_ram_bytes = 65_536u64
+    provide { worker_proto.MemByteStoreLayer(bs), CountingTileSinkLayer(cs), DiscardBlobSinkLayer } {
+        let .Err(ze) = read_psd(1u32, ro_tiny) else { assert false; return }
+        assert ze.code == "psd.zip_composite_scratch"
+        // With scratch_file_id, succeeds and emits 1 tile (opaque black (0,0,0,255) in 200x200).
+        ro_tiny.scratch_file_id = .Some(2u32)
+        assert read_psd(1u32, ro_tiny) is .Ok(_)
+        assert cs.counts().tiles == 1u64
+    }
+
+    // 4. 8-bit embedded TIFF 0x935C `Layr` (LE `MIB8`/`ryaL`) + mixed BE `8BIM` global block (PerBlock B-C6).
+    let h8 = PsdHeader { version: .V1, channels: 1u16, height: 1u32, width: 1u32, depth: 8u16, color_mode: .Grayscale }
+    let dm8 = PsdDocument {
+        header: h8,
+        layers: [PsdLayerMeta { rect: PsdRect { top: 0i32, left: 0i32, bottom: 0i32, right: 0i32 }, name: "Eight" }],
+    }
+    let l8_len: u64 = 0u64
+    provide { worker_proto.MemByteStoreLayer(bs), EmptyTileSourceLayer, EmptyBlobSourceLayer } {
+        let .Ok(n) = write_embedded_layer_blocks(2u32, 0u64, dm8, PsdWriteOptions {}, .Little) else { assert false; return }
+        // Append a BE `8BIM` block right after the LE `MIB8`/`ryaL` block to verify per-block detection.
+        let be_blk: [u8; 16] = ['8', 'B', 'I', 'M', 'x', 'M', 'i', 'x', 0u8, 0u8, 0u8, 4u8, 1u8, 2u8, 3u8, 4u8]
+        assert worker_proto.write_all_at(2u32, n, be_blk) is .Ok(())
+        assert worker_proto.ByteStore.truncate(2u32, n + 16u64) is .Ok(())
+        l8_len = n + 16u64
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), DiscardBlobSinkLayer } {
+        let .Ok(ed8) = read_embedded_layer_blocks(2u32, 0u64, l8_len, h8, .Little, PsdReadOptions.browser()) else {
+            assert false; return
+        }
+        assert ed8.layer_info_source is .Layr && ed8.layers[0u64].name == "Eight"
+        assert ed8.global_ali_spans.len() == 1u64 && ed8.global_ali_spans[0u64].order is .Big
+    }
+    assert cs.close() && src.close() && bs.close()
+}
+// Virtual sparse `ByteStore` for > 2 GiB `.psb` tests (stores only non-zero
+// written segments; unwritten/zero holes occupy 0 bytes of RAM).
+priv struct WrSparseSeg {
+    off: u64
+    data: Vec<u8>
+}
+
+priv struct WrSparseState {
+    len: u64 = 0u64
+    segs: Vec<WrSparseSeg> = []
+    stored_bytes: u64 = 0u64
+}
+
+priv layer WrSparseStoreLayer(h: u64): worker_proto.ByteStore {
+    fn size(file_id: u32) -> Result<u64, worker_proto.IoErr> {
+        if file_id != 1u32 { return .Err(.BadFd) }
+        let .Some(st) = std.hot.try_box_take<WrSparseState>(h) else { return .Err(.BadFd) }
+        let n = st.len
+        let _ = std.hot.try_box_put<WrSparseState>(h, move st)
+        .Ok(n)
+    }
+    fn read_at(file_id: u32, offset: u64, mut dst: [u8]) -> Result<u64, worker_proto.IoErr> {
+        if file_id != 1u32 { return .Err(.BadFd) }
+        let .Some(st) = std.hot.try_box_take<WrSparseState>(h) else { return .Err(.BadFd) }
+        if offset >= st.len || dst.is_empty() {
+            let _ = std.hot.try_box_put<WrSparseState>(h, move st)
+            return .Ok(0u64)
+        }
+        let avail = st.len - offset
+        let take = if dst.len() < avail { dst.len() } else { avail }
+        let i: u64 = 0u64
+        while i + 8u64 <= take {
+            std.bytes.store_u64_le_slice(mut dst, i, 0u64)
+            i += 8u64
+        }
+        while i < take { dst[i] = 0u8; i += 1u64 }
+        let rend = offset + take
+        let si: u64 = 0u64
+        while si < st.segs.len() {
+            let s0 = st.segs[si].off
+            let s1 = s0 + st.segs[si].data.len()
+            let lo = if s0 > offset { s0 } else { offset }
+            let hi = if s1 < rend { s1 } else { rend }
+            if lo < hi {
+                let d0 = lo - offset
+                let sv = st.segs[si].data.view_of()[(lo - s0)..(hi - s0)]
+                let _ = std.slice.copy_bytes(mut dst[d0..(d0 + (hi - lo))], sv)
+            }
+            si += 1u64
+        }
+        let _ = std.hot.try_box_put<WrSparseState>(h, move st)
+        .Ok(take)
+    }
+    fn write_at(file_id: u32, offset: u64, src: [u8]) -> Result<u64, worker_proto.IoErr> {
+        if file_id != 1u32 { return .Err(.BadFd) }
+        let .Some(st) = std.hot.try_box_take<WrSparseState>(h) else { return .Err(.BadFd) }
+        let end = offset + src.len()
+        if end > st.len { st.len = end }
+        // Only append non-zero writes (or writes that overlap an existing segment).
+        let any_nz = false
+        let i: u64 = 0u64
+        while i < src.len() {
+            if src[i] != 0u8 { any_nz = true; break }
+            i += 1u64
+        }
+        if any_nz {
+            let copy = Vec.zeroed_u8(src.len())
+            copy.copy_from_slice(0u64, src, 0u64, src.len())
+            st.stored_bytes += src.len()
+            st.segs.push(WrSparseSeg { off: offset, data: move copy })
+        }
+        let _ = std.hot.try_box_put<WrSparseState>(h, move st)
+        .Ok(src.len())
+    }
+    fn truncate(file_id: u32, len: u64) -> Result<(), worker_proto.IoErr> {
+        if file_id != 1u32 { return .Err(.BadFd) }
+        let .Some(st) = std.hot.try_box_take<WrSparseState>(h) else { return .Err(.BadFd) }
+        st.len = len
+        let _ = std.hot.try_box_put<WrSparseState>(h, move st)
+        .Ok(())
+    }
+    fn flush(_file_id: u32) -> Result<(), worker_proto.IoErr> { .Ok(()) }
+    fn is_writable(file_id: u32) -> Result<bool, worker_proto.IoErr> {
+        if file_id == 1u32 { .Ok(true) } else { .Err(.BadFd) }
+    }
+}
+
+test "codec_psd.sparse_psb: >2 GiB on-disk offset PSB and 2.5 GiB decoded sparse PSB round-trip" {
+    // Part A: > 2.2 GiB on-disk `.psb` (virtual sparse file with a 2.1 GiB
+    // 8B64 global ALI block before Sec 5, AND a 2.1 GiB raw Layer 0 pushing
+    // Layer 1's channel data and Sec 5 past 0x8000_0000 = 2 GiB!).
+    let sh = std.hot.box_new<WrSparseState>(WrSparseState {})
+    let dst_a = MemTileStore.new()
+    provide { WrSparseStoreLayer(sh), MemTileSinkLayer(dst_a), DiscardBlobSinkLayer } {
+        // Canvas 2x2 Gray8; Layer 0 is 32768x68000 (2,228,224,000 B > 2 GiB raw!),
+        // Layer 1 is 2x2 Gray8 stored at file offset > 2.07 GiB!
+        let l0_w: u32 = 32_768u32
+        let l0_h: u32 = 68_000u32
+        let l0_ch_len: u64 = 2u64 + l0_w.to_u64() * l0_h.to_u64() // 2,228,224,002 B > 2 GiB
+        let l1_ch_len: u64 = 2u64 + 4u64
+        let hdr = PsdHeader { version: .V2, channels: 1u16, height: 2u32, width: 2u32, depth: 8u16, color_mode: .Grayscale }
+        let .Ok(hb) = encode_header(hdr, .Big) else { assert false; return }
+
+        let recs = codec_io.BinWriter.be()
+        recs.write_i16(2i16)
+        // Layer 0 record (PSB 10 B channel info).
+        recs.write_i32(0i32); recs.write_i32(0i32); recs.write_i32(l0_h.to_i32()); recs.write_i32(l0_w.to_i32())
+        recs.write_u16(1u16); recs.write_i16(0i16); recs.write_u64(l0_ch_len)
+        recs.write_raw4(['8', 'B', 'I', 'M']); recs.write_raw4(['n', 'o', 'r', 'm'])
+        recs.write_u8(255u8); recs.write_u8(0u8); recs.write_u8(0u8); recs.write_u8(0u8)
+        recs.write_u32(12u32); recs.write_u32(0u32); recs.write_u32(0u32); recs.write_u32(0u32)
+        // Layer 1 record (2x2).
+        recs.write_i32(0i32); recs.write_i32(0i32); recs.write_i32(2i32); recs.write_i32(2i32)
+        recs.write_u16(1u16); recs.write_i16(0i16); recs.write_u64(l1_ch_len)
+        recs.write_raw4(['8', 'B', 'I', 'M']); recs.write_raw4(['n', 'o', 'r', 'm'])
+        recs.write_u8(255u8); recs.write_u8(0u8); recs.write_u8(0u8); recs.write_u8(0u8)
+        recs.write_u32(12u32); recs.write_u32(0u32); recs.write_u32(0u32); recs.write_u32(0u32)
+        let rv = recs.into_vec()
+
+        let li_len = rv.len() + l0_ch_len + l1_ch_len // even
+        let sec4_len = 8u64 + li_len + 4u64 // li_len field + body + gm_len(0)
+        let prefix = codec_io.BinWriter.be()
+        prefix.write_bytes(hb)
+        prefix.write_u32(0u32) // Sec 2
+        prefix.write_u32(0u32) // Sec 3
+        prefix.write_u64(sec4_len)
+        prefix.write_u64(li_len)
+        prefix.write_bytes(rv.view_of())
+        let pv = prefix.into_vec()
+        assert worker_proto.write_all_at(1u32, 0u64, pv.view_of()) is .Ok(())
+        // Layer 0 channel bytes are all 0 (comp=0 Raw, pixels=0) -> virtual hole!
+        let l1_off = pv.len() + l0_ch_len
+        assert l1_off > 0x8000_0000u64 // strictly > 2 GiB!
+        let tail: [u8; 16] = [
+            0u8, 0u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, // Layer 1 raw 2x2
+            0u8, 0u8, 0u8, 0u8,                       // gm_len = 0
+            0u8, 0u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, // Sec 5 raw 2x2
+        ]
+        assert worker_proto.write_all_at(1u32, l1_off, tail) is .Ok(())
+
+        let ro = PsdReadOptions.desktop()
+        let .Ok(d) = inspect_psd(1u32, ro) else { assert false; return }
+        assert d.file_bytes > 0x8000_0000u64
+        assert d.layers[1u64].channels[0u64].file_offset == l1_off
+        assert d.composite_offset > 0x8000_0000u64
+        assert decode_psd_layer(1u32, mut d, 1u64, ro) is .Ok(_)
+        assert decode_psd_composite(1u32, mut d, ro) is .Ok(_)
+        let .Some(t1) = wr_test_decode_tile(dst_a, d.layers[1u64].surface_tag, 0i32, 0i32) else { assert false; return }
+        assert t1[0u64] == 0x11u8 && t1[1u64] == 0x22u8 && t1[256u64] == 0x33u8 && t1[257u64] == 0x44u8
+        let .Some(tc) = wr_test_decode_tile(dst_a, d.composite_surface_tag, 0i32, 0i32) else { assert false; return }
+        assert tc[0u64] == 0xAAu8 && tc[1u64] == 0xBBu8 && tc[256u64] == 0xCCu8 && tc[257u64] == 0xDDu8
+    }
+    assert dst_a.close()
+    assert std.hot.try_box_drop<WrSparseState>(sh)
+
+    // Part B: Full write_psd + read_psd round-trip of a 32,768 x 20,480 RGBA8
+    // `.psb` (671 MP = 2.5 GiB uncompressed, width > 30,000 v1 limit!) with
+    // 1 solid tile and 1 painted pixel near the far corner, using RLE (4-byte
+    // PSB row counts) and a virtual sparse ByteStore.
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_rw(1u32, []) is .Ok(())
+    let src = MemTileStore.new()
+    let dst = MemTileStore.new()
+    let green_px: [u8; 16] = [0u8, 200u8, 50u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let .Ok(gblob) = photo.encode_bdt2_solid(.Rgba8, .Straight, green_px, false, false, 0u8) else { assert false; return }
+    assert src.put(1u32, 1i32, 1i32, gblob.view_of()) is .Ok(())
+    let corner = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    corner[0u64] = 0xDEu8; corner[1u64] = 0xADu8; corner[2u64] = 0xBEu8; corner[3u64] = 0xFFu8
+    assert src.put_raw(1u32, 127i32, 79i32, .Rgba8, .Straight, corner.view_of()) is .Ok(())
+
+    let dm = PsdDocument {
+        header: PsdHeader { version: .V1, channels: 4u16, height: 20_480u32, width: 32_768u32, depth: 8u16, color_mode: .Rgb },
+        has_merged_transparency: true,
+        composite_surface_tag: 1u32,
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+        // v1 without auto_upgrade_psb must refuse 32,768 > 30,000.
+        assert write_psd(1u32, dm, PsdWriteOptions {}) is .Err(_)
+        // With auto_upgrade_psb, writes a valid v2 PSB (~42 MiB RLE for 2.5 GiB RGBA8).
+        let .Ok(sum) = write_psd(1u32, dm, PsdWriteOptions { auto_upgrade_psb: true, composite_compression: .Rle }) else {
+            assert false; return
+        }
+        assert sum.version is .V2
+    }
+    let ro_b = PsdReadOptions.desktop()
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+        let .Ok(rd) = read_psd(1u32, ro_b) else { assert false; return }
+        assert rd.header.version is .V2 && rd.header.width == 32_768u32 && rd.header.height == 20_480u32
+        assert rd.estimated_uncompressed_bytes == 2_684_354_560u64 // 2.5 GiB!
+        assert dst.count() == 2u64
+        assert dst.solid_count() == 1u64 && dst.non_solid_count() == 1u64
+        let .Some(gb) = dst.get(rd.composite_surface_tag, 1i32, 1i32) else { assert false; return }
+        let .Ok(.Some((_gm, gpx))) = photo.decode_bdt_solid_px(gb.view_of()) else { assert false; return }
+        assert gpx[0] == 0u8 && gpx[1] == 200u8 && gpx[2] == 50u8 && gpx[3] == 255u8
+        assert wr_test_decode_tile(dst, rd.composite_surface_tag, 127i32, 79i32) == .Some(corner)
+    }
+    // 32-bit float Section 2 `hdrt` and `8ELE` `shmd` item round-trip.
+    let hdrt: Vec<u8> = ['h', 'd', 'r', 't', 0u8, 0u8, 0u8, 3u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let dm32 = PsdDocument {
+        header: PsdHeader { version: .V1, channels: 1u16, height: 1u32, width: 1u32, depth: 32u16, color_mode: .Grayscale },
+        color_mode_data: hdrt.clone(),
+        layers: [PsdLayerMeta {
+            name: "empty",
+            metadata_items: [PsdShmdItem { sig: ['8', 'E', 'L', 'E'], key: ['L', 'A', 'B', 'p'], copy_on_dup: 1u8, data: [7u8, 8u8] }],
+        }],
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSourceLayer(src), EmptyBlobSourceLayer } {
+        assert write_psd(1u32, dm32, PsdWriteOptions { include_composite: false }) is .Ok(_)
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(dst), DiscardBlobSinkLayer } {
+        let .Ok(rd32) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+        assert rd32.color_mode_data == hdrt
+        assert rd32.layers.len() == 1u64 && rd32.layers[0u64].metadata_items.len() == 1u64
+        assert codec_io.fourcc_eq(rd32.layers[0u64].metadata_items[0u64].sig, "8ELE")
+    }
+
+    assert src.close() && dst.close() && bs.close()
+}
+
+test "codec_psd.w47_roundtrip: full PSD/PSB dispatch, skip_* no-duplicate ForeignBlock replay, Txt2 drop, FEid invalidation, EmbedNever" {
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_rw(1u32, []) is .Ok(())
+    assert bs.put_rw(2u32, []) is .Ok(())
+    assert bs.put_rw(3u32, []) is .Ok(())
+    let ts = MemTileStore.new()
+    let blobs1 = MemBlobStore.new()
+    let blobs2 = MemBlobStore.new()
+    let embedded: Vec<u8> = [0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let .Ok(eh) = blobs1.put(codec_io.BLOB_PLACED, embedded.view_of()) else { assert false; return }
+
+    let icc = Vec.zeroed_u8(128u64)
+    icc[3u64] = 128u8; icc[8u64] = 4u8
+    icc[36u64] = 'a'; icc[37u64] = 'c'; icc[38u64] = 's'; icc[39u64] = 'p'
+
+    let lb = PsdLayerBlocks {
+        adjustments: [
+            .BrightnessContrast(PsdBrightnessContrast { brightness: 10i16, contrast: 20i16 }),
+            .ContentGenExtra(PsdContentGenExtra { brightness: 40i32, contrast: 15i32, means: 120i32 }),
+            .Vibrance(PsdVibrance { vibrance: 12i32, saturation: -4i32, temperature: .Some(5i32), tint: .Some(-2i32), use_legacy: .Some(false) }),
+        ],
+        effects: .Some(PsdLayerEffects {
+            scale_pct: 100.0,
+            drop_shadows: [PsdShadowFx { distance_px: 3.0, blur_px: 6.0 }],
+        }),
+        fx_ref_point: .Some(PsdFxRefPoint { x: 1.0, y: 2.0 }),
+        text: .Some(PsdTypeLayer {
+            transform: [1.0, 0.0, 0.0, 2.0, 10.0, 20.0],
+            text: "Hello\r",
+            anti_alias: .Sharp,
+            text_index: .Some(0i32),
+            tail_bounds: [0i32, 0i32, 50i32, 20i32],
+            edited: false,
+        }),
+        source_layer: .Some(PsdSourceLayer {
+            asset_id: "a1", placed_id: "p1", edited: false,
+        }),
+        frame: .Some(PsdFrameBlock {
+            key: ['a', 'r', 't', 'b'],
+            rect: PsdRectF { top: 0.0, left: 0.0, bottom: 100.0, right: 200.0 },
+            bg_type: 1i32,
+        }),
+        annotations: .Some(PsdAnnotations {
+            notes: [PsdAnnotation { author: "Test", text: "Check" }],
+        }),
+    }
+    let txt2_raw: [u8] = "/0 << /0 1 >> /1 [ << /0 7 >> ]"
+    let gb = PsdGlobalBlocks {
+        linked_assets: [PsdLinkedAsset {
+            kind: .Embedded, version: 8u32, id: "a1", file_name: "pic.png",
+            payload_len: embedded.len(), blob_hash: eh.clone(), content_id: .Some("c8"),
+        }],
+        filter_effects: [PsdFilterEffects {
+            version: 3u32,
+            records: [PsdFeidRecord {
+                placed_id: "p1",
+                rect: PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 1i32 },
+                depth: 8u32, max_channels: 0u32, channels: [.Empty, .Empty],
+            }],
+        }],
+        txt2: .Some(PsdTxt2 { raw: psd_copy_bytes(txt2_raw) }),
+        frame_settings: .Some(PsdGlobalFrameSettings { auto_nest: .Some(true) }),
+        ext_blocks: [
+            PsdExtBlock { key: ['e', 'x', 't', 'd'], is_u64_len: true, is_8b64: true, data: [1u8, 2u8, 3u8] },
+            PsdExtBlock { key: ['e', 'x', 't', 'n'], is_u64_len: false, is_8b64: false, data: [4u8, 5u8] },
+        ],
+    }
+    let res = PsdResources {
+        resolution: .Some(PsdResolutionInfo.from_dpi(144.0, 144.0)),
+        icc: .Some(PsdIccInfo { byte_len: 128u64, inline_bytes: psd_copy_bytes(icc.view_of()) }),
+        clipping_path: .Some(PsdClippingPath.new("Path 1", 0.5, 1u16)),
+    }
+    let dm = PsdDocument {
+        header: PsdHeader { version: .V2, channels: 3u16, height: 2u32, width: 2u32, depth: 8u16, color_mode: .Rgb },
+        resources: .Some(std.Box.new(move res)),
+        global_blocks: .Some(std.Box.new(move gb)),
+        layers: [PsdLayerMeta {
+            name: "Rich",
+            blocks: .Some(std.Box.new(move lb)),
+            // Duplicate stale ForeignBlocks that MUST be suppressed by skip_* dedup!
+            foreign_blocks: [
+                doc.ForeignBlock { scope: .LayerAli, key4: "lfx2", inline_bytes: [0u8, 0u8], byte_len: 2u64 },
+                doc.ForeignBlock { scope: .LayerAli, key4: "lrFX", inline_bytes: [0u8, 0u8], byte_len: 2u64 },
+                doc.ForeignBlock { scope: .LayerAli, key4: "TySh", inline_bytes: [0u8, 0u8], byte_len: 2u64 },
+                doc.ForeignBlock { scope: .LayerAli, key4: "xKep", inline_bytes: [9u8], byte_len: 1u64 },
+            ],
+        }],
+        foreign_blocks: [
+            doc.ForeignBlock { scope: .DocResource, resource_id: RES_RESOLUTION_INFO, inline_bytes: [0u8], byte_len: 1u64 },
+            doc.ForeignBlock { scope: .DocResource, resource_id: RES_ICC_PROFILE, inline_bytes: psd_copy_bytes(icc.view_of()), byte_len: 128u64 },
+            doc.ForeignBlock { scope: .GlobalAli, key4: "lnk2", inline_bytes: [0u8], byte_len: 1u64 },
+            doc.ForeignBlock { scope: .GlobalAli, key4: "Txt2", inline_bytes: [0u8], byte_len: 1u64 },
+        ],
+    }
+
+    // 1. Write -> Read (verify zero duplicates, CgEd supersedes brit, extd/extn widths, Txt2 kept!).
+    provide { worker_proto.MemByteStoreLayer(bs), EmptyTileSourceLayer, MemBlobSourceLayer(blobs1) } {
+        let .Ok(s1) = write_psd(1u32, dm, PsdWriteOptions { include_composite: false }) else { assert false; return }
+        assert !s1.txt2_dropped && !s1.icc_omitted_by_policy && s1.blocks_written > 0u32
+    }
+    let rd1_opt: Option<PsdDocument> = .None
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), MemBlobSinkLayer(blobs2) } {
+        let .Ok(rd1) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+        let lfx_cnt: u32 = 0u32; let ty_cnt: u32 = 0u32; let xkep_cnt: u32 = 0u32
+        let i: u64 = 0u64
+        while i < rd1.layers[0u64].raw_blocks.len() {
+            let sp = rd1.layers[0u64].raw_blocks[i]
+            let k = sp.key
+            if !codec_io.fourcc_eq(k, "xKep") { assert (sp.data_len & 1u64) == 0u64 }
+            if codec_io.fourcc_eq(k, "lfx2") || codec_io.fourcc_eq(k, "lrFX") { lfx_cnt += 1u32 }
+            if codec_io.fourcc_eq(k, "TySh") { ty_cnt += 1u32 }
+            if codec_io.fourcc_eq(k, "xKep") { xkep_cnt += 1u32 }
+            i += 1u64
+        }
+        assert lfx_cnt == 1u32 && ty_cnt == 1u32 && xkep_cnt == 1u32
+        let res_cnt: u32 = 0u32; let icc_cnt: u32 = 0u32
+        i = 0u64
+        while i < rd1.resource_spans.len() {
+            if rd1.resource_spans[i].resource_id == RES_RESOLUTION_INFO { res_cnt += 1u32 }
+            if rd1.resource_spans[i].resource_id == RES_ICC_PROFILE { icc_cnt += 1u32 }
+            i += 1u64
+        }
+        assert res_cnt == 1u32 && icc_cnt == 1u32
+        let lnk_cnt: u32 = 0u32; let t2_cnt: u32 = 0u32; let extd64 = false; let extn32 = false
+        i = 0u64
+        while i < rd1.global_ali_spans.len() {
+            let sp = rd1.global_ali_spans[i]
+            if codec_io.fourcc_eq(sp.key, "lnk2") { lnk_cnt += 1u32 }
+            if codec_io.fourcc_eq(sp.key, "Txt2") { t2_cnt += 1u32 }
+            if codec_io.fourcc_eq(sp.key, "extd") && sp.is_u64_len { extd64 = true }
+            if codec_io.fourcc_eq(sp.key, "extn") && !sp.is_u64_len { extn32 = true }
+            i += 1u64
+        }
+        assert lnk_cnt == 1u32 && t2_cnt == 1u32 && extd64 && extn32
+        let .Some(rbb) = rd1.layers[0u64].blocks else { assert false; return }
+        assert rbb.view().effective_adjustment_index() == .Some(1u64) // CgEd supersedes brit!
+        assert rbb.view().frame is .Some(_) && rbb.view().annotations is .Some(_)
+        let .Some(rgb) = rd1.global_blocks else { assert false; return }
+        assert rgb.view().frame_settings is .Some(_) && rgb.view().linked_assets.len() == 1u64
+        assert rgb.view().linked_assets[0u64].content_id == .Some("c8")
+        assert blobs2.get(eh) == .Some(embedded)
+        rd1_opt = .Some(move rd1)
+    }
+
+    // 2. Re-write with `text_edited: true`, `icc_embed_policy: .EmbedNever`, `strip_metadata: true`:
+    //    Txt2 dropped (with `text.txt2_dropped`), 0x040F omitted (even from ForeignBlock!), Anno stripped!
+    let .Some(rd1) = rd1_opt else { assert false; return }
+    // 1b. `prefer_foreign_unedited: true` replays all live ForeignBlocks without re-encoding.
+    provide { worker_proto.MemByteStoreLayer(bs), EmptyTileSourceLayer, MemBlobSourceLayer(blobs2) } {
+        let .Ok(spf) = write_psd(2u32, rd1, PsdWriteOptions { include_composite: false, prefer_foreign_unedited: true }) else { assert false; return }
+        assert spf.blocks_written == 0u32 && spf.foreign_written > 0u32
+    }
+    let wiss: Vec<doc.ImportIssue> = []
+    provide { worker_proto.MemByteStoreLayer(bs), EmptyTileSourceLayer, MemBlobSourceLayer(blobs2) } {
+        let wo = PsdWriteOptions {
+            include_composite: false,
+            text_edited: true,
+            icc_embed_policy: .EmbedNever,
+            strip_metadata: true,
+        }
+        let .Ok(s2) = write_psd(2u32, rd1, wo) else { assert false; return }
+        assert s2.txt2_dropped && s2.icc_omitted_by_policy
+        collect_write_issues(s2, mut wiss)
+        assert has_psd_issue(wiss.view_of(), "text.txt2_dropped")
+        assert has_psd_issue(wiss.view_of(), "psd.icc_omitted_embed_never")
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Ok(rd2) = read_psd(2u32, PsdReadOptions.browser()) else { assert false; return }
+        assert rd2.icc_span is .None
+        let i: u64 = 0u64
+        while i < rd2.global_ali_spans.len() {
+            assert !codec_io.fourcc_eq(rd2.global_ali_spans[i].key, "Txt2")
+            i += 1u64
+        }
+        let .Some(b2) = rd2.layers[0u64].blocks else { assert false; return }
+        assert b2.view().annotations is .None
+    }
+
+    // 3. Edited source layer invalidates its matching FEid record keyed on placed_id.
+    let dm_fe = PsdDocument {
+        header: PsdHeader { version: .V2, channels: 3u16, height: 2u32, width: 2u32, depth: 8u16, color_mode: .Rgb },
+        layers: [PsdLayerMeta {
+            name: "Src",
+            blocks: .Some(std.Box.new(PsdLayerBlocks {
+                source_layer: .Some(PsdSourceLayer { asset_id: "a1", placed_id: "p1", edited: true }),
+            })),
+        }],
+        global_blocks: .Some(std.Box.new(PsdGlobalBlocks {
+            filter_effects: [PsdFilterEffects {
+                version: 3u32,
+                records: [PsdFeidRecord {
+                    placed_id: "p1",
+                    rect: PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 1i32 },
+                    depth: 8u32, max_channels: 0u32, channels: [.Empty, .Empty],
+                }],
+            }],
+        })),
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), EmptyTileSourceLayer, EmptyBlobSourceLayer } {
+        assert write_psd(3u32, dm_fe, PsdWriteOptions { include_composite: false }) is .Ok(_)
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Ok(rd3) = read_psd(3u32, PsdReadOptions.browser()) else { assert false; return }
+        let fi: u64 = 0u64
+        while fi < rd3.global_ali_spans.len() {
+            assert !codec_io.fourcc_eq(rd3.global_ali_spans[fi].key, "FEid")
+            fi += 1u64
+        }
+    }
+
+    assert blobs2.close() && blobs1.close() && ts.close() && bs.close()
+}

@@ -1,0 +1,2356 @@
+/// Channels engine: `ApplyImage`, `Calculations`, sparse Split/Merge channels,
+/// bit-exact single-channel read/write/paint masking, selection <-> channel
+/// transfer, channel preview, and alpha/spot-ink density simulation (B-M9).
+///
+/// Spot-channel convention (B-M9): stored sample is **ink density** where
+/// `0.0` = no ink (so unallocated sparse tiles hold zero ink) and `1.0` = full
+/// (100%) ink. Invert only at the `.psd` codec boundary via `spot_density_*_psd_*`.
+///
+/// All `TileSurfaceV2` / `TileSurface` / `MaskSurface` operations go strictly
+/// through `TileArena` CoW APIs (zero raw tile-array bypasses, zero leaks on
+/// error, bounded per-tile scratch memory, strictly iterative).
+namespace photo
+
+/// Maximum pixel count for a single contiguous rect read/write buffer (16 MP).
+pub const CHANNEL_MAX_RECT_PIXELS: u64 = 16_777_216u64
+
+/// Errors returned by channel operations.
+@derive(Copy, Eq, Show)
+pub enum ChannelError {
+    InvalidFormat
+    InvalidChannel
+    DimensionMismatch
+    InvalidPlaneCount
+    InvalidScale
+    InvalidLength
+    TooLarge
+    Empty
+    Released
+    Tile(TileFault)
+}
+
+/// Which channel of a `TileSurfaceV2` to read.
+@derive(Copy, Eq, Show)
+pub enum ChannelSource {
+    /// All color components (for `apply_image`); maps to `Gray` in scalar reads.
+    Composite
+    /// Explicit 0-based channel index (e.g. `0=R/C/L/Y`, `1=G/M/a`, `2=B/Y/b`, `3=A/K`).
+    Component(u8)
+    /// Inline alpha (`1.0` for formats without inline alpha).
+    Transparency
+    /// Luminance / composite gray (Rec.709 for RGB, `L` for Lab, `cmyk_approx_luma` for CMYK).
+    Gray
+}
+
+/// Blend operator for `apply_image` and `calculate_channels`.
+/// `Add`: `(cb + cs) / scale + offset`; `Subtract`: `(cb - cs) / scale + offset`.
+/// Clamped to `[0, 1]` on integer formats; unclamped (NaN/Inf -> `0`) on float formats.
+@derive(Copy, Eq, Show)
+pub enum CalcBlend {
+    Mode(doc.BlendMode)
+    Add { scale: f32, offset: f32 }
+    Subtract { scale: f32, offset: f32 }
+}
+
+/// Destination format role for `calculate_channels`.
+@derive(Copy, Eq, Show)
+pub enum CalcOutput {
+    NewChannel
+    Selection
+    NewDocument
+}
+
+/// Active component-channel visibility, edit mask, and Quick Mask state.
+@derive(Copy, Eq, Show)
+pub struct ChannelState {
+    pub vis_comp: u8 = 0x0fu8
+    pub edit_comp: u8 = 0x0fu8
+    pub edit_extra_id: u64 = 0u64
+    pub show_in_color: bool = false
+    pub qm_color: geom.Color = geom.Color { r: 0.88f32, g: 0.15f32, b: 0.19f32, a: 0.5f32 }
+    pub qm_selected_areas: bool = false
+}
+
+/// Parameters for `apply_image` / `apply_image_masked`.
+/// `edit_comp` selects color components only (bits `0..2` for RGB/Lab, `0..3` for
+/// CMYK, bit `0` for Gray/Mask); inline alpha is always left bit-identical.
+@derive(Copy, Eq, Show)
+pub struct ApplyImageOptions {
+    pub src_channel: ChannelSource = .Composite
+    pub src_invert: bool = false
+    pub blend: CalcBlend = CalcBlend.Mode(.Normal)
+    pub opacity: f32 = 1.0f32
+    pub preserve_transparency: bool = false
+    pub edit_comp: u8 = 0x0fu8
+    pub mask_channel: ChannelSource = .Component(0u8)
+    pub mask_invert: bool = false
+    pub math: doc.BlendMath = .Classic
+    pub seed: u32 = 0u32
+}
+
+/// Parameters for `calculate_channels` / `calculate_channels_masked`.
+/// `src1` is the foreground (`cs`) and `src2` is the backdrop (`cb`), so
+/// `Subtract` evaluates `(src2 - src1) / scale + offset` and `Normal` at
+/// `opacity = 1` returns `src1` (matching `apply_image`).
+@derive(Copy, Eq, Show)
+pub struct CalculationsOptions {
+    pub src1_channel: ChannelSource = .Gray
+    pub src1_invert: bool = false
+    pub src2_channel: ChannelSource = .Gray
+    pub src2_invert: bool = false
+    pub blend: CalcBlend = CalcBlend.Mode(.Multiply)
+    pub opacity: f32 = 1.0f32
+    pub mask_channel: ChannelSource = .Component(0u8)
+    pub mask_invert: bool = false
+    pub output: CalcOutput = .NewChannel
+    pub math: doc.BlendMath = .Classic
+    pub seed: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Format & raw little-endian sample helpers
+// ---------------------------------------------------------------------------
+
+/// Returns the byte width of one channel sample (`0` for `Indexed8`/`Bitmap1`).
+pub fn channel_sample_bytes(fmt: doc.PixelFormat) -> u64 {
+    match fmt {
+        .Rgba8 | .Mask8 | .Gray8 | .Cmyk8 | .Lab8 => 1u64,
+        .Rgba16U | .Rgba16F | .Gray16U | .Cmyk16U | .Lab16U | .Mask16U | .Gray16F | .Mask16F => 2u64,
+        .Rgba32F | .Gray32F | .Mask32F | .Lab32F => 4u64,
+        .Indexed8 | .Bitmap1 => 0u64,
+    }
+}
+
+/// Returns the number of color (non-inline-alpha) channels in `fmt`.
+pub fn color_channel_count(fmt: doc.PixelFormat) -> u8 {
+    match fmt {
+        .Rgba8 | .Rgba16U | .Rgba16F | .Rgba32F | .Lab8 | .Lab16U | .Lab32F => 3u8,
+        .Cmyk8 | .Cmyk16U => 4u8,
+        .Gray8 | .Gray16U | .Gray16F | .Gray32F | .Mask8 | .Mask16U | .Mask16F | .Mask32F => 1u8,
+        .Indexed8 | .Bitmap1 => 0u8,
+    }
+}
+
+/// Maps a `doc.BitDepth` to the matching single-channel `Mask*` format.
+pub fn mask_format_for_depth(depth: doc.BitDepth) -> doc.PixelFormat {
+    match depth {
+        .U1 | .U8 => .Mask8,
+        .U16 => .Mask16U,
+        .F16 => .Mask16F,
+        .F32 => .Mask32F,
+    }
+}
+
+/// Maps a `doc.BitDepth` to the matching single-channel `Gray*` format.
+pub fn gray_format_for_depth(depth: doc.BitDepth) -> doc.PixelFormat {
+    match depth {
+        .U1 | .U8 => .Gray8,
+        .U16 => .Gray16U,
+        .F16 => .Gray16F,
+        .F32 => .Gray32F,
+    }
+}
+
+/// Returns the `doc.BitDepth` of a `doc.PixelFormat`.
+pub fn pixel_format_depth(fmt: doc.PixelFormat) -> doc.BitDepth {
+    match fmt {
+        .Bitmap1 => .U1,
+        .Rgba8 | .Mask8 | .Gray8 | .Cmyk8 | .Lab8 | .Indexed8 => .U8,
+        .Rgba16U | .Gray16U | .Cmyk16U | .Lab16U | .Mask16U => .U16,
+        .Rgba16F | .Gray16F | .Mask16F => .F16,
+        .Rgba32F | .Gray32F | .Mask32F | .Lab32F => .F32,
+    }
+}
+
+priv fn ch_is_supported(fmt: doc.PixelFormat) -> bool {
+    channel_sample_bytes(fmt) != 0u64
+}
+
+priv fn ch_is_single(fmt: doc.PixelFormat) -> bool {
+    match fmt {
+        .Gray8 | .Gray16U | .Gray16F | .Gray32F | .Mask8 | .Mask16U | .Mask16F | .Mask32F => true,
+        _ => false,
+    }
+}
+
+priv fn ch_get_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn ch_put_u16_le(mut buf: [u8], off: u64, v: u16) {
+    buf[off] = (v & 0xffu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn ch_get_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn ch_put_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn ch_get_f32_le(buf: [u8], off: u64) -> f32 {
+    std.f32.from_bits(ch_get_u32_le(buf, off))
+}
+
+priv fn ch_put_f32_le(mut buf: [u8], off: u64, v: f32) {
+    ch_put_u32_le(mut buf, off, std.f32.to_bits(v))
+}
+
+/// Reads one channel sample as normalized `f64` (exact for `u8`/`u16` freq-sep;
+/// `Lab32F` maps `L*/100` and `(a*,b* + 128)/255`).
+priv fn ch_read_sample_f64(buf: [u8], px_off: u64, fmt: doc.PixelFormat, ch: u8) -> f64 {
+    let cu = ch.to_u64()
+    match fmt {
+        .Rgba8 | .Mask8 | .Gray8 | .Cmyk8 | .Lab8 => buf[px_off + cu].to_f64() * (1.0f64 / 255.0f64),
+        .Rgba16U | .Gray16U | .Cmyk16U | .Lab16U | .Mask16U => {
+            ch_get_u16_le(buf, px_off + cu * 2u64).to_f64() * (1.0f64 / 65535.0f64)
+        },
+        .Rgba16F | .Gray16F | .Mask16F => {
+            f32_sanitize(f16_to_f32(ch_get_u16_le(buf, px_off + cu * 2u64))).to_f64()
+        },
+        .Rgba32F | .Gray32F | .Mask32F => {
+            f32_sanitize(ch_get_f32_le(buf, px_off + cu * 4u64)).to_f64()
+        },
+        .Lab32F => {
+            let v = f32_sanitize(ch_get_f32_le(buf, px_off + cu * 4u64)).to_f64()
+            if ch == 0u8 { v * 0.01f64 }
+            else if ch == 1u8 || ch == 2u8 { (v + 128.0f64) * (1.0f64 / 255.0f64) }
+            else { v }
+        },
+        .Indexed8 | .Bitmap1 => 0.0f64,
+    }
+}
+
+/// Zero-alloc helper writing one encoded channel sample into a `[u8; 16]` solid pixel.
+priv fn ch_set_default_sample(base: [u8; 16], fmt: doc.PixelFormat, ch: u8, val: f64) -> [u8; 16] {
+    let out = base
+    let cu = ch.to_u64()
+    let v = if std.f64.is_finite(val) { val } else { 0.0f64 }
+    match fmt {
+        .Rgba8 | .Mask8 | .Gray8 | .Cmyk8 | .Lab8 => {
+            let q = std.f64.clamp(std.f64.floor(std.f64.clamp(v, 0.0f64, 1.0f64) * 255.0f64 + 0.5f64), 0.0f64, 255.0f64)
+            out[cu] = q.to_u32().to_u8()
+        },
+        .Rgba16U | .Gray16U | .Cmyk16U | .Lab16U | .Mask16U => {
+            let q = std.f64.clamp(std.f64.floor(std.f64.clamp(v, 0.0f64, 1.0f64) * 65535.0f64 + 0.5f64), 0.0f64, 65535.0f64)
+            let u = q.to_u32().to_u16()
+            out[cu * 2u64] = (u & 0xffu16).to_u8()
+            out[cu * 2u64 + 1u64] = ((u >> 8u16) & 0xffu16).to_u8()
+        },
+        .Rgba16F | .Gray16F | .Mask16F => {
+            let u = f32_to_f16_finite(v.to_f32())
+            out[cu * 2u64] = (u & 0xffu16).to_u8()
+            out[cu * 2u64 + 1u64] = ((u >> 8u16) & 0xffu16).to_u8()
+        },
+        .Rgba32F | .Gray32F | .Mask32F => {
+            let b = std.f32.to_bits(f32_sanitize(v.to_f32()))
+            out[cu * 4u64] = (b & 0xffu32).to_u8()
+            out[cu * 4u64 + 1u64] = ((b >> 8u32) & 0xffu32).to_u8()
+            out[cu * 4u64 + 2u64] = ((b >> 16u32) & 0xffu32).to_u8()
+            out[cu * 4u64 + 3u64] = ((b >> 24u32) & 0xffu32).to_u8()
+        },
+        .Lab32F => {
+            let raw = if ch == 0u8 { v * 100.0f64 }
+                else if ch == 1u8 || ch == 2u8 { v * 255.0f64 - 128.0f64 }
+                else { std.f64.clamp(v, 0.0f64, 1.0f64) }
+            let b = std.f32.to_bits(f32_sanitize(raw.to_f32()))
+            out[cu * 4u64] = (b & 0xffu32).to_u8()
+            out[cu * 4u64 + 1u64] = ((b >> 8u32) & 0xffu32).to_u8()
+            out[cu * 4u64 + 2u64] = ((b >> 16u32) & 0xffu32).to_u8()
+            out[cu * 4u64 + 3u64] = ((b >> 24u32) & 0xffu32).to_u8()
+        },
+        .Indexed8 | .Bitmap1 => {},
+    }
+    out
+}
+
+/// Writes ONLY channel `ch`'s bytes at `px_off`; sibling channel bytes are never touched.
+priv fn ch_write_sample_f64(mut buf: [u8], px_off: u64, fmt: doc.PixelFormat, ch: u8, val: f64) {
+    let cu = ch.to_u64()
+    let v = if std.f64.is_finite(val) { val } else { 0.0f64 }
+    match fmt {
+        .Rgba8 | .Mask8 | .Gray8 | .Cmyk8 | .Lab8 => {
+            let q = std.f64.clamp(std.f64.floor(std.f64.clamp(v, 0.0f64, 1.0f64) * 255.0f64 + 0.5f64), 0.0f64, 255.0f64)
+            buf[px_off + cu] = q.to_u32().to_u8()
+        },
+        .Rgba16U | .Gray16U | .Cmyk16U | .Lab16U | .Mask16U => {
+            let q = std.f64.clamp(std.f64.floor(std.f64.clamp(v, 0.0f64, 1.0f64) * 65535.0f64 + 0.5f64), 0.0f64, 65535.0f64)
+            ch_put_u16_le(mut buf, px_off + cu * 2u64, q.to_u32().to_u16())
+        },
+        .Rgba16F | .Gray16F | .Mask16F => {
+            ch_put_u16_le(mut buf, px_off + cu * 2u64, f32_to_f16_finite(v.to_f32()))
+        },
+        .Rgba32F | .Gray32F | .Mask32F => {
+            ch_put_f32_le(mut buf, px_off + cu * 4u64, f32_sanitize(v.to_f32()))
+        },
+        .Lab32F => {
+            let raw = if ch == 0u8 { v * 100.0f64 }
+                else if ch == 1u8 || ch == 2u8 { v * 255.0f64 - 128.0f64 }
+                else { std.f64.clamp(v, 0.0f64, 1.0f64) }
+            ch_put_f32_le(mut buf, px_off + cu * 4u64, f32_sanitize(raw.to_f32()))
+        },
+        .Indexed8 | .Bitmap1 => {},
+    }
+}
+
+priv fn ch_read_source_scalar_f64(buf: [u8], px_off: u64, fmt: doc.PixelFormat, src: ChannelSource) -> f64 {
+    match src {
+        .Component(c) => {
+            if c < fmt.channels() { ch_read_sample_f64(buf, px_off, fmt, c) } else { 0.0f64 }
+        },
+        .Transparency => {
+            if fmt.has_inline_alpha() { ch_read_sample_f64(buf, px_off, fmt, 3u8) } else { 1.0f64 }
+        },
+        .Gray | .Composite => {
+            match fmt {
+                .Rgba8 | .Rgba16U | .Rgba16F | .Rgba32F => {
+                    let r = ch_read_sample_f64(buf, px_off, fmt, 0u8)
+                    let g = ch_read_sample_f64(buf, px_off, fmt, 1u8)
+                    let b = ch_read_sample_f64(buf, px_off, fmt, 2u8)
+                    0.2126f64 * r + 0.7152f64 * g + 0.0722f64 * b
+                },
+                .Cmyk8 | .Cmyk16U => {
+                    let c = ch_read_sample_f64(buf, px_off, fmt, 0u8).to_f32()
+                    let m = ch_read_sample_f64(buf, px_off, fmt, 1u8).to_f32()
+                    let y = ch_read_sample_f64(buf, px_off, fmt, 2u8).to_f32()
+                    let k = ch_read_sample_f64(buf, px_off, fmt, 3u8).to_f32()
+                    cmyk_approx_luma(c, m, y, k).to_f64()
+                },
+                _ => ch_read_sample_f64(buf, px_off, fmt, 0u8),
+            }
+        },
+    }
+}
+
+priv fn ch_validate_source(fmt: doc.PixelFormat, src: ChannelSource) -> Result<(), ChannelError> {
+    if !ch_is_supported(fmt) { return .Err(.InvalidFormat) }
+    if src is .Component(c) {
+        if c >= fmt.channels() { return .Err(.InvalidChannel) }
+    }
+    .Ok(())
+}
+
+priv fn ch_validate_calc_blend(b: CalcBlend) -> Result<(), ChannelError> {
+    match b {
+        .Add { scale, offset } | .Subtract { scale, offset } => {
+            if !std.f32.is_finite(scale) || scale <= 0.0f32 || !std.f32.is_finite(offset) {
+                return .Err(.InvalidScale)
+            }
+            .Ok(())
+        },
+        .Mode(_) => .Ok(()),
+    }
+}
+
+priv fn ch_read_tile(
+    mut arena: TileArena,
+    s: TileSurfaceV2,
+    tx: i32,
+    ty: i32,
+    mut buf: [u8],
+) -> Result<(), ChannelError> {
+    match s.get_tile(0u8, tx, ty) {
+        .Some(h) => {
+            match arena.read_into(h, mut buf) {
+                .Ok(()) => .Ok(()),
+                .Err(f) => .Err(.Tile(f)),
+            }
+        },
+        .None => {
+            if !fill_solid_tile(mut buf, s.fmt, s.default_px) {
+                return .Err(.InvalidFormat)
+            }
+            .Ok(())
+        },
+    }
+}
+
+priv fn ch_write_tile_cow(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    tx: i32,
+    ty: i32,
+    buf: [u8],
+) -> Result<(), ChannelError> {
+    let h = match s.ensure_tile_writable(mut arena, tx, ty) {
+        .Ok(v) => v,
+        .Err(f) => return .Err(.Tile(f)),
+    }
+    match arena.write_bytes(h, 0u64, buf) {
+        .Ok(uh) => {
+            if uh != h {
+                s.mips[0].insert(tile_key(tx, ty), uh)
+            }
+            .Ok(())
+        },
+        .Err(f) => .Err(.Tile(f)),
+    }
+}
+
+priv fn ch_clip_to_surface(s: TileSurfaceV2, rect: IRect) -> IRect {
+    let bounds = IRect.new(0i32, 0i32, s.width.to_i32(), s.height.to_i32())
+    rect.intersect(bounds)
+}
+
+priv fn ch_tile_range(r: IRect) -> (i32, i32, i32, i32) {
+    let (tx0, _) = px_to_tile(r.x)
+    let (ty0, _) = px_to_tile(r.y)
+    let (tx1, _) = px_to_tile(r.x + r.w - 1i32)
+    let (ty1, _) = px_to_tile(r.y + r.h - 1i32)
+    (tx0, ty0, tx1, ty1)
+}
+
+priv fn ch_tile_local_span(r: IRect, tx: i32, ty: i32) -> (i32, i32, i32, i32) {
+    let bx = tx * 256i32
+    let by = ty * 256i32
+    let x0 = if r.x > bx { r.x - bx } else { 0i32 }
+    let y0 = if r.y > by { r.y - by } else { 0i32 }
+    let rx1 = r.x + r.w
+    let ry1 = r.y + r.h
+    let x1 = if rx1 < bx + 256i32 { rx1 - bx } else { 256i32 }
+    let y1 = if ry1 < by + 256i32 { ry1 - by } else { 256i32 }
+    (x0, y0, x1, y1)
+}
+
+priv fn ch_popcount4(m: u8) -> u8 {
+    let c: u8 = 0u8
+    if (m & 1u8) != 0u8 { c += 1u8 }
+    if (m & 2u8) != 0u8 { c += 1u8 }
+    if (m & 4u8) != 0u8 { c += 1u8 }
+    if (m & 8u8) != 0u8 { c += 1u8 }
+    c
+}
+
+priv fn ch_default_is_zero(s: TileSurfaceV2) -> bool {
+    let unit = s.fmt.solid_payload_bytes().to_u64()
+    let i: u64 = 0u64
+    while i < unit {
+        if s.default_px[i] != 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ch_release_all(mut arena: TileArena, mut list: Vec<TileSurfaceV2>) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        list[i].release_surface(mut arena)
+        i += 1u64
+    }
+    list.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Exact raw sample & single-channel read/write/paint (bit-identical siblings)
+// ---------------------------------------------------------------------------
+
+/// Reads the exact raw little-endian sample bits (`u8`, `u16`, `f16`, or `f32`)
+/// of channel `ch` at `(x, y)` without float conversion.
+pub fn surface_get_sample_bits(
+    mut arena: TileArena,
+    s: TileSurfaceV2,
+    x: i32,
+    y: i32,
+    ch: u8,
+) -> Result<u32, ChannelError> {
+    if s.released { return .Err(.Released) }
+    let eb = channel_sample_bytes(s.fmt)
+    if eb == 0u64 { return .Err(.InvalidFormat) }
+    if ch >= s.fmt.channels() { return .Err(.InvalidChannel) }
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let (tx, lx) = px_to_tile(x)
+    let (ty, ly) = px_to_tile(y)
+    let co = ch.to_u64() * eb
+    let .Some(h) = s.get_tile(0u8, tx, ty) else {
+        let dp: [u8] = s.default_px
+        return .Ok(ch_read_bits_at(dp, co, eb))
+    }
+    match arena.loc(h) {
+        .Some(.Solid { px }) => {
+            let psl: [u8] = px
+            .Ok(ch_read_bits_at(psl, co, eb))
+        },
+        .Some(.Resident) => {
+            let .Some(sl) = arena.read_slice(h) else { return .Err(.Tile(.InvalidHandle)) }
+            let off = (ly.to_u64() * 256u64 + lx.to_u64()) * bpp + co
+            .Ok(ch_read_bits_at(sl, off, eb))
+        },
+        _ => {
+            let buf = Vec.filled(s.fmt.tile_bytes(), 0u8)
+            let bsl = buf.slice_mut(0u64, buf.len())
+            ch_read_tile(mut arena, s, tx, ty, mut bsl)?
+            let off = (ly.to_u64() * 256u64 + lx.to_u64()) * bpp + co
+            .Ok(ch_read_bits_at(buf.view_of(), off, eb))
+        },
+    }
+}
+
+priv fn ch_read_bits_at(buf: [u8], off: u64, eb: u64) -> u32 {
+    if eb == 1u64 { buf[off].to_u32() }
+    else if eb == 2u64 { ch_get_u16_le(buf, off).to_u32() }
+    else { ch_get_u32_le(buf, off) }
+}
+
+/// Writes exact raw sample bits (`u8`/`u16`/`f16`/`f32`) to channel `ch` at `(x, y)`
+/// via CoW, leaving all sibling channels strictly bit-identical.
+pub fn surface_set_sample_bits(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    x: i32,
+    y: i32,
+    ch: u8,
+    bits: u32,
+) -> Result<(), ChannelError> {
+    if s.released { return .Err(.Released) }
+    let eb = channel_sample_bytes(s.fmt)
+    if eb == 0u64 { return .Err(.InvalidFormat) }
+    if ch >= s.fmt.channels() { return .Err(.InvalidChannel) }
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let (tx, lx) = px_to_tile(x)
+    let (ty, ly) = px_to_tile(y)
+    let h = match s.ensure_tile_writable(mut arena, tx, ty) {
+        .Ok(v) => v,
+        .Err(f) => return .Err(.Tile(f)),
+    }
+    let off = (ly.to_u64() * 256u64 + lx.to_u64()) * bpp + ch.to_u64() * eb
+    let raw: [u8; 4] = [
+        (bits & 0xffu32).to_u8(),
+        ((bits >> 8u32) & 0xffu32).to_u8(),
+        ((bits >> 16u32) & 0xffu32).to_u8(),
+        ((bits >> 24u32) & 0xffu32).to_u8(),
+    ]
+    let rsl: [u8] = raw
+    match arena.write_bytes(h, off, rsl[0u64..eb]) {
+        .Ok(uh) => {
+            if uh != h { s.mips[0].insert(tile_key(tx, ty), uh) }
+            .Ok(())
+        },
+        .Err(f) => .Err(.Tile(f)),
+    }
+}
+
+/// Reads a single channel over `rect` into a row-major normalized `f32` buffer.
+/// Out-of-bounds pixels return the surface's `default_px` channel value.
+pub fn surface_read_channel_rect(
+    mut arena: TileArena,
+    s: TileSurfaceV2,
+    rect: IRect,
+    src: ChannelSource,
+) -> Result<Vec<f32>, ChannelError> {
+    if s.released { return .Err(.Released) }
+    ch_validate_source(s.fmt, src)?
+    if rect.is_empty() { return .Ok([]) }
+    let rw = rect.w.to_u64()
+    let rh = rect.h.to_u64()
+    let n = std.u64.saturating_mul(rw, rh)
+    if n > CHANNEL_MAX_RECT_PIXELS { return .Err(.TooLarge) }
+    let dp: [u8] = s.default_px
+    let def_v = ch_read_source_scalar_f64(dp, 0u64, s.fmt, src).to_f32()
+    let out = Vec.filled(n, def_v)
+    let clip = ch_clip_to_surface(s, rect)
+    if clip.is_empty() { return .Ok(move out) }
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let tbuf = Vec.filled(s.fmt.tile_bytes(), 0u8)
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            if s.has_tile(tx, ty) {
+                let tsl = tbuf.slice_mut(0u64, tbuf.len())
+                ch_read_tile(mut arena, s, tx, ty, mut tsl)?
+                let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+                let bx = tx * 256i32
+                let by = ty * 256i32
+                let ly = ly0
+                while ly < ly1 {
+                    let oy = (by + ly - rect.y).to_u64() * rw
+                    let trow = ly.to_u64() * 256u64
+                    let lx = lx0
+                    while lx < lx1 {
+                        let px_off = (trow + lx.to_u64()) * bpp
+                        out[oy + (bx + lx - rect.x).to_u64()] =
+                            ch_read_source_scalar_f64(tbuf.view_of(), px_off, s.fmt, src).to_f32()
+                        lx += 1i32
+                    }
+                    ly += 1i32
+                }
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(move out)
+}
+
+/// Writes normalized `f32` `values` (`rect.w * rect.h`) into ONLY channel `ch`,
+/// leaving every sibling channel strictly bit-identical.
+pub fn surface_write_channel_rect(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    rect: IRect,
+    ch: u8,
+    values: [f32],
+) -> Result<(), ChannelError> {
+    if s.released { return .Err(.Released) }
+    if !ch_is_supported(s.fmt) { return .Err(.InvalidFormat) }
+    if ch >= s.fmt.channels() { return .Err(.InvalidChannel) }
+    if rect.is_empty() { return .Ok(()) }
+    let rw = rect.w.to_u64()
+    let rh = rect.h.to_u64()
+    let n = std.u64.saturating_mul(rw, rh)
+    if n > CHANNEL_MAX_RECT_PIXELS { return .Err(.TooLarge) }
+    if values.len() != n { return .Err(.InvalidLength) }
+    let clip = ch_clip_to_surface(s, rect)
+    if clip.is_empty() { return .Ok(()) }
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let tbuf = Vec.filled(s.fmt.tile_bytes(), 0u8)
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let tsl = tbuf.slice_mut(0u64, tbuf.len())
+            ch_read_tile(mut arena, s, tx, ty, mut tsl)?
+            let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+            let bx = tx * 256i32
+            let by = ty * 256i32
+            let ly = ly0
+            while ly < ly1 {
+                let oy = (by + ly - rect.y).to_u64() * rw
+                let trow = ly.to_u64() * 256u64
+                let lx = lx0
+                while lx < lx1 {
+                    let px_off = (trow + lx.to_u64()) * bpp
+                    let v = values[oy + (bx + lx - rect.x).to_u64()].to_f64()
+                    let wsl = tbuf.slice_mut(0u64, tbuf.len())
+                    ch_write_sample_f64(mut wsl, px_off, s.fmt, ch, v)
+                    lx += 1i32
+                }
+                ly += 1i32
+            }
+            ch_write_tile_cow(mut arena, mut s, tx, ty, tbuf.view_of())?
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(())
+}
+
+/// Fills every color component enabled in `edit_comp` with `value` inside `rect`,
+/// leaving disabled components and inline alpha strictly bit-identical.
+pub fn surface_fill_channel(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    rect: IRect,
+    edit_comp: u8,
+    value: f32,
+) -> Result<(), ChannelError> {
+    if s.released { return .Err(.Released) }
+    if !ch_is_supported(s.fmt) { return .Err(.InvalidFormat) }
+    let nc = color_channel_count(s.fmt)
+    let valid_mask = ((1u8 << nc) - 1u8) & edit_comp
+    if valid_mask == 0u8 { return .Ok(()) }
+    let clip = ch_clip_to_surface(s, rect)
+    if clip.is_empty() { return .Ok(()) }
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let tbuf = Vec.filled(s.fmt.tile_bytes(), 0u8)
+    let vd = value.to_f64()
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let tsl = tbuf.slice_mut(0u64, tbuf.len())
+            ch_read_tile(mut arena, s, tx, ty, mut tsl)?
+            let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+            let ly = ly0
+            while ly < ly1 {
+                let trow = ly.to_u64() * 256u64
+                let lx = lx0
+                while lx < lx1 {
+                    let px_off = (trow + lx.to_u64()) * bpp
+                    let c: u8 = 0u8
+                    while c < nc {
+                        if (valid_mask & (1u8 << c)) != 0u8 {
+                            let wsl = tbuf.slice_mut(0u64, tbuf.len())
+                            ch_write_sample_f64(mut wsl, px_off, s.fmt, c, vd)
+                        }
+                        c += 1u8
+                    }
+                    lx += 1i32
+                }
+                ly += 1i32
+            }
+            ch_write_tile_cow(mut arena, mut s, tx, ty, tbuf.view_of())?
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(())
+}
+
+/// Paints `color` into `s` inside `rect` restricted by `edit_comp` and optional
+/// per-pixel `mask` (empty = `1.0`). When exactly one component is targeted,
+/// paints using `color`'s Rec.709 luminance. All non-targeted components and
+/// inline alpha remain strictly bit-identical (zero decode/re-encode).
+pub fn surface_paint_masked(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    rect: IRect,
+    edit_comp: u8,
+    fg: geom.Color,
+    opacity: f32,
+    mask: [f32] = [],
+) -> Result<(), ChannelError> {
+    if s.released { return .Err(.Released) }
+    if !ch_is_supported(s.fmt) { return .Err(.InvalidFormat) }
+    if rect.is_empty() { return .Ok(()) }
+    let rw = rect.w.to_u64()
+    let rh = rect.h.to_u64()
+    let n = std.u64.saturating_mul(rw, rh)
+    let has_mask = !mask.is_empty()
+    if has_mask && mask.len() != n { return .Err(.InvalidLength) }
+    let nc = color_channel_count(s.fmt)
+    let valid_mask = ((1u8 << nc) - 1u8) & edit_comp
+    let op = (clamp01_f32(opacity) * clamp01_f32(fg.a)).to_f64()
+    if valid_mask == 0u8 || op <= 0.0f64 { return .Ok(()) }
+    let clip = ch_clip_to_surface(s, rect)
+    if clip.is_empty() { return .Ok(()) }
+
+    let single = ch_popcount4(valid_mask) == 1u8
+    let lum = luma_709_f32(fg.r, fg.g, fg.b).to_f64()
+    let vals: [f64; 4] = if single {
+        [lum, lum, lum, lum]
+    } else {
+        [fg.r.to_f64(), fg.g.to_f64(), fg.b.to_f64(), fg.a.to_f64()]
+    }
+
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let tbuf = Vec.filled(s.fmt.tile_bytes(), 0u8)
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let tsl = tbuf.slice_mut(0u64, tbuf.len())
+            ch_read_tile(mut arena, s, tx, ty, mut tsl)?
+            let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+            let bx = tx * 256i32
+            let by = ty * 256i32
+            let touched = false
+            let ly = ly0
+            while ly < ly1 {
+                let oy = (by + ly - rect.y).to_u64() * rw
+                let trow = ly.to_u64() * 256u64
+                let lx = lx0
+                while lx < lx1 {
+                    let mv = if has_mask { clamp01_f32(mask[oy + (bx + lx - rect.x).to_u64()]).to_f64() } else { 1.0f64 }
+                    let t = op * mv
+                    if t > 0.0f64 {
+                        let px_off = (trow + lx.to_u64()) * bpp
+                        let c: u8 = 0u8
+                        while c < nc {
+                            if (valid_mask & (1u8 << c)) != 0u8 {
+                                let sv = vals[c.to_u64()]
+                                let nv = if t >= 1.0f64 {
+                                    sv
+                                } else {
+                                    let dv = ch_read_sample_f64(tbuf.view_of(), px_off, s.fmt, c)
+                                    dv + (sv - dv) * t
+                                }
+                                let wsl = tbuf.slice_mut(0u64, tbuf.len())
+                                ch_write_sample_f64(mut wsl, px_off, s.fmt, c, nv)
+                            }
+                            c += 1u8
+                        }
+                        touched = true
+                    }
+                    lx += 1i32
+                }
+                ly += 1i32
+            }
+            if touched {
+                ch_write_tile_cow(mut arena, mut s, tx, ty, tbuf.view_of())?
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(())
+}
+
+/// Single-channel-masked paint on a legacy `Rgba8` `TileSurface` via `TileArena`
+/// CoW accessors (leaves non-targeted channels and alpha bit-identical).
+pub fn paint_tile_surface_masked(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    rect: IRect,
+    edit_comp: u8,
+    fg: geom.Color,
+    opacity: f32,
+    mask: [u8] = [],
+) {
+    let valid_mask = edit_comp & 0x07u8
+    let op = clamp01_f32(opacity) * clamp01_f32(fg.a)
+    if valid_mask == 0u8 || op <= 0.0f32 || rect.is_empty() { return }
+    let rw = rect.w.to_u64()
+    let rh = rect.h.to_u64()
+    let has_mask = !mask.is_empty() && mask.len() == std.u64.saturating_mul(rw, rh)
+    let clip = rect.intersect(IRect.new(0i32, 0i32, s.width.to_i32(), s.height.to_i32()))
+    if clip.is_empty() { return }
+    let single = ch_popcount4(valid_mask) == 1u8
+    let lum = clamp01_f32(luma_709_f32(fg.r, fg.g, fg.b))
+    let sr = if single { lum } else { clamp01_f32(fg.r) }
+    let sg = if single { lum } else { clamp01_f32(fg.g) }
+    let sb = if single { lum } else { clamp01_f32(fg.b) }
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let wl = s.ensure_tile_loc(mut arena, tx, ty)
+            if wl.is_valid() {
+                let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+                let bx = tx * 256i32
+                let by = ty * 256i32
+                let ly = ly0
+                while ly < ly1 {
+                    let oy = (by + ly - rect.y).to_u64() * rw
+                    let trow = ly.to_u64() * 256u64
+                    let lx = lx0
+                    while lx < lx1 {
+                        let mv = if has_mask { u8_to_f32(mask[oy + (bx + lx - rect.x).to_u64()]) } else { 1.0f32 }
+                        let t = op * mv
+                        if t > 0.0f32 {
+                            let off = (trow + lx.to_u64()) * 4u64
+                            if (valid_mask & 1u8) != 0u8 {
+                                let d = u8_to_f32(arena.get_u8_w(wl, off))
+                                arena.set_u8(wl, off, f32_to_u8(d + (sr - d) * t))
+                            }
+                            if (valid_mask & 2u8) != 0u8 {
+                                let d = u8_to_f32(arena.get_u8_w(wl, off + 1u64))
+                                arena.set_u8(wl, off + 1u64, f32_to_u8(d + (sg - d) * t))
+                            }
+                            if (valid_mask & 4u8) != 0u8 {
+                                let d = u8_to_f32(arena.get_u8_w(wl, off + 2u64))
+                                arena.set_u8(wl, off + 2u64, f32_to_u8(d + (sb - d) * t))
+                            }
+                        }
+                        lx += 1i32
+                    }
+                    ly += 1i32
+                }
+                s.mark_dirty(tx, ty)
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+}
+
+/// Reads an `Rgba8`/`Rgba16U`/`Rgba16F`/`Rgba32F` `TileSurfaceV2` rect as
+/// straight-alpha row-major `f32` (`rect.w * rect.h * 4`).
+pub fn surface_read_rgba_f32(
+    mut arena: TileArena,
+    s: TileSurfaceV2,
+    rect: IRect,
+) -> Result<Vec<f32>, ChannelError> {
+    if s.released { return .Err(.Released) }
+    if !(s.fmt is .Rgba8 || s.fmt is .Rgba16U || s.fmt is .Rgba16F || s.fmt is .Rgba32F) {
+        return .Err(.InvalidFormat)
+    }
+    if rect.is_empty() { return .Ok([]) }
+    let rw = rect.w.to_u64()
+    let rh = rect.h.to_u64()
+    let n = std.u64.saturating_mul(rw, rh)
+    if n > CHANNEL_MAX_RECT_PIXELS { return .Err(.TooLarge) }
+    let out = Vec.filled(n * 4u64, 0.0f32)
+    let dp: [u8] = s.default_px
+    let dr = ch_read_sample_f64(dp, 0u64, s.fmt, 0u8).to_f32()
+    let dg = ch_read_sample_f64(dp, 0u64, s.fmt, 1u8).to_f32()
+    let db = ch_read_sample_f64(dp, 0u64, s.fmt, 2u8).to_f32()
+    let da = ch_read_sample_f64(dp, 0u64, s.fmt, 3u8).to_f32()
+    if dr != 0.0f32 || dg != 0.0f32 || db != 0.0f32 || da != 0.0f32 {
+        let i: u64 = 0u64
+        while i < n {
+            let o = i * 4u64
+            out[o] = dr; out[o + 1u64] = dg; out[o + 2u64] = db; out[o + 3u64] = da
+            i += 1u64
+        }
+    }
+    let clip = ch_clip_to_surface(s, rect)
+    if clip.is_empty() { return .Ok(move out) }
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let premul = s.alpha_mode is .Premultiplied
+    let opaque = s.alpha_mode is .Opaque
+    let tbuf = Vec.filled(s.fmt.tile_bytes(), 0u8)
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            if s.has_tile(tx, ty) {
+                let tsl = tbuf.slice_mut(0u64, tbuf.len())
+                ch_read_tile(mut arena, s, tx, ty, mut tsl)?
+                let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+                let bx = tx * 256i32
+                let by = ty * 256i32
+                let ly = ly0
+                while ly < ly1 {
+                    let oy = (by + ly - rect.y).to_u64() * rw
+                    let trow = ly.to_u64() * 256u64
+                    let lx = lx0
+                    while lx < lx1 {
+                        let px_off = (trow + lx.to_u64()) * bpp
+                        let r = ch_read_sample_f64(tbuf.view_of(), px_off, s.fmt, 0u8).to_f32()
+                        let g = ch_read_sample_f64(tbuf.view_of(), px_off, s.fmt, 1u8).to_f32()
+                        let b = ch_read_sample_f64(tbuf.view_of(), px_off, s.fmt, 2u8).to_f32()
+                        let a = if opaque { 1.0f32 } else { clamp01_f32(ch_read_sample_f64(tbuf.view_of(), px_off, s.fmt, 3u8).to_f32()) }
+                        let o = (oy + (bx + lx - rect.x).to_u64()) * 4u64
+                        if premul && a > 1.0e-6f32 {
+                            let inv = 1.0f32 / a
+                            out[o] = f32_sanitize(r * inv)
+                            out[o + 1u64] = f32_sanitize(g * inv)
+                            out[o + 2u64] = f32_sanitize(b * inv)
+                            out[o + 3u64] = a
+                        } else if premul {
+                            out[o] = 0.0f32; out[o + 1u64] = 0.0f32; out[o + 2u64] = 0.0f32; out[o + 3u64] = 0.0f32
+                        } else {
+                            out[o] = r; out[o + 1u64] = g; out[o + 2u64] = b; out[o + 3u64] = a
+                        }
+                        lx += 1i32
+                    }
+                    ly += 1i32
+                }
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(move out)
+}
+
+/// Writes straight-alpha row-major `f32` RGBA (`rect.w * rect.h * 4`) into an
+/// `Rgba8`/`Rgba16U`/`Rgba16F`/`Rgba32F` `TileSurfaceV2` via CoW.
+pub fn surface_write_rgba_f32(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    rect: IRect,
+    rgba: [f32],
+) -> Result<(), ChannelError> {
+    if s.released { return .Err(.Released) }
+    if !(s.fmt is .Rgba8 || s.fmt is .Rgba16U || s.fmt is .Rgba16F || s.fmt is .Rgba32F) {
+        return .Err(.InvalidFormat)
+    }
+    if rect.is_empty() { return .Ok(()) }
+    let rw = rect.w.to_u64()
+    let rh = rect.h.to_u64()
+    let n = std.u64.saturating_mul(rw, rh)
+    if n > CHANNEL_MAX_RECT_PIXELS { return .Err(.TooLarge) }
+    if rgba.len() != n * 4u64 { return .Err(.InvalidLength) }
+    let clip = ch_clip_to_surface(s, rect)
+    if clip.is_empty() { return .Ok(()) }
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let premul = s.alpha_mode is .Premultiplied
+    let opaque = s.alpha_mode is .Opaque
+    let tbuf = Vec.filled(s.fmt.tile_bytes(), 0u8)
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let tsl = tbuf.slice_mut(0u64, tbuf.len())
+            ch_read_tile(mut arena, s, tx, ty, mut tsl)?
+            let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+            let bx = tx * 256i32
+            let by = ty * 256i32
+            let ly = ly0
+            while ly < ly1 {
+                let oy = (by + ly - rect.y).to_u64() * rw
+                let trow = ly.to_u64() * 256u64
+                let lx = lx0
+                while lx < lx1 {
+                    let o = (oy + (bx + lx - rect.x).to_u64()) * 4u64
+                    let a = if opaque { 1.0f32 } else { clamp01_f32(rgba[o + 3u64]) }
+                    let r = if premul { rgba[o] * a } else { rgba[o] }
+                    let g = if premul { rgba[o + 1u64] * a } else { rgba[o + 1u64] }
+                    let b = if premul { rgba[o + 2u64] * a } else { rgba[o + 2u64] }
+                    let px_off = (trow + lx.to_u64()) * bpp
+                    let wsl = tbuf.slice_mut(0u64, tbuf.len())
+                    ch_write_sample_f64(mut wsl, px_off, s.fmt, 0u8, r.to_f64())
+                    ch_write_sample_f64(mut wsl, px_off, s.fmt, 1u8, g.to_f64())
+                    ch_write_sample_f64(mut wsl, px_off, s.fmt, 2u8, b.to_f64())
+                    ch_write_sample_f64(mut wsl, px_off, s.fmt, 3u8, a.to_f64())
+                    lx += 1i32
+                }
+                ly += 1i32
+            }
+            ch_write_tile_cow(mut arena, mut s, tx, ty, tbuf.view_of())?
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Apply Image & Calculations (8/16/32f, exact f64 Add/Subtract for <= 1 LSB)
+// ---------------------------------------------------------------------------
+
+/// Evaluates `CalcBlend` on a single normalized `(cb, cs)` pair in `f64`.
+pub fn eval_calc_blend_f64(
+    blend: CalcBlend,
+    cb: f64,
+    cs: f64,
+    math: doc.BlendMath,
+    hdr: bool,
+) -> f64 {
+    let b = if std.f64.is_finite(cb) { cb } else { 0.0f64 }
+    let s = if std.f64.is_finite(cs) { cs } else { 0.0f64 }
+    match blend {
+        .Add { scale, offset } => {
+            let sc = if scale > 0.0f32 && std.f32.is_finite(scale) { scale.to_f64() } else { 1.0f64 }
+            let of = if std.f32.is_finite(offset) { offset.to_f64() } else { 0.0f64 }
+            let v = (b + s) / sc + of
+            if !std.f64.is_finite(v) { 0.0f64 }
+            else if hdr { v }
+            else { std.f64.clamp(v, 0.0f64, 1.0f64) }
+        },
+        .Subtract { scale, offset } => {
+            let sc = if scale > 0.0f32 && std.f32.is_finite(scale) { scale.to_f64() } else { 1.0f64 }
+            let of = if std.f32.is_finite(offset) { offset.to_f64() } else { 0.0f64 }
+            let v = (b - s) / sc + of
+            if !std.f64.is_finite(v) { 0.0f64 }
+            else if hdr { v }
+            else { std.f64.clamp(v, 0.0f64, 1.0f64) }
+        },
+        .Mode(mode) => blend_scalar(mode, b.to_f32(), s.to_f32(), math, hdr).to_f64(),
+    }
+}
+
+priv fn ch_apply_image_impl(
+    mut arena: TileArena,
+    mut dst: TileSurfaceV2,
+    src: TileSurfaceV2,
+    has_mask: bool,
+    mask: TileSurfaceV2,
+    rect: IRect,
+    options: ApplyImageOptions,
+) -> Result<(), ChannelError> {
+    if dst.released || src.released || (has_mask && mask.released) { return .Err(.Released) }
+    if !ch_is_supported(dst.fmt) { return .Err(.InvalidFormat) }
+    ch_validate_source(src.fmt, options.src_channel)?
+    if has_mask { ch_validate_source(mask.fmt, options.mask_channel)? }
+    ch_validate_calc_blend(options.blend)?
+    if dst.width != src.width || dst.height != src.height { return .Err(.DimensionMismatch) }
+    if has_mask && (mask.width != dst.width || mask.height != dst.height) {
+        return .Err(.DimensionMismatch)
+    }
+
+    let nc = color_channel_count(dst.fmt)
+    let valid_mask = ((1u8 << nc) - 1u8) & options.edit_comp
+    let op = clamp01_f32(options.opacity).to_f64()
+    if valid_mask == 0u8 || op <= 0.0f64 { return .Ok(()) }
+    let clip = ch_clip_to_surface(dst, rect)
+    if clip.is_empty() { return .Ok(()) }
+
+    let hdr = dst.fmt.is_float()
+    let has_a = dst.fmt.has_inline_alpha()
+    let is_comp = options.src_channel is .Composite && color_channel_count(src.fmt) == nc && nc > 1u8
+    let is_rgb = dst.fmt is .Rgba8 || dst.fmt is .Rgba16U || dst.fmt is .Rgba16F || dst.fmt is .Rgba32F
+    let is_cmyk = dst.fmt is .Cmyk8 || dst.fmt is .Cmyk16U
+    let is_lab = dst.fmt is .Lab8 || dst.fmt is .Lab16U || dst.fmt is .Lab32F
+    let d_bpp = dst.fmt.bytes_per_pixel().to_u64()
+    let s_bpp = src.fmt.bytes_per_pixel().to_u64()
+    let m_bpp = if has_mask { mask.fmt.bytes_per_pixel().to_u64() } else { 0u64 }
+
+    let dbuf = Vec.filled(dst.fmt.tile_bytes(), 0u8)
+    let sbuf = Vec.filled(src.fmt.tile_bytes(), 0u8)
+    let mbuf = if has_mask { Vec.filled(mask.fmt.tile_bytes(), 0u8) } else { Vec.new<u8>() }
+
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let dsl = dbuf.slice_mut(0u64, dbuf.len())
+            ch_read_tile(mut arena, dst, tx, ty, mut dsl)?
+            let ssl = sbuf.slice_mut(0u64, sbuf.len())
+            ch_read_tile(mut arena, src, tx, ty, mut ssl)?
+            if has_mask {
+                let msl = mbuf.slice_mut(0u64, mbuf.len())
+                ch_read_tile(mut arena, mask, tx, ty, mut msl)?
+            }
+            let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+            let bx = tx * 256i32
+            let by = ty * 256i32
+            let touched = false
+            let ly = ly0
+            while ly < ly1 {
+                let trow = ly.to_u64() * 256u64
+                let wy = (by + ly).to_u32()
+                let lx = lx0
+                while lx < lx1 {
+                    let pi = trow + lx.to_u64()
+                    let doff = pi * d_bpp
+                    let skip_tr = options.preserve_transparency && has_a
+                        && ch_read_sample_f64(dbuf.view_of(), doff, dst.fmt, 3u8) <= 0.0f64
+                    if !skip_tr {
+                        let mv = if has_mask {
+                            let raw_m = std.f64.clamp(
+                                ch_read_source_scalar_f64(mbuf.view_of(), pi * m_bpp, mask.fmt, options.mask_channel),
+                                0.0f64, 1.0f64,
+                            )
+                            if options.mask_invert { 1.0f64 - raw_m } else { raw_m }
+                        } else {
+                            1.0f64
+                        }
+                        let t = op * mv
+                        if t > 0.0f64 {
+                            let soff = pi * s_bpp
+                            let is_dissolve = options.blend is .Mode(.Dissolve)
+                            let take_t = if is_dissolve {
+                                let h = pcg3d((bx + lx).to_u32(), wy, options.seed).0
+                                if t >= 1.0f64 || u32_to_unit_f32(h).to_f64() < t { 1.0f64 } else { 0.0f64 }
+                            } else {
+                                t
+                            }
+                            if take_t > 0.0f64 {
+                                let used_vec = false
+                                if is_comp {
+                                    if options.blend is .Mode(mode) {
+                                        let m_eff = if dst.fmt is .Rgba32F { blend_mode_for_depth(mode, .F32) } else { mode }
+                                        let non_sep = m_eff is .Hue || m_eff is .Saturation || m_eff is .Color
+                                            || m_eff is .Luminosity || m_eff is .DarkerColor || m_eff is .LighterColor
+                                        if non_sep || is_cmyk {
+                                            let dv: [f64; 4] = [0.0f64; 4]
+                                            let sv: [f64; 4] = [0.0f64; 4]
+                                            let c: u8 = 0u8
+                                            while c < nc {
+                                                dv[c.to_u64()] = ch_read_sample_f64(dbuf.view_of(), doff, dst.fmt, c)
+                                                let rs = ch_read_sample_f64(sbuf.view_of(), soff, src.fmt, c)
+                                                sv[c.to_u64()] = if options.src_invert { 1.0f64 - rs } else { rs }
+                                                c += 1u8
+                                            }
+                                            let bv: [f64; 4] = if is_cmyk {
+                                                let r = blend_cmyk(
+                                                    m_eff,
+                                                    (dv[0].to_f32(), dv[1].to_f32(), dv[2].to_f32(), dv[3].to_f32()),
+                                                    (sv[0].to_f32(), sv[1].to_f32(), sv[2].to_f32(), sv[3].to_f32()),
+                                                    options.math,
+                                                )
+                                                [r.0.to_f64(), r.1.to_f64(), r.2.to_f64(), r.3.to_f64()]
+                                            } else if is_lab {
+                                                let r = blend_lab(
+                                                    m_eff,
+                                                    (dv[0].to_f32(), dv[1].to_f32(), dv[2].to_f32()),
+                                                    (sv[0].to_f32(), sv[1].to_f32(), sv[2].to_f32()),
+                                                    options.math,
+                                                )
+                                                [r.0.to_f64(), r.1.to_f64(), r.2.to_f64(), 0.0f64]
+                                            } else if is_rgb {
+                                                let r = blend_rgb_ex(
+                                                    m_eff,
+                                                    (dv[0].to_f32(), dv[1].to_f32(), dv[2].to_f32()),
+                                                    (sv[0].to_f32(), sv[1].to_f32(), sv[2].to_f32()),
+                                                    options.math, hdr,
+                                                )
+                                                [r.0.to_f64(), r.1.to_f64(), r.2.to_f64(), 0.0f64]
+                                            } else {
+                                                sv
+                                            }
+                                            let cw: u8 = 0u8
+                                            while cw < nc {
+                                                if (valid_mask & (1u8 << cw)) != 0u8 {
+                                                    let cu = cw.to_u64()
+                                                    let out_v = dv[cu] + (bv[cu] - dv[cu]) * take_t
+                                                    let wsl = dbuf.slice_mut(0u64, dbuf.len())
+                                                    ch_write_sample_f64(mut wsl, doff, dst.fmt, cw, out_v)
+                                                }
+                                                cw += 1u8
+                                            }
+                                            used_vec = true
+                                        }
+                                    }
+                                }
+                                if !used_vec {
+                                    let scalar_s = if !is_comp {
+                                        let rs = ch_read_source_scalar_f64(sbuf.view_of(), soff, src.fmt, options.src_channel)
+                                        if options.src_invert { 1.0f64 - rs } else { rs }
+                                    } else {
+                                        0.0f64
+                                    }
+                                    let c: u8 = 0u8
+                                    while c < nc {
+                                        if (valid_mask & (1u8 << c)) != 0u8 {
+                                            let dv = ch_read_sample_f64(dbuf.view_of(), doff, dst.fmt, c)
+                                            let sv = if is_comp {
+                                                let rs = ch_read_sample_f64(sbuf.view_of(), soff, src.fmt, c)
+                                                if options.src_invert { 1.0f64 - rs } else { rs }
+                                            } else {
+                                                scalar_s
+                                            }
+                                            let bv = eval_calc_blend_f64(options.blend, dv, sv, options.math, hdr)
+                                            let out_v = if take_t >= 1.0f64 { bv } else { dv + (bv - dv) * take_t }
+                                            let wsl = dbuf.slice_mut(0u64, dbuf.len())
+                                            ch_write_sample_f64(mut wsl, doff, dst.fmt, c, out_v)
+                                        }
+                                        c += 1u8
+                                    }
+                                }
+                                touched = true
+                            }
+                        }
+                    }
+                    lx += 1i32
+                }
+                ly += 1i32
+            }
+            if touched {
+                ch_write_tile_cow(mut arena, mut dst, tx, ty, dbuf.view_of())?
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(())
+}
+
+/// Applies `src` onto `dst` inside `rect` (8/16/32f, incl. `Add`/`Subtract` with
+/// `scale` and `offset`). Computes `Add`/`Subtract` in `f64` so 8-bit and 16-bit
+/// frequency separation round-trips within `<= 1 LSB` under `LinearLight`.
+pub fn apply_image(
+    mut arena: TileArena,
+    mut dst: TileSurfaceV2,
+    src: TileSurfaceV2,
+    rect: IRect,
+    options: ApplyImageOptions,
+) -> Result<(), ChannelError> {
+    ch_apply_image_impl(mut arena, mut dst, src, false, src, rect, options)
+}
+
+/// Masked variant of `apply_image`.
+pub fn apply_image_masked(
+    mut arena: TileArena,
+    mut dst: TileSurfaceV2,
+    src: TileSurfaceV2,
+    mask: TileSurfaceV2,
+    rect: IRect,
+    options: ApplyImageOptions,
+) -> Result<(), ChannelError> {
+    ch_apply_image_impl(mut arena, mut dst, src, true, mask, rect, options)
+}
+
+priv fn ch_calc_impl(
+    mut arena: TileArena,
+    src1: TileSurfaceV2,
+    src2: TileSurfaceV2,
+    has_mask: bool,
+    mask: TileSurfaceV2,
+    out_id: u64,
+    options: CalculationsOptions,
+) -> Result<TileSurfaceV2, ChannelError> {
+    if src1.released || src2.released || (has_mask && mask.released) { return .Err(.Released) }
+    ch_validate_source(src1.fmt, options.src1_channel)?
+    ch_validate_source(src2.fmt, options.src2_channel)?
+    if has_mask { ch_validate_source(mask.fmt, options.mask_channel)? }
+    ch_validate_calc_blend(options.blend)?
+    if src1.width == 0u32 || src1.height == 0u32 { return .Err(.Empty) }
+    if src1.width != src2.width || src1.height != src2.height { return .Err(.DimensionMismatch) }
+    if has_mask && (mask.width != src1.width || mask.height != src1.height) {
+        return .Err(.DimensionMismatch)
+    }
+
+    let d1 = pixel_format_depth(src1.fmt)
+    let d2 = pixel_format_depth(src2.fmt)
+    let depth = if d1.to_u8() >= d2.to_u8() { d1 } else { d2 }
+    let out_fmt = match options.output {
+        .NewDocument => gray_format_for_depth(depth),
+        .Selection => doc.PixelFormat.Mask8,
+        .NewChannel => mask_format_for_depth(depth),
+    }
+    let hdr = out_fmt.is_float()
+    let op = clamp01_f32(options.opacity).to_f64()
+    let is_dissolve = options.blend is .Mode(.Dissolve)
+
+    let out = TileSurfaceV2.new(mut arena, out_id, src1.width, src1.height, out_fmt, .Opaque)
+    // Compute exact default pixel for unallocated sparse tiles (when non-Dissolve).
+    let dp1: [u8] = src1.default_px
+    let dp2: [u8] = src2.default_px
+    let dpm: [u8] = mask.default_px
+    let ds1_0 = ch_read_source_scalar_f64(dp1, 0u64, src1.fmt, options.src1_channel)
+    let ds2_0 = ch_read_source_scalar_f64(dp2, 0u64, src2.fmt, options.src2_channel)
+    let ds1 = if options.src1_invert { 1.0f64 - ds1_0 } else { ds1_0 }
+    let ds2 = if options.src2_invert { 1.0f64 - ds2_0 } else { ds2_0 }
+    let dm = if has_mask {
+        let rm = std.f64.clamp(ch_read_source_scalar_f64(dpm, 0u64, mask.fmt, options.mask_channel), 0.0f64, 1.0f64)
+        if options.mask_invert { 1.0f64 - rm } else { rm }
+    } else {
+        1.0f64
+    }
+    let dt = op * dm
+    let dbv = eval_calc_blend_f64(options.blend, ds2, ds1, options.math, hdr)
+    let d_out = if dt <= 0.0f64 { ds2 } else if dt >= 1.0f64 { dbv } else { ds2 + (dbv - ds2) * dt }
+    out.default_px = ch_set_default_sample([0u8; 16], out_fmt, 0u8, d_out)
+
+    let b1 = Vec.filled(src1.fmt.tile_bytes(), 0u8)
+    let b2 = Vec.filled(src2.fmt.tile_bytes(), 0u8)
+    let bm = if has_mask { Vec.filled(mask.fmt.tile_bytes(), 0u8) } else { Vec.new<u8>() }
+    let bo = Vec.filled(out_fmt.tile_bytes(), 0u8)
+    let bpp1 = src1.fmt.bytes_per_pixel().to_u64()
+    let bpp2 = src2.fmt.bytes_per_pixel().to_u64()
+    let bppm = if has_mask { mask.fmt.bytes_per_pixel().to_u64() } else { 0u64 }
+    let bppo = out_fmt.bytes_per_pixel().to_u64()
+
+    // Collect union of allocated tiles (or all tiles if stochastic Dissolve with 0 < dt < 1).
+    let full = IRect.new(0i32, 0i32, src1.width.to_i32(), src1.height.to_i32())
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(full)
+    let force_all = is_dissolve && dt > 0.0f64 && dt < 1.0f64
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let active = force_all || src1.has_tile(tx, ty) || src2.has_tile(tx, ty) || (has_mask && mask.has_tile(tx, ty))
+            if active {
+                let s1sl = b1.slice_mut(0u64, b1.len())
+                if ch_read_tile(mut arena, src1, tx, ty, mut s1sl) is .Err(e) {
+                    out.release_surface(mut arena)
+                    return .Err(e)
+                }
+                let s2sl = b2.slice_mut(0u64, b2.len())
+                if ch_read_tile(mut arena, src2, tx, ty, mut s2sl) is .Err(e) {
+                    out.release_surface(mut arena)
+                    return .Err(e)
+                }
+                if has_mask {
+                    let msl = bm.slice_mut(0u64, bm.len())
+                    if ch_read_tile(mut arena, mask, tx, ty, mut msl) is .Err(e) {
+                        out.release_surface(mut arena)
+                        return .Err(e)
+                    }
+                }
+                let bx = tx * 256i32
+                let by = ty * 256i32
+                let ly: i32 = 0i32
+                while ly < 256i32 {
+                    let trow = ly.to_u64() * 256u64
+                    let wy = (by + ly).to_u32()
+                    let lx: i32 = 0i32
+                    while lx < 256i32 {
+                        let pi = trow + lx.to_u64()
+                        let r1 = ch_read_source_scalar_f64(b1.view_of(), pi * bpp1, src1.fmt, options.src1_channel)
+                        let r2 = ch_read_source_scalar_f64(b2.view_of(), pi * bpp2, src2.fmt, options.src2_channel)
+                        let v1 = if options.src1_invert { 1.0f64 - r1 } else { r1 }
+                        let v2 = if options.src2_invert { 1.0f64 - r2 } else { r2 }
+                        let mv = if has_mask {
+                            let rm = std.f64.clamp(ch_read_source_scalar_f64(bm.view_of(), pi * bppm, mask.fmt, options.mask_channel), 0.0f64, 1.0f64)
+                            if options.mask_invert { 1.0f64 - rm } else { rm }
+                        } else {
+                            1.0f64
+                        }
+                        let t = op * mv
+                        let ov = if t <= 0.0f64 {
+                            v2
+                        } else if is_dissolve {
+                            let h = pcg3d((bx + lx).to_u32(), wy, options.seed).0
+                            if t >= 1.0f64 || u32_to_unit_f32(h).to_f64() < t { v1 } else { v2 }
+                        } else {
+                            let bv = eval_calc_blend_f64(options.blend, v2, v1, options.math, hdr)
+                            if t >= 1.0f64 { bv } else { v2 + (bv - v2) * t }
+                        }
+                        let osl = bo.slice_mut(0u64, bo.len())
+                        ch_write_sample_f64(mut osl, pi * bppo, out_fmt, 0u8, ov)
+                        lx += 1i32
+                    }
+                    ly += 1i32
+                }
+                if out.put_tile_bytes(mut arena, tx, ty, bo.view_of()) is .Err(f) {
+                    out.release_surface(mut arena)
+                    return .Err(.Tile(f))
+                }
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(move out)
+}
+
+/// Blends two single-channel sources (`src1` foreground over `src2` backdrop)
+/// into a new `Mask*` or `Gray*` `TileSurfaceV2`. Caller must release the result.
+pub fn calculate_channels(
+    mut arena: TileArena,
+    src1: TileSurfaceV2,
+    src2: TileSurfaceV2,
+    out_id: u64,
+    options: CalculationsOptions,
+) -> Result<TileSurfaceV2, ChannelError> {
+    ch_calc_impl(mut arena, src1, src2, false, src1, out_id, options)
+}
+
+/// Masked variant of `calculate_channels`. Caller must release the result.
+pub fn calculate_channels_masked(
+    mut arena: TileArena,
+    src1: TileSurfaceV2,
+    src2: TileSurfaceV2,
+    mask: TileSurfaceV2,
+    out_id: u64,
+    options: CalculationsOptions,
+) -> Result<TileSurfaceV2, ChannelError> {
+    ch_calc_impl(mut arena, src1, src2, true, mask, out_id, options)
+}
+
+// ---------------------------------------------------------------------------
+// Split & Merge channels (sparse, bit-exact, zero leaks on error)
+// ---------------------------------------------------------------------------
+
+/// Splits `src` into one single-channel `Gray*` surface per color component
+/// (plus one `Mask*` surface for inline alpha when `include_alpha` is `true`).
+/// Copies exact raw sample bytes for all formats except `Lab32F` (normalized to
+/// `[0, 1]` and restored by `merge_channels`). Caller must release every output.
+pub fn split_channels(
+    mut arena: TileArena,
+    src: TileSurfaceV2,
+    first_id: u64,
+    include_alpha: bool = false,
+) -> Result<Vec<TileSurfaceV2>, ChannelError> {
+    if src.released { return .Err(.Released) }
+    let eb = channel_sample_bytes(src.fmt)
+    if eb == 0u64 { return .Err(.InvalidFormat) }
+    if src.width == 0u32 || src.height == 0u32 { return .Err(.Empty) }
+
+    let nc = color_channel_count(src.fmt)
+    let want_a = include_alpha && src.fmt.has_inline_alpha()
+    let total = (if want_a { nc + 1u8 } else { nc }).to_u64()
+    let depth = pixel_format_depth(src.fmt)
+    let gfmt = gray_format_for_depth(depth)
+    let mfmt = mask_format_for_depth(depth)
+    let is_lab32 = src.fmt is .Lab32F
+    let bpp = src.fmt.bytes_per_pixel().to_u64()
+
+    let outs: Vec<TileSurfaceV2> = Vec.with_capacity(total)
+    let dp: [u8] = src.default_px
+    let ci: u64 = 0u64
+    while ci < total {
+        let pfmt = if ci < nc.to_u64() { gfmt } else { mfmt }
+        let p = TileSurfaceV2.new(mut arena, first_id + ci, src.width, src.height, pfmt, .Opaque)
+        let pd = [0u8; 16]
+        if is_lab32 {
+            let v = ch_read_sample_f64(dp, 0u64, src.fmt, ci.to_u8())
+            pd = ch_set_default_sample(pd, pfmt, 0u8, v)
+        } else {
+            let k: u64 = 0u64
+            while k < eb {
+                pd[k] = src.default_px[ci * eb + k]
+                k += 1u64
+            }
+        }
+        p.default_px = pd
+        outs.push(move p)
+        ci += 1u64
+    }
+
+    if src.mips.is_empty() { return .Ok(move outs) }
+    let keys = src.mips[0].keys_view()
+    let sbuf = Vec.filled(src.fmt.tile_bytes(), 0u8)
+    let pbuf = Vec.filled(gfmt.tile_bytes(), 0u8)
+
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (tx, ty) = unpack_tile_key(keys[ki])
+        let ssl = sbuf.slice_mut(0u64, sbuf.len())
+        if ch_read_tile(mut arena, src, tx, ty, mut ssl) is .Err(e) {
+            ch_release_all(mut arena, mut outs)
+            return .Err(e)
+        }
+        let c: u64 = 0u64
+        while c < total {
+            let pfmt = outs[c].fmt
+            if is_lab32 {
+                let cu = c.to_u8()
+                let pi: u64 = 0u64
+                while pi < TILE_PIXELS {
+                    let v = ch_read_sample_f64(sbuf.view_of(), pi * bpp, src.fmt, cu)
+                    let psl = pbuf.slice_mut(0u64, pbuf.len())
+                    ch_write_sample_f64(mut psl, pi * 4u64, pfmt, 0u8, v)
+                    pi += 1u64
+                }
+            } else {
+                let co = c * eb
+                let pi: u64 = 0u64
+                while pi < TILE_PIXELS {
+                    let so = pi * bpp + co
+                    let do_ = pi * eb
+                    let k: u64 = 0u64
+                    while k < eb {
+                        pbuf[do_ + k] = sbuf[so + k]
+                        k += 1u64
+                    }
+                    pi += 1u64
+                }
+            }
+            if outs[c].put_tile_bytes(mut arena, tx, ty, pbuf.view_of()) is .Err(f) {
+                ch_release_all(mut arena, mut outs)
+                return .Err(.Tile(f))
+            }
+            c += 1u64
+        }
+        ki += 1u64
+    }
+    .Ok(move outs)
+}
+
+priv fn ch_merged_format(mode: doc.ColorMode, depth: doc.BitDepth, count: u64) -> Result<doc.PixelFormat, ChannelError> {
+    match mode {
+        .Rgb => {
+            if count != 3u64 && count != 4u64 { return .Err(.InvalidPlaneCount) }
+            match depth {
+                .U8 => .Ok(.Rgba8),
+                .U16 => .Ok(.Rgba16U),
+                .F16 => .Ok(.Rgba16F),
+                .F32 => .Ok(.Rgba32F),
+                .U1 => .Err(.InvalidFormat),
+            }
+        },
+        .Cmyk => {
+            if count != 4u64 { return .Err(.InvalidPlaneCount) }
+            match depth {
+                .U8 => .Ok(.Cmyk8),
+                .U16 => .Ok(.Cmyk16U),
+                _ => .Err(.InvalidFormat),
+            }
+        },
+        .Lab => {
+            if count != 3u64 && count != 4u64 { return .Err(.InvalidPlaneCount) }
+            match depth {
+                .U8 => .Ok(.Lab8),
+                .U16 => .Ok(.Lab16U),
+                .F32 => .Ok(.Lab32F),
+                _ => .Err(.InvalidFormat),
+            }
+        },
+        .Gray => {
+            if count != 1u64 { return .Err(.InvalidPlaneCount) }
+            match depth {
+                .U8 => .Ok(.Gray8),
+                .U16 => .Ok(.Gray16U),
+                .F16 => .Ok(.Gray16F),
+                .F32 => .Ok(.Gray32F),
+                .U1 => .Err(.InvalidFormat),
+            }
+        },
+        _ => .Err(.InvalidFormat),
+    }
+}
+
+priv fn ch_opaque_alpha_bytes(depth: doc.BitDepth) -> [u8; 4] {
+    match depth {
+        .U1 | .U8 => [255u8, 0u8, 0u8, 0u8],
+        .U16 => [255u8, 255u8, 0u8, 0u8],
+        .F16 => [(F16_ONE & 0xffu16).to_u8(), ((F16_ONE >> 8u16) & 0xffu16).to_u8(), 0u8, 0u8],
+        .F32 => {
+            let b = std.f32.to_bits(1.0f32)
+            [(b & 0xffu32).to_u8(), ((b >> 8u32) & 0xffu32).to_u8(), ((b >> 16u32) & 0xffu32).to_u8(), ((b >> 24u32) & 0xffu32).to_u8()]
+        },
+    }
+}
+
+/// Merges `N` same-dimension, same-depth single-channel (`Gray*`/`Mask*`) surfaces
+/// into a `Rgb` (3 or 4), `Cmyk` (4), `Lab` (3 or 4), or `Gray` (1) `TileSurfaceV2`.
+/// Sparse and bit-exact (except `Lab32F` denormalization). Caller must release result.
+pub fn merge_channels(
+    mut arena: TileArena,
+    planes: [TileSurfaceV2],
+    target_mode: doc.ColorMode,
+    out_id: u64,
+    alpha_mode: doc.AlphaMode = .Opaque,
+) -> Result<TileSurfaceV2, ChannelError> {
+    let np = planes.len()
+    if np == 0u64 { return .Err(.InvalidPlaneCount) }
+    if planes[0].released { return .Err(.Released) }
+    if !ch_is_single(planes[0].fmt) { return .Err(.InvalidFormat) }
+    let w = planes[0].width
+    let h = planes[0].height
+    if w == 0u32 || h == 0u32 { return .Err(.Empty) }
+    let depth = pixel_format_depth(planes[0].fmt)
+    let i: u64 = 1u64
+    while i < np {
+        if planes[i].released { return .Err(.Released) }
+        if !ch_is_single(planes[i].fmt) || pixel_format_depth(planes[i].fmt) != depth {
+            return .Err(.InvalidFormat)
+        }
+        if planes[i].width != w || planes[i].height != h {
+            return .Err(.DimensionMismatch)
+        }
+        i += 1u64
+    }
+    let out_fmt = ch_merged_format(target_mode, depth, np)?
+    let eb = channel_sample_bytes(out_fmt)
+    let bpp = out_fmt.bytes_per_pixel().to_u64()
+    let is_lab32 = out_fmt is .Lab32F
+    let fill_alpha = out_fmt.has_inline_alpha() && np == 3u64
+    let a_bytes = ch_opaque_alpha_bytes(depth)
+
+    let out = TileSurfaceV2.new(mut arena, out_id, w, h, out_fmt, alpha_mode)
+    let dp = [0u8; 16]
+    let c: u64 = 0u64
+    while c < np {
+        if is_lab32 {
+            let pdp: [u8] = planes[c].default_px
+            let v = ch_read_sample_f64(pdp, 0u64, planes[c].fmt, 0u8)
+            dp = ch_set_default_sample(dp, out_fmt, c.to_u8(), v)
+        } else {
+            let k: u64 = 0u64
+            while k < eb {
+                dp[c * eb + k] = planes[c].default_px[k]
+                k += 1u64
+            }
+        }
+        c += 1u64
+    }
+    if fill_alpha {
+        let k: u64 = 0u64
+        while k < eb {
+            dp[3u64 * eb + k] = a_bytes[k]
+            k += 1u64
+        }
+    }
+    out.default_px = dp
+
+    // Collect union of allocated L0 tile keys.
+    let key_set = Set.new<u64>()
+    let pi_s: u64 = 0u64
+    while pi_s < np {
+        if !planes[pi_s].mips.is_empty() {
+            let ks = planes[pi_s].mips[0].keys_view()
+            let ki: u64 = 0u64
+            while ki < ks.len() {
+                let _ = key_set.insert(ks[ki])
+                ki += 1u64
+            }
+        }
+        pi_s += 1u64
+    }
+
+    let keys = key_set.items_view()
+    let pbuf = Vec.filled(planes[0].fmt.tile_bytes(), 0u8)
+    let obuf = Vec.filled(out_fmt.tile_bytes(), 0u8)
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (tx, ty) = unpack_tile_key(keys[ki])
+        let osl0 = obuf.slice_mut(0u64, obuf.len())
+        let _ = fill_solid_tile(mut osl0, out_fmt, out.default_px)
+        let pc: u64 = 0u64
+        while pc < np {
+            if planes[pc].has_tile(tx, ty) {
+                let psl = pbuf.slice_mut(0u64, pbuf.len())
+                if ch_read_tile(mut arena, planes[pc], tx, ty, mut psl) is .Err(e) {
+                    out.release_surface(mut arena)
+                    return .Err(e)
+                }
+                if is_lab32 {
+                    let cu = pc.to_u8()
+                    let pi: u64 = 0u64
+                    while pi < TILE_PIXELS {
+                        let v = ch_read_sample_f64(pbuf.view_of(), pi * 4u64, planes[pc].fmt, 0u8)
+                        let osl = obuf.slice_mut(0u64, obuf.len())
+                        ch_write_sample_f64(mut osl, pi * bpp, out_fmt, cu, v)
+                        pi += 1u64
+                    }
+                } else {
+                    let co = pc * eb
+                    let pi: u64 = 0u64
+                    while pi < TILE_PIXELS {
+                        let so = pi * eb
+                        let do_ = pi * bpp + co
+                        let k: u64 = 0u64
+                        while k < eb {
+                            obuf[do_ + k] = pbuf[so + k]
+                            k += 1u64
+                        }
+                        pi += 1u64
+                    }
+                }
+            }
+            pc += 1u64
+        }
+        if out.put_tile_bytes(mut arena, tx, ty, obuf.view_of()) is .Err(f) {
+            out.release_surface(mut arena)
+            return .Err(.Tile(f))
+        }
+        ki += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Validates and CoW-clones `planes` as a `Multichannel` document's channel list
+/// (0 pixel bytes copied). Caller must release every returned surface.
+pub fn merge_multichannel(
+    mut arena: TileArena,
+    planes: [TileSurfaceV2],
+    first_id: u64,
+) -> Result<Vec<TileSurfaceV2>, ChannelError> {
+    let np = planes.len()
+    if np == 0u64 { return .Err(.InvalidPlaneCount) }
+    let w = planes[0].width
+    let h = planes[0].height
+    if w == 0u32 || h == 0u32 { return .Err(.Empty) }
+    let depth = pixel_format_depth(planes[0].fmt)
+    let i: u64 = 0u64
+    while i < np {
+        if planes[i].released { return .Err(.Released) }
+        if !ch_is_single(planes[i].fmt) || pixel_format_depth(planes[i].fmt) != depth {
+            return .Err(.InvalidFormat)
+        }
+        if planes[i].width != w || planes[i].height != h {
+            return .Err(.DimensionMismatch)
+        }
+        i += 1u64
+    }
+    let out: Vec<TileSurfaceV2> = Vec.with_capacity(np)
+    let j: u64 = 0u64
+    while j < np {
+        out.push(planes[j].clone_surface(mut arena, first_id + j))
+        j += 1u64
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Selection <-> Channel transfer
+// ---------------------------------------------------------------------------
+
+/// Loads a channel from `src` into a `MaskSurface` selection using `op`.
+pub fn channel_to_selection(
+    mut arena: TileArena,
+    src: TileSurfaceV2,
+    src_channel: ChannelSource,
+    invert: bool,
+    op: SelectOp,
+    mut sel: MaskSurface,
+) -> Result<(), ChannelError> {
+    if src.released { return .Err(.Released) }
+    ch_validate_source(src.fmt, src_channel)?
+    if src.width != sel.width || src.height != sel.height { return .Err(.DimensionMismatch) }
+    let full = IRect.new(0i32, 0i32, src.width.to_i32(), src.height.to_i32())
+    if full.is_empty() { return .Ok(()) }
+    let bpp = src.fmt.bytes_per_pixel().to_u64()
+    let sbuf = Vec.filled(src.fmt.tile_bytes(), 0u8)
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(full)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let ssl = sbuf.slice_mut(0u64, sbuf.len())
+            ch_read_tile(mut arena, src, tx, ty, mut ssl)?
+            let wl = sel.ensure_tile_loc(mut arena, tx, ty)
+            if !wl.is_valid() { return .Err(.Tile(.OutOfMemory)) }
+            let (lx0, ly0, lx1, ly1) = ch_tile_local_span(full, tx, ty)
+            let ly = ly0
+            while ly < ly1 {
+                let trow = ly.to_u64() * 256u64
+                let lx = lx0
+                while lx < lx1 {
+                    let pi = trow + lx.to_u64()
+                    let rv = clamp01_f32(ch_read_source_scalar_f64(sbuf.view_of(), pi * bpp, src.fmt, src_channel).to_f32())
+                    let sv = f32_to_u8(if invert { 1.0f32 - rv } else { rv })
+                    let dv = arena.get_u8_w(wl, pi)
+                    let nv = match op {
+                        .Replace => sv,
+                        .Add => {
+                            let sm = dv.to_u32() + sv.to_u32()
+                            if sm > 255u32 { 255u8 } else { sm.to_u8() }
+                        },
+                        .Subtract => if dv > sv { dv - sv } else { 0u8 },
+                        .Intersect => if dv < sv { dv } else { sv },
+                    }
+                    arena.set_u8(wl, pi, nv)
+                    lx += 1i32
+                }
+                ly += 1i32
+            }
+            sel.mark_dirty(tx, ty)
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(())
+}
+
+/// Saves a `MaskSurface` selection into a single-channel `TileSurfaceV2` using `op`.
+pub fn selection_to_channel(
+    mut arena: TileArena,
+    sel: MaskSurface,
+    mut dst: TileSurfaceV2,
+    op: SelectOp,
+) -> Result<(), ChannelError> {
+    if dst.released { return .Err(.Released) }
+    if !ch_is_single(dst.fmt) { return .Err(.InvalidFormat) }
+    if dst.width != sel.width || dst.height != sel.height { return .Err(.DimensionMismatch) }
+    let full = IRect.new(0i32, 0i32, dst.width.to_i32(), dst.height.to_i32())
+    if full.is_empty() { return .Ok(()) }
+    let bpp = dst.fmt.bytes_per_pixel().to_u64()
+    let dbuf = Vec.filled(dst.fmt.tile_bytes(), 0u8)
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(full)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            let dsl = dbuf.slice_mut(0u64, dbuf.len())
+            ch_read_tile(mut arena, dst, tx, ty, mut dsl)?
+            let rl = match sel.tile_idx(tx, ty) {
+                .Some(idx) => sel.tile_read_loc(arena, idx),
+                .None => TileReadLoc.solid_u8(sel.default_val),
+            }
+            let (lx0, ly0, lx1, ly1) = ch_tile_local_span(full, tx, ty)
+            let ly = ly0
+            while ly < ly1 {
+                let trow = ly.to_u64() * 256u64
+                let lx = lx0
+                while lx < lx1 {
+                    let pi = trow + lx.to_u64()
+                    let sv = arena.get_u8(rl, pi).to_f64() * (1.0f64 / 255.0f64)
+                    let dv = ch_read_sample_f64(dbuf.view_of(), pi * bpp, dst.fmt, 0u8)
+                    let nv = match op {
+                        .Replace => sv,
+                        .Add => std.f64.min(1.0f64, dv + sv),
+                        .Subtract => std.f64.max(0.0f64, dv - sv),
+                        .Intersect => std.f64.min(dv, sv),
+                    }
+                    let wsl = dbuf.slice_mut(0u64, dbuf.len())
+                    ch_write_sample_f64(mut wsl, pi * bpp, dst.fmt, 0u8, nv)
+                    lx += 1i32
+                }
+                ly += 1i32
+            }
+            ch_write_tile_cow(mut arena, mut dst, tx, ty, dbuf.view_of())?
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Alpha & Spot channels (B-M9: ink density 0 = none, 1 = full, solidity)
+// ---------------------------------------------------------------------------
+
+/// Creates a new sparse spot-ink plate whose unallocated tiles hold `0` (no ink, B-M9).
+pub fn new_spot_channel_surface(
+    mut arena: TileArena,
+    id: u64,
+    width: u32,
+    height: u32,
+    depth: doc.BitDepth,
+) -> TileSurfaceV2 {
+    let fmt = mask_format_for_depth(depth)
+    let s = TileSurfaceV2.new(mut arena, id, width, height, fmt, .Opaque)
+    s.default_px = [0u8; 16]
+    s
+}
+
+/// Creates a new sparse alpha/quick-mask channel surface initialized to `initial` (`0..1`).
+pub fn new_alpha_channel_surface(
+    mut arena: TileArena,
+    id: u64,
+    width: u32,
+    height: u32,
+    depth: doc.BitDepth,
+    initial: f32 = 0.0f32,
+) -> TileSurfaceV2 {
+    let fmt = mask_format_for_depth(depth)
+    let s = TileSurfaceV2.new(mut arena, id, width, height, fmt, .Opaque)
+    s.default_px = ch_set_default_sample([0u8; 16], fmt, 0u8, clamp01_f32(initial).to_f64())
+    s
+}
+
+/// Converts a `.psd` spot-channel `u8` (`255` = no ink, `0` = full ink) to
+/// internal ink density (`0` = no ink, `255` = full ink).
+pub fn spot_density_from_psd_u8(v: u8) -> u8 { 255u8 - v }
+
+/// Converts internal `u8` spot-ink density (`0` = no ink) to `.psd` encoding (`255` = no ink).
+pub fn spot_density_to_psd_u8(density: u8) -> u8 { 255u8 - density }
+
+/// Converts a `.psd` spot-channel `u16` (`65535` = no ink) to internal ink density (`0` = no ink).
+pub fn spot_density_from_psd_u16(v: u16) -> u16 { 65535u16 - v }
+
+/// Converts internal `u16` spot-ink density (`0` = no ink) to `.psd` encoding (`65535` = no ink).
+pub fn spot_density_to_psd_u16(density: u16) -> u16 { 65535u16 - density }
+
+/// Spectral-free spot-ink overprint simulation (B-M9):
+/// - `density = 0` -> returns `bg` unchanged (no ink).
+/// - `density = 1, solidity = 0` -> `bg * ink` (transparent/subtractive ink).
+/// - `density = 1, solidity = 1` -> `ink` (opaque white/metallic ink).
+pub fn spot_ink_overprint_rgb(
+    bg: (f32, f32, f32),
+    ink: (f32, f32, f32),
+    density: f32,
+    solidity: f32,
+) -> (f32, f32, f32) {
+    let t = clamp01_f32(density)
+    if t <= 0.0f32 { return bg }
+    let sol = clamp01_f32(solidity)
+    let sub_r = bg.0 * (1.0f32 + (ink.0 - 1.0f32) * t)
+    let sub_g = bg.1 * (1.0f32 + (ink.1 - 1.0f32) * t)
+    let sub_b = bg.2 * (1.0f32 + (ink.2 - 1.0f32) * t)
+    let opq_r = bg.0 + (ink.0 - bg.0) * t
+    let opq_g = bg.1 + (ink.1 - bg.1) * t
+    let opq_b = bg.2 + (ink.2 - bg.2) * t
+    (
+        sub_r + (opq_r - sub_r) * sol,
+        sub_g + (opq_g - sub_g) * sol,
+        sub_b + (opq_b - sub_b) * sol,
+    )
+}
+
+/// Linear D50 reflectance spot-ink overprint simulation (`ink_refl` clamped to `[0.001, 1.0]`).
+pub fn spot_ink_overprint_reflectance(
+    bg_refl: (f32, f32, f32),
+    ink_refl: (f32, f32, f32),
+    density: f32,
+    solidity: f32,
+) -> (f32, f32, f32) {
+    let rs = (
+        safe_clamp_f32(ink_refl.0, 0.001f32, 1.0f32, 1.0f32),
+        safe_clamp_f32(ink_refl.1, 0.001f32, 1.0f32, 1.0f32),
+        safe_clamp_f32(ink_refl.2, 0.001f32, 1.0f32, 1.0f32),
+    )
+    spot_ink_overprint_rgb(bg_refl, rs, density, solidity)
+}
+
+/// Composites a visible alpha / quick-mask channel as a translucent rubylith overlay.
+pub fn alpha_overlay_rgb(
+    bg: (f32, f32, f32),
+    sample: f32,
+    display_color: geom.Color,
+    opacity: f32,
+    selected_areas: bool,
+) -> (f32, f32, f32) {
+    let m = clamp01_f32(sample)
+    let cov = if selected_areas { m } else { 1.0f32 - m }
+    let a = clamp01_f32(cov * clamp01_f32(opacity) * clamp01_f32(display_color.a))
+    if a <= 0.0f32 { return bg }
+    (
+        bg.0 + (display_color.r - bg.0) * a,
+        bg.1 + (display_color.g - bg.1) * a,
+        bg.2 + (display_color.b - bg.2) * a,
+    )
+}
+
+/// Analytical fallback preview RGB for a `doc.SpotInk` when no ICC profile is wired.
+pub fn spot_ink_preview_rgb(ink: doc.SpotInk) -> (f32, f32, f32) {
+    match ink.alternate {
+        .Rgb { r, g, b, .. } => (clamp01_f32(r), clamp01_f32(g), clamp01_f32(b)),
+        .Gray { k, .. } => {
+            let v = clamp01_f32(k)
+            (v, v, v)
+        },
+        .Cmyk { c, m, y, k, .. } => {
+            let ik = 1.0f32 - clamp01_f32(k)
+            (
+                (1.0f32 - clamp01_f32(c)) * ik,
+                (1.0f32 - clamp01_f32(m)) * ik,
+                (1.0f32 - clamp01_f32(y)) * ik,
+            )
+        },
+        .Lab { l, a_ch, b_ch, .. } => {
+            // CIE Lab D50 -> XYZ D50 -> Bradford-adapted sRGB (approximate preview).
+            let fy = (safe_clamp_f32(l, 0.0f32, 100.0f32, 50.0f32) + 16.0f32) * (1.0f32 / 116.0f32)
+            let fx = fy + safe_clamp_f32(a_ch, -128.0f32, 127.0f32, 0.0f32) * (1.0f32 / 500.0f32)
+            let fz = fy - safe_clamp_f32(b_ch, -128.0f32, 127.0f32, 0.0f32) * (1.0f32 / 200.0f32)
+            let xr = ch_lab_finv(fx) * 0.96422f32
+            let yr = ch_lab_finv(fy)
+            let zr = ch_lab_finv(fz) * 0.82521f32
+            let lr = 3.1338561f32 * xr - 1.6168667f32 * yr - 0.4906146f32 * zr
+            let lg = -0.9787684f32 * xr + 1.9161415f32 * yr + 0.0334540f32 * zr
+            let lb = 0.0719453f32 * xr - 0.2289914f32 * yr + 1.4052427f32 * zr
+            (lin_to_srgb_f32(lr), lin_to_srgb_f32(lg), lin_to_srgb_f32(lb))
+        },
+        .Spot { tint, .. } => {
+            let v = 1.0f32 - clamp01_f32(tint)
+            (v, v, v)
+        },
+    }
+}
+
+priv fn ch_lab_finv(t: f32) -> f32 {
+    let d = 6.0f32 / 29.0f32
+    if t > d { t * t * t } else { 3.0f32 * d * d * (t - 4.0f32 / 29.0f32) }
+}
+
+/// Composites a sparse spot-ink density plate (`0` = none, `1` = full) over an
+/// `Rgba*` surface inside `rect`. Unallocated zero-density tiles are skipped
+/// without touching or CoW-copying `dst_rgb`.
+pub fn composite_spot_plate(
+    mut arena: TileArena,
+    mut dst_rgb: TileSurfaceV2,
+    spot_plate: TileSurfaceV2,
+    ink_rgb: (f32, f32, f32),
+    solidity: f32,
+    rect: IRect,
+) -> Result<(), ChannelError> {
+    if dst_rgb.released || spot_plate.released { return .Err(.Released) }
+    if !(dst_rgb.fmt is .Rgba8 || dst_rgb.fmt is .Rgba16U || dst_rgb.fmt is .Rgba16F || dst_rgb.fmt is .Rgba32F) {
+        return .Err(.InvalidFormat)
+    }
+    if !ch_is_single(spot_plate.fmt) { return .Err(.InvalidFormat) }
+    if dst_rgb.width != spot_plate.width || dst_rgb.height != spot_plate.height {
+        return .Err(.DimensionMismatch)
+    }
+    let clip = ch_clip_to_surface(dst_rgb, rect)
+    if clip.is_empty() { return .Ok(()) }
+    let skip_empty = ch_default_is_zero(spot_plate)
+    let d_bpp = dst_rgb.fmt.bytes_per_pixel().to_u64()
+    let s_bpp = spot_plate.fmt.bytes_per_pixel().to_u64()
+    let dbuf = Vec.filled(dst_rgb.fmt.tile_bytes(), 0u8)
+    let sbuf = Vec.filled(spot_plate.fmt.tile_bytes(), 0u8)
+    let (tx0, ty0, tx1, ty1) = ch_tile_range(clip)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            if !skip_empty || spot_plate.has_tile(tx, ty) {
+                let ssl = sbuf.slice_mut(0u64, sbuf.len())
+                ch_read_tile(mut arena, spot_plate, tx, ty, mut ssl)?
+                let dsl = dbuf.slice_mut(0u64, dbuf.len())
+                ch_read_tile(mut arena, dst_rgb, tx, ty, mut dsl)?
+                let (lx0, ly0, lx1, ly1) = ch_tile_local_span(clip, tx, ty)
+                let touched = false
+                let ly = ly0
+                while ly < ly1 {
+                    let trow = ly.to_u64() * 256u64
+                    let lx = lx0
+                    while lx < lx1 {
+                        let pi = trow + lx.to_u64()
+                        let dens = clamp01_f32(ch_read_sample_f64(sbuf.view_of(), pi * s_bpp, spot_plate.fmt, 0u8).to_f32())
+                        if dens > 0.0f32 {
+                            let doff = pi * d_bpp
+                            let bg = (
+                                ch_read_sample_f64(dbuf.view_of(), doff, dst_rgb.fmt, 0u8).to_f32(),
+                                ch_read_sample_f64(dbuf.view_of(), doff, dst_rgb.fmt, 1u8).to_f32(),
+                                ch_read_sample_f64(dbuf.view_of(), doff, dst_rgb.fmt, 2u8).to_f32(),
+                            )
+                            let res = spot_ink_overprint_rgb(bg, ink_rgb, dens, solidity)
+                            let wsl = dbuf.slice_mut(0u64, dbuf.len())
+                            ch_write_sample_f64(mut wsl, doff, dst_rgb.fmt, 0u8, res.0.to_f64())
+                            ch_write_sample_f64(mut wsl, doff, dst_rgb.fmt, 1u8, res.1.to_f64())
+                            ch_write_sample_f64(mut wsl, doff, dst_rgb.fmt, 2u8, res.2.to_f64())
+                            touched = true
+                        }
+                        lx += 1i32
+                    }
+                    ly += 1i32
+                }
+                if touched {
+                    ch_write_tile_cow(mut arena, mut dst_rgb, tx, ty, dbuf.view_of())?
+                }
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    .Ok(())
+}
+
+/// CPU counterpart of `PK_CHANNEL_EX` component-channel preview.
+/// When exactly one component is visible and `!show_in_color`, renders grayscale
+/// (inverted `1 - ink` for CMYK ink plates).
+pub fn channel_preview_px(
+    color_mode: doc.ColorMode,
+    c: (f32, f32, f32, f32),
+    vis_comp: u8,
+    show_in_color: bool,
+) -> (f32, f32, f32) {
+    let valid = match color_mode {
+        .Cmyk => vis_comp & 0x0fu8,
+        .Rgb | .Lab => vis_comp & 0x07u8,
+        _ => vis_comp & 0x01u8,
+    }
+    let cnt = ch_popcount4(valid)
+    if cnt == 0u8 { return (0.0f32, 0.0f32, 0.0f32) }
+    if cnt == 1u8 && !show_in_color {
+        let v = if (valid & 1u8) != 0u8 { c.0 }
+            else if (valid & 2u8) != 0u8 { c.1 }
+            else if (valid & 4u8) != 0u8 { c.2 }
+            else { c.3 }
+        let g = if color_mode is .Cmyk { 1.0f32 - clamp01_f32(v) } else { clamp01_f32(v) }
+        return (g, g, g)
+    }
+    match color_mode {
+        .Rgb => (
+            if (valid & 1u8) != 0u8 { clamp01_f32(c.0) } else { 0.0f32 },
+            if (valid & 2u8) != 0u8 { clamp01_f32(c.1) } else { 0.0f32 },
+            if (valid & 4u8) != 0u8 { clamp01_f32(c.2) } else { 0.0f32 },
+        ),
+        .Cmyk => {
+            let cc = if (valid & 1u8) != 0u8 { clamp01_f32(c.0) } else { 0.0f32 }
+            let cm = if (valid & 2u8) != 0u8 { clamp01_f32(c.1) } else { 0.0f32 }
+            let cy = if (valid & 4u8) != 0u8 { clamp01_f32(c.2) } else { 0.0f32 }
+            let ck = if (valid & 8u8) != 0u8 { clamp01_f32(c.3) } else { 0.0f32 }
+            let ik = 1.0f32 - ck
+            ((1.0f32 - cc) * ik, (1.0f32 - cm) * ik, (1.0f32 - cy) * ik)
+        },
+        .Lab => (
+            if (valid & 1u8) != 0u8 { clamp01_f32(c.0) } else { 0.5f32 },
+            if (valid & 2u8) != 0u8 { clamp01_f32(c.1) } else { LAB_AB_ZERO },
+            if (valid & 4u8) != 0u8 { clamp01_f32(c.2) } else { LAB_AB_ZERO },
+        ),
+        _ => {
+            let g = clamp01_f32(c.0)
+            (g, g, g)
+        },
+    }
+}
+
+/// Computes Total Area Coverage (TAC) in percent (`0..400+` with optional spots).
+pub fn cmyk_tac(c: f32, m: f32, y: f32, k: f32, spot_sum: f32 = 0.0f32) -> f32 {
+    let sp = if std.f32.is_finite(spot_sum) && spot_sum > 0.0f32 { spot_sum } else { 0.0f32 }
+    (clamp01_f32(c) + clamp01_f32(m) + clamp01_f32(y) + clamp01_f32(k) + sp) * 100.0f32
+}
+
+test "channels ApplyImage 8-bit and 16-bit frequency separation <= 1 LSB and 32f unclamped" {
+    let arena = TileArena.new(64u64 * 1024u64 * 1024u64, 16u64 * 1024u64 * 1024u64)
+
+    // 8-bit exhaustive 256x256 (orig, low) pair grid: Subtract, scale=2, offset=0.5.
+    let orig8 = TileSurfaceV2.new(mut arena, 1u64, 256u32, 256u32, .Rgba8, .Straight)
+    let low8 = TileSurfaceV2.new(mut arena, 2u64, 256u32, 256u32, .Rgba8, .Straight)
+    let ob8 = Vec.filled(TILE_RGBA_BYTES, 255u8)
+    let lb8 = Vec.filled(TILE_RGBA_BYTES, 255u8)
+    for y in 0u64..256u64 {
+        for x in 0u64..256u64 {
+            let o = (y * 256u64 + x) * 4u64
+            ob8[o] = x.to_u8(); ob8[o + 1u64] = (255u64 - x).to_u8(); ob8[o + 2u64] = y.to_u8(); ob8[o + 3u64] = 200u8
+            lb8[o] = y.to_u8(); lb8[o + 1u64] = x.to_u8(); lb8[o + 2u64] = (255u64 - y).to_u8(); lb8[o + 3u64] = 200u8
+        }
+    }
+    assert orig8.put_tile_bytes(mut arena, 0i32, 0i32, ob8.view_of()).is_ok()
+    assert low8.put_tile_bytes(mut arena, 0i32, 0i32, lb8.view_of()).is_ok()
+    let high8 = orig8.clone_surface(mut arena, 3u64)
+    let r256 = IRect.new(0i32, 0i32, 256i32, 256i32)
+    let res8 = apply_image(mut arena, mut high8, low8, r256, ApplyImageOptions {
+        blend: CalcBlend.Subtract { scale: 2.0f32, offset: 0.5f32 },
+    })
+    assert res8.is_ok()
+    // Verify CoW preserved orig8 and LinearLight(low8, high8) == orig8 within <= 1 LSB.
+    let hb8 = Vec.filled(TILE_RGBA_BYTES, 0u8)
+    let hsl8 = hb8.slice_mut(0u64, TILE_RGBA_BYTES)
+    assert ch_read_tile(mut arena, high8, 0i32, 0i32, mut hsl8).is_ok()
+    for i in 0u64..TILE_PIXELS {
+        let o = i * 4u64
+        assert hb8[o + 3u64] == 200u8 // alpha untouched!
+        let rec = blend_rgb(.LinearLight,
+            (u8_to_f32(lb8[o]), u8_to_f32(lb8[o + 1u64]), u8_to_f32(lb8[o + 2u64])),
+            (u8_to_f32(hb8[o]), u8_to_f32(hb8[o + 1u64]), u8_to_f32(hb8[o + 2u64])),
+        )
+        assert std.i32.abs(f32_to_u8(rec.0).to_i32() - ob8[o].to_i32()) <= 1i32
+        assert std.i32.abs(f32_to_u8(rec.1).to_i32() - ob8[o + 1u64].to_i32()) <= 1i32
+        assert std.i32.abs(f32_to_u8(rec.2).to_i32() - ob8[o + 2u64].to_i32()) <= 1i32
+    }
+    let .Ok(orig_chk) = orig8.get_px_rgba8(arena, 10i32, 200i32) else { assert false; return }
+    assert orig_chk.0 == 10u8
+
+    // 16-bit frequency separation: Add, src_invert=true, scale=2, offset=0.
+    let orig16 = TileSurfaceV2.new(mut arena, 4u64, 64u32, 64u32, .Rgba16U, .Straight)
+    let low16 = TileSurfaceV2.new(mut arena, 5u64, 64u32, 64u32, .Rgba16U, .Straight)
+    let tb16 = doc.PixelFormat.Rgba16U.tile_bytes()
+    let ob16 = Vec.filled(tb16, 0u8)
+    let lb16 = Vec.filled(tb16, 0u8)
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let o = (y * 256u64 + x) * 8u64
+            let ov = ((x * 1039u64 + y * 7u64) % 65536u64).to_u16()
+            let lv = ((y * 1031u64 + x * 13u64) % 65536u64).to_u16()
+            let osl = ob16.slice_mut(0u64, tb16)
+            ch_put_u16_le(mut osl, o, ov)
+            ch_put_u16_le(mut osl, o + 6u64, 54321u16)
+            let lsl = lb16.slice_mut(0u64, tb16)
+            ch_put_u16_le(mut lsl, o, lv)
+            ch_put_u16_le(mut lsl, o + 6u64, 54321u16)
+        }
+    }
+    assert orig16.put_tile_bytes(mut arena, 0i32, 0i32, ob16.view_of()).is_ok()
+    assert low16.put_tile_bytes(mut arena, 0i32, 0i32, lb16.view_of()).is_ok()
+    let high16 = orig16.clone_surface(mut arena, 6u64)
+    let res16 = apply_image(mut arena, mut high16, low16, IRect.new(0i32, 0i32, 64i32, 64i32), ApplyImageOptions {
+        src_invert: true,
+        blend: CalcBlend.Add { scale: 2.0f32, offset: 0.0f32 },
+    })
+    assert res16.is_ok()
+    let hb16 = Vec.filled(tb16, 0u8)
+    let hsl16 = hb16.slice_mut(0u64, tb16)
+    assert ch_read_tile(mut arena, high16, 0i32, 0i32, mut hsl16).is_ok()
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let o = (y * 256u64 + x) * 8u64
+            let ov = ch_get_u16_le(ob16.view_of(), o).to_i32()
+            let lv = ch_get_u16_le(lb16.view_of(), o).to_i32()
+            let hv = ch_get_u16_le(hb16.view_of(), o).to_i32()
+            assert ch_get_u16_le(hb16.view_of(), o + 6u64) == 54321u16
+            let rec_i = lv + 2i32 * hv - 65535i32
+            let rec_c = if rec_i < 0i32 { 0i32 } else if rec_i > 65535i32 { 65535i32 } else { rec_i }
+            assert std.i32.abs(rec_c - ov) <= 1i32
+        }
+    }
+
+    // 32f unclamped Add/Subtract + preserve_transparency.
+    let d32 = TileSurfaceV2.new(mut arena, 7u64, 4u32, 4u32, .Rgba32F, .Straight)
+    let s32 = TileSurfaceV2.new(mut arena, 8u64, 4u32, 4u32, .Rgba32F, .Straight)
+    assert surface_set_sample_bits(mut arena, mut d32, 0i32, 0i32, 0u8, std.f32.to_bits(2.5f32)).is_ok()
+    assert surface_set_sample_bits(mut arena, mut d32, 0i32, 0i32, 3u8, std.f32.to_bits(1.0f32)).is_ok()
+    assert surface_set_sample_bits(mut arena, mut d32, 1i32, 0i32, 0u8, std.f32.to_bits(0.7f32)).is_ok()
+    assert surface_set_sample_bits(mut arena, mut d32, 1i32, 0i32, 3u8, std.f32.to_bits(0.0f32)).is_ok()
+    assert surface_set_sample_bits(mut arena, mut s32, 0i32, 0i32, 0u8, std.f32.to_bits(4.0f32)).is_ok()
+    assert surface_set_sample_bits(mut arena, mut s32, 1i32, 0i32, 0u8, std.f32.to_bits(4.0f32)).is_ok()
+    assert apply_image(mut arena, mut d32, s32, IRect.new(0i32, 0i32, 4i32, 4i32), ApplyImageOptions {
+        blend: CalcBlend.Subtract { scale: 1.0f32, offset: 0.0f32 },
+        preserve_transparency: true,
+    }).is_ok()
+    let .Ok(b0) = surface_get_sample_bits(mut arena, d32, 0i32, 0i32, 0u8) else { assert false; return }
+    let .Ok(b1) = surface_get_sample_bits(mut arena, d32, 1i32, 0i32, 0u8) else { assert false; return }
+    assert std.f32.abs(std.f32.from_bits(b0) + 1.5f32) < 1.0e-5f32 // unclamped negative!
+    assert b1 == std.f32.to_bits(0.7f32) // transparent pixel preserved bit-identically!
+
+    orig8.release_surface(mut arena)
+    low8.release_surface(mut arena)
+    high8.release_surface(mut arena)
+    orig16.release_surface(mut arena)
+    low16.release_surface(mut arena)
+    high16.release_surface(mut arena)
+    d32.release_surface(mut arena)
+    s32.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}
+
+test "channels single-channel paint bit-identical siblings, Calculations, Split/Merge, spot density, 0 leaks" {
+    let arena = TileArena.new(64u64 * 1024u64 * 1024u64, 16u64 * 1024u64 * 1024u64)
+
+    // 1. Single-channel paint on Rgba32F with unusual sibling bit patterns (-0.0, subnormal, HDR, alpha).
+    let s32 = TileSurfaceV2.new(mut arena, 10u64, 8u32, 8u32, .Rgba32F, .Straight)
+    let r_bits = 0x8000_0000u32 // -0.0
+    let b_bits = 0x0000_0042u32 // subnormal
+    let a_bits = std.f32.to_bits(0.314159f32)
+    assert surface_set_sample_bits(mut arena, mut s32, 2i32, 3i32, 0u8, r_bits).is_ok()
+    assert surface_set_sample_bits(mut arena, mut s32, 2i32, 3i32, 1u8, std.f32.to_bits(0.2f32)).is_ok()
+    assert surface_set_sample_bits(mut arena, mut s32, 2i32, 3i32, 2u8, b_bits).is_ok()
+    assert surface_set_sample_bits(mut arena, mut s32, 2i32, 3i32, 3u8, a_bits).is_ok()
+    // Paint ONLY G (bit 1 = 2u8) with pure white -> G becomes 1.0, R/B/A stay bit-identical!
+    assert surface_paint_masked(
+        mut arena, mut s32, IRect.new(0i32, 0i32, 8i32, 8i32), 2u8,
+        geom.Color.white(), 1.0f32,
+    ).is_ok()
+    assert surface_get_sample_bits(mut arena, s32, 2i32, 3i32, 0u8) == .Ok(r_bits)
+    assert surface_get_sample_bits(mut arena, s32, 2i32, 3i32, 2u8) == .Ok(b_bits)
+    assert surface_get_sample_bits(mut arena, s32, 2i32, 3i32, 3u8) == .Ok(a_bits)
+    let .Ok(gb) = surface_get_sample_bits(mut arena, s32, 2i32, 3i32, 1u8) else { assert false; return }
+    assert std.f32.abs(std.f32.from_bits(gb) - 1.0f32) < 1.0e-6f32
+
+    // Also on legacy Rgba8 TileSurface.
+    let ts = TileSurface.new_in(mut arena, 11u64, 8u32, 8u32)
+    ts.set_px(mut arena, 1i32, 1i32, 17u8, 88u8, 203u8, 144u8)
+    paint_tile_surface_masked(mut arena, mut ts, IRect.new(0i32, 0i32, 4i32, 4i32), 4u8, geom.Color.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), 1.0f32)
+    let tp = ts.get_px(arena, 1i32, 1i32)
+    assert tp.0 == 17u8 && tp.1 == 88u8 && tp.3 == 144u8 && tp.2 == f32_to_u8(0.2126f32)
+    ts.release_surface(mut arena)
+
+    // 2. Split / Merge bit-exact round-trip (Rgba16U with alpha and Cmyk8).
+    let cmyk = TileSurfaceV2.new(mut arena, 20u64, 300u32, 16u32, .Cmyk8, .Opaque)
+    assert surface_set_sample_bits(mut arena, mut cmyk, 270i32, 5i32, 0u8, 12u32).is_ok()
+    assert surface_set_sample_bits(mut arena, mut cmyk, 270i32, 5i32, 1u8, 134u32).is_ok()
+    assert surface_set_sample_bits(mut arena, mut cmyk, 270i32, 5i32, 2u8, 200u32).is_ok()
+    assert surface_set_sample_bits(mut arena, mut cmyk, 270i32, 5i32, 3u8, 77u32).is_ok()
+    let .Ok(planes) = split_channels(mut arena, cmyk, 100u64, false) else { assert false; return }
+    assert planes.len() == 4u64
+    // Tile (0,0) was never allocated in cmyk, so split stays sparse!
+    assert !planes[0].has_tile(0i32, 0i32) && planes[0].has_tile(1i32, 0i32)
+    let .Ok(merged) = merge_channels(mut arena, planes.view_of(), .Cmyk, 200u64, .Opaque) else { assert false; return }
+    assert !merged.has_tile(0i32, 0i32)
+    assert surface_get_sample_bits(mut arena, merged, 270i32, 5i32, 0u8) == .Ok(12u32)
+    assert surface_get_sample_bits(mut arena, merged, 270i32, 5i32, 1u8) == .Ok(134u32)
+    assert surface_get_sample_bits(mut arena, merged, 270i32, 5i32, 2u8) == .Ok(200u32)
+    assert surface_get_sample_bits(mut arena, merged, 270i32, 5i32, 3u8) == .Ok(77u32)
+
+    // 3. Calculations: Multiply & Subtract with mask + selection transfer.
+    let .Ok(calc) = calculate_channels(mut arena, planes[0], planes[2], 300u64, CalculationsOptions {
+        src1_channel: .Component(0u8),
+        src2_channel: .Component(0u8),
+        blend: CalcBlend.Subtract { scale: 1.0f32, offset: 0.0f32 },
+        output: .NewChannel,
+    }) else { assert false; return }
+    // src2 (200) - src1 (12) = 188.
+    assert surface_get_sample_bits(mut arena, calc, 270i32, 5i32, 0u8) == .Ok(188u32)
+    let sel = MaskSurface.new_in(mut arena, 301u64, 300u32, 16u32, 0u8)
+    assert channel_to_selection(mut arena, calc, .Component(0u8), false, .Replace, mut sel).is_ok()
+    assert sel.get(arena, 270i32, 5i32) == 188u8
+    sel.release_mask(mut arena)
+
+    // 4. Spot-ink density (B-M9): 0 = none (incl. sparse unallocated tiles!), 1 = full, solidity 0 vs 1.
+    let bg = (0.8f32, 0.5f32, 0.2f32)
+    let ink = (0.25f32, 1.0f32, 0.5f32)
+    assert spot_ink_overprint_rgb(bg, ink, 0.0f32, 0.0f32) == bg
+    assert spot_ink_overprint_rgb(bg, ink, 0.0f32, 1.0f32) == bg
+    let sp_opq = spot_ink_overprint_rgb(bg, ink, 1.0f32, 1.0f32)
+    assert std.f32.abs(sp_opq.0 - ink.0) < 1.0e-6f32 && std.f32.abs(sp_opq.1 - ink.1) < 1.0e-6f32
+    let sp_sub = spot_ink_overprint_rgb(bg, ink, 1.0f32, 0.0f32)
+    assert std.f32.abs(sp_sub.0 - 0.2f32) < 1.0e-6f32 && std.f32.abs(sp_sub.1 - 0.5f32) < 1.0e-6f32
+    assert spot_density_from_psd_u8(255u8) == 0u8 && spot_density_to_psd_u8(0u8) == 255u8
+
+    let rgb = TileSurfaceV2.new(mut arena, 400u64, 300u32, 16u32, .Rgba8, .Opaque)
+    assert rgb.set_px_rgba8(mut arena, 5i32, 5i32, 200u8, 100u8, 50u8, 255u8).is_ok()
+    assert rgb.set_px_rgba8(mut arena, 270i32, 5i32, 200u8, 100u8, 50u8, 255u8).is_ok()
+    let spot = new_spot_channel_surface(mut arena, 401u64, 300u32, 16u32, .U8)
+    // Only tile (1, 0) gets full ink at (270, 5); tile (0, 0) stays unallocated (= 0 ink!).
+    assert surface_set_sample_bits(mut arena, mut spot, 270i32, 5i32, 0u8, 255u32).is_ok()
+    assert composite_spot_plate(mut arena, mut rgb, spot, (1.0f32, 1.0f32, 1.0f32), 1.0f32, IRect.new(0i32, 0i32, 300i32, 16i32)).is_ok()
+    assert rgb.get_px_rgba8(arena, 5i32, 5i32) == .Ok((200u8, 100u8, 50u8, 255u8))
+    assert rgb.get_px_rgba8(arena, 270i32, 5i32) == .Ok((255u8, 255u8, 255u8, 255u8))
+
+    // Rgba16U Split/Merge with alpha (bit-exact) + masked Calculations.
+    let r16 = TileSurfaceV2.new(mut arena, 410u64, 8u32, 8u32, .Rgba16U, .Straight)
+    assert surface_set_sample_bits(mut arena, mut r16, 3i32, 4i32, 0u8, 0x1234u32).is_ok()
+    assert surface_set_sample_bits(mut arena, mut r16, 3i32, 4i32, 1u8, 0xabcdu32).is_ok()
+    assert surface_set_sample_bits(mut arena, mut r16, 3i32, 4i32, 2u8, 0x0001u32).is_ok()
+    assert surface_set_sample_bits(mut arena, mut r16, 3i32, 4i32, 3u8, 0xf00du32).is_ok()
+    let .Ok(p16) = split_channels(mut arena, r16, 420u64, true) else { assert false; return }
+    assert p16.len() == 4u64
+    let .Ok(m16) = merge_channels(mut arena, p16.view_of(), .Rgb, 430u64, .Straight) else { assert false; return }
+    assert surface_get_sample_bits(mut arena, m16, 3i32, 4i32, 0u8) == .Ok(0x1234u32)
+    assert surface_get_sample_bits(mut arena, m16, 3i32, 4i32, 1u8) == .Ok(0xabcdu32)
+    assert surface_get_sample_bits(mut arena, m16, 3i32, 4i32, 2u8) == .Ok(0x0001u32)
+    assert surface_get_sample_bits(mut arena, m16, 3i32, 4i32, 3u8) == .Ok(0xf00du32)
+    let cmask = new_alpha_channel_surface(mut arena, 431u64, 8u32, 8u32, .U16, 0.0f32)
+    let .Ok(cm_res) = calculate_channels_masked(mut arena, p16[0], p16[1], cmask, 432u64, CalculationsOptions {
+        src1_channel: .Component(0u8), src2_channel: .Component(0u8), blend: CalcBlend.Mode(.Normal),
+    }) else { assert false; return }
+    // Mask is 0 -> returns src2 (p16[1] = 0xabcd) unchanged.
+    assert surface_get_sample_bits(mut arena, cm_res, 3i32, 4i32, 0u8) == .Ok(0xabcdu32)
+    r16.release_surface(mut arena)
+    ch_release_all(mut arena, mut p16)
+    m16.release_surface(mut arena)
+    cmask.release_surface(mut arena)
+    cm_res.release_surface(mut arena)
+
+    // Error paths return cleanly with zero leaks.
+    assert merge_channels(mut arena, planes.view_of(), .Gray, 999u64) is .Err(.InvalidPlaneCount)
+
+    // Channel preview: single CMYK plate renders inverted 1 - ink.
+    let pv = channel_preview_px(.Cmyk, (0.25f32, 0.0f32, 0.0f32, 0.0f32), 1u8, false)
+    assert std.f32.abs(pv.0 - 0.75f32) < 1.0e-6f32
+
+    s32.release_surface(mut arena)
+    cmyk.release_surface(mut arena)
+    ch_release_all(mut arena, mut planes)
+    merged.release_surface(mut arena)
+    calc.release_surface(mut arena)
+    rgb.release_surface(mut arena)
+    spot.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}

@@ -1,0 +1,1276 @@
+/// Computed and sampled 8/16-bit brush tips up to 5,000 x 5,000 px with a
+/// bounded mipmap pyramid, bilinear/trilinear LOD sampling, LRU-bounded
+/// `BrushLibrary` cache, and repeating 8/16-bit `PatternTile` textures.
+namespace photo
+
+/// Maximum width or height of a sampled brush tip in pixels (W4.4).
+pub const MAX_BRUSH_TIP_DIM: u32 = 5000u32
+/// Maximum pixel count of a single sampled brush tip base level (5000 * 5000).
+pub const MAX_BRUSH_TIP_PIXELS: u64 = 25_000_000u64
+/// Maximum mipmap chain length for a 5000 px tip (5000 -> ... -> 1 is 13 levels).
+pub const MAX_TIP_MIP_LEVELS: u32 = 14u32
+/// Default per-tip memory cap (72 MiB; fits a 5000x5000 16-bit tip + full mips ~63.6 MiB).
+pub const DEFAULT_TIP_MAX_BYTES: u64 = 75_497_472u64
+/// Default LRU budget for `TipCache` (256 MiB).
+pub const DEFAULT_TIP_CACHE_BYTES: u64 = 268_435_456u64
+/// Maximum width or height of a repeating brush/stamp pattern tile in pixels.
+pub const MAX_PATTERN_DIM: u32 = 4096u32
+/// Default per-pattern memory cap (64 MiB).
+pub const DEFAULT_PATTERN_MAX_BYTES: u64 = 67_108_864u64
+/// Default LRU budget for patterns inside `BrushLibrary` (128 MiB).
+pub const DEFAULT_PATTERN_CACHE_BYTES: u64 = 134_217_728u64
+
+priv const BT_INV_LN2: f32 = 1.4426950408889634f32
+
+/// Errors returned when constructing or caching brush tips and pattern tiles.
+@derive(Copy, Eq, Show)
+pub enum TipError {
+    InvalidDimensions
+    UnsupportedDepth
+    TruncatedData
+    BudgetExceeded
+    NotFound
+}
+
+/// Brush tip generator kind (computed procedural or sampled bitmap).
+@derive(Copy, Eq, Show)
+pub enum TipKind {
+    ComputedRound
+    Airbrush
+    Chalk
+    Pixel
+    Ink
+    Sampled
+}
+
+/// Horizontal/vertical tip mirror flags (avoids transposed boolean parameters).
+@derive(Copy, Eq, Show)
+pub struct TipFlip {
+    pub x: bool = false
+    pub y: bool = false
+}
+
+pub fn TipFlip.none() -> TipFlip { TipFlip {} }
+
+/// Options for converting raw `.abr` planar tip bytes into a `SampledTip`.
+@derive(Copy, Eq, Show)
+pub struct AbrTipOptions {
+    pub anti_alias: bool = true
+    /// When true, rescales 16-bit BE wire samples `0..=32768` to `0..=65535`.
+    pub wire_32768: bool = true
+    pub max_bytes: u64 = DEFAULT_TIP_MAX_BYTES
+}
+
+/// Parameters describing a computed procedural brush tip.
+@derive(Copy, Eq, Show)
+pub struct ComputedTip {
+    pub kind: TipKind = .ComputedRound
+    pub hardness: f32 = 0.8f32
+    pub angle_deg: f32 = 0.0f32
+    pub roundness: f32 = 1.0f32
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+}
+
+/// Sampled grayscale brush tip (1..=5000 px, 8-bit or little-endian 16-bit full
+/// range `0..=65535`) with a complete box-filtered mipmap pyramid down to `1x1`.
+///
+/// `0` is fully transparent and `255` (8-bit) / `65535` (16-bit) is fully opaque.
+/// Each mip level is stored contiguously so GPU upload can submit `mip_slice(l)`
+/// directly as `r8unorm` (8-bit) or `r16unorm`/`r16float` (16-bit).
+@derive(Eq, Show)
+pub struct SampledTip {
+    pub id: u64
+    pub name: str
+    pub w: u32
+    pub h: u32
+    /// Sample bit depth: `8` or `16`.
+    pub depth: u8
+    pub dims: Vec<(u32, u32)>
+    pub mips: Vec<Vec<u8>>
+    pub total_bytes: u64
+    pub anti_alias: bool = true
+}
+
+priv fn bt_validate_tip_dims(w: u32, h: u32, depth: u8) -> Result<u64, TipError> {
+    if w == 0u32 || h == 0u32 || w > MAX_BRUSH_TIP_DIM || h > MAX_BRUSH_TIP_DIM {
+        return .Err(.InvalidDimensions)
+    }
+    if depth != 8u8 && depth != 16u8 {
+        return .Err(.UnsupportedDepth)
+    }
+    let px = w.to_u64() * h.to_u64()
+    if px > MAX_BRUSH_TIP_PIXELS {
+        return .Err(.InvalidDimensions)
+    }
+    let bpp: u64 = if depth == 16u8 { 2u64 } else { 1u64 }
+    .Ok(bpp)
+}
+
+/// Returns the exact mip chain dimensions `(w, h)` from `(w, h)` down to `(1, 1)`
+/// using standard GPU `max(1, floor(d / 2))` halving.
+pub fn tip_mip_dims(w: u32, h: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if w == 0u32 || h == 0u32 || w > MAX_BRUSH_TIP_DIM || h > MAX_BRUSH_TIP_DIM {
+        return out
+    }
+    let cw = w
+    let ch = h
+    let count: u32 = 0u32
+    while count < MAX_TIP_MIP_LEVELS {
+        out.push((cw, ch))
+        count += 1u32
+        if cw == 1u32 && ch == 1u32 { break }
+        cw = if cw > 1u32 { cw >> 1u32 } else { 1u32 }
+        ch = if ch > 1u32 { ch >> 1u32 } else { 1u32 }
+    }
+    out
+}
+
+/// Computes the exact byte size of a `SampledTip` including its full mipmap
+/// pyramid without allocating. Rejects invalid dimensions or unsupported depths.
+pub fn estimate_tip_mip_bytes(w: u32, h: u32, depth: u8) -> Result<u64, TipError> {
+    let bpp = bt_validate_tip_dims(w, h, depth)?
+    let cw = w
+    let ch = h
+    let total: u64 = 0u64
+    let count: u32 = 0u32
+    while count < MAX_TIP_MIP_LEVELS {
+        let lvl = cw.to_u64() * ch.to_u64() * bpp
+        if lvl > std.u64.MAX - total {
+            return .Err(.BudgetExceeded)
+        }
+        total += lvl
+        count += 1u32
+        if cw == 1u32 && ch == 1u32 { break }
+        cw = if cw > 1u32 { cw >> 1u32 } else { 1u32 }
+        ch = if ch > 1u32 { ch >> 1u32 } else { 1u32 }
+    }
+    .Ok(total)
+}
+
+/// Box-downsamples an 8-bit grayscale mip level `(sw, sh)` to `(dw, dh)`.
+/// Trailing odd edge rows/columns are folded into the last output cell so no
+/// boundary texel is dropped and constant tips remain bit-exact.
+priv fn bt_downsample_u8(src: [u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let sw_u = sw.to_u64()
+    let dw_u = dw.to_u64()
+    let dh_u = dh.to_u64()
+    let dst = Vec.zeroed_u8(dw_u * dh_u)
+    if sw == dw * 2u32 && sh == dh * 2u32 {
+        let y: u64 = 0u64
+        while y < dh_u {
+            let r0 = (y * 2u64) * sw_u
+            let r1 = r0 + sw_u
+            let dr = y * dw_u
+            let x: u64 = 0u64
+            while x < dw_u {
+                let sx = x * 2u64
+                let sum = src[r0 + sx].to_u32()
+                    + src[r0 + sx + 1u64].to_u32()
+                    + src[r1 + sx].to_u32()
+                    + src[r1 + sx + 1u64].to_u32()
+                dst[dr + x] = ((sum + 2u32) >> 2u32).to_u8()
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return dst
+    }
+    let y: u32 = 0u32
+    while y < dh {
+        let y0 = if sh == 1u32 { 0u32 } else { y * 2u32 }
+        let y1 = if y + 1u32 == dh { sh } else { y0 + 2u32 }
+        let dr = y.to_u64() * dw_u
+        let x: u32 = 0u32
+        while x < dw {
+            let x0 = if sw == 1u32 { 0u32 } else { x * 2u32 }
+            let x1 = if x + 1u32 == dw { sw } else { x0 + 2u32 }
+            let sum: u32 = 0u32
+            let cnt: u32 = (y1 - y0) * (x1 - x0)
+            let sy = y0
+            while sy < y1 {
+                let sr = sy.to_u64() * sw_u
+                let sx = x0
+                while sx < x1 {
+                    sum += src[sr + sx.to_u64()].to_u32()
+                    sx += 1u32
+                }
+                sy += 1u32
+            }
+            dst[dr + x.to_u64()] = ((sum + (cnt >> 1u32)) / cnt).to_u8()
+            x += 1u32
+        }
+        y += 1u32
+    }
+    dst
+}
+
+/// Box-downsamples a little-endian 16-bit grayscale mip level `(sw, sh)` to `(dw, dh)`.
+priv fn bt_downsample_u16_le(src: [u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let sw_u = sw.to_u64()
+    let dw_u = dw.to_u64()
+    let dh_u = dh.to_u64()
+    let dst = Vec.zeroed_u8(dw_u * dh_u * 2u64)
+    if sw == dw * 2u32 && sh == dh * 2u32 {
+        let y: u64 = 0u64
+        while y < dh_u {
+            let r0 = (y * 2u64) * sw_u * 2u64
+            let r1 = r0 + sw_u * 2u64
+            let dr = y * dw_u * 2u64
+            let x: u64 = 0u64
+            while x < dw_u {
+                let sx = x * 4u64
+                let a = std.bytes.load_u16_le(src, r0 + sx).to_u32()
+                let b = std.bytes.load_u16_le(src, r0 + sx + 2u64).to_u32()
+                let c = std.bytes.load_u16_le(src, r1 + sx).to_u32()
+                let d = std.bytes.load_u16_le(src, r1 + sx + 2u64).to_u32()
+                let v = (a + b + c + d + 2u32) >> 2u32
+                let doff = dr + x * 2u64
+                dst[doff] = (v & 0xffu32).to_u8()
+                dst[doff + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return dst
+    }
+    let y: u32 = 0u32
+    while y < dh {
+        let y0 = if sh == 1u32 { 0u32 } else { y * 2u32 }
+        let y1 = if y + 1u32 == dh { sh } else { y0 + 2u32 }
+        let dr = y.to_u64() * dw_u * 2u64
+        let x: u32 = 0u32
+        while x < dw {
+            let x0 = if sw == 1u32 { 0u32 } else { x * 2u32 }
+            let x1 = if x + 1u32 == dw { sw } else { x0 + 2u32 }
+            let sum: u32 = 0u32
+            let cnt: u32 = (y1 - y0) * (x1 - x0)
+            let sy = y0
+            while sy < y1 {
+                let sr = sy.to_u64() * sw_u * 2u64
+                let sx = x0
+                while sx < x1 {
+                    sum += std.bytes.load_u16_le(src, sr + sx.to_u64() * 2u64).to_u32()
+                    sx += 1u32
+                }
+                sy += 1u32
+            }
+            let v = (sum + (cnt >> 1u32)) / cnt
+            let doff = dr + x.to_u64() * 2u64
+            dst[doff] = (v & 0xffu32).to_u8()
+            dst[doff + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+            x += 1u32
+        }
+        y += 1u32
+    }
+    dst
+}
+
+priv fn bt_build_sampled_tip(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    depth: u8,
+    move base: Vec<u8>,
+    anti_alias: bool,
+    max_bytes: u64,
+) -> Result<SampledTip, TipError> {
+    let total = estimate_tip_mip_bytes(w, h, depth)?
+    if total > max_bytes {
+        return .Err(.BudgetExceeded)
+    }
+    let bpp: u64 = if depth == 16u8 { 2u64 } else { 1u64 }
+    let need = w.to_u64() * h.to_u64() * bpp
+    if base.len() < need {
+        return .Err(.TruncatedData)
+    }
+    let b0 = move base
+    if b0.len() > need {
+        b0.truncate(need)
+    }
+    let dims = tip_mip_dims(w, h)
+    let mips: Vec<Vec<u8>> = Vec.with_capacity(dims.len())
+    mips.push(move b0)
+    let i: u64 = 1u64
+    while i < dims.len() {
+        let (sw, sh) = dims[i - 1u64]
+        let (dw, dh) = dims[i]
+        let next = if depth == 16u8 {
+            bt_downsample_u16_le(mips[i - 1u64].view_of(), sw, sh, dw, dh)
+        } else {
+            bt_downsample_u8(mips[i - 1u64].view_of(), sw, sh, dw, dh)
+        }
+        mips.push(move next)
+        i += 1u64
+    }
+    .Ok(SampledTip {
+        id,
+        name: name.clone(),
+        w,
+        h,
+        depth,
+        dims: move dims,
+        mips: move mips,
+        total_bytes: total,
+        anti_alias,
+    })
+}
+
+/// Builds a mipmapped 8-bit `SampledTip` taking ownership of `data` (avoids a
+/// duplicate base-level allocation for large 5,000 px tips).
+pub fn SampledTip.from_u8_owned(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    move data: Vec<u8>,
+    anti_alias: bool = true,
+    max_bytes: u64 = DEFAULT_TIP_MAX_BYTES,
+) -> Result<SampledTip, TipError> {
+    bt_build_sampled_tip(id, name, w, h, 8u8, move data, anti_alias, max_bytes)
+}
+
+/// Builds a mipmapped 8-bit `SampledTip` by copying `data` after checking `max_bytes`.
+pub fn SampledTip.from_u8(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    data: [u8],
+    anti_alias: bool = true,
+    max_bytes: u64 = DEFAULT_TIP_MAX_BYTES,
+) -> Result<SampledTip, TipError> {
+    let total = estimate_tip_mip_bytes(w, h, 8u8)?
+    if total > max_bytes { return .Err(.BudgetExceeded) }
+    let need = w.to_u64() * h.to_u64()
+    if data.len() < need { return .Err(.TruncatedData) }
+    let base = Vec.zeroed_u8(need)
+    base.copy_from_slice(0u64, data, 0u64, need)
+    bt_build_sampled_tip(id, name, w, h, 8u8, move base, anti_alias, max_bytes)
+}
+
+/// Builds a mipmapped full-range 16-bit LE `SampledTip` taking ownership of `data`.
+pub fn SampledTip.from_u16_le_owned(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    move data: Vec<u8>,
+    anti_alias: bool = true,
+    max_bytes: u64 = DEFAULT_TIP_MAX_BYTES,
+) -> Result<SampledTip, TipError> {
+    bt_build_sampled_tip(id, name, w, h, 16u8, move data, anti_alias, max_bytes)
+}
+
+/// Builds a mipmapped full-range 16-bit LE `SampledTip` by copying `data`.
+pub fn SampledTip.from_u16_le(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    data: [u8],
+    anti_alias: bool = true,
+    max_bytes: u64 = DEFAULT_TIP_MAX_BYTES,
+) -> Result<SampledTip, TipError> {
+    let total = estimate_tip_mip_bytes(w, h, 16u8)?
+    if total > max_bytes { return .Err(.BudgetExceeded) }
+    let need = w.to_u64() * h.to_u64() * 2u64
+    if data.len() < need { return .Err(.TruncatedData) }
+    let base = Vec.zeroed_u8(need)
+    base.copy_from_slice(0u64, data, 0u64, need)
+    bt_build_sampled_tip(id, name, w, h, 16u8, move base, anti_alias, max_bytes)
+}
+
+/// Converts uncompressed row-major `.abr` planar tip bytes (matching
+/// `codec_presets.SampledBrushTip`) into a mipmapped `SampledTip`:
+/// - `depth == 1`: MSB-first 1-bit bitmap expanded to 8-bit (`0` / `255`).
+/// - `depth == 8`: 8-bit grayscale (`0..=255`).
+/// - `depth == 16`: big-endian `u16`; when `wire_32768` is true, rescales
+///   `0..=32768` to full-range `0..=65535` via `pat16_to_u16`.
+pub fn SampledTip.from_abr_raw(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    depth: u16,
+    data: [u8],
+    options: AbrTipOptions = AbrTipOptions {},
+) -> Result<SampledTip, TipError> {
+    let anti_alias = options.anti_alias
+    let wire_32768 = options.wire_32768
+    let max_bytes = options.max_bytes
+    if depth == 8u16 {
+        return SampledTip.from_u8(id, name, w, h, data, anti_alias, max_bytes)
+    }
+    if depth == 16u16 {
+        let total = estimate_tip_mip_bytes(w, h, 16u8)?
+        if total > max_bytes { return .Err(.BudgetExceeded) }
+        let px = w.to_u64() * h.to_u64()
+        let need = px * 2u64
+        if data.len() < need { return .Err(.TruncatedData) }
+        let base = Vec.zeroed_u8(need)
+        let i: u64 = 0u64
+        while i < px {
+            let o = i * 2u64
+            let raw = (data[o].to_u32() << 8u32) | data[o + 1u64].to_u32()
+            let full = if wire_32768 { pat16_to_u16(raw) } else { raw.to_u16() }
+            base[o] = (full & 0xffu16).to_u8()
+            base[o + 1u64] = ((full >> 8u16) & 0xffu16).to_u8()
+            i += 1u64
+        }
+        return bt_build_sampled_tip(id, name, w, h, 16u8, move base, anti_alias, max_bytes)
+    }
+    if depth == 1u16 {
+        let total = estimate_tip_mip_bytes(w, h, 8u8)?
+        if total > max_bytes { return .Err(.BudgetExceeded) }
+        let wu = w.to_u64()
+        let hu = h.to_u64()
+        let rb = ((wu - 1u64) / 8u64) + 1u64
+        if data.len() < rb * hu { return .Err(.TruncatedData) }
+        let base = Vec.zeroed_u8(wu * hu)
+        let y: u64 = 0u64
+        while y < hu {
+            let sr = y * rb
+            let dr = y * wu
+            let x: u64 = 0u64
+            while x < wu {
+                let b = data[sr + (x >> 3u64)]
+                let sh = (7u64 - (x & 7u64)).to_u8()
+                if ((b >> sh) & 1u8) != 0u8 {
+                    base[dr + x] = 255u8
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return bt_build_sampled_tip(id, name, w, h, 8u8, move base, anti_alias, max_bytes)
+    }
+    .Err(.UnsupportedDepth)
+}
+
+pub fn SampledTip.mip_count(t: SampledTip) -> u32 {
+    t.mips.len().to_u32()
+}
+
+pub fn SampledTip.is_16bit(t: SampledTip) -> bool {
+    t.depth == 16u8
+}
+
+pub fn SampledTip.memory_bytes(t: SampledTip) -> u64 {
+    t.total_bytes
+}
+
+pub fn SampledTip.mip_dim(t: SampledTip, level: u32) -> Option<(u32, u32)> {
+    let lu = level.to_u64()
+    if lu >= t.dims.len() { .None } else { .Some(t.dims[lu]) }
+}
+
+pub fn SampledTip.mip_slice(t: SampledTip, level: u32) -> Option<[u8]> from { t } {
+    let lu = level.to_u64()
+    if lu >= t.mips.len() { .None } else { .Some(t.mips[lu].view_of()) }
+}
+
+/// Computes the aspect-preserving normalized half-extents `(sx, sy)` in `(0, 1]`
+/// where `max(sx, sy) == 1.0`.
+pub fn SampledTip.aspect_scale(t: SampledTip) -> (f32, f32) {
+    if t.w == 0u32 || t.h == 0u32 { return (1.0f32, 1.0f32) }
+    if t.w >= t.h {
+        (1.0f32, t.h.to_f32() / t.w.to_f32())
+    } else {
+        (t.w.to_f32() / t.h.to_f32(), 1.0f32)
+    }
+}
+
+/// Selects the continuous mip LOD for a tip of `(tip_w, tip_h)` stamped into a
+/// dab with semi-axes `(rx, ry)` in canvas pixels (aspect-preserving mapping).
+pub fn select_tip_lod(tip_w: u32, tip_h: u32, rx: f32, ry: f32, max_level: u32) -> f32 {
+    if max_level == 0u32 || tip_w == 0u32 || tip_h == 0u32 { return 0.0f32 }
+    let md = if tip_w >= tip_h { tip_w.to_f32() } else { tip_h.to_f32() }
+    let dx = safe_clamp_f32(rx * 2.0f32, 0.25f32, 1.0e6f32, 1.0f32)
+    let dy = safe_clamp_f32(ry * 2.0f32, 0.25f32, 1.0e6f32, 1.0f32)
+    let min_d = if dx < dy { dx } else { dy }
+    let footprint = md / min_d
+    if !(footprint > 1.0f32) { return 0.0f32 }
+    let lod = std.f32.ln(footprint) * BT_INV_LN2
+    safe_clamp_f32(lod, 0.0f32, max_level.to_f32(), 0.0f32)
+}
+
+@inline
+priv fn bt_fetch_texel(buf: [u8], depth: u8, mw: u32, mh: u32, x: i32, y: i32) -> f32 {
+    if x < 0i32 || y < 0i32 || x >= mw.to_i32() || y >= mh.to_i32() {
+        return 0.0f32
+    }
+    let idx = y.to_u64() * mw.to_u64() + x.to_u64()
+    if depth == 16u8 {
+        std.bytes.load_u16_le(buf, idx * 2u64).to_f32() * INV_65535_F32
+    } else {
+        buf[idx].to_f32() * INV_255_F32
+    }
+}
+
+/// Samples a single mip level at UV `(u, v)` in `[0, 1]^2` with a transparent
+/// zero border. Uses bilinear filtering when `t.anti_alias` is true, else nearest.
+pub fn SampledTip.sample_mip_bilinear(t: SampledTip, level: u32, u: f32, v: f32) -> f32 {
+    if t.mips.is_empty() { return 0.0f32 }
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) { return 0.0f32 }
+    if u < 0.0f32 || u > 1.0f32 || v < 0.0f32 || v > 1.0f32 { return 0.0f32 }
+    let last = t.mips.len() - 1u64
+    let lu = if level.to_u64() > last { last } else { level.to_u64() }
+    let (mw, mh) = t.dims[lu]
+    let buf = t.mips[lu].view_of()
+    if !t.anti_alias {
+        let ix = std.f32.floor(u * mw.to_f32()).to_i32()
+        let iy = std.f32.floor(v * mh.to_f32()).to_i32()
+        let cx = if ix >= mw.to_i32() { mw.to_i32() - 1i32 } else { ix }
+        let cy = if iy >= mh.to_i32() { mh.to_i32() - 1i32 } else { iy }
+        return bt_fetch_texel(buf, t.depth, mw, mh, cx, cy)
+    }
+    let fx = u * mw.to_f32() - 0.5f32
+    let fy = v * mh.to_f32() - 0.5f32
+    let x0f = std.f32.floor(fx)
+    let y0f = std.f32.floor(fy)
+    let x0 = x0f.to_i32()
+    let y0 = y0f.to_i32()
+    let tx = fx - x0f
+    let ty = fy - y0f
+    let s00 = bt_fetch_texel(buf, t.depth, mw, mh, x0, y0)
+    let s10 = bt_fetch_texel(buf, t.depth, mw, mh, x0 + 1i32, y0)
+    let s01 = bt_fetch_texel(buf, t.depth, mw, mh, x0, y0 + 1i32)
+    let s11 = bt_fetch_texel(buf, t.depth, mw, mh, x0 + 1i32, y0 + 1i32)
+    let top = s00 + (s10 - s00) * tx
+    let bot = s01 + (s11 - s01) * tx
+    clamp01_f32(top + (bot - top) * ty)
+}
+
+/// Trilinearly samples the mipmap pyramid at UV `(u, v)` in `[0, 1]^2` and `lod`.
+pub fn SampledTip.sample_trilinear(t: SampledTip, u: f32, v: f32, lod: f32) -> f32 {
+    if t.mips.is_empty() { return 0.0f32 }
+    if !(u >= 0.0f32 && u <= 1.0f32 && v >= 0.0f32 && v <= 1.0f32) { return 0.0f32 }
+    let last = (t.mips.len() - 1u64).to_u32()
+    if last == 0u32 || !(lod > 0.0f32) {
+        return t.sample_mip_bilinear(0u32, u, v)
+    }
+    let last_f = last.to_f32()
+    if lod >= last_f {
+        return t.sample_mip_bilinear(last, u, v)
+    }
+    let l0f = std.f32.floor(lod)
+    let l0 = l0f.to_u32()
+    let frac = lod - l0f
+    let a = t.sample_mip_bilinear(l0, u, v)
+    if frac < 1.0e-4f32 { return a }
+    let b = t.sample_mip_bilinear(l0 + 1u32, u, v)
+    clamp01_f32(a + (b - a) * frac)
+}
+
+/// Samples a `SampledTip` in dab-normalized coordinates `(nx, ny)` in `[-1, 1]^2`,
+/// preserving the tip's native aspect ratio and honoring `flip_x` / `flip_y`.
+pub fn SampledTip.sample_local(
+    t: SampledTip,
+    nx: f32,
+    ny: f32,
+    flip: TipFlip,
+    lod: f32,
+) -> f32 {
+    let (sx, sy) = t.aspect_scale()
+    let ax = if flip.x { -nx } else { nx }
+    let ay = if flip.y { -ny } else { ny }
+    if std.f32.abs(ax) > sx || std.f32.abs(ay) > sy { return 0.0f32 }
+    let u = (ax / sx) * 0.5f32 + 0.5f32
+    let v = (ay / sy) * 0.5f32 + 0.5f32
+    t.sample_trilinear(u, v, lod)
+}
+
+/// Evaluates a computed procedural tip at dab-normalized `(nx, ny)` (`lx/rx, ly/ry`).
+pub fn eval_computed_tip(
+    kind: TipKind,
+    nx: f32,
+    ny: f32,
+    hardness: f32,
+    aa: f32,
+    size_eff: f32,
+    px: i32,
+    py: i32,
+    pix_cx: i32,
+    pix_cy: i32,
+    flip: TipFlip,
+    seed: u32,
+) -> f32 {
+    let fx = if flip.x { -nx } else { nx }
+    let fy = if flip.y { -ny } else { ny }
+    let d2 = fx * fx + fy * fy
+    let bt = match kind {
+        .ComputedRound | .Sampled => BrushTip.Round,
+        .Airbrush => BrushTip.Airbrush,
+        .Chalk => BrushTip.Chalk,
+        .Pixel => BrushTip.Pixel,
+        .Ink => BrushTip.Ink,
+    }
+    let sx = if flip.x { 2i32 * pix_cx - px } else { px }
+    let sy = if flip.y { 2i32 * pix_cy - py } else { py }
+    br_eval_tip(bt, d2, hardness, aa, size_eff, sx, sy, pix_cx, pix_cy, seed)
+}
+
+/// Evaluates a `ComputedTip` struct at canvas offset `(dx, dy)` from the dab center
+/// for a dab of `diameter` pixels.
+pub fn ComputedTip.eval_at(
+    ct: ComputedTip,
+    diameter: f32,
+    dx: f32,
+    dy: f32,
+    px: i32,
+    py: i32,
+    pix_cx: i32,
+    pix_cy: i32,
+    seed: u32,
+) -> f32 {
+    let sz = safe_clamp_f32(diameter, 1.0f32, MAX_BRUSH_TIP_DIM.to_f32(), 24.0f32)
+    let rx = sz * 0.5f32
+    let rnd = safe_clamp_f32(ct.roundness, 0.01f32, 1.0f32, 1.0f32)
+    let ry = if rx * rnd < 0.25f32 { 0.25f32 } else { rx * rnd }
+    let ang = safe_clamp_f32(ct.angle_deg, -36000.0f32, 36000.0f32, 0.0f32) * (std.f32.PI / 180.0f32)
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let lx = dx * cs + dy * sn
+    let ly = -dx * sn + dy * cs
+    let min_r = if ry < 0.5f32 { 0.5f32 } else { ry }
+    let aa = if 1.0f32 / min_r > 1.0f32 { 1.0f32 } else { 1.0f32 / min_r }
+    eval_computed_tip(ct.kind, lx / rx, ly / ry, ct.hardness, aa, sz, px, py, pix_cx, pix_cy, TipFlip { x: ct.flip_x, y: ct.flip_y }, seed)
+}
+
+/// Computes the tight integer pixel AABB of a rotated dab (ellipse for computed
+/// tips, oriented rectangle for sampled tips) padded by 1.5 px for AA.
+pub fn dab_aabb(
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    cos_a: f32,
+    sin_a: f32,
+    is_sampled: bool,
+) -> IRect {
+    if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) { return IRect.empty() }
+    if !std.f32.is_finite(rx) || !std.f32.is_finite(ry) || rx <= 0.0f32 || ry <= 0.0f32 {
+        return IRect.empty()
+    }
+    let ca = if std.f32.is_finite(cos_a) { cos_a } else { 1.0f32 }
+    let sa = if std.f32.is_finite(sin_a) { sin_a } else { 0.0f32 }
+    let (ex, ey) = if is_sampled {
+        (
+            std.f32.abs(rx * ca) + std.f32.abs(ry * sa),
+            std.f32.abs(rx * sa) + std.f32.abs(ry * ca),
+        )
+    } else {
+        (
+            std.f32.hypot(rx * ca, ry * sa),
+            std.f32.hypot(rx * sa, ry * ca),
+        )
+    }
+    let px = ex.to_f64() + 1.5f64
+    let py = ey.to_f64() + 1.5f64
+    let cxf = cx.to_f64()
+    let cyf = cy.to_f64()
+    if !br_coord_ok(cxf, cyf) { return IRect.empty() }
+    let x0 = br_f64_floor_i32(cxf - px)
+    let y0 = br_f64_floor_i32(cyf - py)
+    let x1 = br_f64_ceil_i32(cxf + px)
+    let y1 = br_f64_ceil_i32(cyf + py)
+    let w = x1.to_i64() - x0.to_i64()
+    let h = y1.to_i64() - y0.to_i64()
+    if w <= 0i64 || h <= 0i64 { return IRect.empty() }
+    IRect.new(x0, y0, tl_clamp_i64_to_i32(w), tl_clamp_i64_to_i32(h))
+}
+
+// ============================================================================
+// Repeating PatternTile (brush texture & Pattern Stamp)
+// ============================================================================
+
+/// Repeating 8- or 16-bit (LE, full-range) grayscale or straight-alpha RGBA
+/// pattern tile for brush texturing and Pattern Stamp.
+@derive(Eq, Show)
+pub struct PatternTile {
+    pub id: u64
+    pub name: str
+    pub w: u32
+    pub h: u32
+    /// `1` (grayscale) or `4` (straight RGBA).
+    pub channels: u8
+    /// `8` or `16` (little-endian full-range `0..=65535`).
+    pub depth: u8
+    pub data: Vec<u8>
+}
+
+priv fn bt_make_pattern(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    channels: u8,
+    depth: u8,
+    data: [u8],
+    max_bytes: u64,
+) -> Result<PatternTile, TipError> {
+    if w == 0u32 || h == 0u32 || w > MAX_PATTERN_DIM || h > MAX_PATTERN_DIM {
+        return .Err(.InvalidDimensions)
+    }
+    if (channels != 1u8 && channels != 4u8) || (depth != 8u8 && depth != 16u8) {
+        return .Err(.UnsupportedDepth)
+    }
+    let bpc: u64 = if depth == 16u8 { 2u64 } else { 1u64 }
+    let need = std.u64.saturating_mul(w.to_u64() * h.to_u64(), channels.to_u64() * bpc)
+    if need > max_bytes { return .Err(.BudgetExceeded) }
+    if data.len() < need { return .Err(.TruncatedData) }
+    let buf = Vec.zeroed_u8(need)
+    buf.copy_from_slice(0u64, data, 0u64, need)
+    .Ok(PatternTile { id, name: name.clone(), w, h, channels, depth, data: move buf })
+}
+
+pub fn PatternTile.from_gray8(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    data: [u8],
+    max_bytes: u64 = DEFAULT_PATTERN_MAX_BYTES,
+) -> Result<PatternTile, TipError> {
+    bt_make_pattern(id, name, w, h, 1u8, 8u8, data, max_bytes)
+}
+
+pub fn PatternTile.from_gray16_le(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    data: [u8],
+    max_bytes: u64 = DEFAULT_PATTERN_MAX_BYTES,
+) -> Result<PatternTile, TipError> {
+    bt_make_pattern(id, name, w, h, 1u8, 16u8, data, max_bytes)
+}
+
+pub fn PatternTile.from_rgba8(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    data: [u8],
+    max_bytes: u64 = DEFAULT_PATTERN_MAX_BYTES,
+) -> Result<PatternTile, TipError> {
+    bt_make_pattern(id, name, w, h, 4u8, 8u8, data, max_bytes)
+}
+
+pub fn PatternTile.from_rgba16_le(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    data: [u8],
+    max_bytes: u64 = DEFAULT_PATTERN_MAX_BYTES,
+) -> Result<PatternTile, TipError> {
+    bt_make_pattern(id, name, w, h, 4u8, 16u8, data, max_bytes)
+}
+
+/// Converts a 16-bit big-endian `.pat` wire grayscale tile (`0..=32768`) to
+/// full-range `0..=65535` little-endian `PatternTile` (B-m14).
+pub fn PatternTile.from_pat16_be_gray(
+    id: u64,
+    name: str,
+    w: u32,
+    h: u32,
+    data: [u8],
+    max_bytes: u64 = DEFAULT_PATTERN_MAX_BYTES,
+) -> Result<PatternTile, TipError> {
+    if w == 0u32 || h == 0u32 || w > MAX_PATTERN_DIM || h > MAX_PATTERN_DIM {
+        return .Err(.InvalidDimensions)
+    }
+    let px = w.to_u64() * h.to_u64()
+    let need = px * 2u64
+    if need > max_bytes { return .Err(.BudgetExceeded) }
+    if data.len() < need { return .Err(.TruncatedData) }
+    let buf = Vec.zeroed_u8(need)
+    let i: u64 = 0u64
+    while i < px {
+        let o = i * 2u64
+        let raw = (data[o].to_u32() << 8u32) | data[o + 1u64].to_u32()
+        let full = pat16_to_u16(raw)
+        buf[o] = (full & 0xffu16).to_u8()
+        buf[o + 1u64] = ((full >> 8u16) & 0xffu16).to_u8()
+        i += 1u64
+    }
+    .Ok(PatternTile { id, name: name.clone(), w, h, channels: 1u8, depth: 16u8, data: move buf })
+}
+
+pub fn PatternTile.memory_bytes(p: PatternTile) -> u64 {
+    p.data.len()
+}
+
+@inline
+priv fn bt_wrap_idx(i: i64, n: u32) -> u64 {
+    let ni = n.to_i64()
+    let r = i % ni
+    (if r < 0i64 { r + ni } else { r }).to_u64()
+}
+
+priv fn bt_pat_fetch_rgba(p: PatternTile, x: u64, y: u64) -> (f32, f32, f32, f32) {
+    let idx = y * p.w.to_u64() + x
+    let d = p.data.view_of()
+    if p.channels == 1u8 {
+        let g = if p.depth == 16u8 {
+            std.bytes.load_u16_le(d, idx * 2u64).to_f32() * INV_65535_F32
+        } else {
+            d[idx].to_f32() * INV_255_F32
+        }
+        (g, g, g, 1.0f32)
+    } else if p.depth == 16u8 {
+        let o = idx * 8u64
+        (
+            std.bytes.load_u16_le(d, o).to_f32() * INV_65535_F32,
+            std.bytes.load_u16_le(d, o + 2u64).to_f32() * INV_65535_F32,
+            std.bytes.load_u16_le(d, o + 4u64).to_f32() * INV_65535_F32,
+            std.bytes.load_u16_le(d, o + 6u64).to_f32() * INV_65535_F32,
+        )
+    } else {
+        let o = idx * 4u64
+        (
+            d[o].to_f32() * INV_255_F32,
+            d[o + 1u64].to_f32() * INV_255_F32,
+            d[o + 2u64].to_f32() * INV_255_F32,
+            d[o + 3u64].to_f32() * INV_255_F32,
+        )
+    }
+}
+
+/// Wrapped bilinear straight-alpha RGBA sample of `p` at canvas-space `(x, y)`
+/// scaled by `scale` (`1.0` = 1:1 texel-to-pixel).
+pub fn PatternTile.sample_rgba(p: PatternTile, x: f64, y: f64, scale: f32) -> (f32, f32, f32, f32) {
+    if p.w == 0u32 || p.h == 0u32 || p.data.is_empty() {
+        return (1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return bt_pat_fetch_rgba(p, 0u64, 0u64)
+    }
+    let sc = safe_clamp_f32(scale, 0.01f32, 100.0f32, 1.0f32).to_f64()
+    let fx = x / sc - 0.5f64
+    let fy = y / sc - 0.5f64
+    let wf = p.w.to_f64()
+    let hf = p.h.to_f64()
+    let rx = fx - std.f64.floor(fx / wf) * wf
+    let ry = fy - std.f64.floor(fy / hf) * hf
+    let x0f = std.f64.floor(rx)
+    let y0f = std.f64.floor(ry)
+    let tx = (rx - x0f).to_f32()
+    let ty = (ry - y0f).to_f32()
+    let x0 = bt_wrap_idx(x0f.to_i64(), p.w)
+    let y0 = bt_wrap_idx(y0f.to_i64(), p.h)
+    let x1 = if x0 + 1u64 < p.w.to_u64() { x0 + 1u64 } else { 0u64 }
+    let y1 = if y0 + 1u64 < p.h.to_u64() { y0 + 1u64 } else { 0u64 }
+    let c00 = bt_pat_fetch_rgba(p, x0, y0)
+    let c10 = bt_pat_fetch_rgba(p, x1, y0)
+    let c01 = bt_pat_fetch_rgba(p, x0, y1)
+    let c11 = bt_pat_fetch_rgba(p, x1, y1)
+    let w00 = (1.0f32 - tx) * (1.0f32 - ty)
+    let w10 = tx * (1.0f32 - ty)
+    let w01 = (1.0f32 - tx) * ty
+    let w11 = tx * ty
+    let a = c00.3 * w00 + c10.3 * w10 + c01.3 * w01 + c11.3 * w11
+    if a <= 1.0e-6f32 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let pr = c00.0 * c00.3 * w00 + c10.0 * c10.3 * w10 + c01.0 * c01.3 * w01 + c11.0 * c11.3 * w11
+    let pg = c00.1 * c00.3 * w00 + c10.1 * c10.3 * w10 + c01.1 * c01.3 * w01 + c11.1 * c11.3 * w11
+    let pb = c00.2 * c00.3 * w00 + c10.2 * c10.3 * w10 + c01.2 * c01.3 * w01 + c11.2 * c11.3 * w11
+    let inv = 1.0f32 / a
+    (clamp01_f32(pr * inv), clamp01_f32(pg * inv), clamp01_f32(pb * inv), clamp01_f32(a))
+}
+
+/// Wrapped bilinear grayscale texture sample in `[0, 1]` with `brightness` in
+/// `[-1, 1]`, `contrast` in `[-1, 1]`, and optional `invert`.
+pub fn PatternTile.sample_gray(
+    p: PatternTile,
+    x: f64,
+    y: f64,
+    scale: f32,
+    brightness: f32,
+    contrast: f32,
+    invert: bool,
+) -> f32 {
+    let c = p.sample_rgba(x, y, scale)
+    let g = if p.channels == 1u8 {
+        c.0
+    } else {
+        (0.299f32 * c.0 + 0.587f32 * c.1 + 0.114f32 * c.2) * c.3
+    }
+    let v = if invert { 1.0f32 - g } else { g }
+    let br = safe_clamp_f32(brightness, -1.0f32, 1.0f32, 0.0f32)
+    let ct = safe_clamp_f32(contrast, -1.0f32, 1.0f32, 0.0f32)
+    let vb = v + br
+    let factor = if ct >= 0.0f32 {
+        let denom = 1.0f32 - ct * 0.95f32
+        1.0f32 / denom
+    } else {
+        1.0f32 + ct
+    }
+    clamp01_f32((vb - 0.5f32) * factor + 0.5f32)
+}
+
+// ============================================================================
+// Bounded LRU TipCache & BrushLibrary
+// ============================================================================
+
+priv struct BtTipSlot {
+    tip: SampledTip
+    stamp: u64
+}
+
+/// Bounded LRU cache of `SampledTip`s keyed by `id: u64`.
+pub struct TipCache {
+    priv items: Vec<BtTipSlot>
+    priv index: Map<u64, u64>
+    priv clock: u64
+    pub used_bytes: u64
+    pub max_bytes: u64
+}
+
+pub fn TipCache.new(max_bytes: u64 = DEFAULT_TIP_CACHE_BYTES) -> TipCache {
+    TipCache {
+        items: [],
+        index: Map.new<u64, u64>(),
+        clock: 0u64,
+        used_bytes: 0u64,
+        max_bytes,
+    }
+}
+
+pub fn TipCache.len(c: TipCache) -> u64 { c.items.len() }
+pub fn TipCache.is_empty(c: TipCache) -> bool { c.items.is_empty() }
+
+pub fn TipCache.find(c: TipCache, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    c.index.lookup(id)
+}
+
+pub fn TipCache.touch(mut c: TipCache, id: u64) -> bool {
+    let .Some(idx) = c.index.lookup(id) else { return false }
+    c.clock = std.u64.saturating_add(c.clock, 1u64)
+    c.items[idx].stamp = c.clock
+    true
+}
+
+priv fn bt_cache_remove_at(mut c: TipCache, idx: u64) {
+    let last = c.items.len() - 1u64
+    let removed_id = c.items[idx].tip.id
+    let removed_bytes = c.items[idx].tip.total_bytes
+    let _ = c.index.remove(removed_id)
+    if c.used_bytes >= removed_bytes {
+        c.used_bytes -= removed_bytes
+    } else {
+        c.used_bytes = 0u64
+    }
+    if (try c.items.swap_remove(idx)) is .Err(_) { return }
+    if idx < last {
+        let moved_id = c.items[idx].tip.id
+        c.index.insert(moved_id, idx)
+    }
+}
+
+pub fn TipCache.remove(mut c: TipCache, id: u64) -> bool {
+    let .Some(idx) = c.index.lookup(id) else { return false }
+    bt_cache_remove_at(mut c, idx)
+    true
+}
+
+pub fn TipCache.clear(mut c: TipCache) {
+    c.items.clear()
+    c.index.clear()
+    c.used_bytes = 0u64
+}
+
+/// Inserts `tip`, evicting least-recently-used entries until it fits inside
+/// `max_bytes`. Rejects a single tip larger than `max_bytes` without evicting.
+pub fn TipCache.insert(mut c: TipCache, move tip: SampledTip) -> Result<u64, TipError> {
+    let need = tip.total_bytes
+    if need > c.max_bytes { return .Err(.BudgetExceeded) }
+    let id = tip.id
+    let _ = c.remove(id)
+    while !c.items.is_empty() && c.used_bytes > c.max_bytes - need {
+        let best_i: u64 = 0u64
+        let best_s: u64 = c.items[0u64].stamp
+        let i: u64 = 1u64
+        while i < c.items.len() {
+            if c.items[i].stamp < best_s {
+                best_s = c.items[i].stamp
+                best_i = i
+            }
+            i += 1u64
+        }
+        bt_cache_remove_at(mut c, best_i)
+    }
+    c.clock = std.u64.saturating_add(c.clock, 1u64)
+    let idx = c.items.len()
+    c.items.push(BtTipSlot { tip: move tip, stamp: c.clock })
+    c.index.insert(id, idx)
+    c.used_bytes += need
+    .Ok(idx)
+}
+
+pub fn TipCache.tip_dims_at(c: TipCache, idx: u64) -> (u32, u32, u32) {
+    if idx >= c.items.len() { return (0u32, 0u32, 0u32) }
+    let t = c.items[idx].tip
+    let last = if t.mips.is_empty() { 0u32 } else { (t.mips.len() - 1u64).to_u32() }
+    (t.w, t.h, last)
+}
+
+pub fn TipCache.sample_local_at(
+    c: TipCache,
+    idx: u64,
+    nx: f32,
+    ny: f32,
+    flip: TipFlip,
+    lod: f32,
+) -> f32 {
+    if idx >= c.items.len() { return 0.0f32 }
+    c.items[idx].tip.sample_local(nx, ny, flip, lod)
+}
+
+priv struct BtPatSlot {
+    pat: PatternTile
+    stamp: u64
+}
+
+/// Shared zero-copy-borrow resource bundle of sampled tips and pattern tiles
+/// passed to `StrokeSessionV2` and special brushes. An empty library allocates
+/// zero bytes.
+pub struct BrushLibrary {
+    pub tips: TipCache
+    priv pats: Vec<BtPatSlot>
+    priv pat_index: Map<u64, u64>
+    priv pat_clock: u64
+    pub pat_used_bytes: u64
+    pub pat_max_bytes: u64
+}
+
+pub fn BrushLibrary.new(
+    tip_max_bytes: u64 = DEFAULT_TIP_CACHE_BYTES,
+    pat_max_bytes: u64 = DEFAULT_PATTERN_CACHE_BYTES,
+) -> BrushLibrary {
+    BrushLibrary {
+        tips: TipCache.new(tip_max_bytes),
+        pats: [],
+        pat_index: Map.new<u64, u64>(),
+        pat_clock: 0u64,
+        pat_used_bytes: 0u64,
+        pat_max_bytes,
+    }
+}
+
+pub fn BrushLibrary.empty() -> BrushLibrary {
+    BrushLibrary.new(DEFAULT_TIP_CACHE_BYTES, DEFAULT_PATTERN_CACHE_BYTES)
+}
+
+pub fn BrushLibrary.insert_tip(mut lib: BrushLibrary, move tip: SampledTip) -> Result<u64, TipError> {
+    lib.tips.insert(move tip)
+}
+
+pub fn BrushLibrary.find_pattern(lib: BrushLibrary, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    lib.pat_index.lookup(id)
+}
+
+pub fn BrushLibrary.find_pattern_by_name(lib: BrushLibrary, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < lib.pats.len() {
+        if lib.pats[i].pat.name == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_pat_remove_at(mut lib: BrushLibrary, idx: u64) {
+    let last = lib.pats.len() - 1u64
+    let rid = lib.pats[idx].pat.id
+    let rb = lib.pats[idx].pat.memory_bytes()
+    let _ = lib.pat_index.remove(rid)
+    lib.pat_used_bytes = if lib.pat_used_bytes >= rb { lib.pat_used_bytes - rb } else { 0u64 }
+    if (try lib.pats.swap_remove(idx)) is .Err(_) { return }
+    if idx < last {
+        lib.pat_index.insert(lib.pats[idx].pat.id, idx)
+    }
+}
+
+pub fn BrushLibrary.remove_pattern(mut lib: BrushLibrary, id: u64) -> bool {
+    let .Some(idx) = lib.pat_index.lookup(id) else { return false }
+    bt_pat_remove_at(mut lib, idx)
+    true
+}
+
+pub fn BrushLibrary.insert_pattern(mut lib: BrushLibrary, move pat: PatternTile) -> Result<u64, TipError> {
+    let need = pat.memory_bytes()
+    if need > lib.pat_max_bytes { return .Err(.BudgetExceeded) }
+    let id = pat.id
+    let _ = lib.remove_pattern(id)
+    while !lib.pats.is_empty() && lib.pat_used_bytes > lib.pat_max_bytes - need {
+        let best_i: u64 = 0u64
+        let best_s: u64 = lib.pats[0u64].stamp
+        let i: u64 = 1u64
+        while i < lib.pats.len() {
+            if lib.pats[i].stamp < best_s {
+                best_s = lib.pats[i].stamp
+                best_i = i
+            }
+            i += 1u64
+        }
+        bt_pat_remove_at(mut lib, best_i)
+    }
+    lib.pat_clock = std.u64.saturating_add(lib.pat_clock, 1u64)
+    let idx = lib.pats.len()
+    lib.pats.push(BtPatSlot { pat: move pat, stamp: lib.pat_clock })
+    lib.pat_index.insert(id, idx)
+    lib.pat_used_bytes += need
+    .Ok(idx)
+}
+
+pub fn BrushLibrary.sample_pattern_gray_at(
+    lib: BrushLibrary,
+    idx: u64,
+    x: f64,
+    y: f64,
+    scale: f32,
+    brightness: f32,
+    contrast: f32,
+    invert: bool,
+) -> f32 {
+    if idx >= lib.pats.len() { return 1.0f32 }
+    lib.pats[idx].pat.sample_gray(x, y, scale, brightness, contrast, invert)
+}
+
+pub fn BrushLibrary.sample_pattern_rgba_at(
+    lib: BrushLibrary,
+    idx: u64,
+    x: f64,
+    y: f64,
+    scale: f32,
+) -> (f32, f32, f32, f32) {
+    if idx >= lib.pats.len() { return (1.0f32, 1.0f32, 1.0f32, 1.0f32) }
+    lib.pats[idx].pat.sample_rgba(x, y, scale)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "brush_tips: 5000px mip pyramid, memory caps, 8/16-bit and abr conversion" {
+    // Dimension and depth guards.
+    assert estimate_tip_mip_bytes(0u32, 16u32, 8u8) == .Err(.InvalidDimensions)
+    assert estimate_tip_mip_bytes(5001u32, 1u32, 8u8) == .Err(.InvalidDimensions)
+    assert estimate_tip_mip_bytes(1u32, 5001u32, 16u8) == .Err(.InvalidDimensions)
+    assert estimate_tip_mip_bytes(16u32, 16u32, 32u8) == .Err(.UnsupportedDepth)
+
+    // 5000x5000 8-bit (~33.3 MB) and 16-bit (~66.7 MB) both fit default 72 MiB cap.
+    let .Ok(est8) = estimate_tip_mip_bytes(5000u32, 5000u32, 8u8) else { assert false; return }
+    let .Ok(est16) = estimate_tip_mip_bytes(5000u32, 5000u32, 16u8) else { assert false; return }
+    assert est16 == est8 * 2u64
+    assert est16 <= DEFAULT_TIP_MAX_BYTES
+    assert est8 > 25_000_000u64 && est8 < 34_000_000u64
+
+    // Reject before allocating when max_bytes is below the pyramid estimate.
+    let tiny: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert SampledTip.from_u8(1u64, "too-big", 5000u32, 5000u32, tiny, true, 1024u64) == .Err(.BudgetExceeded)
+    assert SampledTip.from_u8(1u64, "trunc", 4u32, 4u32, tiny, true, 4096u64) == .Err(.TruncatedData)
+
+    // Build an actual 5000x5000 8-bit tip filled with 200 (constant stays exact at every mip).
+    let raw5k = Vec.filled(25_000_000u64, 200u8)
+    let .Ok(tip5k) = SampledTip.from_u8_owned(10u64, "hero-5k", 5000u32, 5000u32, move raw5k) else {
+        assert false
+        return
+    }
+    assert tip5k.mip_count() == 13u32
+    assert tip5k.mip_dim(0u32) == .Some((5000u32, 5000u32))
+    assert tip5k.mip_dim(3u32) == .Some((625u32, 625u32))
+    assert tip5k.mip_dim(4u32) == .Some((312u32, 312u32))
+    assert tip5k.mip_dim(12u32) == .Some((1u32, 1u32))
+    assert tip5k.memory_bytes() == est8
+    let .Some(top_sl) = tip5k.mip_slice(12u32) else { assert false; return }
+    assert top_sl.len() == 1u64 && top_sl[0u64] == 200u8
+    let lod = select_tip_lod(5000u32, 5000u32, 5.0f32, 5.0f32, 12u32)
+    assert lod > 8.9f32 && lod < 9.0f32 // log2(5000 / 10) = log2(500) = 8.9658
+    let s_mid = tip5k.sample_trilinear(0.5f32, 0.5f32, lod)
+    assert std.f32.abs(s_mid - 200.0f32 / 255.0f32) < 0.01f32
+    assert tip5k.sample_trilinear(-0.01f32, 0.5f32, 0.0f32) == 0.0f32
+
+    // 16-bit .abr BE wire (0..=32768) -> full-range LE 0..=65535 + 1-bit MSB-first.
+    let abr16: [u8; 8] = [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x80u8, 0x00u8]
+    let .Ok(t16) = SampledTip.from_abr_raw(2u64, "abr16", 2u32, 2u32, 16u16, abr16) else {
+        assert false
+        return
+    }
+    assert t16.is_16bit() && t16.mip_count() == 2u32
+    let .Some(m0) = t16.mip_slice(0u32) else { assert false; return }
+    assert std.bytes.load_u16_le(m0, 0u64) == 65535u16
+    assert std.bytes.load_u16_le(m0, 2u64) == 0u16
+    let half_v = std.bytes.load_u16_le(m0, 4u64)
+    assert half_v >= 32767u16 && half_v <= 32768u16
+
+    let abr1: [u8; 2] = [0x80u8, 0x40u8]
+    let .Ok(t1) = SampledTip.from_abr_raw(3u64, "abr1", 2u32, 2u32, 1u16, abr1, AbrTipOptions { anti_alias: false }) else {
+        assert false
+        return
+    }
+    assert t1.sample_mip_bilinear(0u32, 0.25f32, 0.25f32) == 1.0f32
+    assert t1.sample_mip_bilinear(0u32, 0.75f32, 0.25f32) == 0.0f32
+    assert t1.sample_mip_bilinear(0u32, 0.75f32, 0.75f32) == 1.0f32
+}
+
+test "brush_tips: checkerboard trilinear AA, flip/aspect, LRU cache, and PatternTile" {
+    // 8x8 checkerboard averages cleanly to ~0.5 at lod >= 1.
+    let chk = Vec.zeroed_u8(64u64)
+    for y in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            chk[y * 8u64 + x] = if ((x + y) & 1u64) == 0u64 { 255u8 } else { 0u8 }
+        }
+    }
+    let .Ok(ct) = SampledTip.from_u8_owned(1u64, "chk", 8u32, 8u32, move chk) else {
+        assert false
+        return
+    }
+    let avg = ct.sample_trilinear(0.5f32, 0.5f32, 1.0f32)
+    assert std.f32.abs(avg - 0.5f32) < 0.01f32
+
+    // Non-square 4x2 tip preserves aspect ratio and honors flip_x.
+    let rect_d: [u8; 8] = [255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8]
+    let .Ok(rt) = SampledTip.from_u8(2u64, "rect", 4u32, 2u32, rect_d, false) else {
+        assert false
+        return
+    }
+    assert rt.sample_local(-0.5f32, 0.0f32, TipFlip.none(), 0.0f32) == 1.0f32
+    assert rt.sample_local(0.5f32, 0.0f32, TipFlip.none(), 0.0f32) == 0.0f32
+    assert rt.sample_local(0.5f32, 0.0f32, TipFlip { x: true, y: false }, 0.0f32) == 1.0f32
+    assert rt.sample_local(-0.5f32, 0.8f32, TipFlip.none(), 0.0f32) == 0.0f32
+
+    // LRU eviction in TipCache.
+    let .Ok(sz4) = estimate_tip_mip_bytes(4u32, 4u32, 8u8) else { assert false; return }
+    let cache = TipCache.new(sz4 * 2u64)
+    let .Ok(a) = SampledTip.from_u8_owned(1u64, "a", 4u32, 4u32, Vec.filled(16u64, 10u8)) else { assert false; return }
+    let .Ok(b) = SampledTip.from_u8_owned(2u64, "b", 4u32, 4u32, Vec.filled(16u64, 20u8)) else { assert false; return }
+    let .Ok(c) = SampledTip.from_u8_owned(3u64, "c", 4u32, 4u32, Vec.filled(16u64, 30u8)) else { assert false; return }
+    assert cache.insert(move a).is_ok()
+    assert cache.insert(move b).is_ok()
+    assert cache.touch(1u64) // keep 1, evict 2
+    assert cache.insert(move c).is_ok()
+    assert cache.find(1u64) is .Some
+    assert cache.find(2u64) is .None
+    assert cache.find(3u64) is .Some
+    assert cache.used_bytes == sz4 * 2u64
+
+    // PatternTile 16-bit .pat wire rescale and wrapped sampling.
+    let p_raw: [u8; 8] = [0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8]
+    let .Ok(pat) = PatternTile.from_pat16_be_gray(7u64, "stripe", 2u32, 2u32, p_raw) else {
+        assert false
+        return
+    }
+    assert pat.sample_gray(0.5f64, 0.5f64, 1.0f32, 0.0f32, 0.0f32, false) < 0.01f32
+    assert pat.sample_gray(1.5f64, 0.5f64, 1.0f32, 0.0f32, 0.0f32, false) > 0.99f32
+    assert pat.sample_gray(-0.5f64, 0.5f64, 1.0f32, 0.0f32, 0.0f32, true) < 0.01f32
+
+    // Tight rotated AABB.
+    let bb = dab_aabb(100.0f32, 100.0f32, 20.0f32, 5.0f32, 0.0f32, 1.0f32, false)
+    assert bb.w < bb.h && bb.w <= 14i32 && bb.h >= 42i32
+}

@@ -434,6 +434,326 @@ void bd_dawn_cmp_pass_end(uint64_t pass) {
     wgpuComputePassEncoderRelease(p);
 }
 
+static void cmp_set_err_lit(const char *msg, uint8_t *out, size_t cap, uint32_t *len_out) {
+    if (!msg) {
+        if (len_out) *len_out = 0u;
+        return;
+    }
+    size_t slen = strlen(msg);
+    size_t n = (out && cap > 0u) ? (slen < cap ? slen : cap) : 0u;
+    if (n > 0u) memcpy(out, msg, n);
+    if (len_out) *len_out = (uint32_t)n;
+}
+
+static WGPUTextureViewDimension cmp_map_view_dim(uint8_t dim) {
+    switch (dim) {
+        case 0u: return WGPUTextureViewDimension_2D;
+        case 1u: return WGPUTextureViewDimension_3D;
+        case 2u: return WGPUTextureViewDimension_2DArray;
+        default: return WGPUTextureViewDimension_Undefined;
+    }
+}
+
+static WGPUTextureSampleType cmp_map_sample_type(uint8_t st) {
+    switch (st) {
+        case 0u: return WGPUTextureSampleType_Float;
+        case 1u: return WGPUTextureSampleType_UnfilterableFloat;
+        case 2u: return WGPUTextureSampleType_Uint;
+        case 3u: return WGPUTextureSampleType_Sint;
+        case 4u: return WGPUTextureSampleType_Depth;
+        default: return WGPUTextureSampleType_Undefined;
+    }
+}
+
+static WGPUSamplerBindingType cmp_map_sampler_type(uint8_t st) {
+    switch (st) {
+        case 0u: return WGPUSamplerBindingType_Filtering;
+        case 1u: return WGPUSamplerBindingType_NonFiltering;
+        case 2u: return WGPUSamplerBindingType_Comparison;
+        default: return WGPUSamplerBindingType_Undefined;
+    }
+}
+
+// Maps BDGP v2 TEX_FMT_* (0..15) for STORAGE_TEX bindings (rejects RGBA8_RT=2 and DEPTH24PLUS=15).
+static WGPUTextureFormat cmp_map_storage_fmt(uint8_t fmt, int has_tier1, int *out_rw) {
+    *out_rw = 0;
+    switch (fmt) {
+        case 0u:  return WGPUTextureFormat_RGBA8Unorm;
+        case 1u:  return has_tier1 ? WGPUTextureFormat_R8Unorm : WGPUTextureFormat_Undefined;
+        case 3u:  return WGPUTextureFormat_RGBA16Float;
+        case 4u:  return WGPUTextureFormat_RGBA32Float;
+        case 5u:  return has_tier1 ? WGPUTextureFormat_R16Float : WGPUTextureFormat_Undefined;
+        case 6u:  return has_tier1 ? WGPUTextureFormat_R16Uint : WGPUTextureFormat_Undefined;
+        case 7u:  return WGPUTextureFormat_RGBA16Uint;
+        case 8u:  *out_rw = 1; return WGPUTextureFormat_R32Float;
+        case 9u:  return has_tier1 ? WGPUTextureFormat_RG11B10Ufloat : WGPUTextureFormat_Undefined;
+        case 10u: *out_rw = 1; return WGPUTextureFormat_R32Uint;
+        case 11u: return has_tier1 ? WGPUTextureFormat_RG16Float : WGPUTextureFormat_Undefined;
+        case 12u: return has_tier1 ? WGPUTextureFormat_RG16Sint : WGPUTextureFormat_Undefined;
+        case 13u: return WGPUTextureFormat_RG32Float;
+        case 14u: return has_tier1 ? WGPUTextureFormat_RGBA16Unorm : WGPUTextureFormat_Undefined;
+        default:  return WGPUTextureFormat_Undefined;
+    }
+}
+
+static uint32_t cmp_load_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t cmp_load_u64_le(const uint8_t *p) {
+    return (uint64_t)cmp_load_u32_le(p) | ((uint64_t)cmp_load_u32_le(p + 4u) << 32);
+}
+
+uint64_t bd_dawn_cmp_bgl_create(uint64_t inst, uint64_t dev,
+                                const uint8_t *entries, size_t entries_len,
+                                uint8_t *err_out, size_t err_cap,
+                                uint32_t *err_len_out) {
+    if (err_len_out) *err_len_out = 0u;
+    if (!dev || (entries_len % 5u) != 0u || (entries_len > 0u && !entries)) {
+        cmp_set_err_lit("invalid compute layout entry buffer", err_out, err_cap, err_len_out);
+        return 0u;
+    }
+    size_t count = entries_len / 5u;
+    if (count > BD_DAWN_CMP_MAX_BINDINGS) {
+        cmp_set_err_lit("compute layout exceeds 16 bindings", err_out, err_cap, err_len_out);
+        return 0u;
+    }
+    WGPUDevice wd = CMP_P(WGPUDevice, dev);
+    int has_tier1 = wgpuDeviceHasFeature(wd, WGPUFeatureName_TextureFormatsTier1) ? 1 : 0;
+
+    WGPUBindGroupLayoutEntry ge[BD_DAWN_CMP_MAX_BINDINGS];
+    memset(ge, 0, sizeof(ge));
+    uint32_t seen[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+
+    for (size_t i = 0u; i < count; i++) {
+        const uint8_t *r = entries + i * 5u;
+        uint8_t binding = r[0];
+        uint8_t kind = r[1];
+        uint8_t dim = r[2];
+        uint8_t sof = r[3];
+        uint8_t flags = r[4];
+
+        uint32_t bit = 1u << (binding & 31u);
+        if ((seen[binding >> 5] & bit) != 0u) {
+            cmp_set_err_lit("duplicate compute layout binding", err_out, err_cap, err_len_out);
+            return 0u;
+        }
+        seen[binding >> 5] |= bit;
+
+        ge[i].binding = (uint32_t)binding;
+        ge[i].visibility = WGPUShaderStage_Compute;
+
+        if (kind == BD_DAWN_CMP_KIND_UBO_RING) {
+            if ((flags & (uint8_t)~BD_DAWN_CMP_FLAG_DYN_OFFSET) != 0u) {
+                cmp_set_err_lit("unknown UBO_RING layout flags", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            ge[i].buffer.type = WGPUBufferBindingType_Uniform;
+            ge[i].buffer.hasDynamicOffset = (flags & BD_DAWN_CMP_FLAG_DYN_OFFSET) ? 1u : 0u;
+        } else if (kind == BD_DAWN_CMP_KIND_BUF) {
+            const uint8_t allowed = (uint8_t)(BD_DAWN_CMP_FLAG_DYN_OFFSET |
+                                              BD_DAWN_CMP_FLAG_READ_ONLY |
+                                              BD_DAWN_CMP_FLAG_UNIFORM);
+            if ((flags & (uint8_t)~allowed) != 0u ||
+                ((flags & BD_DAWN_CMP_FLAG_UNIFORM) && (flags & BD_DAWN_CMP_FLAG_READ_ONLY))) {
+                cmp_set_err_lit("invalid BUF layout flags", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            ge[i].buffer.type = (flags & BD_DAWN_CMP_FLAG_UNIFORM)
+                ? WGPUBufferBindingType_Uniform
+                : (flags & BD_DAWN_CMP_FLAG_READ_ONLY)
+                    ? WGPUBufferBindingType_ReadOnlyStorage
+                    : WGPUBufferBindingType_Storage;
+            ge[i].buffer.hasDynamicOffset = (flags & BD_DAWN_CMP_FLAG_DYN_OFFSET) ? 1u : 0u;
+        } else if (kind == BD_DAWN_CMP_KIND_TEX_VIEW) {
+            if ((flags & (uint8_t)~BD_DAWN_CMP_FLAG_MULTISAMPLED) != 0u) {
+                cmp_set_err_lit("unknown TEX_VIEW layout flags", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            WGPUTextureViewDimension vd = cmp_map_view_dim(dim);
+            WGPUTextureSampleType st = cmp_map_sample_type(sof);
+            if (vd == WGPUTextureViewDimension_Undefined || st == WGPUTextureSampleType_Undefined) {
+                cmp_set_err_lit("invalid TEX_VIEW dim or sample type", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            if ((flags & BD_DAWN_CMP_FLAG_MULTISAMPLED) &&
+                (vd != WGPUTextureViewDimension_2D || st == WGPUTextureSampleType_Float)) {
+                cmp_set_err_lit("invalid multisampled TEX_VIEW layout", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            ge[i].texture.sampleType = st;
+            ge[i].texture.viewDimension = vd;
+            ge[i].texture.multisampled = (flags & BD_DAWN_CMP_FLAG_MULTISAMPLED) ? 1u : 0u;
+        } else if (kind == BD_DAWN_CMP_KIND_STORAGE_TEX) {
+            const uint8_t rw_mask = (uint8_t)(BD_DAWN_CMP_FLAG_READ_ONLY | BD_DAWN_CMP_FLAG_READ_WRITE);
+            if ((flags & (uint8_t)~rw_mask) != 0u || (flags & rw_mask) == rw_mask) {
+                cmp_set_err_lit("invalid STORAGE_TEX layout flags", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            WGPUTextureViewDimension vd = cmp_map_view_dim(dim);
+            int can_rw = 0;
+            WGPUTextureFormat wf = cmp_map_storage_fmt(sof, has_tier1, &can_rw);
+            if (vd == WGPUTextureViewDimension_Undefined || wf == WGPUTextureFormat_Undefined) {
+                cmp_set_err_lit("unsupported STORAGE_TEX dim or format", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            WGPUStorageTextureAccess acc = WGPUStorageTextureAccess_WriteOnly;
+            if (flags & BD_DAWN_CMP_FLAG_READ_WRITE) {
+                if (!can_rw) {
+                    cmp_set_err_lit("STORAGE_TEX format does not support read-write", err_out, err_cap, err_len_out);
+                    return 0u;
+                }
+                acc = WGPUStorageTextureAccess_ReadWrite;
+            } else if (flags & BD_DAWN_CMP_FLAG_READ_ONLY) {
+                acc = WGPUStorageTextureAccess_ReadOnly;
+            }
+            ge[i].storageTexture.access = acc;
+            ge[i].storageTexture.format = wf;
+            ge[i].storageTexture.viewDimension = vd;
+        } else if (kind == BD_DAWN_CMP_KIND_SAMPLER) {
+            if (flags != 0u) {
+                cmp_set_err_lit("unknown SAMPLER layout flags", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            WGPUSamplerBindingType st = cmp_map_sampler_type(sof);
+            if (st == WGPUSamplerBindingType_Undefined) {
+                cmp_set_err_lit("invalid SAMPLER binding type", err_out, err_cap, err_len_out);
+                return 0u;
+            }
+            ge[i].sampler.type = st;
+        } else {
+            cmp_set_err_lit("unknown compute layout binding kind", err_out, err_cap, err_len_out);
+            return 0u;
+        }
+    }
+
+    WGPUInstance wi = CMP_P(WGPUInstance, inst);
+    if (wi) wgpuDevicePushErrorScope(wd, WGPUErrorFilter_Validation);
+    WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    d.entryCount = count;
+    d.entries = count > 0u ? ge : NULL;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(wd, &d);
+    if (wi) {
+        CmpErrBuf scope_err;
+        memset(&scope_err, 0, sizeof(scope_err));
+        WGPUPopErrorScopeCallbackInfo pcb;
+        memset(&pcb, 0, sizeof(pcb));
+        pcb.mode = WGPUCallbackMode_WaitAnyOnly;
+        pcb.callback = cmp_on_pop_scope;
+        pcb.userdata1 = &scope_err;
+        int popped = cmp_wait_future(wi, wd, wgpuDevicePopErrorScope(wd, pcb));
+        if (!bgl || !popped || scope_err.has_err) {
+            cmp_copy_err(&scope_err, NULL, err_out, err_cap, err_len_out);
+            if (bgl) wgpuBindGroupLayoutRelease(bgl);
+            return 0u;
+        }
+    }
+    return CMP_H(bgl);
+}
+
+uint64_t bd_dawn_cmp_pipeline_create_ex(uint64_t inst, uint64_t dev,
+                                        uint64_t pl, uint64_t mod,
+                                        const uint8_t *entry, size_t entry_len,
+                                        uint8_t *err_out, size_t err_cap,
+                                        uint32_t *err_len_out) {
+    if (err_len_out) *err_len_out = 0u;
+    if (!inst || !dev || !pl || !mod || !entry || entry_len == 0u) {
+        cmp_set_err_lit("explicit compute pipeline requires valid layout, module, and entry",
+                        err_out, err_cap, err_len_out);
+        return 0u;
+    }
+    WGPUInstance wi = CMP_P(WGPUInstance, inst);
+    WGPUDevice wd = CMP_P(WGPUDevice, dev);
+
+    wgpuDevicePushErrorScope(wd, WGPUErrorFilter_Validation);
+    WGPUComputePipelineDescriptor pd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    pd.layout = CMP_P(WGPUPipelineLayout, pl);
+    pd.compute.module = CMP_P(WGPUShaderModule, mod);
+    pd.compute.entryPoint.data = (const char *)entry;
+    pd.compute.entryPoint.length = entry_len;
+    WGPUComputePipeline pipe = wgpuDeviceCreateComputePipeline(wd, &pd);
+
+    CmpErrBuf scope_err;
+    memset(&scope_err, 0, sizeof(scope_err));
+    WGPUPopErrorScopeCallbackInfo pcb;
+    memset(&pcb, 0, sizeof(pcb));
+    pcb.mode = WGPUCallbackMode_WaitAnyOnly;
+    pcb.callback = cmp_on_pop_scope;
+    pcb.userdata1 = &scope_err;
+    int popped = cmp_wait_future(wi, wd, wgpuDevicePopErrorScope(wd, pcb));
+    if (!pipe || !popped || scope_err.has_err) {
+        cmp_copy_err(&scope_err, NULL, err_out, err_cap, err_len_out);
+        if (pipe) wgpuComputePipelineRelease(pipe);
+        return 0u;
+    }
+    return CMP_H(pipe);
+}
+
+uint64_t bd_dawn_cmp_bg_create_ex(uint64_t dev, uint64_t bgl,
+                                  const BdDawnBindEntry *entries, uint32_t count) {
+    if (!dev || !bgl || count > BD_DAWN_CMP_MAX_BINDINGS || (count > 0u && !entries)) return 0u;
+    WGPUBindGroupEntry ge[BD_DAWN_CMP_MAX_BINDINGS];
+    memset(ge, 0, sizeof(ge));
+    for (uint32_t i = 0u; i < count; i++) {
+        const BdDawnBindEntry *in = &entries[i];
+        if (!in->handle) return 0u;
+        ge[i].binding = in->binding;
+        if (in->kind == BD_DAWN_CMP_KIND_UBO_RING || in->kind == BD_DAWN_CMP_KIND_BUF) {
+            if (in->size == 0u) return 0u;
+            ge[i].buffer = CMP_P(WGPUBuffer, in->handle);
+            ge[i].offset = in->offset;
+            ge[i].size = in->size;
+        } else if (in->kind == BD_DAWN_CMP_KIND_TEX_VIEW || in->kind == BD_DAWN_CMP_KIND_STORAGE_TEX) {
+            ge[i].textureView = CMP_P(WGPUTextureView, in->handle);
+        } else if (in->kind == BD_DAWN_CMP_KIND_SAMPLER) {
+            ge[i].sampler = CMP_P(WGPUSampler, in->handle);
+        } else {
+            return 0u;
+        }
+    }
+    WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    d.layout = CMP_P(WGPUBindGroupLayout, bgl);
+    d.entryCount = (size_t)count;
+    d.entries = count > 0u ? ge : NULL;
+    return CMP_H(wgpuDeviceCreateBindGroup(CMP_P(WGPUDevice, dev), &d));
+}
+
+uint64_t bd_dawn_cmp_bg_create_packed(uint64_t dev, uint64_t bgl,
+                                      const uint8_t *packed, size_t packed_len) {
+    if ((packed_len % 32u) != 0u || (packed_len > 0u && !packed)) return 0u;
+    size_t count = packed_len / 32u;
+    if (count > BD_DAWN_CMP_MAX_BINDINGS) return 0u;
+    BdDawnBindEntry entries[BD_DAWN_CMP_MAX_BINDINGS];
+    for (size_t i = 0u; i < count; i++) {
+        const uint8_t *p = packed + i * 32u;
+        entries[i].binding = cmp_load_u32_le(p);
+        entries[i].kind = cmp_load_u32_le(p + 4u);
+        entries[i].handle = cmp_load_u64_le(p + 8u);
+        entries[i].offset = cmp_load_u64_le(p + 16u);
+        entries[i].size = cmp_load_u64_le(p + 24u);
+    }
+    return bd_dawn_cmp_bg_create_ex(dev, bgl, count > 0u ? entries : NULL, (uint32_t)count);
+}
+
+void bd_dawn_cmp_pass_set_bg_dyn(uint64_t pass, uint32_t group_idx, uint64_t bg,
+                                 const uint32_t *dyn_offs, size_t dyn_count) {
+    if (!pass || !bg || (dyn_count > 0u && !dyn_offs)) return;
+    wgpuComputePassEncoderSetBindGroup(
+        CMP_P(WGPUComputePassEncoder, pass),
+        group_idx,
+        CMP_P(WGPUBindGroup, bg),
+        dyn_count,
+        dyn_count > 0u ? dyn_offs : NULL);
+}
+
+void bd_dawn_cmp_pass_dispatch_indirect(uint64_t pass, uint64_t buf, uint64_t offset) {
+    if (!pass || !buf) return;
+    wgpuComputePassEncoderDispatchWorkgroupsIndirect(
+        CMP_P(WGPUComputePassEncoder, pass),
+        CMP_P(WGPUBuffer, buf),
+        offset);
+}
+
 uint32_t bd_dawn_cmp_wait_idle(uint64_t inst, uint64_t dev, uint64_t queue) {
     if (!inst || !queue) return 0u;
     WGPUInstance wi = CMP_P(WGPUInstance, inst);

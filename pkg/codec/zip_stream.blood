@@ -1,0 +1,2866 @@
+/// Streaming, bounded, zero-recursion ZIP and ZIP64 reader/writer over
+/// `worker_proto.ByteStore` (`caps: []`, master plan §1.6, A-M43/A-M44).
+///
+/// Key invariants:
+/// - Fixed 64-byte `ZipCdRecord` index entries with 128-bit BLAKE3 name digests
+///   and lazy `cd_name_off` lookup (no per-entry heap `str` for multi-million-tile archives).
+/// - Supports `> 65,535` entries and `> 4 GiB` offsets/sizes (ZIP64 EOCD `0x06064b50`,
+///   locator `0x07064b50`, extra field `0x0001`, and 24-byte ZIP64 data descriptors).
+/// - Known-size writes match `pkg/zip.Archive.to_bytes()` byte-for-byte.
+/// - Unknown-length streamed `.Stored` writes always emit a ZIP64 `0x0001` local
+///   extra field up front and a 24-byte ZIP64 data descriptor on close.
+/// - Lazy range/chunk reads require `.Stored` (method 0) and verify `std.hash.crc32_from`.
+/// - `.Deflated` (method 8) reads use `inflate_consumed`, reject trailing bytes,
+///   verify CRC-32, bound aggregate inflated bytes, and apply `max_inflate_ratio`
+///   only to unknown-size streams strictly larger than `inflate_ratio_min_bytes` (16 MiB).
+/// - Strictly rejects encryption, unsupported flags/methods, multi-disk archives,
+///   symlinks/special-file modes, zip-slip/unsafe paths, duplicate names,
+///   overlapping entry spans, local-vs-CD mismatches, and nested `.bleed` depth `> 4`.
+/// - All offset/size arithmetic uses checked `u64` math; all sorting and nesting
+///   checks are strictly iterative (zero recursion).
+namespace codec
+
+priv const ZS_ZIP32_MAX: u64 = 0xffff_ffffu64
+priv const ZS_ZIP16_MAX: u64 = 0xffffu64
+priv const ZS_COMMENT_SCAN_MAX: u64 = 65_557u64 // 22 + 65,535
+priv const ZS_WRITE_BUF_BYTES: u64 = 262_144u64 // 256 KiB
+priv const ZS_COPY_CHUNK_BYTES: u64 = 262_144u64 // 256 KiB
+priv const ZS_MAX_HASH_COLLISION_RUN: u64 = 16u64
+priv const ZS_DOS_DATE_1980: u16 = 33u16 // 1980-01-01 (matches pkg/zip)
+
+priv const ZS_SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const ZS_SIG_DATA_DESC: u32 = 0x0807_4b50u32
+priv const ZS_SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const ZS_SIG_EOCD: u32 = 0x0605_4b50u32
+priv const ZS_SIG_Z64_EOCD: u32 = 0x0606_4b50u32
+priv const ZS_SIG_Z64_LOC: u32 = 0x0706_4b50u32
+
+priv const ZS_EXTRA_ZIP64: u16 = 0x0001u16
+priv const ZS_EXTRA_STRONG_ENC: u16 = 0x0017u16
+priv const ZS_EXTRA_AES_ENC: u16 = 0x9901u16
+
+priv const ZS_FLAG_ENCRYPTED: u16 = 0x0001u16
+priv const ZS_FLAG_OPTIONS: u16 = 0x0006u16
+priv const ZS_FLAG_DESCRIPTOR: u16 = 0x0008u16
+priv const ZS_FLAG_STRONG: u16 = 0x0040u16
+priv const ZS_FLAG_UTF8: u16 = 0x0800u16
+priv const ZS_FLAG_CENTRAL_ENCRYPTED: u16 = 0x2000u16
+priv const ZS_SUPPORTED_FLAGS: u16 = 0x080eu16 // OPTIONS | DESCRIPTOR | UTF8
+
+pub const ZIP_METHOD_STORED: u16 = 0u16
+pub const ZIP_METHOD_DEFLATED: u16 = 8u16
+
+pub const ZS_REC_IS_DIR: u16 = 1u16
+pub const ZS_REC_CD_ZIP64: u16 = 2u16
+pub const ZS_REC_HAS_DESC: u16 = 4u16
+pub const ZS_REC_LOCAL_ZIP64: u16 = 8u16
+pub const ZS_REC_IS_BLEED: u16 = 16u16
+priv const ZS_REC_FORCE_Z64_CD: u16 = 32u16
+
+/// Typed error returned by `ZipStreamReader`, `ZipStreamWriter`, and nesting guards.
+@derive(Copy, Eq, Show)
+pub enum ZipStreamError {
+    Io { err: worker_proto.IoErr }
+    Truncated
+    Malformed
+    Overflow
+    MultiDisk
+    Encrypted
+    UnsupportedFlags { bits: u16 }
+    UnsupportedMethod { method: u16 }
+    SymlinkOrSpecial { mode: u32 }
+    UnsafePath
+    DuplicateEntry
+    OverlappingEntries
+    HeaderMismatch
+    BadDataDescriptor
+    CrcMismatch
+    SizeMismatch
+    TrailingDeflateBytes
+    DeflateFailed
+    TooManyEntries
+    ArchiveTooLarge
+    CentralDirTooLarge
+    EntryTooLarge
+    InflatedTooLarge
+    InflateRatioExceeded
+    NotStored
+    IsDirectory
+    IndexOutOfBounds
+    StreamState
+    NestingTooDeep
+    NestingCycle
+    NestingBudgetExceeded
+}
+
+pub fn ZipStreamError.message(e: ZipStreamError) -> str {
+    match e {
+        .Io { err } => "zip I/O error: $err",
+        .Truncated => "truncated zip archive",
+        .Malformed => "malformed zip archive",
+        .Overflow => "zip offset or size overflow",
+        .MultiDisk => "multi-disk zip archives are not supported",
+        .Encrypted => "encrypted zip entries are not supported",
+        .UnsupportedFlags { bits } => "unsupported zip flags ($bits)",
+        .UnsupportedMethod { method } => "unsupported zip compression method ($method)",
+        .SymlinkOrSpecial { mode } => "zip symlink or special file rejected (attrs=$mode)",
+        .UnsafePath => "unsafe zip entry path",
+        .DuplicateEntry => "duplicate zip entry name",
+        .OverlappingEntries => "overlapping zip entry spans",
+        .HeaderMismatch => "zip local header does not match central directory",
+        .BadDataDescriptor => "invalid zip data descriptor",
+        .CrcMismatch => "zip entry CRC-32 mismatch",
+        .SizeMismatch => "zip entry size mismatch",
+        .TrailingDeflateBytes => "trailing bytes after deflate stream",
+        .DeflateFailed => "zip deflate decompression failed",
+        .TooManyEntries => "zip archive exceeds maximum entry count",
+        .ArchiveTooLarge => "zip archive exceeds maximum byte size",
+        .CentralDirTooLarge => "zip central directory exceeds maximum byte size",
+        .EntryTooLarge => "zip entry exceeds maximum byte size",
+        .InflatedTooLarge => "zip aggregate inflated bytes exceed limit",
+        .InflateRatioExceeded => "zip deflate expansion ratio exceeds limit",
+        .NotStored => "lazy zip read requires an uncompressed (Stored) entry",
+        .IsDirectory => "cannot read payload of a zip directory entry",
+        .IndexOutOfBounds => "zip entry index out of bounds",
+        .StreamState => "invalid zip writer stream state",
+        .NestingTooDeep => "nested .bleed archive exceeds maximum depth",
+        .NestingCycle => "cyclic nested .bleed archive detected",
+        .NestingBudgetExceeded => "nested .bleed archive exceeds shared budget",
+    }
+}
+
+/// Bounds enforced by `ZipStreamReader` and `ZipStreamWriter`.
+@derive(Copy, Eq, Show)
+pub struct ZipStreamLimits {
+    pub max_entries: u64 = 20_480u64
+    pub max_archive_bytes: u64 = 268_435_456u64
+    pub max_cd_bytes: u64 = 33_554_432u64
+    pub max_stored_entry_bytes: u64 = 67_108_864u64
+    pub max_deflated_entry_bytes: u64 = 67_108_864u64
+    pub max_inflated_bytes: u64 = 268_435_456u64
+    pub max_inflate_ratio: u64 = 256u64
+    pub inflate_ratio_min_bytes: u64 = 16_777_216u64
+    pub max_deflate_blocks: u64 = 1_000_000u64
+    pub max_nest_depth: u32 = 4u32
+    pub cache_bytes: u64 = 2_097_152u64
+    pub enforce_aggregate_on_open: bool = true
+}
+
+pub fn ZipStreamLimits.default() -> ZipStreamLimits {
+    ZipStreamLimits {}
+}
+
+/// Compact, fixed 64-byte central-directory index record (6*8 + 4 + 6*2 = 64 B).
+/// Entry names are NOT retained on the heap; `cd_name_off` locates the exact
+/// UTF-8 bytes in the archive's central directory (relative to `base_off`).
+@derive(Copy, Eq, Show)
+pub struct ZipCdRecord {
+    pub name_hash_lo: u64
+    pub name_hash_hi: u64
+    pub local_hdr_off: u64
+    pub comp_size: u64
+    pub uncomp_size: u64
+    pub cd_name_off: u64
+    pub crc32: u32
+    pub name_len: u16
+    pub method: u16
+    pub flags: u16
+    pub rec_flags: u16
+    pub version_needed: u16
+    pub local_extra_len: u16
+}
+
+@inline(always)
+pub fn ZipCdRecord.is_dir(r: ZipCdRecord) -> bool { (r.rec_flags & ZS_REC_IS_DIR) != 0u16 }
+
+@inline(always)
+pub fn ZipCdRecord.is_stored(r: ZipCdRecord) -> bool { r.method == ZIP_METHOD_STORED }
+
+@inline(always)
+pub fn ZipCdRecord.is_deflated(r: ZipCdRecord) -> bool { r.method == ZIP_METHOD_DEFLATED }
+
+@inline(always)
+pub fn ZipCdRecord.is_bleed(r: ZipCdRecord) -> bool { (r.rec_flags & ZS_REC_IS_BLEED) != 0u16 }
+
+@inline(always)
+pub fn ZipCdRecord.has_data_desc(r: ZipCdRecord) -> bool { (r.rec_flags & ZS_REC_HAS_DESC) != 0u16 }
+
+@inline(always)
+pub fn ZipCdRecord.is_zip64(r: ZipCdRecord) -> bool {
+    (r.rec_flags & (ZS_REC_CD_ZIP64 | ZS_REC_LOCAL_ZIP64)) != 0u16
+}
+
+/// Summary returned by `ZipStreamWriter.finish`.
+@derive(Copy, Eq, Show)
+pub struct ZipWriteSummary {
+    pub total_bytes: u64
+    pub entry_count: u64
+    pub cd_offset: u64
+    pub cd_size: u64
+    pub is_zip64: bool
+}
+
+/// Incremental, CRC-32-verifying sequential cursor over a `.Stored` ZIP entry.
+@derive(Copy, Eq, Show)
+pub struct ZipStoredCursor {
+    pub entry_idx: u64
+    pub data_off: u64
+    pub total_len: u64
+    pub pos: u64
+    pub expected_crc: u32
+    pub running_crc: u32
+    pub verified: bool
+}
+
+/// Shared depth, budget, and SHA-256 ancestor-cycle guard for nested `.bleed` archives.
+@derive(Eq)
+pub struct NestGuard {
+    pub depth: u32
+    pub max_depth: u32
+    pub remaining_bytes: u64
+    pub remaining_entries: u64
+    pub ancestors: Vec<[u8; 32]>
+}
+
+pub fn NestGuard.new(lim: BleedLimits) -> NestGuard {
+    NestGuard {
+        depth: 0u32,
+        max_depth: lim.max_nest_depth,
+        remaining_bytes: lim.max_archive_bytes,
+        remaining_entries: lim.max_entries,
+        ancestors: [],
+    }
+}
+
+pub fn NestGuard.from_zip_limits(lim: ZipStreamLimits) -> NestGuard {
+    NestGuard {
+        depth: 0u32,
+        max_depth: lim.max_nest_depth,
+        remaining_bytes: lim.max_archive_bytes,
+        remaining_entries: lim.max_entries,
+        ancestors: [],
+    }
+}
+
+/// Enters a nested archive (or records root when `is_root` is `true`).
+/// Rejects `depth > max_depth`, SHA-256 ancestor cycles, and shared-budget exhaustion.
+pub fn NestGuard.enter(
+    mut g: NestGuard,
+    digest: [u8; 32],
+    archive_bytes: u64,
+    entry_count: u64,
+    is_root: bool = false,
+) -> Result<(), ZipStreamError> {
+    let next_depth = if is_root { g.depth } else {
+        if g.depth >= g.max_depth { return .Err(.NestingTooDeep) }
+        g.depth + 1u32
+    }
+    for i in 0u64..g.ancestors.len() {
+        if g.ancestors[i] == digest { return .Err(.NestingCycle) }
+    }
+    if archive_bytes > g.remaining_bytes || entry_count > g.remaining_entries {
+        return .Err(.NestingBudgetExceeded)
+    }
+    g.remaining_bytes -= archive_bytes
+    g.remaining_entries -= entry_count
+    g.depth = next_depth
+    g.ancestors.push(digest)
+    .Ok(())
+}
+
+/// Leaves the most recently entered nested archive (keeps consumed budget charged).
+pub fn NestGuard.leave(mut g: NestGuard) {
+    if !g.ancestors.is_empty() {
+        g.ancestors.truncate(g.ancestors.len() - 1u64)
+    }
+    if g.depth > 0u32 {
+        g.depth -= 1u32
+    }
+}
+
+// ============================================================================
+// Internal checked math, hashing, validation, and iterative heapsort
+// ============================================================================
+
+@inline(always)
+priv fn zs_add(a: u64, b: u64) -> Result<u64, ZipStreamError> {
+    if a > std.u64.MAX - b { return .Err(.Overflow) }
+    .Ok(a + b)
+}
+
+@inline(always)
+priv fn zs_mul(a: u64, b: u64) -> Result<u64, ZipStreamError> {
+    if a == 0u64 || b == 0u64 { return .Ok(0u64) }
+    if a > std.u64.MAX / b { return .Err(.Overflow) }
+    .Ok(a * b)
+}
+
+@inline(always)
+priv fn zs_map_io(e: worker_proto.IoErr) -> ZipStreamError {
+    .Io { err: e }
+}
+
+@inline(always)
+priv fn zs_narrow_u32(v: u64) -> u32 {
+    if v >= ZS_ZIP32_MAX { 0xffff_ffffu32 } else { v.to_u32() }
+}
+
+/// Portable deflate expansion cap enforced when writing entries `> inflate_ratio_min_bytes`
+/// so archives packed on native (1024:1 reader) are also accepted by the web reader (256:1).
+priv const ZS_PORTABLE_MAX_INFLATE_RATIO: u64 = 256u64
+
+@inline(always)
+priv fn zs_ratio_exceeded(uncomp: u64, comp: u64, max_ratio: u64) -> bool {
+    if uncomp == 0u64 || max_ratio == 0u64 { return false }
+    if comp == 0u64 { return true }
+    (uncomp - 1u64) / max_ratio >= comp
+}
+
+@inline
+priv fn zs_check_flags(flags: u16) -> Result<(), ZipStreamError> {
+    if (flags & (ZS_FLAG_ENCRYPTED | ZS_FLAG_STRONG | ZS_FLAG_CENTRAL_ENCRYPTED)) != 0u16 {
+        return .Err(.Encrypted)
+    }
+    let bad = flags & (0xffffu16 ^ ZS_SUPPORTED_FLAGS)
+    if bad != 0u16 {
+        return .Err(.UnsupportedFlags { bits: bad })
+    }
+    .Ok(())
+}
+
+@inline
+priv fn zs_check_method(method: u16) -> Result<(), ZipStreamError> {
+    if method == ZIP_METHOD_STORED || method == ZIP_METHOD_DEFLATED {
+        .Ok(())
+    } else {
+        .Err(.UnsupportedMethod { method })
+    }
+}
+
+/// Rejects Unix symlinks, FIFOs, sockets, char/block devices, mismatched file/dir
+/// types, and DOS/NTFS reparse points (symlinks/junctions) or device attributes.
+@inline
+priv fn zs_check_ext_attrs(version_made_by: u16, ext_attrs: u32, is_dir: bool) -> Result<(), ZipStreamError> {
+    let ftype = (ext_attrs >> 16u32) & 0xf000u32
+    if ftype != 0u32 {
+        if ftype == 0x8000u32 {
+            if is_dir { return .Err(.SymlinkOrSpecial { mode: ext_attrs }) }
+        } else if ftype == 0x4000u32 {
+            if !is_dir { return .Err(.SymlinkOrSpecial { mode: ext_attrs }) }
+        } else {
+            return .Err(.SymlinkOrSpecial { mode: ext_attrs })
+        }
+    }
+    let host_os = (version_made_by >> 8u16) & 0xffu16
+    if host_os == 0u16 || host_os == 10u16 || host_os == 14u16 {
+        // 0x0400 = FILE_ATTRIBUTE_REPARSE_POINT, 0x0040 = FILE_ATTRIBUTE_DEVICE, 0x0010 = DIRECTORY.
+        if (ext_attrs & 0x0440u32) != 0u32 {
+            return .Err(.SymlinkOrSpecial { mode: ext_attrs })
+        }
+        if !is_dir && (ext_attrs & 0x0010u32) != 0u32 {
+            return .Err(.SymlinkOrSpecial { mode: ext_attrs })
+        }
+    }
+    .Ok(())
+}
+
+@inline(always)
+priv fn zs_ascii_lo(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn zs_ends_with_bleed_ci(b: [u8]) -> bool {
+    let n = b.len()
+    if n < 6u64 { return false }
+    b[n - 6u64] == '.'
+        && zs_ascii_lo(b[n - 5u64]) == 'b'
+        && zs_ascii_lo(b[n - 4u64]) == 'l'
+        && zs_ascii_lo(b[n - 3u64]) == 'e'
+        && zs_ascii_lo(b[n - 2u64]) == 'e'
+        && zs_ascii_lo(b[n - 1u64]) == 'd'
+}
+
+@inline
+priv fn zs_hash_name(norm: [u8]) -> (u64, u64) {
+    let d = std.hash.blake3(norm)
+    (std.bytes.load_u64_le(d, 0u64), std.bytes.load_u64_le(d, 8u64))
+}
+
+priv fn zs_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Validates a raw ZIP entry name (allowing a single trailing `/` for directory entries)
+/// and returns `(is_dir, is_bleed, hash_lo, hash_hi)` computed over the normalized name.
+priv fn zs_validate_name_bytes(raw: [u8]) -> Result<(bool, bool, u64, u64), ZipStreamError> {
+    let n = raw.len()
+    if n == 0u64 || n > path_safe.MAX_REL_PATH_BYTES { return .Err(.UnsafePath) }
+    let is_dir = raw[n - 1u64] == '/'
+    let norm = if is_dir { raw[0u64..n - 1u64] } else { raw }
+    if norm.len() == 0u64 { return .Err(.UnsafePath) }
+    if path_safe.sanitize_rel_path_bytes(norm) is .Err(_) {
+        return .Err(.UnsafePath)
+    }
+    let is_bleed = !is_dir && zs_ends_with_bleed_ci(norm)
+    let (lo, hi) = zs_hash_name(norm)
+    .Ok((is_dir, is_bleed, lo, hi))
+}
+
+@derive(Copy)
+priv struct ZsExtra64 {
+    uncomp: u64
+    comp: u64
+    offset: u64
+    disk: u32
+    has_zip64: bool
+}
+
+/// Parses and validates ZIP extra-field TLV records for a central-directory header.
+priv fn zs_parse_cd_extra(
+    extra: [u8],
+    uncomp32: u32,
+    comp32: u32,
+    off32: u32,
+    disk16: u16,
+) -> Result<ZsExtra64, ZipStreamError> {
+    let need_u = uncomp32 == 0xffff_ffffu32
+    let need_c = comp32 == 0xffff_ffffu32
+    let need_o = off32 == 0xffff_ffffu32
+    let need_d = disk16 == 0xffffu16
+    let out = ZsExtra64 {
+        uncomp: uncomp32.to_u64(),
+        comp: comp32.to_u64(),
+        offset: off32.to_u64(),
+        disk: disk16.to_u32(),
+        has_zip64: false,
+    }
+    let at: u64 = 0u64
+    let n = extra.len()
+    while at < n {
+        if n - at < 4u64 { return .Err(.Malformed) }
+        let hid = std.bytes.load_u16_le(extra, at)
+        let dsz = std.bytes.load_u16_le(extra, at + 2u64).to_u64()
+        at += 4u64
+        if n - at < dsz { return .Err(.Malformed) }
+        if hid == ZS_EXTRA_AES_ENC || hid == ZS_EXTRA_STRONG_ENC {
+            return .Err(.Encrypted)
+        }
+        if hid == ZS_EXTRA_ZIP64 {
+            if out.has_zip64 { return .Err(.Malformed) }
+            out.has_zip64 = true
+            let p = at
+            let end = at + dsz
+            if need_u {
+                if end - p < 8u64 { return .Err(.Malformed) }
+                out.uncomp = std.bytes.load_u64_le(extra, p)
+                p += 8u64
+            }
+            if need_c {
+                if end - p < 8u64 { return .Err(.Malformed) }
+                out.comp = std.bytes.load_u64_le(extra, p)
+                p += 8u64
+            }
+            if need_o {
+                if end - p < 8u64 { return .Err(.Malformed) }
+                out.offset = std.bytes.load_u64_le(extra, p)
+                p += 8u64
+            }
+            if need_d {
+                if end - p < 4u64 { return .Err(.Malformed) }
+                out.disk = std.bytes.load_u32_le(extra, p)
+                p += 4u64
+            }
+            if p != end { return .Err(.Malformed) }
+        }
+        at += dsz
+    }
+    if (need_u || need_c || need_o || need_d) && !out.has_zip64 {
+        return .Err(.Malformed)
+    }
+    if out.disk != 0u32 { return .Err(.MultiDisk) }
+    .Ok(out)
+}
+
+/// Parses and validates ZIP extra-field TLV records for a local file header.
+/// Per APPNOTE 4.5.3, a local `0x0001` extra contains both uncompressed and
+/// compressed 64-bit sizes when present (16 bytes; or empty when neither is a sentinel).
+priv fn zs_parse_local_extra(
+    extra: [u8],
+    uncomp32: u32,
+    comp32: u32,
+    has_desc: bool,
+) -> Result<(u64, u64, bool), ZipStreamError> {
+    let need_u = uncomp32 == 0xffff_ffffu32
+    let need_c = comp32 == 0xffff_ffffu32
+    let uncomp = uncomp32.to_u64()
+    let comp = comp32.to_u64()
+    let has_z64 = false
+    let at: u64 = 0u64
+    let n = extra.len()
+    while at < n {
+        if n - at < 4u64 { return .Err(.Malformed) }
+        let hid = std.bytes.load_u16_le(extra, at)
+        let dsz = std.bytes.load_u16_le(extra, at + 2u64).to_u64()
+        at += 4u64
+        if n - at < dsz { return .Err(.Malformed) }
+        if hid == ZS_EXTRA_AES_ENC || hid == ZS_EXTRA_STRONG_ENC {
+            return .Err(.Encrypted)
+        }
+        if hid == ZS_EXTRA_ZIP64 {
+            if has_z64 { return .Err(.Malformed) }
+            has_z64 = true
+            if dsz == 16u64 {
+                uncomp = std.bytes.load_u64_le(extra, at)
+                comp = std.bytes.load_u64_le(extra, at + 8u64)
+            } else if dsz == 0u64 && !need_u && !need_c && has_desc {
+                // Allowed empty marker on streamed entry.
+            } else {
+                let p = at
+                let end = at + dsz
+                if need_u {
+                    if end - p < 8u64 { return .Err(.Malformed) }
+                    uncomp = std.bytes.load_u64_le(extra, p)
+                    p += 8u64
+                }
+                if need_c {
+                    if end - p < 8u64 { return .Err(.Malformed) }
+                    comp = std.bytes.load_u64_le(extra, p)
+                    p += 8u64
+                }
+                if p != end { return .Err(.Malformed) }
+            }
+        }
+        at += dsz
+    }
+    if (need_u || need_c) && !has_z64 {
+        return .Err(.Malformed)
+    }
+    .Ok((uncomp, comp, has_z64))
+}
+
+@inline(always)
+priv fn zs_hash_less(recs: [ZipCdRecord], a: u32, b: u32) -> bool {
+    let ra = recs[a.to_u64()]
+    let rb = recs[b.to_u64()]
+    if ra.name_hash_lo != rb.name_hash_lo { return ra.name_hash_lo < rb.name_hash_lo }
+    if ra.name_hash_hi != rb.name_hash_hi { return ra.name_hash_hi < rb.name_hash_hi }
+    a < b
+}
+
+@inline(always)
+priv fn zs_off_less(recs: [ZipCdRecord], a: u32, b: u32) -> bool {
+    let ra = recs[a.to_u64()]
+    let rb = recs[b.to_u64()]
+    if ra.local_hdr_off != rb.local_hdr_off { return ra.local_hdr_off < rb.local_hdr_off }
+    a < b
+}
+
+/// Iterative O(N log N) worst-case heapsort (zero recursion) over `idxs` by `(name_hash_lo, hi)`.
+priv fn zs_sort_by_hash(recs: [ZipCdRecord], mut idxs: Vec<u32>) {
+    let n = idxs.len()
+    if n < 2u64 { return }
+    let sorted = true
+    for i in 1u64..n {
+        if zs_hash_less(recs, idxs[i], idxs[i - 1u64]) { sorted = false; break }
+    }
+    if sorted { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        loop {
+            let left = root * 2u64 + 1u64
+            if left >= n { break }
+            let best = root
+            if zs_hash_less(recs, idxs[best], idxs[left]) { best = left }
+            let right = left + 1u64
+            if right < n && zs_hash_less(recs, idxs[best], idxs[right]) { best = right }
+            if best == root { break }
+            let tmp = idxs[root]
+            idxs[root] = idxs[best]
+            idxs[best] = tmp
+            root = best
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp0 = idxs[0u64]
+        idxs[0u64] = idxs[end]
+        idxs[end] = tmp0
+        let root = 0u64
+        loop {
+            let left = root * 2u64 + 1u64
+            if left >= end { break }
+            let best = root
+            if zs_hash_less(recs, idxs[best], idxs[left]) { best = left }
+            let right = left + 1u64
+            if right < end && zs_hash_less(recs, idxs[best], idxs[right]) { best = right }
+            if best == root { break }
+            let tmp = idxs[root]
+            idxs[root] = idxs[best]
+            idxs[best] = tmp
+            root = best
+        }
+    }
+}
+
+/// Iterative O(N log N) worst-case heapsort (zero recursion) over `idxs` by `local_hdr_off`.
+priv fn zs_sort_by_off(recs: [ZipCdRecord], mut idxs: Vec<u32>) {
+    let n = idxs.len()
+    if n < 2u64 { return }
+    let sorted = true
+    for i in 1u64..n {
+        if zs_off_less(recs, idxs[i], idxs[i - 1u64]) { sorted = false; break }
+    }
+    if sorted { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        loop {
+            let left = root * 2u64 + 1u64
+            if left >= n { break }
+            let best = root
+            if zs_off_less(recs, idxs[best], idxs[left]) { best = left }
+            let right = left + 1u64
+            if right < n && zs_off_less(recs, idxs[best], idxs[right]) { best = right }
+            if best == root { break }
+            let tmp = idxs[root]
+            idxs[root] = idxs[best]
+            idxs[best] = tmp
+            root = best
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp0 = idxs[0u64]
+        idxs[0u64] = idxs[end]
+        idxs[end] = tmp0
+        let root = 0u64
+        loop {
+            let left = root * 2u64 + 1u64
+            if left >= end { break }
+            let best = root
+            if zs_off_less(recs, idxs[best], idxs[left]) { best = left }
+            let right = left + 1u64
+            if right < end && zs_off_less(recs, idxs[best], idxs[right]) { best = right }
+            if best == root { break }
+            let tmp = idxs[root]
+            idxs[root] = idxs[best]
+            idxs[best] = tmp
+            root = best
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ZsEocdInfo {
+    cd_off: u64
+    cd_size: u64
+    count: u64
+    is_zip64: bool
+}
+
+priv fn zs_pr_read(
+    mut pr: worker_proto.PagedReader,
+    base_off: u64,
+    archive_len: u64,
+    rel_off: u64,
+    mut dst: [u8],
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let end = zs_add(rel_off, dst.len())?
+    if end > archive_len { return .Err(.Truncated) }
+    let abs = zs_add(base_off, rel_off)?
+    match pr.read_exact_at(abs, mut dst) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(zs_map_io(e)),
+    }
+}
+
+priv fn zs_pr_read_vec(
+    mut pr: worker_proto.PagedReader,
+    base_off: u64,
+    archive_len: u64,
+    rel_off: u64,
+    len: u64,
+) -> Result<Vec<u8>, ZipStreamError> needs { worker_proto.ByteStore } {
+    let end = zs_add(rel_off, len)?
+    if end > archive_len { return .Err(.Truncated) }
+    if len == 0u64 { return .Ok([]) }
+    let out = Vec.zeroed_u8(len)
+    {
+        let sl = out.slice_mut(0u64, len)
+        let abs = zs_add(base_off, rel_off)?
+        match pr.read_exact_at(abs, mut sl) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(zs_map_io(e)),
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn zs_find_eocd(
+    mut pr: worker_proto.PagedReader,
+    base_off: u64,
+    archive_len: u64,
+    lim: ZipStreamLimits,
+) -> Result<ZsEocdInfo, ZipStreamError> needs { worker_proto.ByteStore } {
+    if archive_len < 22u64 { return .Err(.Truncated) }
+    let scan_len = if archive_len < ZS_COMMENT_SCAN_MAX { archive_len } else { ZS_COMMENT_SCAN_MAX }
+    let tail_off = archive_len - scan_len
+    let tail = zs_pr_read_vec(mut pr, base_off, archive_len, tail_off, scan_len)?
+    let tv = tail.view_of()
+
+    // Scan backwards for EOCD whose comment length lands strictly at EOF.
+    let found_eocd: Option<u64> = .None
+    let pos = scan_len - 22u64
+    loop {
+        if std.bytes.load_u32_le(tv, pos) == ZS_SIG_EOCD {
+            let clen = std.bytes.load_u16_le(tv, pos + 20u64).to_u64()
+            if pos + 22u64 + clen == scan_len {
+                found_eocd = .Some(pos)
+                break
+            }
+        }
+        if pos == 0u64 { break }
+        pos -= 1u64
+    }
+    let .Some(ep) = found_eocd else { return .Err(.Malformed) }
+    let eocd_off = tail_off + ep
+    let disk_no = std.bytes.load_u16_le(tv, ep + 4u64)
+    let cd_disk = std.bytes.load_u16_le(tv, ep + 6u64)
+    let disk_entries = std.bytes.load_u16_le(tv, ep + 8u64)
+    let total_entries = std.bytes.load_u16_le(tv, ep + 10u64)
+    let cd_size32 = std.bytes.load_u32_le(tv, ep + 12u64)
+    let cd_off32 = std.bytes.load_u32_le(tv, ep + 16u64)
+
+    let has_sentinel = disk_no == 0xffffu16
+        || cd_disk == 0xffffu16
+        || disk_entries == 0xffffu16
+        || total_entries == 0xffffu16
+        || cd_size32 == 0xffff_ffffu32
+        || cd_off32 == 0xffff_ffffu32
+
+    let has_loc = false
+    let loc_buf: [u8; 20] = [0u8; 20]
+    if eocd_off >= 20u64 {
+        zs_pr_read(mut pr, base_off, archive_len, eocd_off - 20u64, mut loc_buf)?
+        if std.bytes.load_u32_le(loc_buf, 0u64) == ZS_SIG_Z64_LOC {
+            has_loc = true
+        }
+    }
+
+    let cd_off: u64 = cd_off32.to_u64()
+    let cd_size: u64 = cd_size32.to_u64()
+    let count: u64 = total_entries.to_u64()
+    let cd_end_limit: u64 = eocd_off
+    let is_zip64 = false
+
+    if has_sentinel && !has_loc {
+        return .Err(.Malformed)
+    }
+    if has_loc {
+        let loc_off = eocd_off - 20u64
+        let loc_disk = std.bytes.load_u32_le(loc_buf, 4u64)
+        let z64_off = std.bytes.load_u64_le(loc_buf, 8u64)
+        let total_disks = std.bytes.load_u32_le(loc_buf, 16u64)
+        // Guard against a coincidental 0x07064b50 inside a non-ZIP64 entry comment/payload.
+        let use_z64 = has_sentinel || (loc_disk == 0u32 && total_disks == 1u32 && z64_off <= loc_off && loc_off - z64_off >= 56u64)
+        if use_z64 {
+            if loc_disk != 0u32 || total_disks != 1u32 { return .Err(.MultiDisk) }
+            if z64_off > loc_off || loc_off - z64_off < 56u64 { return .Err(.Malformed) }
+            let zb: [u8; 56] = [0u8; 56]
+            zs_pr_read(mut pr, base_off, archive_len, z64_off, mut zb)?
+            if std.bytes.load_u32_le(zb, 0u64) != ZS_SIG_Z64_EOCD {
+                if has_sentinel { return .Err(.Malformed) }
+            } else {
+                let z64_size = std.bytes.load_u64_le(zb, 4u64)
+                if z64_size < 44u64 { return .Err(.Malformed) }
+                let z64_end = zs_add(zs_add(z64_off, 12u64)?, z64_size)?
+                if z64_end != loc_off { return .Err(.Malformed) }
+                let z_disk = std.bytes.load_u32_le(zb, 16u64)
+                let z_cd_disk = std.bytes.load_u32_le(zb, 20u64)
+                let z_disk_cnt = std.bytes.load_u64_le(zb, 24u64)
+                let z_tot_cnt = std.bytes.load_u64_le(zb, 32u64)
+                let z_cd_size = std.bytes.load_u64_le(zb, 40u64)
+                let z_cd_off = std.bytes.load_u64_le(zb, 48u64)
+                if z_disk != 0u32 || z_cd_disk != 0u32 || z_disk_cnt != z_tot_cnt {
+                    return .Err(.MultiDisk)
+                }
+                if disk_no != 0xffffu16 && disk_no != 0u16 { return .Err(.MultiDisk) }
+                if cd_disk != 0xffffu16 && cd_disk != 0u16 { return .Err(.MultiDisk) }
+                if disk_entries != 0xffffu16 && disk_entries.to_u64() != z_disk_cnt { return .Err(.Malformed) }
+                if total_entries != 0xffffu16 && total_entries.to_u64() != z_tot_cnt { return .Err(.Malformed) }
+                if cd_size32 != 0xffff_ffffu32 && cd_size32.to_u64() != z_cd_size { return .Err(.Malformed) }
+                if cd_off32 != 0xffff_ffffu32 && cd_off32.to_u64() != z_cd_off { return .Err(.Malformed) }
+                count = z_tot_cnt
+                cd_size = z_cd_size
+                cd_off = z_cd_off
+                cd_end_limit = z64_off
+                is_zip64 = true
+            }
+        }
+    }
+    if !is_zip64 {
+        if disk_no != 0u16 || cd_disk != 0u16 || disk_entries != total_entries {
+            return .Err(.MultiDisk)
+        }
+    }
+    if count > lim.max_entries || count > ZS_ZIP32_MAX { return .Err(.TooManyEntries) }
+    if cd_size > lim.max_cd_bytes { return .Err(.CentralDirTooLarge) }
+    let cd_end = zs_add(cd_off, cd_size)?
+    if cd_end != cd_end_limit { return .Err(.Malformed) }
+    let min_cd = zs_mul(count, 46u64)?
+    if min_cd > cd_size { return .Err(.Malformed) }
+    .Ok(ZsEocdInfo { cd_off, cd_size, count, is_zip64 })
+}
+
+priv fn zs_check_data_desc(
+    mut pr: worker_proto.PagedReader,
+    base_off: u64,
+    archive_len: u64,
+    data_end: u64,
+    cd_off: u64,
+    is_z64: bool,
+    crc: u32,
+    comp: u64,
+    uncomp: u64,
+) -> Result<u64, ZipStreamError> needs { worker_proto.ByteStore } {
+    let avail = if cd_off >= data_end { cd_off - data_end } else { return .Err(.BadDataDescriptor) }
+    if is_z64 {
+        if avail >= 24u64 {
+            let b: [u8; 24] = [0u8; 24]
+            zs_pr_read(mut pr, base_off, archive_len, data_end, mut b)?
+            if std.bytes.load_u32_le(b, 0u64) == ZS_SIG_DATA_DESC
+                && std.bytes.load_u32_le(b, 4u64) == crc
+                && std.bytes.load_u64_le(b, 8u64) == comp
+                && std.bytes.load_u64_le(b, 16u64) == uncomp {
+                return .Ok(data_end + 24u64)
+            }
+        }
+        if avail >= 20u64 {
+            let b: [u8; 20] = [0u8; 20]
+            zs_pr_read(mut pr, base_off, archive_len, data_end, mut b)?
+            if std.bytes.load_u32_le(b, 0u64) == crc
+                && std.bytes.load_u64_le(b, 4u64) == comp
+                && std.bytes.load_u64_le(b, 12u64) == uncomp {
+                return .Ok(data_end + 20u64)
+            }
+        }
+        return .Err(.BadDataDescriptor)
+    }
+    if comp > ZS_ZIP32_MAX || uncomp > ZS_ZIP32_MAX { return .Err(.BadDataDescriptor) }
+    if avail >= 16u64 {
+        let b: [u8; 16] = [0u8; 16]
+        zs_pr_read(mut pr, base_off, archive_len, data_end, mut b)?
+        if std.bytes.load_u32_le(b, 0u64) == ZS_SIG_DATA_DESC
+            && std.bytes.load_u32_le(b, 4u64) == crc
+            && std.bytes.load_u32_le(b, 8u64).to_u64() == comp
+            && std.bytes.load_u32_le(b, 12u64).to_u64() == uncomp {
+            return .Ok(data_end + 16u64)
+        }
+    }
+    if avail >= 12u64 {
+        let b: [u8; 12] = [0u8; 12]
+        zs_pr_read(mut pr, base_off, archive_len, data_end, mut b)?
+        if std.bytes.load_u32_le(b, 0u64) == crc
+            && std.bytes.load_u32_le(b, 4u64).to_u64() == comp
+            && std.bytes.load_u32_le(b, 8u64).to_u64() == uncomp {
+            return .Ok(data_end + 12u64)
+        }
+    }
+    .Err(.BadDataDescriptor)
+}
+
+priv fn zs_ensure_scratch(mut buf: Vec<u8>, need: u64) {
+    if buf.len() < need {
+        buf = Vec.zeroed_u8(need)
+    }
+}
+
+priv fn zs_verify_local_header(
+    mut pr: worker_proto.PagedReader,
+    base_off: u64,
+    archive_len: u64,
+    cd_off: u64,
+    rec: ZipCdRecord,
+    mut name_buf: Vec<u8>,
+    mut extra_buf: Vec<u8>,
+) -> Result<(u16, bool, u64), ZipStreamError> needs { worker_proto.ByteStore } {
+    let hdr_end = zs_add(rec.local_hdr_off, 30u64)?
+    if hdr_end > cd_off { return .Err(.Truncated) }
+    let lh: [u8; 30] = [0u8; 30]
+    zs_pr_read(mut pr, base_off, archive_len, rec.local_hdr_off, mut lh)?
+    if std.bytes.load_u32_le(lh, 0u64) != ZS_SIG_LOCAL { return .Err(.HeaderMismatch) }
+    let l_flags = std.bytes.load_u16_le(lh, 6u64)
+    zs_check_flags(l_flags)?
+    if (l_flags & ZS_FLAG_DESCRIPTOR) != (rec.flags & ZS_FLAG_DESCRIPTOR) {
+        return .Err(.HeaderMismatch)
+    }
+    let l_method = std.bytes.load_u16_le(lh, 8u64)
+    if l_method != rec.method { return .Err(.HeaderMismatch) }
+    let l_crc = std.bytes.load_u32_le(lh, 14u64)
+    let l_comp32 = std.bytes.load_u32_le(lh, 18u64)
+    let l_uncomp32 = std.bytes.load_u32_le(lh, 22u64)
+    let l_nlen = std.bytes.load_u16_le(lh, 26u64)
+    let l_elen = std.bytes.load_u16_le(lh, 28u64)
+    if l_nlen != rec.name_len { return .Err(.HeaderMismatch) }
+
+    let nlen = l_nlen.to_u64()
+    let elen = l_elen.to_u64()
+    let name_end = zs_add(hdr_end, nlen)?
+    let data_off = zs_add(name_end, elen)?
+    let data_end = zs_add(data_off, rec.comp_size)?
+    if data_end > cd_off { return .Err(.Truncated) }
+
+    // Cross-check local entry name hash & trailing-slash bit against CD record.
+    zs_ensure_scratch(mut name_buf, nlen)
+    {
+        let nsl = name_buf.slice_mut(0u64, nlen)
+        zs_pr_read(mut pr, base_off, archive_len, hdr_end, mut nsl)?
+    }
+    let nv = name_buf.view_of()[0u64..nlen]
+    let l_is_dir = nv[nlen - 1u64] == '/'
+    if l_is_dir != rec.is_dir() { return .Err(.HeaderMismatch) }
+    let l_norm = if l_is_dir { nv[0u64..nlen - 1u64] } else { nv }
+    let (hlo, hhi) = zs_hash_name(l_norm)
+    if hlo != rec.name_hash_lo || hhi != rec.name_hash_hi {
+        return .Err(.HeaderMismatch)
+    }
+
+    let has_desc = rec.has_data_desc()
+    let (l_uncomp, l_comp, l_has_z64) = if elen > 0u64 {
+        zs_ensure_scratch(mut extra_buf, elen)
+        {
+            let esl = extra_buf.slice_mut(0u64, elen)
+            zs_pr_read(mut pr, base_off, archive_len, name_end, mut esl)?
+        }
+        zs_parse_local_extra(extra_buf.view_of()[0u64..elen], l_uncomp32, l_comp32, has_desc)?
+    } else {
+        if l_uncomp32 == 0xffff_ffffu32 || l_comp32 == 0xffff_ffffu32 {
+            return .Err(.Malformed)
+        }
+        (l_uncomp32.to_u64(), l_comp32.to_u64(), false)
+    }
+
+    if has_desc {
+        if l_crc != 0u32 && l_crc != rec.crc32 { return .Err(.HeaderMismatch) }
+        if l_comp != 0u64 && l_comp != rec.comp_size { return .Err(.HeaderMismatch) }
+        if l_uncomp != 0u64 && l_uncomp != rec.uncomp_size { return .Err(.HeaderMismatch) }
+        let is_z64_desc = (rec.rec_flags & ZS_REC_CD_ZIP64) != 0u16
+            || l_has_z64
+            || rec.comp_size >= ZS_ZIP32_MAX
+            || rec.uncomp_size >= ZS_ZIP32_MAX
+        let entry_end = zs_check_data_desc(
+            mut pr, base_off, archive_len, data_end, cd_off, is_z64_desc,
+            rec.crc32, rec.comp_size, rec.uncomp_size,
+        )?
+        .Ok((l_elen, l_has_z64, entry_end))
+    } else {
+        if l_crc != rec.crc32 || l_comp != rec.comp_size || l_uncomp != rec.uncomp_size {
+            return .Err(.HeaderMismatch)
+        }
+        .Ok((l_elen, l_has_z64, data_end))
+    }
+}
+
+// ============================================================================
+// `ZipStreamReader`
+// ============================================================================
+
+/// Validated streaming ZIP/ZIP64 reader over a `worker_proto.ByteStore` file (or sub-range).
+pub struct ZipStreamReader {
+    pub file_id: u32
+    pub base_off: u64
+    pub archive_len: u64
+    pub cd_off: u64
+    pub cd_size: u64
+    pub is_zip64: bool
+    pub limits: ZipStreamLimits
+    pub inflated_used: u64
+    pub total_deflated_uncomp: u64
+    pub has_nested_bleed: bool
+    priv records: Vec<ZipCdRecord>
+    priv by_hash: Vec<u32>
+    priv reader: worker_proto.PagedReader
+}
+
+/// Opens and validates an entire `ByteStore` file as a ZIP/ZIP64 archive.
+pub fn ZipStreamReader.open(
+    file_id: u32,
+    lim: ZipStreamLimits = ZipStreamLimits.default(),
+) -> Result<ZipStreamReader, ZipStreamError> needs { worker_proto.ByteStore } {
+    let file_len = match worker_proto.ByteStore.size(file_id) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    ZipStreamReader.open_range(file_id, 0u64, file_len, lim)
+}
+
+/// Opens and validates a byte sub-range `[base_off, base_off + archive_len)` of `file_id`
+/// (enables zero-copy validation of `.Stored` nested `.bleed` archives).
+pub fn ZipStreamReader.open_range(
+    file_id: u32,
+    base_off: u64,
+    archive_len: u64,
+    lim: ZipStreamLimits = ZipStreamLimits.default(),
+) -> Result<ZipStreamReader, ZipStreamError> needs { worker_proto.ByteStore } {
+    if archive_len > lim.max_archive_bytes { return .Err(.ArchiveTooLarge) }
+    let file_len = match worker_proto.ByteStore.size(file_id) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    let range_end = zs_add(base_off, archive_len)?
+    if range_end > file_len { return .Err(.Truncated) }
+    if archive_len < 22u64 { return .Err(.Truncated) }
+
+    let cache_cap = if lim.cache_bytes < worker_proto.PAGED_READER_PAGE_BYTES {
+        worker_proto.PAGED_READER_PAGE_BYTES
+    } else {
+        lim.cache_bytes
+    }
+    let pr = match worker_proto.PagedReader.open_capped(file_id, cache_cap) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    let eocd = zs_find_eocd(mut pr, base_off, archive_len, lim)?
+    let cd_end = eocd.cd_off + eocd.cd_size
+
+    let records: Vec<ZipCdRecord> = Vec.with_capacity(eocd.count)
+    let name_buf: Vec<u8> = Vec.zeroed_u8(256u64)
+    let extra_buf: Vec<u8> = Vec.zeroed_u8(64u64)
+    let cur = eocd.cd_off
+    let total_deflated: u64 = 0u64
+    let any_z64 = eocd.is_zip64
+    let any_bleed = false
+    let ch: [u8; 46] = [0u8; 46]
+
+    for _i in 0u64..eocd.count {
+        if cd_end - cur < 46u64 { return .Err(.Truncated) }
+        zs_pr_read(mut pr, base_off, archive_len, cur, mut ch)?
+        if std.bytes.load_u32_le(ch, 0u64) != ZS_SIG_CENTRAL { return .Err(.Malformed) }
+        let made_by = std.bytes.load_u16_le(ch, 4u64)
+        let ver_need = std.bytes.load_u16_le(ch, 6u64)
+        let flags = std.bytes.load_u16_le(ch, 8u64)
+        let method = std.bytes.load_u16_le(ch, 10u64)
+        let crc32 = std.bytes.load_u32_le(ch, 16u64)
+        let comp32 = std.bytes.load_u32_le(ch, 20u64)
+        let uncomp32 = std.bytes.load_u32_le(ch, 24u64)
+        let nlen16 = std.bytes.load_u16_le(ch, 28u64)
+        let elen16 = std.bytes.load_u16_le(ch, 30u64)
+        let clen16 = std.bytes.load_u16_le(ch, 32u64)
+        let disk16 = std.bytes.load_u16_le(ch, 34u64)
+        let ext_attrs = std.bytes.load_u32_le(ch, 38u64)
+        let off32 = std.bytes.load_u32_le(ch, 42u64)
+
+        zs_check_flags(flags)?
+        zs_check_method(method)?
+
+        let nlen = nlen16.to_u64()
+        let elen = elen16.to_u64()
+        let clen = clen16.to_u64()
+        let name_off = cur + 46u64
+        let extra_off = zs_add(name_off, nlen)?
+        let next_cur = zs_add(zs_add(extra_off, elen)?, clen)?
+        if next_cur > cd_end { return .Err(.Truncated) }
+        if nlen == 0u64 || nlen > path_safe.MAX_REL_PATH_BYTES { return .Err(.UnsafePath) }
+
+        zs_ensure_scratch(mut name_buf, nlen)
+        {
+            let nsl = name_buf.slice_mut(0u64, nlen)
+            zs_pr_read(mut pr, base_off, archive_len, name_off, mut nsl)?
+        }
+        let (is_dir, is_bleed, hlo, hhi) = zs_validate_name_bytes(name_buf.view_of()[0u64..nlen])?
+        zs_check_ext_attrs(made_by, ext_attrs, is_dir)?
+
+        let ex = if elen > 0u64 {
+            zs_ensure_scratch(mut extra_buf, elen)
+            {
+                let esl = extra_buf.slice_mut(0u64, elen)
+                zs_pr_read(mut pr, base_off, archive_len, extra_off, mut esl)?
+            }
+            zs_parse_cd_extra(extra_buf.view_of()[0u64..elen], uncomp32, comp32, off32, disk16)?
+        } else {
+            if uncomp32 == 0xffff_ffffu32 || comp32 == 0xffff_ffffu32 || off32 == 0xffff_ffffu32 || disk16 == 0xffffu16 {
+                return .Err(.Malformed)
+            }
+            if disk16 != 0u16 { return .Err(.MultiDisk) }
+            ZsExtra64 {
+                uncomp: uncomp32.to_u64(),
+                comp: comp32.to_u64(),
+                offset: off32.to_u64(),
+                disk: 0u32,
+                has_zip64: false,
+            }
+        }
+        if ex.has_zip64 { any_z64 = true }
+        if is_bleed { any_bleed = true }
+
+        if is_dir && (ex.comp != 0u64 || ex.uncomp != 0u64) {
+            return .Err(.Malformed)
+        }
+        if method == ZIP_METHOD_STORED {
+            if ex.comp != ex.uncomp { return .Err(.SizeMismatch) }
+            if ex.uncomp > lim.max_stored_entry_bytes { return .Err(.EntryTooLarge) }
+        } else {
+            if ex.uncomp > lim.max_deflated_entry_bytes || ex.comp > lim.max_stored_entry_bytes {
+                return .Err(.EntryTooLarge)
+            }
+            total_deflated = zs_add(total_deflated, ex.uncomp)?
+            if lim.enforce_aggregate_on_open && total_deflated > lim.max_inflated_bytes {
+                return .Err(.InflatedTooLarge)
+            }
+        }
+        // Quick lower-bound check before sorting offsets.
+        let min_end = zs_add(zs_add(zs_add(ex.offset, 30u64)?, nlen)?, ex.comp)?
+        if min_end > eocd.cd_off { return .Err(.Truncated) }
+
+        let rf: u16 = 0u16
+        if is_dir { rf = rf | ZS_REC_IS_DIR }
+        if ex.has_zip64 { rf = rf | ZS_REC_CD_ZIP64 }
+        if (flags & ZS_FLAG_DESCRIPTOR) != 0u16 { rf = rf | ZS_REC_HAS_DESC }
+        if is_bleed { rf = rf | ZS_REC_IS_BLEED }
+
+        records.push(ZipCdRecord {
+            name_hash_lo: hlo,
+            name_hash_hi: hhi,
+            local_hdr_off: ex.offset,
+            comp_size: ex.comp,
+            uncomp_size: ex.uncomp,
+            cd_name_off: name_off,
+            crc32,
+            name_len: nlen16,
+            method,
+            flags,
+            rec_flags: rf,
+            version_needed: ver_need,
+            local_extra_len: 0u16,
+        })
+        cur = next_cur
+    }
+    if cur != cd_end { return .Err(.Malformed) }
+
+    // 1. Duplicate-name check via sorted 128-bit BLAKE3 hashes (exact-byte verified on match).
+    let by_hash: Vec<u32> = Vec.with_capacity(eocd.count)
+    for i in 0u64..eocd.count { by_hash.push(i.to_u32()) }
+    zs_sort_by_hash(records.view_of(), mut by_hash)
+    let ri: u64 = 0u64
+    while ri < eocd.count {
+        let r0 = records[by_hash[ri].to_u64()]
+        let rj = ri + 1u64
+        while rj < eocd.count {
+            let r1 = records[by_hash[rj].to_u64()]
+            if r1.name_hash_lo != r0.name_hash_lo || r1.name_hash_hi != r0.name_hash_hi { break }
+            rj += 1u64
+        }
+        if rj - ri > 1u64 {
+            if rj - ri > ZS_MAX_HASH_COLLISION_RUN { return .Err(.DuplicateEntry) }
+            for a in ri..rj {
+                let ra = records[by_hash[a].to_u64()]
+                let na_len = if ra.is_dir() { ra.name_len.to_u64() - 1u64 } else { ra.name_len.to_u64() }
+                let na = zs_pr_read_vec(mut pr, base_off, archive_len, ra.cd_name_off, na_len)?
+                for b in (a + 1u64)..rj {
+                    let rb = records[by_hash[b].to_u64()]
+                    let nb_len = if rb.is_dir() { rb.name_len.to_u64() - 1u64 } else { rb.name_len.to_u64() }
+                    if na_len != nb_len { continue }
+                    let nb = zs_pr_read_vec(mut pr, base_off, archive_len, rb.cd_name_off, nb_len)?
+                    if zs_bytes_eq(na.view_of(), nb.view_of()) {
+                        return .Err(.DuplicateEntry)
+                    }
+                }
+            }
+        }
+        ri = rj
+    }
+
+    // 2. Local-header cross-check & strict non-overlapping entry-span check in offset order.
+    let by_off: Vec<u32> = Vec.with_capacity(eocd.count)
+    for i in 0u64..eocd.count { by_off.push(i.to_u32()) }
+    zs_sort_by_off(records.view_of(), mut by_off)
+    let prev_end: u64 = 0u64
+    for i in 0u64..eocd.count {
+        let idx = by_off[i].to_u64()
+        let rec = records[idx]
+        if rec.local_hdr_off < prev_end {
+            return .Err(.OverlappingEntries)
+        }
+        let (l_elen, l_z64, entry_end) = zs_verify_local_header(
+            mut pr, base_off, archive_len, eocd.cd_off, rec, mut name_buf, mut extra_buf,
+        )?
+        records[idx].local_extra_len = l_elen
+        if l_z64 {
+            records[idx].rec_flags = records[idx].rec_flags | ZS_REC_LOCAL_ZIP64
+            any_z64 = true
+        }
+        prev_end = entry_end
+    }
+
+    .Ok(ZipStreamReader {
+        file_id,
+        base_off,
+        archive_len,
+        cd_off: eocd.cd_off,
+        cd_size: eocd.cd_size,
+        is_zip64: any_z64,
+        limits: lim,
+        inflated_used: 0u64,
+        total_deflated_uncomp: total_deflated,
+        has_nested_bleed: any_bleed,
+        records: move records,
+        by_hash: move by_hash,
+        reader: move pr,
+    })
+}
+
+@inline(always)
+pub fn ZipStreamReader.len(r: ZipStreamReader) -> u64 { r.records.len() }
+
+@inline(always)
+pub fn ZipStreamReader.is_empty(r: ZipStreamReader) -> bool { r.records.is_empty() }
+
+pub fn ZipStreamReader.record(r: ZipStreamReader, idx: u64) -> Option<ZipCdRecord> {
+    if idx >= r.records.len() { .None } else { .Some(r.records[idx]) }
+}
+
+/// Returns the archive-relative byte offset of entry `idx`'s compressed payload.
+pub fn ZipStreamReader.data_offset(r: ZipStreamReader, idx: u64) -> Option<u64> {
+    if idx >= r.records.len() { return .None }
+    let rec = r.records[idx]
+    let .Ok(a) = zs_add(rec.local_hdr_off, 30u64) else { return .None }
+    let .Ok(b) = zs_add(a, rec.name_len.to_u64()) else { return .None }
+    let .Ok(c) = zs_add(b, rec.local_extra_len.to_u64()) else { return .None }
+    .Some(c)
+}
+
+/// Lazily reads entry `idx`'s validated UTF-8 path from the central directory.
+pub fn ZipStreamReader.entry_name(
+    mut r: ZipStreamReader,
+    idx: u64,
+) -> Result<str, ZipStreamError> needs { worker_proto.ByteStore } {
+    if idx >= r.records.len() { return .Err(.IndexOutOfBounds) }
+    let rec = r.records[idx]
+    let raw = zs_pr_read_vec(mut r.reader, r.base_off, r.archive_len, rec.cd_name_off, rec.name_len.to_u64())?
+    let s = std.text.from_utf8_slice(raw.view_of()) catch { _ => return .Err(.UnsafePath) }
+    .Ok(move s)
+}
+
+/// Finds an entry by exact path in O(log N) via binary search over 128-bit BLAKE3 hashes,
+/// confirming exact UTF-8 bytes against the central directory.
+pub fn ZipStreamReader.find(
+    mut r: ZipStreamReader,
+    path: str,
+) -> Result<Option<u64>, ZipStreamError> needs { worker_proto.ByteStore } {
+    let pb: [u8] = path
+    if pb.len() == 0u64 || r.records.is_empty() { return .Ok(.None) }
+    let want_dir = pb[pb.len() - 1u64] == '/'
+    let norm = if want_dir { pb[0u64..pb.len() - 1u64] } else { pb }
+    if norm.len() == 0u64 { return .Ok(.None) }
+    let (hlo, hhi) = zs_hash_name(norm)
+    let lo: u64 = 0u64
+    let hi: u64 = r.by_hash.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rec = r.records[r.by_hash[mid].to_u64()]
+        if rec.name_hash_lo < hlo || (rec.name_hash_lo == hlo && rec.name_hash_hi < hhi) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let k = lo
+    while k < r.by_hash.len() {
+        let idx = r.by_hash[k].to_u64()
+        let rec = r.records[idx]
+        if rec.name_hash_lo != hlo || rec.name_hash_hi != hhi { break }
+        if rec.is_dir() == want_dir && rec.name_len.to_u64() == pb.len() {
+            let raw = zs_pr_read_vec(mut r.reader, r.base_off, r.archive_len, rec.cd_name_off, pb.len())?
+            if zs_bytes_eq(raw.view_of(), pb) {
+                return .Ok(.Some(idx))
+            }
+        }
+        k += 1u64
+    }
+    .Ok(.None)
+}
+
+priv fn zs_verify_exact_local_name(
+    mut r: ZipStreamReader,
+    rec: ZipCdRecord,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let nlen = rec.name_len.to_u64()
+    let cd_n = zs_pr_read_vec(mut r.reader, r.base_off, r.archive_len, rec.cd_name_off, nlen)?
+    let l_n = zs_pr_read_vec(mut r.reader, r.base_off, r.archive_len, rec.local_hdr_off + 30u64, nlen)?
+    if !zs_bytes_eq(cd_n.view_of(), l_n.view_of()) {
+        return .Err(.HeaderMismatch)
+    }
+    .Ok(())
+}
+
+/// Lazy random-access read of a `.Stored` entry (rejects `.Deflated` with `.NotStored`).
+/// Returns the number of bytes copied into `dst` (`0` at EOF). Callers streaming the
+/// full entry should use `open_stored_cursor` or `verify_stored_crc` for CRC-32 checks.
+pub fn ZipStreamReader.read_stored_range(
+    mut r: ZipStreamReader,
+    idx: u64,
+    rel_off: u64,
+    mut dst: [u8],
+) -> Result<u64, ZipStreamError> needs { worker_proto.ByteStore } {
+    if idx >= r.records.len() { return .Err(.IndexOutOfBounds) }
+    let rec = r.records[idx]
+    if rec.is_dir() { return .Err(.IsDirectory) }
+    if !rec.is_stored() { return .Err(.NotStored) }
+    if rel_off >= rec.comp_size || dst.len() == 0u64 { return .Ok(0u64) }
+    let avail = rec.comp_size - rel_off
+    let take = if dst.len() < avail { dst.len() } else { avail }
+    let .Some(doff) = r.data_offset(idx) else { return .Err(.Overflow) }
+    let pos = zs_add(doff, rel_off)?
+    zs_pr_read(mut r.reader, r.base_off, r.archive_len, pos, mut dst[0u64..take])?
+    .Ok(take)
+}
+
+/// Opens a sequential, CRC-32-verifying cursor for a `.Stored` entry.
+pub fn ZipStreamReader.open_stored_cursor(
+    r: ZipStreamReader,
+    idx: u64,
+) -> Result<ZipStoredCursor, ZipStreamError> {
+    if idx >= r.records.len() { return .Err(.IndexOutOfBounds) }
+    let rec = r.records[idx]
+    if rec.is_dir() { return .Err(.IsDirectory) }
+    if !rec.is_stored() { return .Err(.NotStored) }
+    let .Some(doff) = r.data_offset(idx) else { return .Err(.Overflow) }
+    .Ok(ZipStoredCursor {
+        entry_idx: idx,
+        data_off: doff,
+        total_len: rec.comp_size,
+        pos: 0u64,
+        expected_crc: rec.crc32,
+        running_crc: 0u32,
+        verified: false,
+    })
+}
+
+/// Reads the next chunk from `c`, updating the incremental CRC-32 and verifying it at EOF.
+pub fn ZipStoredCursor.read_next(
+    mut c: ZipStoredCursor,
+    mut r: ZipStreamReader,
+    mut dst: [u8],
+) -> Result<u64, ZipStreamError> needs { worker_proto.ByteStore } {
+    if c.pos >= c.total_len {
+        if !c.verified {
+            if c.running_crc != c.expected_crc { return .Err(.CrcMismatch) }
+            c.verified = true
+        }
+        return .Ok(0u64)
+    }
+    if dst.len() == 0u64 { return .Ok(0u64) }
+    let rem = c.total_len - c.pos
+    let take = if dst.len() < rem { dst.len() } else { rem }
+    let off = zs_add(c.data_off, c.pos)?
+    zs_pr_read(mut r.reader, r.base_off, r.archive_len, off, mut dst[0u64..take])?
+    c.running_crc = std.hash.crc32_from(c.running_crc, dst[0u64..take])
+    c.pos += take
+    if c.pos == c.total_len {
+        if c.running_crc != c.expected_crc { return .Err(.CrcMismatch) }
+        c.verified = true
+    }
+    .Ok(take)
+}
+
+/// Streams a `.Stored` entry directly into `dst_file_id` at `dst_off`, verifying CRC-32.
+pub fn ZipStreamReader.copy_stored_to(
+    mut r: ZipStreamReader,
+    idx: u64,
+    dst_file_id: u32,
+    dst_off: u64,
+    chunk_bytes: u64 = 262_144u64,
+) -> Result<u64, ZipStreamError> needs { worker_proto.ByteStore } {
+    let cur = r.open_stored_cursor(idx)?
+    zs_verify_exact_local_name(mut r, r.records[idx])?
+    if cur.total_len == 0u64 {
+        if cur.expected_crc != 0u32 { return .Err(.CrcMismatch) }
+        return .Ok(0u64)
+    }
+    let csz = if chunk_bytes == 0u64 { ZS_COPY_CHUNK_BYTES } else if chunk_bytes > worker_proto.MAX_IO_CHUNK_BYTES { worker_proto.MAX_IO_CHUNK_BYTES } else { chunk_bytes }
+    let alloc = if cur.total_len < csz { cur.total_len } else { csz }
+    let buf = Vec.zeroed_u8(alloc)
+    let written: u64 = 0u64
+    loop {
+        let got = {
+            let sl = buf.slice_mut(0u64, alloc)
+            cur.read_next(mut r, mut sl)?
+        }
+        if got == 0u64 { break }
+        let out_off = zs_add(dst_off, written)?
+        match worker_proto.write_all_at(dst_file_id, out_off, buf.view_of()[0u64..got]) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(zs_map_io(e)),
+        }
+        written += got
+    }
+    .Ok(written)
+}
+
+/// Verifies a `.Stored` entry's CRC-32 in bounded chunks without loading it into RAM.
+pub fn ZipStreamReader.verify_stored_crc(
+    mut r: ZipStreamReader,
+    idx: u64,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let cur = r.open_stored_cursor(idx)?
+    zs_verify_exact_local_name(mut r, r.records[idx])?
+    if cur.total_len == 0u64 {
+        if cur.expected_crc != 0u32 { return .Err(.CrcMismatch) }
+        return .Ok(())
+    }
+    let alloc = if cur.total_len < ZS_COPY_CHUNK_BYTES { cur.total_len } else { ZS_COPY_CHUNK_BYTES }
+    let buf = Vec.zeroed_u8(alloc)
+    loop {
+        let got = {
+            let sl = buf.slice_mut(0u64, alloc)
+            cur.read_next(mut r, mut sl)?
+        }
+        if got == 0u64 { break }
+    }
+    .Ok(())
+}
+
+priv fn zs_read_entry_impl(
+    mut r: ZipStreamReader,
+    idx: u64,
+    max_out: u64,
+    known_size: bool,
+) -> Result<Vec<u8>, ZipStreamError> needs { worker_proto.ByteStore } {
+    if idx >= r.records.len() { return .Err(.IndexOutOfBounds) }
+    let rec = r.records[idx]
+    if rec.is_dir() { return .Err(.IsDirectory) }
+    let .Some(doff) = r.data_offset(idx) else { return .Err(.Overflow) }
+    zs_verify_exact_local_name(mut r, rec)?
+
+    if rec.is_stored() {
+        let cap = if max_out > 0u64 && max_out < r.limits.max_stored_entry_bytes {
+            max_out
+        } else {
+            r.limits.max_stored_entry_bytes
+        }
+        if rec.uncomp_size > cap { return .Err(.EntryTooLarge) }
+        let raw = zs_pr_read_vec(mut r.reader, r.base_off, r.archive_len, doff, rec.comp_size)?
+        if std.hash.crc32(raw.view_of()) != rec.crc32 { return .Err(.CrcMismatch) }
+        return .Ok(move raw)
+    }
+
+    // .Deflated
+    let cap = if max_out > 0u64 && max_out < r.limits.max_deflated_entry_bytes {
+        max_out
+    } else {
+        r.limits.max_deflated_entry_bytes
+    }
+    if rec.uncomp_size > cap { return .Err(.EntryTooLarge) }
+    if rec.uncomp_size > r.limits.max_inflated_bytes - r.inflated_used {
+        return .Err(.InflatedTooLarge)
+    }
+    // Apply ratio cap ONLY to unknown-size streams strictly above inflate_ratio_min_bytes (16 MiB).
+    if !known_size && rec.uncomp_size > r.limits.inflate_ratio_min_bytes {
+        if zs_ratio_exceeded(rec.uncomp_size, rec.comp_size, r.limits.max_inflate_ratio) {
+            return .Err(.InflateRatioExceeded)
+        }
+    }
+    let comp = zs_pr_read_vec(mut r.reader, r.base_off, r.archive_len, doff, rec.comp_size)?
+    let opts = std.compress.deflate.Options {
+        max_out: rec.uncomp_size,
+        max_blocks: r.limits.max_deflate_blocks,
+        size_hint: rec.uncomp_size,
+    }
+    let inf = match try std.compress.deflate.inflate_consumed(comp.view_of(), opts, std.compress.deflate.WINDOW) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e is .OutputTooLarge { return .Err(.SizeMismatch) }
+            return .Err(.DeflateFailed)
+        }
+    }
+    if inf.consumed != comp.len() { return .Err(.TrailingDeflateBytes) }
+    if inf.bytes.len() != rec.uncomp_size { return .Err(.SizeMismatch) }
+    if std.hash.crc32(inf.bytes.view_of()) != rec.crc32 { return .Err(.CrcMismatch) }
+    r.inflated_used += rec.uncomp_size
+    .Ok(move inf.bytes)
+}
+
+/// Reads and CRC-32-verifies entry `idx` (`.Stored` or bounded `.Deflated`).
+/// Pass `max_out > 0` to tighten the per-entry cap (e.g. for `manifest.json`).
+pub fn ZipStreamReader.read_entry(
+    mut r: ZipStreamReader,
+    idx: u64,
+    max_out: u64 = 0u64,
+) -> Result<Vec<u8>, ZipStreamError> needs { worker_proto.ByteStore } {
+    zs_read_entry_impl(mut r, idx, max_out, false)
+}
+
+/// Reads and CRC-32-verifies a known-size entry (e.g. a tile or image channel),
+/// enforcing exact `uncomp_size == expected_bytes` without applying `max_inflate_ratio`
+/// (so flat 20 MiB zero tiles at ~1028:1 are accepted cleanly, master plan §1.6).
+pub fn ZipStreamReader.read_entry_known_size(
+    mut r: ZipStreamReader,
+    idx: u64,
+    expected_bytes: u64,
+) -> Result<Vec<u8>, ZipStreamError> needs { worker_proto.ByteStore } {
+    if idx >= r.records.len() { return .Err(.IndexOutOfBounds) }
+    if r.records[idx].uncomp_size != expected_bytes { return .Err(.SizeMismatch) }
+    zs_read_entry_impl(mut r, idx, expected_bytes, true)
+}
+
+/// Fast single-entry peek (e.g. reading `manifest.json` during desktop handoff scans)
+/// without reading every other entry's local header. Still validates EOCD/ZIP64,
+/// the target's CD entry, flags, encryption, symlink mode, path, local header, and CRC-32.
+pub fn zip_peek_entry(
+    file_id: u32,
+    target_path: str,
+    max_bytes: u64,
+    lim: ZipStreamLimits = ZipStreamLimits.default(),
+) -> Result<Option<Vec<u8>>, ZipStreamError> needs { worker_proto.ByteStore } {
+    let tb: [u8] = target_path
+    if tb.len() == 0u64 || tb.len() > path_safe.MAX_REL_PATH_BYTES { return .Ok(.None) }
+    let file_len = match worker_proto.ByteStore.size(file_id) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    if file_len > lim.max_archive_bytes { return .Err(.ArchiveTooLarge) }
+    if file_len < 22u64 { return .Err(.Truncated) }
+    let pr = match worker_proto.PagedReader.open_capped(file_id, worker_proto.PAGED_READER_PAGE_BYTES * 2u64) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    let eocd = zs_find_eocd(mut pr, 0u64, file_len, lim)?
+    let cd_end = eocd.cd_off + eocd.cd_size
+    let cur = eocd.cd_off
+    let ch: [u8; 46] = [0u8; 46]
+    let name_buf = Vec.zeroed_u8(tb.len())
+    let extra_buf = Vec.zeroed_u8(64u64)
+    for _i in 0u64..eocd.count {
+        if cd_end - cur < 46u64 { return .Err(.Truncated) }
+        zs_pr_read(mut pr, 0u64, file_len, cur, mut ch)?
+        if std.bytes.load_u32_le(ch, 0u64) != ZS_SIG_CENTRAL { return .Err(.Malformed) }
+        let nlen16 = std.bytes.load_u16_le(ch, 28u64)
+        let elen16 = std.bytes.load_u16_le(ch, 30u64)
+        let clen16 = std.bytes.load_u16_le(ch, 32u64)
+        let nlen = nlen16.to_u64()
+        let elen = elen16.to_u64()
+        let name_off = cur + 46u64
+        let extra_off = zs_add(name_off, nlen)?
+        let next_cur = zs_add(zs_add(extra_off, elen)?, clen16.to_u64())?
+        if next_cur > cd_end { return .Err(.Truncated) }
+        if nlen == tb.len() {
+            {
+                let nsl = name_buf.slice_mut(0u64, nlen)
+                zs_pr_read(mut pr, 0u64, file_len, name_off, mut nsl)?
+            }
+            if zs_bytes_eq(name_buf.view_of()[0u64..nlen], tb) {
+                let made_by = std.bytes.load_u16_le(ch, 4u64)
+                let ver_need = std.bytes.load_u16_le(ch, 6u64)
+                let flags = std.bytes.load_u16_le(ch, 8u64)
+                let method = std.bytes.load_u16_le(ch, 10u64)
+                let crc32 = std.bytes.load_u32_le(ch, 16u64)
+                let comp32 = std.bytes.load_u32_le(ch, 20u64)
+                let uncomp32 = std.bytes.load_u32_le(ch, 24u64)
+                let disk16 = std.bytes.load_u16_le(ch, 34u64)
+                let ext_attrs = std.bytes.load_u32_le(ch, 38u64)
+                let off32 = std.bytes.load_u32_le(ch, 42u64)
+                zs_check_flags(flags)?
+                zs_check_method(method)?
+                let (is_dir, is_bleed, hlo, hhi) = zs_validate_name_bytes(tb)?
+                if is_dir { return .Err(.IsDirectory) }
+                zs_check_ext_attrs(made_by, ext_attrs, false)?
+                let ex = if elen > 0u64 {
+                    zs_ensure_scratch(mut extra_buf, elen)
+                    {
+                        let esl = extra_buf.slice_mut(0u64, elen)
+                        zs_pr_read(mut pr, 0u64, file_len, extra_off, mut esl)?
+                    }
+                    zs_parse_cd_extra(extra_buf.view_of()[0u64..elen], uncomp32, comp32, off32, disk16)?
+                } else {
+                    if uncomp32 == 0xffff_ffffu32 || comp32 == 0xffff_ffffu32 || off32 == 0xffff_ffffu32 || disk16 == 0xffffu16 {
+                        return .Err(.Malformed)
+                    }
+                    if disk16 != 0u16 { return .Err(.MultiDisk) }
+                    ZsExtra64 { uncomp: uncomp32.to_u64(), comp: comp32.to_u64(), offset: off32.to_u64(), disk: 0u32, has_zip64: false }
+                }
+                if ex.uncomp > max_bytes { return .Err(.EntryTooLarge) }
+                let rf: u16 = 0u16
+                if ex.has_zip64 { rf = rf | ZS_REC_CD_ZIP64 }
+                if (flags & ZS_FLAG_DESCRIPTOR) != 0u16 { rf = rf | ZS_REC_HAS_DESC }
+                if is_bleed { rf = rf | ZS_REC_IS_BLEED }
+                let rec = ZipCdRecord {
+                    name_hash_lo: hlo, name_hash_hi: hhi,
+                    local_hdr_off: ex.offset, comp_size: ex.comp, uncomp_size: ex.uncomp,
+                    cd_name_off: name_off, crc32, name_len: nlen16, method, flags,
+                    rec_flags: rf, version_needed: ver_need, local_extra_len: 0u16,
+                }
+                let (l_elen, _lz, _end) = zs_verify_local_header(
+                    mut pr, 0u64, file_len, eocd.cd_off, rec, mut name_buf, mut extra_buf,
+                )?
+                let doff = zs_add(zs_add(zs_add(ex.offset, 30u64)?, nlen)?, l_elen.to_u64())?
+                if method == ZIP_METHOD_STORED {
+                    if ex.comp != ex.uncomp { return .Err(.SizeMismatch) }
+                    let raw = zs_pr_read_vec(mut pr, 0u64, file_len, doff, ex.comp)?
+                    if std.hash.crc32(raw.view_of()) != crc32 { return .Err(.CrcMismatch) }
+                    return .Ok(.Some(move raw))
+                }
+                if ex.comp > lim.max_stored_entry_bytes || ex.uncomp > lim.max_deflated_entry_bytes {
+                    return .Err(.EntryTooLarge)
+                }
+                if ex.uncomp > lim.inflate_ratio_min_bytes && zs_ratio_exceeded(ex.uncomp, ex.comp, lim.max_inflate_ratio) {
+                    return .Err(.InflateRatioExceeded)
+                }
+                let comp = zs_pr_read_vec(mut pr, 0u64, file_len, doff, ex.comp)?
+                let opts = std.compress.deflate.Options {
+                    max_out: ex.uncomp, max_blocks: lim.max_deflate_blocks, size_hint: ex.uncomp,
+                }
+                let inf = match try std.compress.deflate.inflate_consumed(comp.view_of(), opts, std.compress.deflate.WINDOW) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err(.DeflateFailed),
+                }
+                if inf.consumed != comp.len() { return .Err(.TrailingDeflateBytes) }
+                if inf.bytes.len() != ex.uncomp { return .Err(.SizeMismatch) }
+                if std.hash.crc32(inf.bytes.view_of()) != crc32 { return .Err(.CrcMismatch) }
+                return .Ok(.Some(move inf.bytes))
+            }
+        }
+        cur = next_cur
+    }
+    .Ok(.None)
+}
+
+// ============================================================================
+// Iterative nested `.bleed` depth, shared-budget & SHA-256 cycle validation
+// ============================================================================
+
+priv struct ZsNestJob {
+    depth: u32
+    is_mem: bool
+    abs_off: u64
+    len: u64
+    expected_crc: u32
+    bytes: Vec<u8>
+    ancestors: Vec<[u8; 32]>
+}
+
+priv fn zs_sha256_and_crc_range(
+    file_id: u32,
+    abs_off: u64,
+    len: u64,
+) -> Result<([u8; 32], u32), ZipStreamError> needs { worker_proto.ByteStore } {
+    let h = std.crypto.Sha256.new()
+    let crc: u32 = 0u32
+    if len == 0u64 {
+        return .Ok((h.finish(), 0u32))
+    }
+    let alloc = if len < ZS_COPY_CHUNK_BYTES { len } else { ZS_COPY_CHUNK_BYTES }
+    let buf = Vec.zeroed_u8(alloc)
+    let done: u64 = 0u64
+    while done < len {
+        let rem = len - done
+        let take = if rem < alloc { rem } else { alloc }
+        {
+            let sl = buf.slice_mut(0u64, take)
+            match worker_proto.read_exact_at(file_id, abs_off + done, mut sl) {
+                .Ok(()) => {},
+                .Err(e) => return .Err(zs_map_io(e)),
+            }
+        }
+        let chunk = buf.view_of()[0u64..take]
+        h.update(chunk)
+        crc = std.hash.crc32_from(crc, chunk)
+        done += take
+    }
+    .Ok((h.finish(), crc))
+}
+
+priv fn zs_has_digest(list: [[u8; 32]], d: [u8; 32]) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == d { return true }
+    }
+    false
+}
+
+priv fn zs_enqueue_bleed_children(
+    mut r: ZipStreamReader,
+    parent_depth: u32,
+    max_depth: u32,
+    force_mem: bool,
+    ancestors: [[u8; 32]],
+    mut rem_bytes: u64,
+    mut stack: Vec<ZsNestJob>,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    if !r.has_nested_bleed { return .Ok(()) }
+    let n = r.len()
+    for i in 0u64..n {
+        let rec = r.records[i]
+        if !rec.is_bleed() { continue }
+        if parent_depth >= max_depth {
+            return .Err(.NestingTooDeep)
+        }
+        let next_depth = parent_depth + 1u32
+        if rec.uncomp_size > rem_bytes {
+            return .Err(.NestingBudgetExceeded)
+        }
+        rem_bytes -= rec.uncomp_size
+        let anc: Vec<[u8; 32]> = Vec.with_capacity(ancestors.len())
+        for k in 0u64..ancestors.len() { anc.push(ancestors[k]) }
+        if !force_mem && rec.is_stored() {
+            let .Some(doff) = r.data_offset(i) else { return .Err(.Overflow) }
+            let abs = zs_add(r.base_off, doff)?
+            stack.push(ZsNestJob {
+                depth: next_depth,
+                is_mem: false,
+                abs_off: abs,
+                len: rec.comp_size,
+                expected_crc: rec.crc32,
+                bytes: [],
+                ancestors: move anc,
+            })
+        } else {
+            let data = r.read_entry(i, rec.uncomp_size)?
+            stack.push(ZsNestJob {
+                depth: next_depth,
+                is_mem: true,
+                abs_off: 0u64,
+                len: data.len(),
+                expected_crc: rec.crc32,
+                bytes: move data,
+                ancestors: move anc,
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Opens an in-memory nested `.bleed` archive without shadowing the caller's `ByteStore` layer.
+priv fn zs_scan_nested_mem(
+    bytes: [u8],
+    child_lim: ZipStreamLimits,
+    depth: u32,
+    max_depth: u32,
+    ancestors: [[u8; 32]],
+    mut rem_entries: u64,
+    mut rem_bytes: u64,
+    mut stack: Vec<ZsNestJob>,
+) -> Result<(), ZipStreamError> {
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    match ms.put_ro(1u32, bytes) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    let res: Result<(), ZipStreamError> = .Ok(())
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        match ZipStreamReader.open(1u32, child_lim) {
+            .Ok(child) => {
+                if child.len() > rem_entries {
+                    res = .Err(.NestingBudgetExceeded)
+                } else {
+                    rem_entries -= child.len()
+                    res = zs_enqueue_bleed_children(
+                        mut child, depth, max_depth, true, ancestors, mut rem_bytes, mut stack,
+                    )
+                }
+            }
+            .Err(e) => { res = .Err(e) }
+        }
+    }
+    res
+}
+
+/// Iteratively validates all nested `*.bleed` entries reachable from `root` against
+/// `lim.max_nest_depth` (default 4: root = 0, nested 1..=4 allowed, 5+ rejected),
+/// a single shared byte/entry budget, and SHA-256 ancestor cycle detection.
+/// Returns immediately in O(1) when `root` contains no `*.bleed` entries.
+pub fn zip_validate_nested_bleed(
+    mut root: ZipStreamReader,
+    lim: ZipStreamLimits,
+    initial_depth: u32 = 0u32,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    if initial_depth > lim.max_nest_depth { return .Err(.NestingTooDeep) }
+    if !root.has_nested_bleed { return .Ok(()) }
+    if root.len() > lim.max_entries { return .Err(.NestingBudgetExceeded) }
+    let rem_entries = lim.max_entries - root.len()
+    let rem_bytes = lim.max_archive_bytes
+
+    // Hash root when small (<= 16 MiB) or if any direct child could match root's byte length
+    // (a .Stored strict sub-slice is always shorter than root, so only .Deflated can tie/exceed).
+    let need_root_hash = root.archive_len <= 16_777_216u64
+    if !need_root_hash {
+        for i in 0u64..root.len() {
+            let rec = root.records[i]
+            if rec.is_bleed() && rec.uncomp_size >= root.archive_len {
+                need_root_hash = true
+                break
+            }
+        }
+    }
+    let root_anc: Vec<[u8; 32]> = []
+    if need_root_hash {
+        let (rd, _rc) = zs_sha256_and_crc_range(root.file_id, root.base_off, root.archive_len)?
+        root_anc.push(rd)
+    }
+
+    let stack: Vec<ZsNestJob> = []
+    zs_enqueue_bleed_children(
+        mut root, initial_depth, lim.max_nest_depth, false, root_anc.view_of(), mut rem_bytes, mut stack,
+    )?
+
+    while !stack.is_empty() {
+        let .Ok(job) = (try stack.pop()) else { break }
+        if job.depth > lim.max_nest_depth { return .Err(.NestingTooDeep) }
+        let digest = if job.is_mem {
+            std.crypto.sha256(job.bytes.view_of())
+        } else {
+            let (d, crc) = zs_sha256_and_crc_range(root.file_id, job.abs_off, job.len)?
+            if crc != job.expected_crc { return .Err(.CrcMismatch) }
+            d
+        }
+        if zs_has_digest(job.ancestors.view_of(), digest) {
+            return .Err(.NestingCycle)
+        }
+        let next_anc = job.ancestors.clone()
+        next_anc.push(digest)
+
+        let child_lim = lim
+        child_lim.max_entries = rem_entries
+        child_lim.max_archive_bytes = job.len
+        child_lim.cache_bytes = worker_proto.PAGED_READER_PAGE_BYTES
+
+        if job.is_mem {
+            zs_scan_nested_mem(
+                job.bytes.view_of(), child_lim, job.depth, lim.max_nest_depth,
+                next_anc.view_of(), mut rem_entries, mut rem_bytes, mut stack,
+            )?
+        } else {
+            let child = match ZipStreamReader.open_range(root.file_id, job.abs_off, job.len, child_lim) {
+                .Ok(c) => c,
+                .Err(e) => {
+                    if e is .TooManyEntries { return .Err(.NestingBudgetExceeded) }
+                    return .Err(e)
+                }
+            }
+            if child.len() > rem_entries { return .Err(.NestingBudgetExceeded) }
+            rem_entries -= child.len()
+            zs_enqueue_bleed_children(
+                mut child, job.depth, lim.max_nest_depth, false,
+                next_anc.view_of(), mut rem_bytes, mut stack,
+            )?
+        }
+    }
+    .Ok(())
+}
+
+/// Validates an in-memory `.bleed` archive and all nested `*.bleed` entries inside it.
+pub fn zip_validate_nested_bleed_bytes(
+    data: [u8],
+    lim: ZipStreamLimits,
+    initial_depth: u32 = 0u32,
+) -> Result<(), ZipStreamError> {
+    if initial_depth > lim.max_nest_depth { return .Err(.NestingTooDeep) }
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    match ms.put_ro(1u32, data) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    let res: Result<(), ZipStreamError> = .Ok(())
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        match ZipStreamReader.open(1u32, lim) {
+            .Ok(r) => { res = zip_validate_nested_bleed(mut r, lim, initial_depth) }
+            .Err(e) => { res = .Err(e) }
+        }
+    }
+    res
+}
+
+// ============================================================================
+// `ZipStreamWriter`
+// ============================================================================
+
+@derive(Copy)
+priv struct ZsOpenStream {
+    local_hdr_off: u64
+    name_off: u64
+    name_len: u16
+    name_hash_lo: u64
+    name_hash_hi: u64
+    is_bleed: bool
+    bytes_written: u64
+    crc32: u32
+}
+
+/// Deterministic, buffered streaming ZIP/ZIP64 writer over `worker_proto.ByteStore`.
+/// Known-size entries match `pkg/zip.Archive.to_bytes()` byte-for-byte.
+pub struct ZipStreamWriter {
+    pub file_id: u32
+    pub limits: ZipStreamLimits
+    priv pos: u64
+    priv buf_off: u64
+    priv buf: std.bytes.Bytes
+    priv records: Vec<ZipCdRecord>
+    /// Packed raw UTF-8 entry names; `records[i].cd_name_off` indexes into this arena.
+    priv names: std.bytes.Bytes
+    /// Fast O(1) duplicate-name index keyed by `name_hash_lo` (BLAKE3, no HashDoS).
+    priv name_index: Map<u64, u32>
+    priv name_overflow: Vec<u32>
+    priv inflated_written: u64
+    priv open_stream: Option<ZsOpenStream>
+    priv finished: bool
+    priv comp_scratch: Option<std.compress.deflate.CompressScratch>
+    priv comp_buf: Vec<u8>
+}
+
+pub fn ZipStreamWriter.new(
+    file_id: u32,
+    lim: ZipStreamLimits = ZipStreamLimits.default(),
+) -> ZipStreamWriter {
+    ZipStreamWriter {
+        file_id,
+        limits: lim,
+        pos: 0u64,
+        buf_off: 0u64,
+        buf: std.bytes.Bytes.with_capacity(65_536u64),
+        records: [],
+        names: std.bytes.Bytes.new(),
+        name_index: Map.new(),
+        name_overflow: [],
+        inflated_written: 0u64,
+        open_stream: .None,
+        finished: false,
+        comp_scratch: .None,
+        comp_buf: [],
+    }
+}
+
+pub fn ZipStreamWriter.entry_count(w: ZipStreamWriter) -> u64 { w.records.len() }
+
+pub fn ZipStreamWriter.bytes_written(w: ZipStreamWriter) -> u64 { w.pos }
+
+pub fn ZipStreamWriter.is_zip64_so_far(w: ZipStreamWriter) -> bool {
+    w.records.len() >= ZS_ZIP16_MAX || w.pos >= ZS_ZIP32_MAX
+}
+
+priv fn zs_w_flush(mut w: ZipStreamWriter) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    if w.buf.is_empty() {
+        w.buf_off = w.pos
+        return .Ok(())
+    }
+    match worker_proto.write_all_at(w.file_id, w.buf_off, w.buf.view_of()) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    w.buf.clear()
+    w.buf_off = w.pos
+    .Ok(())
+}
+
+priv fn zs_w_emit(mut w: ZipStreamWriter, data: [u8]) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let n = data.len()
+    if n == 0u64 { return .Ok(()) }
+    let next_pos = zs_add(w.pos, n)?
+    if next_pos > w.limits.max_archive_bytes { return .Err(.ArchiveTooLarge) }
+    if w.buf.is_empty() {
+        w.buf_off = w.pos
+    }
+    if n >= ZS_WRITE_BUF_BYTES {
+        zs_w_flush(mut w)?
+        match worker_proto.write_all_at(w.file_id, w.pos, data) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(zs_map_io(e)),
+        }
+        w.pos = next_pos
+        w.buf_off = next_pos
+        return .Ok(())
+    }
+    if w.buf.len() + n > ZS_WRITE_BUF_BYTES {
+        zs_w_flush(mut w)?
+    }
+    w.buf.push_bytes(data)
+    w.pos = next_pos
+    .Ok(())
+}
+
+priv fn zs_w_name_matches(w: ZipStreamWriter, idx: u32, hlo: u64, hhi: u64, norm: [u8]) -> bool {
+    let rec = w.records[idx.to_u64()]
+    if rec.name_hash_lo != hlo || rec.name_hash_hi != hhi { return false }
+    let rlen = if rec.is_dir() { rec.name_len.to_u64() - 1u64 } else { rec.name_len.to_u64() }
+    if rlen != norm.len() { return false }
+    let nv = w.names.view_of()[rec.cd_name_off..rec.cd_name_off + rlen]
+    zs_bytes_eq(nv, norm)
+}
+
+priv fn zs_w_check_new_name(
+    w: ZipStreamWriter,
+    path: str,
+) -> Result<(bool, bool, u64, u64), ZipStreamError> {
+    if w.finished || (w.open_stream is .Some(_)) { return .Err(.StreamState) }
+    if w.records.len() >= w.limits.max_entries || w.records.len() >= ZS_ZIP32_MAX {
+        return .Err(.TooManyEntries)
+    }
+    let raw: [u8] = path
+    let (is_dir, is_bleed, hlo, hhi) = zs_validate_name_bytes(raw)?
+    let norm = if is_dir { raw[0u64..raw.len() - 1u64] } else { raw }
+    if w.name_index.lookup(hlo) is .Some(prev_idx) {
+        if zs_w_name_matches(w, prev_idx, hlo, hhi, norm) {
+            return .Err(.DuplicateEntry)
+        }
+        for i in 0u64..w.name_overflow.len() {
+            if zs_w_name_matches(w, w.name_overflow[i], hlo, hhi, norm) {
+                return .Err(.DuplicateEntry)
+            }
+        }
+    }
+    .Ok((is_dir, is_bleed, hlo, hhi))
+}
+
+priv fn zs_w_register_record(mut w: ZipStreamWriter, rec: ZipCdRecord) {
+    let idx = w.records.len().to_u32()
+    if w.name_index.contains(rec.name_hash_lo) {
+        w.name_overflow.push(idx)
+    } else {
+        w.name_index.insert(rec.name_hash_lo, idx)
+    }
+    w.records.push(rec)
+}
+
+priv fn zs_w_emit_local_header(
+    mut w: ZipStreamWriter,
+    name: [u8],
+    method: u16,
+    flags: u16,
+    crc32: u32,
+    comp: u64,
+    uncomp: u64,
+    write_z64: bool,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let ver: u16 = if write_z64 { 45u16 } else { 20u16 }
+    let elen: u16 = if write_z64 { 20u16 } else { 0u16 }
+    let lh: [u8; 30] = [0u8; 30]
+    std.bytes.store_u32_le_slice(mut lh, 0u64, ZS_SIG_LOCAL)
+    std.bytes.store_u16_le_slice(mut lh, 4u64, ver)
+    std.bytes.store_u16_le_slice(mut lh, 6u64, flags)
+    std.bytes.store_u16_le_slice(mut lh, 8u64, method)
+    std.bytes.store_u16_le_slice(mut lh, 10u64, 0u16)
+    std.bytes.store_u16_le_slice(mut lh, 12u64, ZS_DOS_DATE_1980)
+    std.bytes.store_u32_le_slice(mut lh, 14u64, crc32)
+    std.bytes.store_u32_le_slice(mut lh, 18u64, if write_z64 { 0xffff_ffffu32 } else { comp.to_u32() })
+    std.bytes.store_u32_le_slice(mut lh, 22u64, if write_z64 { 0xffff_ffffu32 } else { uncomp.to_u32() })
+    std.bytes.store_u16_le_slice(mut lh, 26u64, name.len().to_u16())
+    std.bytes.store_u16_le_slice(mut lh, 28u64, elen)
+    zs_w_emit(mut w, lh)?
+    zs_w_emit(mut w, name)?
+    if write_z64 {
+        let ex: [u8; 20] = [0u8; 20]
+        std.bytes.store_u16_le_slice(mut ex, 0u64, ZS_EXTRA_ZIP64)
+        std.bytes.store_u16_le_slice(mut ex, 2u64, 16u16)
+        std.bytes.store_u64_le_slice(mut ex, 4u64, uncomp)
+        std.bytes.store_u64_le_slice(mut ex, 12u64, comp)
+        zs_w_emit(mut w, ex)?
+    }
+    .Ok(())
+}
+
+/// Appends a known-size `.Stored` or `.Deflated` entry (byte-identical to `pkg/zip`).
+pub fn ZipStreamWriter.put(
+    mut w: ZipStreamWriter,
+    path: str,
+    plain: [u8],
+    method: zip.Method,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let (is_dir, is_bleed, hlo, hhi) = zs_w_check_new_name(w, path)?
+    if is_dir && !plain.is_empty() { return .Err(.Malformed) }
+    let name: [u8] = path
+    let uncomp = plain.len()
+    let mcode = match method {
+        .Stored => ZIP_METHOD_STORED,
+        .Deflated => ZIP_METHOD_DEFLATED,
+    }
+    let crc = std.hash.crc32(plain)
+    let local_off = w.pos
+    let comp_len: u64 = uncomp
+    let big = false
+
+    if method is .Stored {
+        if uncomp > w.limits.max_stored_entry_bytes { return .Err(.EntryTooLarge) }
+        big = uncomp >= ZS_ZIP32_MAX
+        zs_w_emit_local_header(mut w, name, mcode, ZS_FLAG_UTF8, crc, uncomp, uncomp, big)?
+        zs_w_emit(mut w, plain)?
+    } else {
+        if uncomp > w.limits.max_deflated_entry_bytes { return .Err(.EntryTooLarge) }
+        if uncomp > w.limits.max_inflated_bytes - w.inflated_written {
+            return .Err(.InflatedTooLarge)
+        }
+        let cbuf = std.mem.replace(mut w.comp_buf, Vec.new<u8>())
+        cbuf.clear()
+        let prev_sc = std.mem.replace(mut w.comp_scratch, .None)
+        let sc = if move prev_sc is .Some(s) { s } else { std.compress.deflate.CompressScratch.new() }
+        let _ = std.compress.deflate.deflate_with_scratch_into(plain, mut sc, mut cbuf)
+        let _ = std.mem.replace(mut w.comp_scratch, .Some(move sc))
+        let write_ratio = if w.limits.max_inflate_ratio == 0u64 {
+            0u64
+        } else if w.limits.max_inflate_ratio < ZS_PORTABLE_MAX_INFLATE_RATIO {
+            w.limits.max_inflate_ratio
+        } else {
+            ZS_PORTABLE_MAX_INFLATE_RATIO
+        }
+        if uncomp > w.limits.inflate_ratio_min_bytes && zs_ratio_exceeded(uncomp, cbuf.len(), write_ratio) {
+            // Fall back to .Stored so readers enforcing the 256:1 ratio cap can unpack this entry.
+            let _ = std.mem.replace(mut w.comp_buf, move cbuf)
+            if uncomp > w.limits.max_stored_entry_bytes { return .Err(.EntryTooLarge) }
+            mcode = ZIP_METHOD_STORED
+            comp_len = uncomp
+            big = uncomp >= ZS_ZIP32_MAX
+            zs_w_emit_local_header(mut w, name, mcode, ZS_FLAG_UTF8, crc, uncomp, uncomp, big)?
+            zs_w_emit(mut w, plain)?
+        } else {
+            comp_len = cbuf.len()
+            if comp_len > w.limits.max_stored_entry_bytes {
+                let _ = std.mem.replace(mut w.comp_buf, move cbuf)
+                return .Err(.EntryTooLarge)
+            }
+            big = comp_len >= ZS_ZIP32_MAX || uncomp >= ZS_ZIP32_MAX
+            let r1 = zs_w_emit_local_header(mut w, name, mcode, ZS_FLAG_UTF8, crc, comp_len, uncomp, big)
+            if r1 is .Err(e) {
+                let _ = std.mem.replace(mut w.comp_buf, move cbuf)
+                return .Err(e)
+            }
+            let r2 = zs_w_emit(mut w, cbuf.view_of())
+            let _ = std.mem.replace(mut w.comp_buf, move cbuf)
+            r2?
+            w.inflated_written += uncomp
+        }
+    }
+
+    let name_off = w.names.len()
+    w.names.push_bytes(name)
+    let rf: u16 = 0u16
+    if is_dir { rf = rf | ZS_REC_IS_DIR }
+    if big { rf = rf | ZS_REC_LOCAL_ZIP64 | ZS_REC_CD_ZIP64 }
+    if is_bleed { rf = rf | ZS_REC_IS_BLEED }
+    zs_w_register_record(mut w, ZipCdRecord {
+        name_hash_lo: hlo,
+        name_hash_hi: hhi,
+        local_hdr_off: local_off,
+        comp_size: comp_len,
+        uncomp_size: uncomp,
+        cd_name_off: name_off,
+        crc32: crc,
+        name_len: name.len().to_u16(),
+        method: mcode,
+        flags: ZS_FLAG_UTF8,
+        rec_flags: rf,
+        version_needed: if big || local_off >= ZS_ZIP32_MAX { 45u16 } else { 20u16 },
+        local_extra_len: if big { 20u16 } else { 0u16 },
+    })
+    .Ok(())
+}
+
+/// Begins an unknown-length streamed `.Stored` entry. Always emits a 20-byte ZIP64
+/// `0x0001` extra field up front in the local header and `FLAG_DESCRIPTOR` (bit 3).
+pub fn ZipStreamWriter.begin_stored_stream(
+    mut w: ZipStreamWriter,
+    path: str,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let (is_dir, is_bleed, hlo, hhi) = zs_w_check_new_name(w, path)?
+    if is_dir { return .Err(.IsDirectory) }
+    let name: [u8] = path
+    let local_off = w.pos
+    let flags = ZS_FLAG_UTF8 | ZS_FLAG_DESCRIPTOR
+    zs_w_emit_local_header(mut w, name, ZIP_METHOD_STORED, flags, 0u32, 0u64, 0u64, true)?
+    let name_off = w.names.len()
+    w.names.push_bytes(name)
+    w.open_stream = .Some(ZsOpenStream {
+        local_hdr_off: local_off,
+        name_off,
+        name_len: name.len().to_u16(),
+        name_hash_lo: hlo,
+        name_hash_hi: hhi,
+        is_bleed,
+        bytes_written: 0u64,
+        crc32: 0u32,
+    })
+    .Ok(())
+}
+
+/// Appends a payload chunk to the active `begin_stored_stream` entry.
+pub fn ZipStreamWriter.write_chunk(
+    mut w: ZipStreamWriter,
+    chunk: [u8],
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let .Some(st) = w.open_stream else { return .Err(.StreamState) }
+    let next_len = zs_add(st.bytes_written, chunk.len())?
+    if next_len > w.limits.max_stored_entry_bytes { return .Err(.EntryTooLarge) }
+    zs_w_emit(mut w, chunk)?
+    st.crc32 = std.hash.crc32_from(st.crc32, chunk)
+    st.bytes_written = next_len
+    w.open_stream = .Some(st)
+    .Ok(())
+}
+
+/// Closes the active `begin_stored_stream` entry, writing its 24-byte ZIP64 data descriptor.
+pub fn ZipStreamWriter.end_stored_stream(
+    mut w: ZipStreamWriter,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    let .Some(st) = w.open_stream else { return .Err(.StreamState) }
+    let dd: [u8; 24] = [0u8; 24]
+    std.bytes.store_u32_le_slice(mut dd, 0u64, ZS_SIG_DATA_DESC)
+    std.bytes.store_u32_le_slice(mut dd, 4u64, st.crc32)
+    std.bytes.store_u64_le_slice(mut dd, 8u64, st.bytes_written)
+    std.bytes.store_u64_le_slice(mut dd, 16u64, st.bytes_written)
+    zs_w_emit(mut w, dd)?
+    w.open_stream = .None
+    let rf = ZS_REC_HAS_DESC | ZS_REC_LOCAL_ZIP64 | ZS_REC_CD_ZIP64 | ZS_REC_FORCE_Z64_CD
+        | (if st.is_bleed { ZS_REC_IS_BLEED } else { 0u16 })
+    zs_w_register_record(mut w, ZipCdRecord {
+        name_hash_lo: st.name_hash_lo,
+        name_hash_hi: st.name_hash_hi,
+        local_hdr_off: st.local_hdr_off,
+        comp_size: st.bytes_written,
+        uncomp_size: st.bytes_written,
+        cd_name_off: st.name_off,
+        crc32: st.crc32,
+        name_len: st.name_len,
+        method: ZIP_METHOD_STORED,
+        flags: ZS_FLAG_UTF8 | ZS_FLAG_DESCRIPTOR,
+        rec_flags: rf,
+        version_needed: 45u16,
+        local_extra_len: 20u16,
+    })
+    .Ok(())
+}
+
+/// Streams a known-length `.Stored` entry directly from another `ByteStore` file
+/// in bounded 256 KiB chunks and patches its CRC-32 into the local file header.
+pub fn ZipStreamWriter.copy_stored_from(
+    mut w: ZipStreamWriter,
+    path: str,
+    src_file_id: u32,
+    src_off: u64,
+    len: u64,
+) -> Result<(), ZipStreamError> needs { worker_proto.ByteStore } {
+    if src_file_id == w.file_id { return .Err(.StreamState) }
+    let (is_dir, is_bleed, hlo, hhi) = zs_w_check_new_name(w, path)?
+    if is_dir { return .Err(.IsDirectory) }
+    if len > w.limits.max_stored_entry_bytes { return .Err(.EntryTooLarge) }
+    let name: [u8] = path
+    let local_off = w.pos
+    let big = len >= ZS_ZIP32_MAX
+    zs_w_emit_local_header(mut w, name, ZIP_METHOD_STORED, ZS_FLAG_UTF8, 0u32, len, len, big)?
+    let crc: u32 = 0u32
+    if len > 0u64 {
+        let alloc = if len < ZS_COPY_CHUNK_BYTES { len } else { ZS_COPY_CHUNK_BYTES }
+        let buf = Vec.zeroed_u8(alloc)
+        let done: u64 = 0u64
+        while done < len {
+            let rem = len - done
+            let take = if rem < alloc { rem } else { alloc }
+            let roff = zs_add(src_off, done)?
+            {
+                let sl = buf.slice_mut(0u64, take)
+                match worker_proto.read_exact_at(src_file_id, roff, mut sl) {
+                    .Ok(()) => {},
+                    .Err(e) => return .Err(zs_map_io(e)),
+                }
+            }
+            let chunk = buf.view_of()[0u64..take]
+            crc = std.hash.crc32_from(crc, chunk)
+            zs_w_emit(mut w, chunk)?
+            done += take
+        }
+        zs_w_flush(mut w)?
+        let cb: [u8; 4] = [0u8; 4]
+        std.bytes.store_u32_le_slice(mut cb, 0u64, crc)
+        match worker_proto.write_all_at(w.file_id, local_off + 14u64, cb) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(zs_map_io(e)),
+        }
+    }
+    let name_off = w.names.len()
+    w.names.push_bytes(name)
+    let rf = (if big { ZS_REC_LOCAL_ZIP64 | ZS_REC_CD_ZIP64 } else { 0u16 })
+        | (if is_bleed { ZS_REC_IS_BLEED } else { 0u16 })
+    zs_w_register_record(mut w, ZipCdRecord {
+        name_hash_lo: hlo,
+        name_hash_hi: hhi,
+        local_hdr_off: local_off,
+        comp_size: len,
+        uncomp_size: len,
+        cd_name_off: name_off,
+        crc32: crc,
+        name_len: name.len().to_u16(),
+        method: ZIP_METHOD_STORED,
+        flags: ZS_FLAG_UTF8,
+        rec_flags: rf,
+        version_needed: if big || local_off >= ZS_ZIP32_MAX { 45u16 } else { 20u16 },
+        local_extra_len: if big { 20u16 } else { 0u16 },
+    })
+    .Ok(())
+}
+
+/// Emits the central directory, optional ZIP64 EOCD + locator, and classic EOCD,
+/// then flushes and truncates `file_id` to the exact archive length.
+pub fn ZipStreamWriter.finish(
+    mut w: ZipStreamWriter,
+) -> Result<ZipWriteSummary, ZipStreamError> needs { worker_proto.ByteStore } {
+    if w.finished || (w.open_stream is .Some(_)) { return .Err(.StreamState) }
+    let cd_off = w.pos
+    let count = w.records.len()
+    let names = std.mem.replace(mut w.names, std.bytes.Bytes.new())
+    let nv = names.view_of()
+    let ch: [u8; 46] = [0u8; 46]
+    let ex: [u8; 28] = [0u8; 28]
+    for i in 0u64..count {
+        let rec = w.records[i]
+        let big = rec.comp_size >= ZS_ZIP32_MAX
+            || rec.uncomp_size >= ZS_ZIP32_MAX
+            || (rec.rec_flags & ZS_REC_FORCE_Z64_CD) != 0u16
+        let distant = rec.local_hdr_off >= ZS_ZIP32_MAX
+        let ver: u16 = if big || distant { 45u16 } else { 20u16 }
+        let elen: u16 = if big {
+            if distant { 28u16 } else { 20u16 }
+        } else if distant {
+            12u16
+        } else {
+            0u16
+        }
+        std.bytes.store_u32_le_slice(mut ch, 0u64, ZS_SIG_CENTRAL)
+        std.bytes.store_u16_le_slice(mut ch, 4u64, ver)
+        std.bytes.store_u16_le_slice(mut ch, 6u64, ver)
+        std.bytes.store_u16_le_slice(mut ch, 8u64, rec.flags)
+        std.bytes.store_u16_le_slice(mut ch, 10u64, rec.method)
+        std.bytes.store_u16_le_slice(mut ch, 12u64, 0u16)
+        std.bytes.store_u16_le_slice(mut ch, 14u64, ZS_DOS_DATE_1980)
+        std.bytes.store_u32_le_slice(mut ch, 16u64, rec.crc32)
+        std.bytes.store_u32_le_slice(mut ch, 20u64, if big { 0xffff_ffffu32 } else { rec.comp_size.to_u32() })
+        std.bytes.store_u32_le_slice(mut ch, 24u64, if big { 0xffff_ffffu32 } else { rec.uncomp_size.to_u32() })
+        std.bytes.store_u16_le_slice(mut ch, 28u64, rec.name_len)
+        std.bytes.store_u16_le_slice(mut ch, 30u64, elen)
+        std.bytes.store_u16_le_slice(mut ch, 32u64, 0u16)
+        std.bytes.store_u16_le_slice(mut ch, 34u64, 0u16)
+        std.bytes.store_u16_le_slice(mut ch, 36u64, 0u16)
+        std.bytes.store_u32_le_slice(mut ch, 38u64, 0u32)
+        std.bytes.store_u32_le_slice(mut ch, 42u64, if distant { 0xffff_ffffu32 } else { rec.local_hdr_off.to_u32() })
+        zs_w_emit(mut w, ch)?
+        let nend = rec.cd_name_off + rec.name_len.to_u64()
+        zs_w_emit(mut w, nv[rec.cd_name_off..nend])?
+        if elen > 0u16 {
+            std.bytes.store_u16_le_slice(mut ex, 0u64, ZS_EXTRA_ZIP64)
+            std.bytes.store_u16_le_slice(mut ex, 2u64, elen - 4u16)
+            let at: u64 = 4u64
+            if big {
+                std.bytes.store_u64_le_slice(mut ex, at, rec.uncomp_size)
+                std.bytes.store_u64_le_slice(mut ex, at + 8u64, rec.comp_size)
+                at += 16u64
+            }
+            if distant {
+                std.bytes.store_u64_le_slice(mut ex, at, rec.local_hdr_off)
+                at += 8u64
+            }
+            zs_w_emit(mut w, ex[0u64..at])?
+        }
+    }
+    let cd_size = w.pos - cd_off
+    if cd_size > w.limits.max_cd_bytes { return .Err(.CentralDirTooLarge) }
+
+    let need_z64 = count >= ZS_ZIP16_MAX || cd_off >= ZS_ZIP32_MAX || cd_size >= ZS_ZIP32_MAX
+    if need_z64 {
+        let z64_off = w.pos
+        let zb: [u8; 76] = [0u8; 76]
+        std.bytes.store_u32_le_slice(mut zb, 0u64, ZS_SIG_Z64_EOCD)
+        std.bytes.store_u64_le_slice(mut zb, 4u64, 44u64)
+        std.bytes.store_u16_le_slice(mut zb, 12u64, 45u16)
+        std.bytes.store_u16_le_slice(mut zb, 14u64, 45u16)
+        std.bytes.store_u64_le_slice(mut zb, 24u64, count)
+        std.bytes.store_u64_le_slice(mut zb, 32u64, count)
+        std.bytes.store_u64_le_slice(mut zb, 40u64, cd_size)
+        std.bytes.store_u64_le_slice(mut zb, 48u64, cd_off)
+        std.bytes.store_u32_le_slice(mut zb, 56u64, ZS_SIG_Z64_LOC)
+        std.bytes.store_u64_le_slice(mut zb, 64u64, z64_off)
+        std.bytes.store_u32_le_slice(mut zb, 72u64, 1u32)
+        zs_w_emit(mut w, zb)?
+    }
+
+    let n16: u16 = if count >= ZS_ZIP16_MAX { 0xffffu16 } else { count.to_u16() }
+    let eocd: [u8; 22] = [0u8; 22]
+    std.bytes.store_u32_le_slice(mut eocd, 0u64, ZS_SIG_EOCD)
+    std.bytes.store_u16_le_slice(mut eocd, 8u64, n16)
+    std.bytes.store_u16_le_slice(mut eocd, 10u64, n16)
+    std.bytes.store_u32_le_slice(mut eocd, 12u64, zs_narrow_u32(cd_size))
+    std.bytes.store_u32_le_slice(mut eocd, 16u64, zs_narrow_u32(cd_off))
+    zs_w_emit(mut w, eocd)?
+    zs_w_flush(mut w)?
+    match worker_proto.ByteStore.truncate(w.file_id, w.pos) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    match worker_proto.ByteStore.flush(w.file_id) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(zs_map_io(e)),
+    }
+    w.finished = true
+    .Ok(ZipWriteSummary {
+        total_bytes: w.pos,
+        entry_count: count,
+        cd_offset: cd_off,
+        cd_size,
+        is_zip64: need_z64,
+    })
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+priv struct ZsSparseSeg {
+    off: u64
+    data: Vec<u8>
+}
+
+priv struct ZsSparseState {
+    len: u64 = 0u64
+    segs: Vec<ZsSparseSeg> = []
+}
+
+priv layer ZsSparseLayer(h: u64): worker_proto.ByteStore {
+    fn size(file_id: u32) -> Result<u64, worker_proto.IoErr> {
+        if file_id != 1u32 { return .Err(.BadFd) }
+        let .Some(st) = std.hot.try_box_take<ZsSparseState>(h) else { return .Err(.BadFd) }
+        let n = st.len
+        let _ = std.hot.try_box_put<ZsSparseState>(h, move st)
+        .Ok(n)
+    }
+    fn read_at(file_id: u32, offset: u64, mut dst: [u8]) -> Result<u64, worker_proto.IoErr> {
+        if file_id != 1u32 { return .Err(.BadFd) }
+        let .Some(st) = std.hot.try_box_take<ZsSparseState>(h) else { return .Err(.BadFd) }
+        if offset >= st.len || dst.len() == 0u64 {
+            let _ = std.hot.try_box_put<ZsSparseState>(h, move st)
+            return .Ok(0u64)
+        }
+        let avail = st.len - offset
+        let take = if dst.len() < avail { dst.len() } else { avail }
+        for i in 0u64..take { dst[i] = 0u8 }
+        let rend = offset + take
+        for si in 0u64..st.segs.len() {
+            let s0 = st.segs[si].off
+            let s1 = s0 + st.segs[si].data.len()
+            let lo = if s0 > offset { s0 } else { offset }
+            let hi = if s1 < rend { s1 } else { rend }
+            if lo < hi {
+                let d0 = lo - offset
+                let sv = st.segs[si].data.view_of()[(lo - s0)..(hi - s0)]
+                let _ = std.slice.copy_bytes(mut dst[d0..d0 + (hi - lo)], sv)
+            }
+        }
+        let _ = std.hot.try_box_put<ZsSparseState>(h, move st)
+        .Ok(take)
+    }
+    fn write_at(file_id: u32, offset: u64, src: [u8]) -> Result<u64, worker_proto.IoErr> {
+        if file_id != 1u32 { return .Err(.BadFd) }
+        let .Some(st) = std.hot.try_box_take<ZsSparseState>(h) else { return .Err(.BadFd) }
+        let copy = Vec.zeroed_u8(src.len())
+        if !src.is_empty() {
+            let sl = copy.slice_mut(0u64, src.len())
+            let _ = std.slice.copy_bytes(mut sl, src)
+        }
+        let end = offset + src.len()
+        if end > st.len { st.len = end }
+        st.segs.push(ZsSparseSeg { off: offset, data: move copy })
+        let _ = std.hot.try_box_put<ZsSparseState>(h, move st)
+        .Ok(src.len())
+    }
+    fn truncate(file_id: u32, len: u64) -> Result<(), worker_proto.IoErr> {
+        if file_id != 1u32 { return .Err(.BadFd) }
+        let .Some(st) = std.hot.try_box_take<ZsSparseState>(h) else { return .Err(.BadFd) }
+        st.len = len
+        let _ = std.hot.try_box_put<ZsSparseState>(h, move st)
+        .Ok(())
+    }
+    fn flush(file_id: u32) -> Result<(), worker_proto.IoErr> {
+        if file_id != 1u32 { .Err(.BadFd) } else { .Ok(()) }
+    }
+    fn is_writable(file_id: u32) -> Result<bool, worker_proto.IoErr> {
+        if file_id != 1u32 { .Err(.BadFd) } else { .Ok(true) }
+    }
+}
+
+priv fn zs_test_open_bytes(data: [u8], lim: ZipStreamLimits) -> Result<u64, ZipStreamError> {
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    let _ = ms.put_ro(1u32, data)
+    let out: Result<u64, ZipStreamError> = .Err(.Malformed)
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        out = match ZipStreamReader.open(1u32, lim) {
+            .Ok(r) => .Ok(r.len()),
+            .Err(e) => .Err(e),
+        }
+    }
+    out
+}
+
+priv fn zs_test_make_raw_zip(
+    names: [str],
+    payloads: [str],
+    flags: u16,
+    method: u16,
+    made_by: u16,
+    ext_attrs: u32,
+    force_same_offset: bool,
+    extra_id: u16,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offs: Vec<u64> = []
+    let crcs: Vec<u32> = []
+    for i in 0u64..names.len() {
+        let off = if force_same_offset && i > 0u64 { 0u64 } else { out.len() }
+        let nb: [u8] = names[i]
+        let pb: [u8] = payloads[i]
+        let crc = std.hash.crc32(pb)
+        offs.push(off)
+        crcs.push(crc)
+        if force_same_offset && i > 0u64 { continue }
+        out.push_u32_le(ZS_SIG_LOCAL)
+        out.push_u16_le(20u16)
+        out.push_u16_le(flags)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(ZS_DOS_DATE_1980)
+        out.push_u32_le(crc)
+        out.push_u32_le(pb.len().to_u32())
+        out.push_u32_le(pb.len().to_u32())
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(if extra_id != 0u16 { 4u16 } else { 0u16 })
+        out.push_bytes(nb)
+        if extra_id != 0u16 {
+            out.push_u16_le(extra_id)
+            out.push_u16_le(0u16)
+        }
+        out.push_bytes(pb)
+    }
+    let cd_off = out.len()
+    for i in 0u64..names.len() {
+        let nb: [u8] = names[i]
+        let pb: [u8] = payloads[i]
+        out.push_u32_le(ZS_SIG_CENTRAL)
+        out.push_u16_le(made_by)
+        out.push_u16_le(20u16)
+        out.push_u16_le(flags)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(ZS_DOS_DATE_1980)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(pb.len().to_u32())
+        out.push_u32_le(pb.len().to_u32())
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(if extra_id != 0u16 { 4u16 } else { 0u16 })
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(ext_attrs)
+        out.push_u32_le(offs[i].to_u32())
+        out.push_bytes(nb)
+        if extra_id != 0u16 {
+            out.push_u16_le(extra_id)
+            out.push_u16_le(0u16)
+        }
+    }
+    let cd_size = out.len() - cd_off
+    out.push_u32_le(ZS_SIG_EOCD)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(names.len().to_u16())
+    out.push_u16_le(names.len().to_u16())
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_off.to_u32())
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "codec.zip_stream: 64B record, pkg/zip byte-compat, streamed descriptor, lazy reads, and peek" {
+    assert std.mem.size_of<ZipCdRecord>() == 64u64
+
+    let mt = std.bytes.of_str(BLEED_MIME)
+    let mf = std.bytes.of_str("{\"format\":\"bleed\",\"version\":1,\"name\":\"Hello Hello Hello Hello\"}")
+    let ref_arch = zip.Archive.new()
+    assert (try ref_arch.put("mimetype", mt.view_of(), .Stored)) is .Ok(())
+    assert (try ref_arch.put("manifest.json", mf.view_of(), .Deflated)) is .Ok(())
+    let ref_bytes = ref_arch.to_bytes()
+
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    assert ms.put_rw(1u32, []) is .Ok(())
+    assert ms.put_ro(2u32, std.bytes.of_str("copied-from-src-file").view_of()) is .Ok(())
+    assert ms.put_rw(3u32, []) is .Ok(())
+    assert ms.put_rw(4u32, []) is .Ok(())
+
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let w = ZipStreamWriter.new(1u32, ZipStreamLimits.default())
+        assert w.put("mimetype", mt.view_of(), .Stored) is .Ok(())
+        assert w.put("manifest.json", mf.view_of(), .Deflated) is .Ok(())
+        assert w.put("mimetype", mt.view_of(), .Stored) == .Err(.DuplicateEntry)
+        assert w.put("../evil.txt", mt.view_of(), .Stored) == .Err(.UnsafePath)
+        let .Ok(sum) = w.finish() else { assert false; return }
+        assert !sum.is_zip64 && sum.entry_count == 2u64
+        assert ms.get_bytes(1u32) == .Some(ref_bytes.clone())
+
+        // Fast peek reads manifest.json directly.
+        let .Ok(.Some(peeked)) = zip_peek_entry(1u32, "manifest.json", 4096u64) else { assert false; return }
+        assert peeked == mf
+        assert zip_peek_entry(1u32, "missing.json", 4096u64) == .Ok(.None)
+
+        // Unknown-length streamed .Stored entry (ZIP64 extra + 24B descriptor) + copy_stored_from.
+        let w2 = ZipStreamWriter.new(3u32, ZipStreamLimits.default())
+        assert w2.begin_stored_stream("raw/shot.dng") is .Ok(())
+        assert w2.write_chunk(std.bytes.of_str("AAAA-").view_of()) is .Ok(())
+        assert w2.write_chunk(std.bytes.of_str("BBBB-CCCC").view_of()) is .Ok(())
+        assert w2.end_stored_stream() is .Ok(())
+        assert w2.copy_stored_from("sources/sub.bin", 2u32, 0u64, 20u64) is .Ok(())
+        assert w2.put("meta.json", mf.view_of(), .Deflated) is .Ok(())
+        assert w2.finish() is .Ok(_)
+
+        let .Ok(r) = ZipStreamReader.open(3u32) else { assert false; return }
+        assert r.len() == 3u64
+        let .Ok(.Some(ri)) = r.find("raw/shot.dng") else { assert false; return }
+        let .Some(rrec) = r.record(ri) else { assert false; return }
+        assert rrec.has_data_desc() && rrec.is_zip64() && rrec.local_extra_len == 20u16
+        let slice_buf: [u8; 4] = [0u8; 4]
+        assert r.read_stored_range(ri, 5u64, mut slice_buf) == .Ok(4u64)
+        assert std.text.from_utf8_lossy(slice_buf) == "BBBB"
+        assert r.verify_stored_crc(ri) is .Ok(())
+        assert r.copy_stored_to(ri, 4u32, 0u64, 4u64) == .Ok(14u64)
+        assert ms.get_bytes(4u32) == .Some(std.bytes.of_str("AAAA-BBBB-CCCC"))
+
+        let .Ok(.Some(si)) = r.find("sources/sub.bin") else { assert false; return }
+        assert r.read_entry(si) == .Ok(std.bytes.of_str("copied-from-src-file"))
+
+        // Lazy range read rejects .Deflated.
+        let .Ok(.Some(mi)) = r.find("meta.json") else { assert false; return }
+        assert r.read_stored_range(mi, 0u64, mut slice_buf) == .Err(.NotStored)
+        assert r.read_entry(mi) == .Ok(mf.clone())
+    }
+}
+
+test "codec.zip_stream: ZIP64 >65,535 entries (66,000) and >4 GiB sparse offset" {
+    let lim = BleedLimits.stream_web().zip_limits()
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    assert ms.put_rw(1u32, []) is .Ok(())
+    let total: u64 = 66_000u64
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let w = ZipStreamWriter.new(1u32, lim)
+        let payload: [u8; 1] = [0u8]
+        for i in 0u64..total {
+            payload[0u64] = (i & 255u64).to_u8()
+            let name = "t/$i"
+            let res = w.put(name, payload, .Stored)
+            assert res is .Ok(())
+        }
+        let .Ok(sum) = w.finish() else { assert false; return }
+        assert sum.is_zip64 && sum.entry_count == total
+
+        // Reject under in_mem_web (20,480 cap).
+        assert ZipStreamReader.open(1u32, BleedLimits.in_mem_web().zip_limits()) is .Err(.TooManyEntries)
+
+        // Open and probe under stream_web.
+        let .Ok(r) = ZipStreamReader.open(1u32, lim) else { assert false; return }
+        assert r.is_zip64 && r.len() == total
+        let .Ok(.Some(i0)) = r.find("t/0") else { assert false; return }
+        let .Ok(.Some(im)) = r.find("t/33333") else { assert false; return }
+        let .Ok(.Some(il)) = r.find("t/65999") else { assert false; return }
+        assert r.find("t/66000") == .Ok(.None)
+        assert r.read_entry(i0) == .Ok([0u8])
+        assert r.read_entry(im) == .Ok([(33333u64 & 255u64).to_u8()])
+        assert r.read_entry(il) == .Ok([(65999u64 & 255u64).to_u8()])
+        assert r.entry_name(il) == .Ok("t/65999")
+    }
+
+    // > 4 GiB offset using a sparse in-memory ByteStore (0x1_0000_0100 = 4 GiB + 256 B).
+    let sh = std.hot.box_new<ZsSparseState>(ZsSparseState {})
+    defer { let _ = std.hot.try_box_drop<ZsSparseState>(sh) }
+    let nlim = BleedLimits.stream_native().zip_limits()
+    let far_off: u64 = 0x1_0000_0100u64
+    provide { ZsSparseLayer(sh) } {
+        let w = ZipStreamWriter.new(1u32, nlim)
+        assert w.put("first.txt", std.bytes.of_str("head").view_of(), .Stored) is .Ok(())
+        assert zs_w_flush(mut w) is .Ok(())
+        w.pos = far_off
+        w.buf_off = far_off
+        assert w.put("far.txt", std.bytes.of_str("beyond-4gib").view_of(), .Stored) is .Ok(())
+        let .Ok(sum) = w.finish() else { assert false; return }
+        assert sum.is_zip64 && sum.cd_offset > ZS_ZIP32_MAX && sum.total_bytes > far_off
+
+        let .Ok(r) = ZipStreamReader.open(1u32, nlim) else { assert false; return }
+        assert r.is_zip64 && r.len() == 2u64
+        let .Ok(.Some(fi)) = r.find("far.txt") else { assert false; return }
+        let .Some(frec) = r.record(fi) else { assert false; return }
+        assert frec.local_hdr_off == far_off && frec.is_zip64()
+        assert r.read_entry(fi) == .Ok(std.bytes.of_str("beyond-4gib"))
+        assert zip_peek_entry(1u32, "far.txt", 64u64, nlim) == .Ok(.Some(std.bytes.of_str("beyond-4gib")))
+    }
+}
+
+test "codec.zip_stream: rejects encryption, overlap, duplicates, symlinks, zip-slip, mismatch, and trailing deflate" {
+    let lim = ZipStreamLimits.default()
+
+    // Encryption flags & AES/strong extra headers.
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["a.txt"], ["hi"], 0x0001u16, 0u16, 20u16, 0u32, false, 0u16).view_of(), lim) == .Err(.Encrypted)
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["a.txt"], ["hi"], 0x0040u16, 0u16, 20u16, 0u32, false, 0u16).view_of(), lim) == .Err(.Encrypted)
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["a.txt"], ["hi"], 0x2000u16, 0u16, 20u16, 0u32, false, 0u16).view_of(), lim) == .Err(.Encrypted)
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["a.txt"], ["hi"], 0x0800u16, 0u16, 20u16, 0u32, false, 0x9901u16).view_of(), lim) == .Err(.Encrypted)
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["a.txt"], ["hi"], 0x0800u16, 0u16, 20u16, 0u32, false, 0x0017u16).view_of(), lim) == .Err(.Encrypted)
+
+    // Unknown compression method.
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["a.txt"], ["hi"], 0x0800u16, 99u16, 20u16, 0u32, false, 0u16).view_of(), lim) == .Err(.UnsupportedMethod { method: 99u16 })
+
+    // Overlapping entry spans (two distinct CD names pointing at offset 0).
+    let ov = zs_test_make_raw_zip(["a.txt", "b.txt"], ["hello", "hello"], 0x0800u16, 0u16, 20u16, 0u32, true, 0u16)
+    assert zs_test_open_bytes(ov.view_of(), lim) == .Err(.OverlappingEntries)
+
+    // Duplicate names (and file vs dir collision).
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["a.txt", "a.txt"], ["1", "2"], 0x0800u16, 0u16, 20u16, 0u32, false, 0u16).view_of(), lim) == .Err(.DuplicateEntry)
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["dir", "dir/"], ["1", ""], 0x0800u16, 0u16, 20u16, 0u32, false, 0u16).view_of(), lim) == .Err(.DuplicateEntry)
+
+    // Symlinks & special-file modes (Unix host_os = 3, plus smuggled under DOS and NTFS reparse point).
+    let unix_by = (3u16 << 8u16) | 20u16
+    for ftype in [0xA000u32, 0x1000u32, 0x2000u32, 0x6000u32, 0xC000u32] {
+        let z = zs_test_make_raw_zip(["link"], ["target"], 0x0800u16, 0u16, unix_by, (ftype | 0x01ffu32) << 16u32, false, 0u16)
+        assert zs_test_open_bytes(z.view_of(), lim) is .Err(.SymlinkOrSpecial { .. })
+    }
+    let ntfs_reparse = zs_test_make_raw_zip(["link"], ["x"], 0x0800u16, 0u16, (10u16 << 8u16) | 20u16, 0x0400u32, false, 0u16)
+    assert zs_test_open_bytes(ntfs_reparse.view_of(), lim) is .Err(.SymlinkOrSpecial { .. })
+    // Regular Unix file (0100644) and directory (0040755) are accepted.
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["ok.txt"], ["x"], 0x0800u16, 0u16, unix_by, 0x81a4_0000u32, false, 0u16).view_of(), lim) == .Ok(1u64)
+    assert zs_test_open_bytes(zs_test_make_raw_zip(["ok/"], [""], 0x0800u16, 0u16, unix_by, 0x41ed_0000u32, false, 0u16).view_of(), lim) == .Ok(1u64)
+
+    // Zip-slip / backslash / NUL / absolute / drive / .git.
+    for bad in ["", "../evil", "a/../b", "a\\b", "/etc/passwd", "a\0b", "C:/win.ini", ".git/config", "a//b", "a:b"] {
+        let z = zs_test_make_raw_zip([bad.clone()], ["x"], 0x0800u16, 0u16, 20u16, 0u32, false, 0u16)
+        assert zs_test_open_bytes(z.view_of(), lim) == .Err(.UnsafePath)
+    }
+
+    // Local-header vs CD CRC mismatch & payload CRC mismatch.
+    let good = zs_test_make_raw_zip(["a.txt"], ["hello"], 0x0800u16, 0u16, 20u16, 0u32, false, 0u16)
+    let bad_hdr = good.clone()
+    bad_hdr[14u64] = bad_hdr[14u64] ^ 0xffu8
+    assert zs_test_open_bytes(bad_hdr.view_of(), lim) == .Err(.HeaderMismatch)
+    let bad_data = good.clone()
+    bad_data[35u64] = bad_data[35u64] ^ 1u8
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    assert ms.put_ro(1u32, bad_data.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let .Ok(r) = ZipStreamReader.open(1u32, lim) else { assert false; return }
+        assert r.read_entry(0u64) == .Err(.CrcMismatch)
+    }
+
+    // Trailing byte after a valid DEFLATE stream is rejected.
+    let plain = std.bytes.of_str("hello deflate trailing check")
+    let def = std.compress.deflate.deflate(plain.view_of())
+    def.push(0u8)
+    let raw_def = std.bytes.Bytes.new()
+    let crc = std.hash.crc32(plain.view_of())
+    raw_def.push_u32_le(ZS_SIG_LOCAL); raw_def.push_u16_le(20u16); raw_def.push_u16_le(0x0800u16); raw_def.push_u16_le(8u16)
+    raw_def.push_u16_le(0u16); raw_def.push_u16_le(ZS_DOS_DATE_1980); raw_def.push_u32_le(crc)
+    raw_def.push_u32_le(def.len().to_u32()); raw_def.push_u32_le(plain.len().to_u32())
+    raw_def.push_u16_le(1u16); raw_def.push_u16_le(0u16); raw_def.push_byte('a'); raw_def.push_bytes(def.view_of())
+    let cdo = raw_def.len()
+    raw_def.push_u32_le(ZS_SIG_CENTRAL); raw_def.push_u16_le(20u16); raw_def.push_u16_le(20u16); raw_def.push_u16_le(0x0800u16)
+    raw_def.push_u16_le(8u16); raw_def.push_u16_le(0u16); raw_def.push_u16_le(ZS_DOS_DATE_1980); raw_def.push_u32_le(crc)
+    raw_def.push_u32_le(def.len().to_u32()); raw_def.push_u32_le(plain.len().to_u32())
+    raw_def.push_u16_le(1u16); raw_def.push_u16_le(0u16); raw_def.push_u16_le(0u16); raw_def.push_u16_le(0u16)
+    raw_def.push_u16_le(0u16); raw_def.push_u32_le(0u32); raw_def.push_u32_le(0u32); raw_def.push_byte('a')
+    let cds = raw_def.len() - cdo
+    raw_def.push_u32_le(ZS_SIG_EOCD); raw_def.push_u16_le(0u16); raw_def.push_u16_le(0u16)
+    raw_def.push_u16_le(1u16); raw_def.push_u16_le(1u16); raw_def.push_u32_le(cds.to_u32()); raw_def.push_u32_le(cdo.to_u32()); raw_def.push_u16_le(0u16)
+    assert ms.put_ro(2u32, raw_def.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let .Ok(r) = ZipStreamReader.open(2u32, lim) else { assert false; return }
+        assert r.read_entry(0u64) == .Err(.TrailingDeflateBytes)
+    }
+}
+
+test "codec.zip_stream: 20 MiB zero-tile known-size accepted, ratio cap >16 MiB, and depth-5 nesting rejected" {
+    let lim = BleedLimits.in_mem_web().zip_limits()
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    assert ms.put_rw(1u32, []) is .Ok(())
+    let twenty_mib = 20u64 * limits.MIB
+    let one_mib = 1u64 * limits.MIB
+    let zeros20 = Vec.zeroed_u8(twenty_mib)
+    let zeros1 = Vec.zeroed_u8(one_mib)
+    assert ms.put_rw(2u32, []) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        // m9: writer falls back to .Stored for > 16 MiB entries exceeding 256:1 (even with native limits).
+        let nlim = BleedLimits.stream_native().zip_limits()
+        let w = ZipStreamWriter.new(1u32, nlim)
+        assert w.put("z1.bin", zeros1.view_of(), .Deflated) is .Ok(())
+        assert w.put("z20.bin", zeros20.view_of(), .Deflated) is .Ok(())
+        assert w.finish() is .Ok(_)
+
+        let .Ok(r) = ZipStreamReader.open(1u32, lim) else { assert false; return }
+        // <= 16 MiB stays deflated and is exempt from ratio cap.
+        let .Some(rec1) = r.record(0u64) else { assert false; return }
+        assert rec1.method == ZIP_METHOD_DEFLATED
+        let .Ok(got1) = r.read_entry(0u64) else { assert false; return }
+        assert got1.len() == one_mib
+        // > 16 MiB flat entry was stored uncompressed so the 256:1 web reader accepts it.
+        let .Some(rec20s) = r.record(1u64) else { assert false; return }
+        assert rec20s.method == ZIP_METHOD_STORED && rec20s.comp_size == twenty_mib
+        let .Ok(got20s) = r.read_entry(1u64) else { assert false; return }
+        assert got20s.len() == twenty_mib
+
+        // Reader still rejects a crafted > 16 MiB deflated entry with ~1028:1 ratio under 256:1 cap.
+        let raw_lim = lim
+        raw_lim.max_inflate_ratio = 0u64
+        let w2 = ZipStreamWriter.new(2u32, raw_lim)
+        assert w2.put("z20.bin", zeros20.view_of(), .Deflated) is .Ok(())
+        assert w2.finish() is .Ok(_)
+        let .Ok(r2) = ZipStreamReader.open(2u32, lim) else { assert false; return }
+        let .Some(rec20) = r2.record(0u64) else { assert false; return }
+        assert rec20.method == ZIP_METHOD_DEFLATED && rec20.comp_size * 256u64 < twenty_mib
+        assert r2.read_entry(0u64) == .Err(.InflateRatioExceeded)
+        // Known-size read enforces exact expected_bytes and accepts the 20 MiB zero payload.
+        assert r2.read_entry_known_size(0u64, twenty_mib - 1u64) == .Err(.SizeMismatch)
+        let .Ok(got20) = r2.read_entry_known_size(0u64, twenty_mib) else { assert false; return }
+        assert got20.len() == twenty_mib && got20[0u64] == 0u8 && got20[twenty_mib - 1u64] == 0u8
+    }
+
+    // Nested .bleed archives: depth 0 (leaf) wrapped 4 times (depth 4) passes; 5th wrap (depth 5) fails.
+    let leaf = zip.Archive.new()
+    assert (try leaf.put("mimetype", std.bytes.of_str(BLEED_MIME).view_of(), .Stored)) is .Ok(())
+    let cur = leaf.to_bytes()
+    for depth in 1u32..=5u32 {
+        let wrap = zip.Archive.new()
+        assert (try wrap.put("mimetype", std.bytes.of_str(BLEED_MIME).view_of(), .Stored)) is .Ok(())
+        let h = std.enc.hex_32(std.crypto.sha256(cur.view_of()))
+        assert (try wrap.put("sources/$h.bleed", cur.view_of(), .Stored)) is .Ok(())
+        cur = wrap.to_bytes()
+        let res = zip_validate_nested_bleed_bytes(cur.view_of(), lim, 0u32)
+        if depth <= 4u32 {
+            assert res is .Ok(())
+        } else {
+            assert res == .Err(.NestingTooDeep)
+        }
+    }
+
+    // NestGuard rejects SHA-256 cycles and shared-budget exhaustion.
+    let ng = NestGuard.new(BleedLimits.in_mem_web())
+    let d1 = std.crypto.sha256("a")
+    let d2 = std.crypto.sha256("b")
+    assert ng.enter(d1, 100u64, 2u64, true) is .Ok(())
+    assert ng.enter(d1, 100u64, 2u64) == .Err(.NestingCycle)
+    assert ng.enter(d2, 100u64, 2u64) is .Ok(())
+    assert ng.depth == 1u32
+    ng.leave()
+    assert ng.depth == 0u32
+    let tight = BleedLimits.in_mem_web()
+    tight.max_entries = 3u64
+    let ng2 = NestGuard.new(tight)
+    assert ng2.enter(d1, 10u64, 2u64, true) is .Ok(())
+    assert ng2.enter(d2, 10u64, 2u64) == .Err(.NestingBudgetExceeded)
+}

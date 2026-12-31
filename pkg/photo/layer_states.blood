@@ -1,0 +1,2823 @@
+/// Copy-on-write raster tile snapshots (`TileSnapshotStore`, paired by `u64` ID with
+/// `crdt.NamedSnapshot.tile_snap_id`) and Layer states (`doc.LayerState` operations plus
+/// `LayerStateBook` for full-fidelity appearance/transform sidecars and last-document-state
+/// recovery).
+namespace photo
+
+// ============================================================================
+// 1. Copy-on-write TileSnapshot & TileSnapshotStore (fixes B11)
+// ============================================================================
+
+/// Default and hard maximum number of retained `TileSnapshot`s per `TileSnapshotStore`.
+pub const DEFAULT_MAX_TILE_SNAPSHOTS: u64 = 64u64
+pub const MAX_TILE_SNAPSHOTS_CAP: u64 = 64u64
+
+/// Clamps a requested tile-snapshot cap into `1..=MAX_TILE_SNAPSHOTS_CAP` (`1..=64`).
+pub fn clamp_tile_snapshot_cap(max_snapshots: u64) -> u64 {
+    if max_snapshots == 0u64 {
+        1u64
+    } else if max_snapshots > MAX_TILE_SNAPSHOTS_CAP {
+        MAX_TILE_SNAPSHOTS_CAP
+    } else {
+        max_snapshots
+    }
+}
+
+/// Capture scope of a `TileSnapshot`.
+@derive(Copy, Eq, Show)
+pub enum TileSnapScope {
+    /// All non-transient v1 surfaces, all masks, and all non-transient multi-format surfaces.
+    FullStore
+    /// Only the surfaces/masks belonging to a single layer (or explicit surface ID set).
+    SingleLayer
+    /// A single merged composite surface.
+    Merged
+}
+
+/// Kind of raster plane tracked by a `PinnedTileKey`.
+@derive(Copy, Eq, Show)
+pub enum SnapPlaneKind {
+    Surface
+    Mask
+    TypedSurface
+}
+
+/// One 16-byte CoW tile entry inside a snapshot manifest, sorted ascending by `key`.
+/// Each stored entry owns strictly one `TileArena` undo reference (`retain_undo`).
+@derive(Copy, Eq, Show)
+pub struct ManifestTile {
+    pub key: u64
+    pub handle: TileHandle
+}
+
+/// Externally visible pinned-tile descriptor for integration GC sweeps.
+@derive(Copy, Eq, Show)
+pub struct PinnedTileKey {
+    pub surface_id: u64
+    pub tile_key: u64
+    pub handle: TileHandle
+    pub kind: SnapPlaneKind
+}
+
+/// CoW manifest for a `TileSurface` (0 pixel bytes copied).
+@derive(Eq, Show)
+pub struct SurfaceManifest {
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    pub rev: u64
+    pub transient: bool
+    pub entries: Vec<ManifestTile>
+}
+
+/// CoW manifest for a `MaskSurface` (0 pixel bytes copied).
+@derive(Eq, Show)
+pub struct MaskManifest {
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    pub default_val: u8
+    pub bounds_hint: IRect
+    pub rev: u64
+    pub entries: Vec<ManifestTile>
+}
+
+/// CoW manifest for a multi-format `TileSurfaceV2` (`L = 0` authoritative tiles only;
+/// derived mips are lazily marked dirty on restore).
+pub struct TypedSurfaceManifest {
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    pub fmt: doc.PixelFormat
+    pub alpha_mode: doc.AlphaMode
+    pub linear: bool
+    pub color_space_id: u32
+    pub default_px: [u8; 16]
+    pub alpha_plane_id: u64
+    pub extra_channels: Vec<ExtraChannel>
+    pub rev: u64
+    pub transient: bool
+    pub entries: Vec<ManifestTile>
+}
+
+/// One refcounted CoW raster snapshot backed by `TileArena` undo references.
+/// Must be released via `TileSnapshot.release` (or through `TileSnapshotStore.delete`/`clear`/`evict_*`).
+pub struct TileSnapshot {
+    pub id: u64
+    pub scope: TileSnapScope
+    pub is_initial: bool = false
+    pub next_surface_id: u64 = 1u64
+    pub surfaces: Vec<SurfaceManifest> = []
+    pub masks: Vec<MaskManifest> = []
+    pub typed_surfaces: Vec<TypedSurfaceManifest> = []
+    pub released: bool = false
+}
+
+/// Result of capturing a `TileSnapshot` into a `TileSnapshotStore`.
+@derive(Eq, Show)
+pub struct TileSnapCreate {
+    pub snap_id: u64
+    pub tile_count: u64
+    pub evicted_ids: Vec<u64> = []
+}
+
+/// Result of restoring a `TileSnapshot` into a `PhotoStore`.
+@derive(Eq, Show)
+pub struct TileSnapRestore {
+    pub ok: bool = false
+    pub scope: TileSnapScope = .FullStore
+    pub restored_surfaces: u64 = 0u64
+    pub restored_masks: u64 = 0u64
+    pub restored_typed: u64 = 0u64
+    pub removed_ids: Vec<u64> = []
+    pub touched_ids: Vec<u64> = []
+    pub missing_handles: u64 = 0u64
+}
+
+/// Bounded store of CoW `TileSnapshot`s keyed by monotonic `u64` ID (matching
+/// `crdt.NamedSnapshot.tile_snap_id`).
+pub struct TileSnapshotStore {
+    pub items: Vec<TileSnapshot> = []
+    pub next_id: u64 = 1u64
+    pub max_snapshots: u64 = 64u64
+}
+
+priv fn ls_sort_manifest(mut entries: Vec<ManifestTile>) {
+    entries.sort_by({ a, b =>
+        if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
+    })
+}
+
+priv fn ls_find_manifest_handle(entries: [ManifestTile], key: u64) -> TileHandle {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mk = entries[mid].key
+        if mk < key {
+            lo = mid + 1u64
+        } else if mk > key {
+            hi = mid
+        } else {
+            return entries[mid].handle
+        }
+    }
+    TileHandle.none()
+}
+
+priv fn ls_clone_extra_chan(c: ExtraChannel) -> ExtraChannel {
+    ExtraChannel {
+        id: c.id,
+        kind: c.kind,
+        name: c.name.clone(),
+        plane_id: c.plane_id,
+        preview_rgba: c.preview_rgba,
+        solidity_u16: c.solidity_u16,
+        color_hint: c.color_hint,
+        visible: c.visible,
+    }
+}
+
+priv fn ls_capture_surface(s: TileSurface, mut arena: TileArena) -> SurfaceManifest {
+    let keys = s.map.keys_view()
+    let vals = s.map.values_view()
+    let entries: Vec<ManifestTile> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let h = s.tile_handle(vals[i])
+        if !h.is_none() && arena.retain_undo(h) {
+            entries.push(ManifestTile { key: keys[i], handle: h })
+        }
+    }
+    ls_sort_manifest(mut entries)
+    SurfaceManifest {
+        id: s.id,
+        width: s.width,
+        height: s.height,
+        rev: s.rev,
+        transient: s.transient,
+        entries: move entries,
+    }
+}
+
+priv fn ls_capture_mask(m: MaskSurface, mut arena: TileArena) -> MaskManifest {
+    let keys = m.map.keys_view()
+    let vals = m.map.values_view()
+    let entries: Vec<ManifestTile> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let h = m.tile_handle(vals[i])
+        if !h.is_none() && arena.retain_undo(h) {
+            entries.push(ManifestTile { key: keys[i], handle: h })
+        }
+    }
+    ls_sort_manifest(mut entries)
+    MaskManifest {
+        id: m.id,
+        width: m.width,
+        height: m.height,
+        default_val: m.default_val,
+        bounds_hint: m.bounds_hint,
+        rev: m.rev,
+        entries: move entries,
+    }
+}
+
+priv fn ls_capture_typed(s: TileSurfaceV2, mut arena: TileArena) -> TypedSurfaceManifest {
+    let entries: Vec<ManifestTile> = if !s.released && !s.mips.is_empty() {
+        let keys = s.mips[0u64].keys_view()
+        let vals = s.mips[0u64].values_view()
+        let out: Vec<ManifestTile> = Vec.with_capacity(keys.len())
+        for i in 0u64..keys.len() {
+            let h = vals[i]
+            if !h.is_none() && arena.retain_undo(h) {
+                out.push(ManifestTile { key: keys[i], handle: h })
+            }
+        }
+        ls_sort_manifest(mut out)
+        out
+    } else {
+        []
+    }
+    let extras: Vec<ExtraChannel> = Vec.with_capacity(s.extra_channels.len())
+    for i in 0u64..s.extra_channels.len() {
+        extras.push(ls_clone_extra_chan(s.extra_channels[i]))
+    }
+    TypedSurfaceManifest {
+        id: s.id,
+        width: s.width,
+        height: s.height,
+        fmt: s.fmt,
+        alpha_mode: s.alpha_mode,
+        linear: s.linear,
+        color_space_id: s.color_space_id,
+        default_px: s.default_px,
+        alpha_plane_id: s.alpha_plane_id,
+        extra_channels: move extras,
+        rev: s.rev,
+        transient: s.transient,
+        entries: move entries,
+    }
+}
+
+priv fn ls_release_entries(mut entries: Vec<ManifestTile>, mut arena: TileArena) {
+    for i in 0u64..entries.len() {
+        let h = entries[i].handle
+        if !h.is_none() {
+            let _ = arena.release_undo(h)
+        }
+    }
+    entries.clear()
+}
+
+/// Releases every `TileArena` undo reference held by `snap` (idempotent).
+pub fn TileSnapshot.release(mut snap: TileSnapshot, mut arena: TileArena) {
+    if snap.released { return }
+    for i in 0u64..snap.surfaces.len() {
+        ls_release_entries(mut snap.surfaces[i].entries, mut arena)
+    }
+    snap.surfaces.clear()
+    for i in 0u64..snap.masks.len() {
+        ls_release_entries(mut snap.masks[i].entries, mut arena)
+    }
+    snap.masks.clear()
+    for i in 0u64..snap.typed_surfaces.len() {
+        ls_release_entries(mut snap.typed_surfaces[i].entries, mut arena)
+    }
+    snap.typed_surfaces.clear()
+    snap.released = true
+}
+
+/// Total number of retained tile-manifest entries (undo refs) in `snap`.
+pub fn TileSnapshot.tile_count(snap: TileSnapshot) -> u64 {
+    let total = 0u64
+    for i in 0u64..snap.surfaces.len() { total += snap.surfaces[i].entries.len() }
+    for i in 0u64..snap.masks.len() { total += snap.masks[i].entries.len() }
+    for i in 0u64..snap.typed_surfaces.len() { total += snap.typed_surfaces[i].entries.len() }
+    total
+}
+
+priv fn ls_accum_unique_bytes(entries: [ManifestTile], arena: TileArena, mut seen: Set<TileHandle>, mut total: u64) {
+    for i in 0u64..entries.len() {
+        let h = entries[i].handle
+        if !h.is_none() && seen.insert(h) {
+            if arena.entry(h) is .Some(e) {
+                total = std.u64.saturating_add(total, e.fmt.tile_bytes())
+            }
+        }
+    }
+}
+
+/// Deduplicated uncompressed byte size of the unique `TileHandle`s referenced by `snap`.
+pub fn TileSnapshot.logical_bytes(snap: TileSnapshot, arena: TileArena) -> u64 {
+    let seen: Set<TileHandle> = Set.new()
+    let total = 0u64
+    for i in 0u64..snap.surfaces.len() {
+        ls_accum_unique_bytes(snap.surfaces[i].entries.view_of(), arena, mut seen, mut total)
+    }
+    for i in 0u64..snap.masks.len() {
+        ls_accum_unique_bytes(snap.masks[i].entries.view_of(), arena, mut seen, mut total)
+    }
+    for i in 0u64..snap.typed_surfaces.len() {
+        ls_accum_unique_bytes(snap.typed_surfaces[i].entries.view_of(), arena, mut seen, mut total)
+    }
+    total
+}
+
+/// Looks up the pinned `TileHandle` at `(tx, ty)` for a v1 or multi-format surface (`O(log T)`).
+pub fn TileSnapshot.tile_handle_at(snap: TileSnapshot, surface_id: u64, tx: i32, ty: i32) -> TileHandle {
+    let k = tile_key(tx, ty)
+    for i in 0u64..snap.surfaces.len() {
+        if snap.surfaces[i].id == surface_id {
+            return ls_find_manifest_handle(snap.surfaces[i].entries.view_of(), k)
+        }
+    }
+    for i in 0u64..snap.typed_surfaces.len() {
+        if snap.typed_surfaces[i].id == surface_id {
+            return ls_find_manifest_handle(snap.typed_surfaces[i].entries.view_of(), k)
+        }
+    }
+    TileHandle.none()
+}
+
+/// Looks up the pinned `TileHandle` at `(tx, ty)` for a mask surface (`O(log T)`).
+pub fn TileSnapshot.mask_handle_at(snap: TileSnapshot, mask_id: u64, tx: i32, ty: i32) -> TileHandle {
+    let k = tile_key(tx, ty)
+    for i in 0u64..snap.masks.len() {
+        if snap.masks[i].id == mask_id {
+            return ls_find_manifest_handle(snap.masks[i].entries.view_of(), k)
+        }
+    }
+    TileHandle.none()
+}
+
+/// Reads an immediately resident or solid `Rgba8` pixel from `snap` (for History Brush / Erase to
+/// History). Returns `.None` if out of bounds, missing, non-`Rgba8`, or currently compressed/paged.
+pub fn TileSnapshot.sample_px_rgba8(
+    snap: TileSnapshot,
+    arena: TileArena,
+    surface_id: u64,
+    x: i32,
+    y: i32,
+) -> Option<(u8, u8, u8, u8)> {
+    if x < 0i32 || y < 0i32 { return .None }
+    let xu = x.to_u32()
+    let yu = y.to_u32()
+    let (tx, lx) = px_to_tile(x)
+    let (ty, ly) = px_to_tile(y)
+    let k = tile_key(tx, ty)
+    let off = (ly.to_u64() * 256u64 + lx.to_u64()) * 4u64
+    for i in 0u64..snap.surfaces.len() {
+        if snap.surfaces[i].id == surface_id {
+            if xu >= snap.surfaces[i].width || yu >= snap.surfaces[i].height { return .None }
+            let h = ls_find_manifest_handle(snap.surfaces[i].entries.view_of(), k)
+            if h.is_none() { return .Some((0u8, 0u8, 0u8, 0u8)) }
+            let loc = arena.read_loc(h)
+            if !loc.is_valid() { return .None }
+            return .Some(arena.get_rgba8(loc, off))
+        }
+    }
+    for i in 0u64..snap.typed_surfaces.len() {
+        if snap.typed_surfaces[i].id == surface_id {
+            let m = snap.typed_surfaces[i]
+            if !(m.fmt is .Rgba8) || xu >= m.width || yu >= m.height { return .None }
+            let h = ls_find_manifest_handle(m.entries.view_of(), k)
+            if h.is_none() {
+                return .Some((m.default_px[0u64], m.default_px[1u64], m.default_px[2u64], m.default_px[3u64]))
+            }
+            let loc = arena.read_loc(h)
+            if !loc.is_valid() { return .None }
+            return .Some(arena.get_rgba8(loc, off))
+        }
+    }
+    .None
+}
+
+pub fn TileSnapshotStore.new() -> TileSnapshotStore { TileSnapshotStore {} }
+
+/// Creates a `TileSnapshotStore` with `max_snapshots` clamped to `1..=64`.
+pub fn TileSnapshotStore.with_max(max_snapshots: u64) -> TileSnapshotStore {
+    TileSnapshotStore { max_snapshots: clamp_tile_snapshot_cap(max_snapshots) }
+}
+
+pub fn TileSnapshotStore.len(ss: TileSnapshotStore) -> u64 { ss.items.len() }
+
+pub fn TileSnapshotStore.is_empty(ss: TileSnapshotStore) -> bool { ss.items.is_empty() }
+
+priv fn ls_snap_idx(ss: TileSnapshotStore, snap_id: u64) -> Option<u64> {
+    if snap_id == 0u64 { return .None }
+    for i in 0u64..ss.items.len() {
+        if ss.items[i].id == snap_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TileSnapshotStore.contains(ss: TileSnapshotStore, snap_id: u64) -> bool {
+    ls_snap_idx(ss, snap_id).is_some()
+}
+
+pub fn TileSnapshotStore.ids(ss: TileSnapshotStore) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ss.items.len())
+    for i in 0u64..ss.items.len() { out.push(ss.items[i].id) }
+    out
+}
+
+pub fn TileSnapshotStore.mark_initial(mut ss: TileSnapshotStore, snap_id: u64, is_initial: bool) -> bool {
+    let .Some(idx) = ls_snap_idx(ss, snap_id) else { return false }
+    ss.items[idx].is_initial = is_initial
+    true
+}
+
+priv fn ls_evict_one(mut ss: TileSnapshotStore, mut arena: TileArena) -> Option<u64> {
+    if ss.items.is_empty() { return .None }
+    let victim = for i in 0u64..ss.items.len() {
+        if !ss.items[i].is_initial { break i }
+    } else { 0u64 }
+    let .Some(old) = ss.items.try_remove(victim) else { return .None }
+    let oo = move old
+    let eid = oo.id
+    oo.release(mut arena)
+    .Some(eid)
+}
+
+priv fn ls_push_snapshot(mut ss: TileSnapshotStore, mut arena: TileArena, move snap: TileSnapshot) -> TileSnapCreate {
+    let sid = snap.id
+    let tc = snap.tile_count()
+    let cap = clamp_tile_snapshot_cap(ss.max_snapshots)
+    let evicted: Vec<u64> = []
+    while ss.items.len() >= cap {
+        let .Some(eid) = ls_evict_one(mut ss, mut arena) else { break }
+        evicted.push(eid)
+    }
+    ss.items.push(move snap)
+    TileSnapCreate { snap_id: sid, tile_count: tc, evicted_ids: move evicted }
+}
+
+priv fn ls_alloc_snap_id(mut ss: TileSnapshotStore) -> u64 {
+    let id = ss.next_id
+    ss.next_id += 1u64
+    id
+}
+
+/// Captures a full-store CoW snapshot of all non-transient v1 surfaces, all masks, and all
+/// non-transient `TileSurfaceV2`s in `st` (0 pixel bytes copied).
+pub fn TileSnapshotStore.capture_store(
+    mut ss: TileSnapshotStore,
+    mut st: PhotoStore,
+    is_initial: bool = false,
+) -> TileSnapCreate {
+    let cur_s = std.mem.replace(mut st.surfaces, Vec.new<TileSurface>())
+    let snap_s: Vec<SurfaceManifest> = Vec.with_capacity(cur_s.len())
+    for i in 0u64..cur_s.len() {
+        if !cur_s[i].transient && !cur_s[i].released {
+            snap_s.push(ls_capture_surface(cur_s[i], mut st.arena))
+        }
+    }
+    st.surfaces = move cur_s
+
+    let cur_m = std.mem.replace(mut st.masks, Vec.new<MaskSurface>())
+    let snap_m: Vec<MaskManifest> = Vec.with_capacity(cur_m.len())
+    for i in 0u64..cur_m.len() {
+        if !cur_m[i].released {
+            snap_m.push(ls_capture_mask(cur_m[i], mut st.arena))
+        }
+    }
+    st.masks = move cur_m
+
+    let cur_t = std.mem.replace(mut st.surfaces_v2, Vec.new<TileSurfaceV2>())
+    let snap_t: Vec<TypedSurfaceManifest> = Vec.with_capacity(cur_t.len())
+    for i in 0u64..cur_t.len() {
+        if !cur_t[i].transient && !cur_t[i].released {
+            snap_t.push(ls_capture_typed(cur_t[i], mut st.arena))
+        }
+    }
+    st.surfaces_v2 = move cur_t
+
+    let snap = TileSnapshot {
+        id: ls_alloc_snap_id(mut ss),
+        scope: .FullStore,
+        is_initial,
+        next_surface_id: st.next_id,
+        surfaces: move snap_s,
+        masks: move snap_m,
+        typed_surfaces: move snap_t,
+    }
+    ls_push_snapshot(mut ss, mut st.arena, move snap)
+}
+
+/// Captures a CoW snapshot containing only the specified surface/mask/v2 IDs (deduplicated;
+/// automatically includes any captured `TileSurfaceV2.alpha_plane_id`).
+pub fn TileSnapshotStore.capture_surfaces(
+    mut ss: TileSnapshotStore,
+    mut st: PhotoStore,
+    scope: TileSnapScope,
+    ids: [u64],
+) -> TileSnapCreate {
+    let want: Set<u64> = Set.new()
+    for i in 0u64..ids.len() {
+        if ids[i] != 0u64 { let _ = want.insert(ids[i]) }
+    }
+    // Pull in companion alpha planes for requested multi-format surfaces.
+    for i in 0u64..st.surfaces_v2.len() {
+        let s = st.surfaces_v2[i]
+        if want.contains(s.id) && s.alpha_plane_id != 0u64 {
+            let _ = want.insert(s.alpha_plane_id)
+        }
+    }
+
+    let cur_s = std.mem.replace(mut st.surfaces, Vec.new<TileSurface>())
+    let snap_s: Vec<SurfaceManifest> = []
+    for i in 0u64..cur_s.len() {
+        if !cur_s[i].released && want.contains(cur_s[i].id) {
+            snap_s.push(ls_capture_surface(cur_s[i], mut st.arena))
+        }
+    }
+    st.surfaces = move cur_s
+
+    let cur_m = std.mem.replace(mut st.masks, Vec.new<MaskSurface>())
+    let snap_m: Vec<MaskManifest> = []
+    for i in 0u64..cur_m.len() {
+        if !cur_m[i].released && want.contains(cur_m[i].id) {
+            snap_m.push(ls_capture_mask(cur_m[i], mut st.arena))
+        }
+    }
+    st.masks = move cur_m
+
+    let cur_t = std.mem.replace(mut st.surfaces_v2, Vec.new<TileSurfaceV2>())
+    let snap_t: Vec<TypedSurfaceManifest> = []
+    for i in 0u64..cur_t.len() {
+        if !cur_t[i].released && want.contains(cur_t[i].id) {
+            snap_t.push(ls_capture_typed(cur_t[i], mut st.arena))
+        }
+    }
+    st.surfaces_v2 = move cur_t
+
+    let snap = TileSnapshot {
+        id: ls_alloc_snap_id(mut ss),
+        scope,
+        is_initial: false,
+        next_surface_id: st.next_id,
+        surfaces: move snap_s,
+        masks: move snap_m,
+        typed_surfaces: move snap_t,
+    }
+    ls_push_snapshot(mut ss, mut st.arena, move snap)
+}
+
+/// Captures a single layer's primary surface and optional mask surface (`scope = .SingleLayer`).
+pub fn TileSnapshotStore.capture_layer(
+    mut ss: TileSnapshotStore,
+    mut st: PhotoStore,
+    surface_id: u64,
+    mask_surface_id: u64 = 0u64,
+) -> TileSnapCreate {
+    ss.capture_surfaces(mut st, .SingleLayer, [surface_id, mask_surface_id])
+}
+
+/// Captures every raster surface referenced by `node` (`pixel.surface_id`, `pixel.mask_surface_id`,
+/// and `ext.source_ref.filter_mask_surface_id`).
+pub fn TileSnapshotStore.capture_layer_node(
+    mut ss: TileSnapshotStore,
+    mut st: PhotoStore,
+    node: doc.Node,
+) -> TileSnapCreate {
+    let ids: Vec<u64> = []
+    if node.pixel is .Some(px) {
+        if px.surface_id != 0u64 { ids.push(px.surface_id) }
+        if px.mask_surface_id != 0u64 { ids.push(px.mask_surface_id) }
+    }
+    if node.ext is .Some(eb) && !eb.is_empty() {
+        if eb.view().source_ref is .Some(sb) && !sb.is_empty() {
+            let fmid = sb.view().filter_mask_surface_id
+            if fmid != 0u64 { ids.push(fmid) }
+        }
+    }
+    ss.capture_surfaces(mut st, .SingleLayer, ids.view_of())
+}
+
+priv fn ls_has_live_pixel_surface(st: PhotoStore, surface_id: u64) -> bool {
+    if surface_id == 0u64 { return false }
+    if st.surface_idx(surface_id) is .Some(si) {
+        return !st.surfaces[si].released
+    }
+    if st.surface_v2_idx(surface_id) is .Some(vi) {
+        let s = st.surfaces_v2[vi]
+        return !s.released && !s.fmt.is_mask()
+    }
+    false
+}
+
+/// Captures a single merged composite pixel surface (`scope = .Merged`), rejecting `0`,
+/// missing/released IDs, and mask-only surfaces instead of falling back to a full-store capture.
+pub fn TileSnapshotStore.try_capture_merged(
+    mut ss: TileSnapshotStore,
+    mut st: PhotoStore,
+    surface_id: u64,
+) -> Result<TileSnapCreate, str> {
+    if !ls_has_live_pixel_surface(st, surface_id) {
+        return .Err("merged_layers snapshot requires a valid loaded pixel surface")
+    }
+    .Ok(ss.capture_surfaces(mut st, .Merged, [surface_id]))
+}
+
+/// Captures a `merged_layers` snapshot targeting `node`'s primary pixel surface (`scope = .Merged`).
+/// Returns `.Err` for non-pixel nodes or nodes whose pixel surface is not loaded in `st`.
+pub fn TileSnapshotStore.try_capture_merged_node(
+    mut ss: TileSnapshotStore,
+    mut st: PhotoStore,
+    node: doc.Node,
+) -> Result<TileSnapCreate, str> {
+    let .Some(px) = node.pixel else {
+        return .Err("merged_layers snapshot requires a pixel layer target")
+    }
+    ss.try_capture_merged(mut st, px.surface_id)
+}
+
+/// Captures a single merged composite surface (`scope = .Merged`).
+/// Returns `snap_id = 0` without mutating `ss` when `surface_id` is not a live pixel surface.
+pub fn TileSnapshotStore.capture_merged(
+    mut ss: TileSnapshotStore,
+    mut st: PhotoStore,
+    surface_id: u64,
+) -> TileSnapCreate {
+    match ss.try_capture_merged(mut st, surface_id) {
+        .Ok(c) => c,
+        .Err(_) => TileSnapCreate { snap_id: 0u64, tile_count: 0u64 },
+    }
+}
+
+priv fn ls_restore_surface(m: SurfaceManifest, mut st: PhotoStore, mut missing: u64) {
+    if st.mask_idx(m.id).is_some() { st.delete_mask(m.id) }
+    if st.surface_v2_idx(m.id).is_some() { st.delete_surface_v2(m.id) }
+    let ns = TileSurface.new_in(mut st.arena, m.id, m.width, m.height)
+    ns.transient = m.transient
+    for i in 0u64..m.entries.len() {
+        let mt = m.entries[i]
+        if !mt.handle.is_none() && st.arena.retain_live(mt.handle) {
+            let (tx, ty) = unpack_tile_key(mt.key)
+            ns.put_tile_handle(mut st.arena, tx, ty, mt.handle)
+        } else {
+            missing += 1u64
+        }
+    }
+    if st.surface_idx(m.id) is .Some(si) {
+        let old_keys = st.surfaces[si].map.keys_view()
+        for k in 0u64..old_keys.len() {
+            let ok = old_keys[k]
+            if !ns.map.contains(ok) {
+                let (tx, ty) = unpack_tile_key(ok)
+                ns.removed.push(TileCoord { tx, ty })
+            }
+        }
+        ns.rev = m.rev
+        st.replace_surface_at(si, move ns)
+    } else {
+        ns.rev = next_surface_rev(0u64, m.rev)
+        let _ = st.insert_surface(move ns)
+    }
+}
+
+priv fn ls_restore_mask(m: MaskManifest, mut st: PhotoStore, mut missing: u64) {
+    if st.surface_idx(m.id).is_some() { st.delete_surface(m.id) }
+    if st.surface_v2_idx(m.id).is_some() { st.delete_surface_v2(m.id) }
+    let nm = MaskSurface.new_in(mut st.arena, m.id, m.width, m.height, m.default_val)
+    for i in 0u64..m.entries.len() {
+        let mt = m.entries[i]
+        if !mt.handle.is_none() && st.arena.retain_live(mt.handle) {
+            let (tx, ty) = unpack_tile_key(mt.key)
+            nm.put_tile_handle(mut st.arena, tx, ty, mt.handle)
+        } else {
+            missing += 1u64
+        }
+    }
+    nm.bounds_hint = m.bounds_hint
+    nm.default_dirty = true
+    if st.mask_idx(m.id) is .Some(mi) {
+        let old_keys = st.masks[mi].map.keys_view()
+        for k in 0u64..old_keys.len() {
+            let ok = old_keys[k]
+            if !nm.map.contains(ok) {
+                let (tx, ty) = unpack_tile_key(ok)
+                nm.removed.push(TileCoord { tx, ty })
+            }
+        }
+        nm.rev = m.rev
+        st.replace_mask_at(mi, move nm)
+    } else {
+        nm.rev = next_surface_rev(0u64, m.rev)
+        let _ = st.insert_mask(move nm)
+    }
+}
+
+priv fn ls_restore_typed(m: TypedSurfaceManifest, mut st: PhotoStore, mut missing: u64) -> bool {
+    if st.surface_idx(m.id).is_some() { st.delete_surface(m.id) }
+    if st.mask_idx(m.id).is_some() { st.delete_mask(m.id) }
+    let ns = TileSurfaceV2.with_linear(mut st.arena, m.id, m.width, m.height, m.fmt, m.alpha_mode, m.linear)
+    ns.color_space_id = m.color_space_id
+    ns.default_px = m.default_px
+    ns.alpha_plane_id = m.alpha_plane_id
+    ns.transient = m.transient
+    for i in 0u64..m.extra_channels.len() {
+        ns.extra_channels.push(ls_clone_extra_chan(m.extra_channels[i]))
+    }
+    for i in 0u64..m.entries.len() {
+        let mt = m.entries[i]
+        if !mt.handle.is_none() && st.arena.retain_live(mt.handle) {
+            let (tx, ty) = unpack_tile_key(mt.key)
+            if !ns.put_tile_handle(mut st.arena, tx, ty, mt.handle) {
+                let _ = st.arena.release_live(mt.handle)
+                missing += 1u64
+            }
+        } else {
+            missing += 1u64
+        }
+    }
+    if st.surface_v2_idx(m.id) is .Some(vi) {
+        if !st.surfaces_v2[vi].mips.is_empty() && !ns.mips.is_empty() {
+            let old_keys = st.surfaces_v2[vi].mips[0u64].keys_view()
+            for k in 0u64..old_keys.len() {
+                let ok = old_keys[k]
+                if !ns.mips[0u64].contains(ok) {
+                    let (tx, ty) = unpack_tile_key(ok)
+                    ns.removed.push((0u8, TileCoord { tx, ty }))
+                }
+            }
+        }
+        ns.rev = next_surface_rev(st.surfaces_v2[vi].rev, m.rev)
+        let old = std.mem.replace(mut st.surfaces_v2[vi], move ns)
+        old.release_surface(mut st.arena)
+        true
+    } else {
+        ns.rev = next_surface_rev(0u64, m.rev)
+        if st.insert_surface_v2(move ns) == 0u64 {
+            missing += 1u64
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// Restores `snap_id` into `st` in `O(tiles)` via `TileArena.retain_live` (0 pixel bytes copied).
+/// The snapshot keeps its own undo references, so it may be restored repeatedly and subsequent
+/// writes trigger copy-on-write without mutating the snapshot.
+/// For `.FullStore`, non-transient surfaces/masks/v2 surfaces created after the snapshot are
+/// deleted and released; for `.SingleLayer`/`.Merged`, unrelated surfaces are left untouched.
+pub fn TileSnapshotStore.restore(ss: TileSnapshotStore, snap_id: u64, mut st: PhotoStore) -> TileSnapRestore {
+    let .Some(idx) = ls_snap_idx(ss, snap_id) else {
+        return TileSnapRestore { ok: false }
+    }
+    let snap = ss.items[idx]
+    if snap.released {
+        return TileSnapRestore { ok: false }
+    }
+    if (snap.scope is .Merged) && snap.surfaces.is_empty() && snap.typed_surfaces.is_empty() {
+        return TileSnapRestore { ok: false, scope: snap.scope }
+    }
+    let removed_ids: Vec<u64> = []
+    let touched_ids: Vec<u64> = []
+    let missing = 0u64
+
+    if snap.scope is .FullStore {
+        let keep_s: Set<u64> = Set.new()
+        for i in 0u64..snap.surfaces.len() { let _ = keep_s.insert(snap.surfaces[i].id) }
+        let keep_m: Set<u64> = Set.new()
+        for i in 0u64..snap.masks.len() { let _ = keep_m.insert(snap.masks[i].id) }
+        let keep_t: Set<u64> = Set.new()
+        for i in 0u64..snap.typed_surfaces.len() { let _ = keep_t.insert(snap.typed_surfaces[i].id) }
+
+        let drop_s: Vec<u64> = []
+        for i in 0u64..st.surfaces.len() {
+            if !st.surfaces[i].transient && !keep_s.contains(st.surfaces[i].id) {
+                drop_s.push(st.surfaces[i].id)
+            }
+        }
+        let drop_m: Vec<u64> = []
+        for i in 0u64..st.masks.len() {
+            if !keep_m.contains(st.masks[i].id) {
+                drop_m.push(st.masks[i].id)
+            }
+        }
+        let drop_t: Vec<u64> = []
+        for i in 0u64..st.surfaces_v2.len() {
+            if !st.surfaces_v2[i].transient && !keep_t.contains(st.surfaces_v2[i].id) {
+                drop_t.push(st.surfaces_v2[i].id)
+            }
+        }
+        for i in 0u64..drop_s.len() { st.delete_surface(drop_s[i]); removed_ids.push(drop_s[i]) }
+        for i in 0u64..drop_m.len() { st.delete_mask(drop_m[i]); removed_ids.push(drop_m[i]) }
+        for i in 0u64..drop_t.len() { st.delete_surface_v2(drop_t[i]); removed_ids.push(drop_t[i]) }
+    }
+
+    for i in 0u64..snap.surfaces.len() {
+        ls_restore_surface(snap.surfaces[i], mut st, mut missing)
+        touched_ids.push(snap.surfaces[i].id)
+    }
+    for i in 0u64..snap.masks.len() {
+        ls_restore_mask(snap.masks[i], mut st, mut missing)
+        touched_ids.push(snap.masks[i].id)
+    }
+    let restored_typed = 0u64
+    for i in 0u64..snap.typed_surfaces.len() {
+        if ls_restore_typed(snap.typed_surfaces[i], mut st, mut missing) {
+            restored_typed += 1u64
+            touched_ids.push(snap.typed_surfaces[i].id)
+        }
+    }
+    if snap.next_surface_id > st.next_id {
+        st.next_id = snap.next_surface_id
+    }
+
+    TileSnapRestore {
+        ok: true,
+        scope: snap.scope,
+        restored_surfaces: snap.surfaces.len(),
+        restored_masks: snap.masks.len(),
+        restored_typed,
+        removed_ids: move removed_ids,
+        touched_ids: move touched_ids,
+        missing_handles: missing,
+    }
+}
+
+/// Deletes `snap_id` and releases all of its `TileArena` undo references.
+pub fn TileSnapshotStore.delete(mut ss: TileSnapshotStore, mut arena: TileArena, snap_id: u64) -> bool {
+    let .Some(idx) = ls_snap_idx(ss, snap_id) else { return false }
+    let .Some(old) = ss.items.try_remove(idx) else { return false }
+    let oo = move old
+    oo.release(mut arena)
+    true
+}
+
+/// Evicts the oldest non-initial snapshot (or the oldest overall if all are initial), releasing
+/// its `TileArena` undo references.
+pub fn TileSnapshotStore.evict_oldest(mut ss: TileSnapshotStore, mut arena: TileArena) -> Option<u64> {
+    ls_evict_one(mut ss, mut arena)
+}
+
+/// Updates `max_snapshots` (clamped to `1..=64`), evicting and releasing excess snapshots.
+pub fn TileSnapshotStore.set_max(mut ss: TileSnapshotStore, mut arena: TileArena, max_snapshots: u64) -> Vec<u64> {
+    let cap = clamp_tile_snapshot_cap(max_snapshots)
+    ss.max_snapshots = cap
+    let evicted: Vec<u64> = []
+    while ss.items.len() > cap {
+        let .Some(eid) = ls_evict_one(mut ss, mut arena) else { break }
+        evicted.push(eid)
+    }
+    evicted
+}
+
+/// Evicts oldest snapshots until deduplicated `logical_bytes <= max_unique_bytes` (or empty).
+pub fn TileSnapshotStore.evict_to_bytes(mut ss: TileSnapshotStore, mut arena: TileArena, max_unique_bytes: u64) -> Vec<u64> {
+    let evicted: Vec<u64> = []
+    while !ss.items.is_empty() && ss.logical_bytes(arena) > max_unique_bytes {
+        let .Some(eid) = ls_evict_one(mut ss, mut arena) else { break }
+        evicted.push(eid)
+    }
+    evicted
+}
+
+/// Releases every snapshot and all retained `TileArena` undo references.
+pub fn TileSnapshotStore.clear(mut ss: TileSnapshotStore, mut arena: TileArena) {
+    let all = std.mem.replace(mut ss.items, Vec.new<TileSnapshot>())
+    for i in 0u64..all.len() {
+        all[i].release(mut arena)
+    }
+}
+
+pub fn TileSnapshotStore.tile_handle_at(ss: TileSnapshotStore, snap_id: u64, surface_id: u64, tx: i32, ty: i32) -> TileHandle {
+    let .Some(idx) = ls_snap_idx(ss, snap_id) else { return TileHandle.none() }
+    ss.items[idx].tile_handle_at(surface_id, tx, ty)
+}
+
+pub fn TileSnapshotStore.mask_handle_at(ss: TileSnapshotStore, snap_id: u64, mask_id: u64, tx: i32, ty: i32) -> TileHandle {
+    let .Some(idx) = ls_snap_idx(ss, snap_id) else { return TileHandle.none() }
+    ss.items[idx].mask_handle_at(mask_id, tx, ty)
+}
+
+pub fn TileSnapshotStore.sample_px_rgba8(
+    ss: TileSnapshotStore,
+    arena: TileArena,
+    snap_id: u64,
+    surface_id: u64,
+    x: i32,
+    y: i32,
+) -> Option<(u8, u8, u8, u8)> {
+    let .Some(idx) = ls_snap_idx(ss, snap_id) else { return .None }
+    ss.items[idx].sample_px_rgba8(arena, surface_id, x, y)
+}
+
+/// Returns the deduplicated set of all `TileHandle`s retained across every snapshot (for GC).
+pub fn TileSnapshotStore.pinned_handle_set(ss: TileSnapshotStore) -> Set<TileHandle> {
+    let out: Set<TileHandle> = Set.new()
+    for si in 0u64..ss.items.len() {
+        let snap = ss.items[si]
+        for i in 0u64..snap.surfaces.len() {
+            for j in 0u64..snap.surfaces[i].entries.len() {
+                let h = snap.surfaces[i].entries[j].handle
+                if !h.is_none() { let _ = out.insert(h) }
+            }
+        }
+        for i in 0u64..snap.masks.len() {
+            for j in 0u64..snap.masks[i].entries.len() {
+                let h = snap.masks[i].entries[j].handle
+                if !h.is_none() { let _ = out.insert(h) }
+            }
+        }
+        for i in 0u64..snap.typed_surfaces.len() {
+            for j in 0u64..snap.typed_surfaces[i].entries.len() {
+                let h = snap.typed_surfaces[i].entries[j].handle
+                if !h.is_none() { let _ = out.insert(h) }
+            }
+        }
+    }
+    out
+}
+
+/// Returns all deduplicated `TileHandle`s retained across every snapshot (for GC).
+pub fn TileSnapshotStore.pinned_handles(ss: TileSnapshotStore) -> Vec<TileHandle> {
+    let set = ss.pinned_handle_set()
+    let view = set.items_view()
+    let out: Vec<TileHandle> = Vec.with_capacity(view.len())
+    for i in 0u64..view.len() { out.push(view[i]) }
+    out
+}
+
+/// Returns all deduplicated surface/mask/v2 IDs referenced by any retained snapshot.
+pub fn TileSnapshotStore.pinned_surface_ids(ss: TileSnapshotStore) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for si in 0u64..ss.items.len() {
+        let snap = ss.items[si]
+        for i in 0u64..snap.surfaces.len() {
+            if seen.insert(snap.surfaces[i].id) { out.push(snap.surfaces[i].id) }
+        }
+        for i in 0u64..snap.masks.len() {
+            if seen.insert(snap.masks[i].id) { out.push(snap.masks[i].id) }
+        }
+        for i in 0u64..snap.typed_surfaces.len() {
+            if seen.insert(snap.typed_surfaces[i].id) { out.push(snap.typed_surfaces[i].id) }
+        }
+    }
+    out
+}
+
+/// Returns `(surface_id, tile_key, handle, kind)` records for every retained snapshot tile (for GC).
+pub fn TileSnapshotStore.pinned_tile_keys(ss: TileSnapshotStore) -> Vec<PinnedTileKey> {
+    let out: Vec<PinnedTileKey> = Vec.with_capacity(ss.total_retained_refs())
+    for si in 0u64..ss.items.len() {
+        let snap = ss.items[si]
+        for i in 0u64..snap.surfaces.len() {
+            let sid = snap.surfaces[i].id
+            for j in 0u64..snap.surfaces[i].entries.len() {
+                let mt = snap.surfaces[i].entries[j]
+                out.push(PinnedTileKey { surface_id: sid, tile_key: mt.key, handle: mt.handle, kind: .Surface })
+            }
+        }
+        for i in 0u64..snap.masks.len() {
+            let mid = snap.masks[i].id
+            for j in 0u64..snap.masks[i].entries.len() {
+                let mt = snap.masks[i].entries[j]
+                out.push(PinnedTileKey { surface_id: mid, tile_key: mt.key, handle: mt.handle, kind: .Mask })
+            }
+        }
+        for i in 0u64..snap.typed_surfaces.len() {
+            let tid = snap.typed_surfaces[i].id
+            for j in 0u64..snap.typed_surfaces[i].entries.len() {
+                let mt = snap.typed_surfaces[i].entries[j]
+                out.push(PinnedTileKey { surface_id: tid, tile_key: mt.key, handle: mt.handle, kind: .TypedSurface })
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` if any retained snapshot holds an undo reference to `h`.
+pub fn TileSnapshotStore.is_handle_pinned(ss: TileSnapshotStore, h: TileHandle) -> bool {
+    if h.is_none() { return false }
+    for si in 0u64..ss.items.len() {
+        let snap = ss.items[si]
+        for i in 0u64..snap.surfaces.len() {
+            for j in 0u64..snap.surfaces[i].entries.len() {
+                if snap.surfaces[i].entries[j].handle == h { return true }
+            }
+        }
+        for i in 0u64..snap.masks.len() {
+            for j in 0u64..snap.masks[i].entries.len() {
+                if snap.masks[i].entries[j].handle == h { return true }
+            }
+        }
+        for i in 0u64..snap.typed_surfaces.len() {
+            for j in 0u64..snap.typed_surfaces[i].entries.len() {
+                if snap.typed_surfaces[i].entries[j].handle == h { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Sum of all `TileArena` undo references currently held across all snapshots in `ss`.
+pub fn TileSnapshotStore.total_retained_refs(ss: TileSnapshotStore) -> u64 {
+    let total = 0u64
+    for i in 0u64..ss.items.len() {
+        total += ss.items[i].tile_count()
+    }
+    total
+}
+
+/// Deduplicated uncompressed bytes across all unique `TileHandle`s retained in `ss`.
+pub fn TileSnapshotStore.logical_bytes(ss: TileSnapshotStore, arena: TileArena) -> u64 {
+    let seen: Set<TileHandle> = Set.new()
+    let total = 0u64
+    for si in 0u64..ss.items.len() {
+        let snap = ss.items[si]
+        for i in 0u64..snap.surfaces.len() {
+            ls_accum_unique_bytes(snap.surfaces[i].entries.view_of(), arena, mut seen, mut total)
+        }
+        for i in 0u64..snap.masks.len() {
+            ls_accum_unique_bytes(snap.masks[i].entries.view_of(), arena, mut seen, mut total)
+        }
+        for i in 0u64..snap.typed_surfaces.len() {
+            ls_accum_unique_bytes(snap.typed_surfaces[i].entries.view_of(), arena, mut seen, mut total)
+        }
+    }
+    total
+}
+
+// ============================================================================
+// 2. Layer states (reuses `doc.LayerState` & `doc.LayerStateEntry`)
+// ============================================================================
+
+/// `doc.LayerState.capture_flags` bit constants (matches `pkg/doc/ext_types.blood`).
+pub const LS_FLAG_VISIBILITY: u8 = 1u8
+pub const LS_FLAG_POSITION: u8 = 2u8
+pub const LS_FLAG_APPEARANCE: u8 = 4u8
+pub const LS_FLAG_SOURCE_STATE: u8 = 8u8
+pub const LS_FLAG_DEFAULT: u8 = 7u8
+pub const LS_FLAG_ALL: u8 = 15u8
+
+/// Limits aligned with `pkg/doc/ext_json.blood`.
+pub const MAX_LAYER_STATES: u64 = 4_096u64
+pub const MAX_LAYER_STATE_NAME_BYTES: u64 = 256u64
+pub const MAX_LAYER_STATE_COMMENT_BYTES: u64 = 4_096u64
+
+/// Named representation of the 4 independent `doc.LayerState.capture_flags` bits.
+@derive(Copy, Eq, Show)
+pub struct LayerStateFlags {
+    pub visibility: bool = true
+    pub position: bool = true
+    pub appearance: bool = true
+    pub source_state: bool = false
+}
+
+pub fn LayerStateFlags.all() -> LayerStateFlags {
+    LayerStateFlags { visibility: true, position: true, appearance: true, source_state: true }
+}
+
+pub fn LayerStateFlags.to_bits(f: LayerStateFlags) -> u8 {
+    let b = 0u8
+    if f.visibility { b = b | LS_FLAG_VISIBILITY }
+    if f.position { b = b | LS_FLAG_POSITION }
+    if f.appearance { b = b | LS_FLAG_APPEARANCE }
+    if f.source_state { b = b | LS_FLAG_SOURCE_STATE }
+    b
+}
+
+pub fn LayerStateFlags.from_bits(bits: u8) -> LayerStateFlags {
+    LayerStateFlags {
+        visibility: (bits & LS_FLAG_VISIBILITY) != 0u8,
+        position: (bits & LS_FLAG_POSITION) != 0u8,
+        appearance: (bits & LS_FLAG_APPEARANCE) != 0u8,
+        source_state: (bits & LS_FLAG_SOURCE_STATE) != 0u8,
+    }
+}
+
+pub fn LayerStateFlags.is_empty(f: LayerStateFlags) -> bool {
+    !f.visibility && !f.position && !f.appearance && !f.source_state
+}
+
+/// Parameters for capturing a new `doc.LayerState`.
+@derive(Eq, Show)
+pub struct LayerStateSpec {
+    pub name: str = ""
+    pub comment: str = ""
+    pub capture_flags: u8 = 7u8
+    /// Optional page scope (`NodeId.none()` captures all live non-page layers in `d`).
+    pub page_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+}
+
+/// Options controlling `layer_state_apply` and `LayerStateBook.apply`.
+@derive(Copy, Eq, Show)
+pub struct LayerStateApplyOptions {
+    /// When `.Some(bits)`, applies only `state.capture_flags & bits & LS_FLAG_ALL`.
+    pub flags_override: Option<u8> = .None
+    /// When `true` and visibility is applied, hides live layers absent from the captured state.
+    pub hide_uncaptured: bool = false
+    /// When `true`, skips locked nodes and emits `LockedNodeSkipped` warnings.
+    pub respect_locks: bool = false
+    /// When `true`, `LayerStateBook.apply` saves `last_document_state` before leaving an unsaved
+    /// or dirty document state.
+    pub record_last_state: bool = true
+}
+
+/// Non-fatal diagnostic reported during `apply`, `update`, or `diff`.
+@derive(Copy, Eq, Show)
+pub enum LayerStateWarnKind {
+    MissingNode
+    DeletedNode
+    NotSourceLayer
+    MissingSourceAsset
+    LockedNodeSkipped
+    TruncatedEntries
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayerStateWarning {
+    pub node_id: geom.NodeId
+    pub kind: LayerStateWarnKind
+}
+
+/// Before/after snapshot of a single modified node (maps 1:1 to `crdt.NodeDelta` in integration).
+@derive(Eq, Show)
+pub struct LayerNodeDelta {
+    pub id: geom.NodeId
+    pub before: doc.Node
+    pub after: doc.Node
+}
+
+/// Before/after snapshot of `DocExt.layer_states` (maps 1:1 to `crdt.DocExtPatch.layer_states`).
+@derive(Eq, Show)
+pub struct LayerStateListDelta {
+    pub before: Vec<doc.LayerState> = []
+    pub after: Vec<doc.LayerState> = []
+}
+
+/// Per-node mismatch bitmask returned by `layer_state_diff` / `LayerStateBook.diff`.
+@derive(Copy, Eq, Show)
+pub struct LayerStateNodeDiff {
+    pub node_id: geom.NodeId
+    /// Bitmask of `LS_FLAG_*` categories that currently differ from the captured state.
+    pub changed_flags: u8
+}
+
+/// Dirty-check comparison between a saved `doc.LayerState` and the live `doc.Doc`.
+@derive(Eq, Show)
+pub struct LayerStateDiff {
+    pub state_id: geom.NodeId
+    pub is_dirty: bool = false
+    pub changed: Vec<LayerStateNodeDiff> = []
+    pub missing_nodes: Vec<geom.NodeId> = []
+    pub added_nodes: Vec<geom.NodeId> = []
+    pub warnings: Vec<LayerStateWarning> = []
+}
+
+/// Result of capturing or duplicating a layer state via `LayerStateBook`.
+@derive(Eq, Show)
+pub struct LayerStateCaptureResult {
+    pub state: doc.LayerState
+    pub list_delta: LayerStateListDelta
+    pub truncated: bool = false
+}
+
+/// Result of updating an existing layer state from the current `doc.Doc`.
+@derive(Eq, Show)
+pub struct LayerStateUpdateResult {
+    pub before: doc.LayerState
+    pub after: doc.LayerState
+    pub list_delta: LayerStateListDelta
+    pub truncated: bool = false
+}
+
+/// Result of applying a layer state (or restoring `last_document_state`) onto a `doc.Doc`.
+@derive(Eq, Show)
+pub struct LayerStateApplyResult {
+    pub state_id: geom.NodeId
+    pub prev_active_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub applied_flags: u8 = 0u8
+    pub node_deltas: Vec<LayerNodeDelta> = []
+    pub missing_nodes: Vec<geom.NodeId> = []
+    pub added_nodes: Vec<geom.NodeId> = []
+    pub warnings: Vec<LayerStateWarning> = []
+}
+
+/// Extended local transform captured alongside `doc.LayerStateEntry.pos` (`x, y`).
+@derive(Copy, Eq, Show)
+pub struct LayerStateTransform {
+    pub w: f64
+    pub h: f64
+    pub rotation: f64
+    pub flip_x: bool
+    pub flip_y: bool
+}
+
+/// Extended appearance captured alongside `doc.LayerStateEntry.{opacity,fill_opacity,blend,effects_enabled}`
+/// until `doc.LayerStateEntry` persists these fields directly (see W4.13 integration note).
+@derive(Eq, Show)
+pub struct LayerStateAppearance {
+    pub blend_if: doc.BlendIf = doc.BlendIf {}
+    pub blend_ext: Option<doc.BlendExt> = .None
+    pub effects: Vec<doc.Effect> = []
+    pub effect_ext: Vec<doc.EffectExt> = []
+    pub effect_style_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub style_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+}
+
+/// Per-node extended fields held in `LayerStateBook`.
+@derive(Eq, Show)
+pub struct LayerStateNodeExtra {
+    pub node_id: geom.NodeId
+    pub transform: Option<LayerStateTransform> = .None
+    pub appearance: Option<LayerStateAppearance> = .None
+    pub had_source_ref: bool = false
+}
+
+/// Per-state extended sidecar keyed by `doc.LayerState.id`.
+@derive(Eq, Show)
+pub struct LayerStateExtra {
+    pub state_id: geom.NodeId
+    pub page_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub nodes: Vec<LayerStateNodeExtra> = []
+}
+
+/// In-session backup of the document's live layer state prior to switching into a saved state.
+@derive(Eq, Show)
+pub struct LayerStateBackup {
+    pub state: doc.LayerState
+    pub extra: LayerStateExtra
+}
+
+/// Session companion managing `DocExt.layer_states` together with full-fidelity transform and
+/// appearance sidecars (`effects`, `effect_ext`, `BlendIf`, `BlendExt`/knockout, style IDs),
+/// active-state tracking, and `last_document_state` recovery.
+@derive(Eq, Show)
+pub struct LayerStateBook {
+    pub extras: Vec<LayerStateExtra> = []
+    pub active_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub last_document_state: Option<LayerStateBackup> = .None
+}
+
+priv fn ls_validate_text(name: str, comment: str) -> Result<(), str> {
+    if name.len() > MAX_LAYER_STATE_NAME_BYTES {
+        return .Err("layer state name exceeds 256 bytes")
+    }
+    if comment.len() > MAX_LAYER_STATE_COMMENT_BYTES {
+        return .Err("layer state comment exceeds 4096 bytes")
+    }
+    .Ok(())
+}
+
+priv fn ls_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (std.text.byte(s, end) & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    let bs = std.bytes.of_str(s)
+    let bv = bs.view_of()
+    match try std.text.from_utf8_slice(bv[0u64..end]) {
+        .Ok(out) => out,
+        .Err(_) => "",
+    }
+}
+
+priv fn ls_default_copy_name(orig: str) -> str {
+    let suffix = " copy"
+    let base_max = MAX_LAYER_STATE_NAME_BYTES - suffix.len()
+    let out = ls_truncate_utf8(orig, base_max)
+    out.push(suffix)
+    out
+}
+
+priv fn ls_read_all(d: doc.Doc) -> Vec<doc.LayerState> {
+    if d.ext is .Some(b) && !b.is_empty() {
+        b.view().layer_states.clone()
+    } else {
+        []
+    }
+}
+
+priv fn ls_write_all(mut d: doc.Doc, move list: Vec<doc.LayerState>) {
+    let cur = std.mem.replace(mut d.ext, .None)
+    if cur is .Some(b) {
+        let inner = if b.is_empty() { doc.DocExt {} } else { b.take() }
+        inner.layer_states = move list
+        if !inner.is_default() {
+            b.set(move inner)
+            d.ext = .Some(move b)
+        }
+    } else if !list.is_empty() {
+        let inner = doc.DocExt { layer_states: move list }
+        d.ext = .Some(std.Box.new(move inner))
+    }
+}
+
+priv fn ls_find_live_idx(list: [doc.LayerState], id: geom.NodeId) -> Option<u64> {
+    if id.is_none() { return .None }
+    for i in 0u64..list.len() {
+        if !list[i].deleted && list[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ls_has_source_asset(d: doc.Doc, key: str) -> bool {
+    if key.is_empty() { return true }
+    if d.ext is .Some(b) && !b.is_empty() {
+        return b.view().source_asset_idx(key).is_some()
+    }
+    false
+}
+
+/// Iteratively collects live non-page node IDs in `d` (optionally restricted to `page_id`).
+priv fn ls_collect_target_nodes(d: doc.Doc, page_id: geom.NodeId) -> Vec<geom.NodeId> {
+    let out: Vec<geom.NodeId> = []
+    if page_id.is_some() {
+        let .Some(pi) = d.idx_of(page_id) else { return out }
+        if d.nodes[pi].deleted { return out }
+        let stack: Vec<geom.NodeId> = []
+        let seen: Set<geom.NodeId> = Set.new()
+        let _ = seen.insert(page_id)
+        let k = d.nodes[pi].children.len()
+        while k > 0u64 {
+            k -= 1u64
+            stack.push(d.nodes[pi].children[k])
+        }
+        while stack.try_pop() is .Some(nid) {
+            if !seen.insert(nid) { continue }
+            let .Some(ni) = d.idx_of(nid) else { continue }
+            if d.nodes[ni].deleted { continue }
+            if !(d.nodes[ni].kind is .Page) {
+                out.push(nid)
+            }
+            let ck = d.nodes[ni].children.len()
+            while ck > 0u64 {
+                ck -= 1u64
+                stack.push(d.nodes[ni].children[ck])
+            }
+        }
+        return out
+    }
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted && !(d.nodes[i].kind is .Page) {
+            out.push(d.nodes[i].id)
+        }
+    }
+    out
+}
+
+priv fn ls_any_effect_visible(effects: [doc.Effect]) -> Option<bool> {
+    if effects.is_empty() { return .None }
+    let any_vis = for i in 0u64..effects.len() {
+        if effects[i].visible { break true }
+    } else { false }
+    .Some(any_vis)
+}
+
+priv fn ls_read_source_state(n: doc.Node) -> (bool, geom.NodeId, str) {
+    if n.ext is .Some(eb) && !eb.is_empty() {
+        if eb.view().source_ref is .Some(sb) && !sb.is_empty() {
+            let sr = sb.view()
+            return (true, sr.state_id, sr.asset_key.clone())
+        }
+    }
+    (false, geom.NodeId.none(), "")
+}
+
+priv fn ls_capture_appearance(n: doc.Node) -> LayerStateAppearance {
+    let blend_ext: Option<doc.BlendExt> = .None
+    let effect_ext: Vec<doc.EffectExt> = []
+    let style_id = geom.NodeId.none()
+    if n.ext is .Some(eb) && !eb.is_empty() {
+        let ev = eb.view()
+        blend_ext = ev.blend_ext
+        effect_ext = ev.effect_ext.clone()
+        style_id = ev.style_id
+    }
+    LayerStateAppearance {
+        blend_if: n.blend_if,
+        blend_ext,
+        effects: n.effects.clone(),
+        effect_ext: move effect_ext,
+        effect_style_id: n.effect_style_id,
+        style_id,
+    }
+}
+
+priv fn ls_build_snapshot(
+    d: doc.Doc,
+    id: geom.NodeId,
+    name: str,
+    comment: str,
+    raw_flags: u8,
+    page_id: geom.NodeId,
+) -> (doc.LayerState, LayerStateExtra, bool) {
+    let flags = raw_flags & LS_FLAG_ALL
+    let want_vis = (flags & LS_FLAG_VISIBILITY) != 0u8
+    let want_pos = (flags & LS_FLAG_POSITION) != 0u8
+    let want_app = (flags & LS_FLAG_APPEARANCE) != 0u8
+    let want_src = (flags & LS_FLAG_SOURCE_STATE) != 0u8
+
+    let ids = ls_collect_target_nodes(d, page_id)
+    let limit = doc.MAX_DOC_COLLECTION_ITEMS
+    let truncated = ids.len() > limit
+    let take = if truncated { limit } else { ids.len() }
+
+    let entries: Vec<doc.LayerStateEntry> = Vec.with_capacity(take)
+    let extras: Vec<LayerStateNodeExtra> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        let nid = ids[i]
+        let .Some(ni) = d.idx_of(nid) else { continue }
+        let n = d.nodes[ni]
+        let en = doc.LayerStateEntry { node_id: nid }
+        let ex = LayerStateNodeExtra { node_id: nid }
+        if want_vis {
+            en.visible = .Some(n.visible)
+        }
+        if want_pos {
+            en.pos = .Some((n.x, n.y))
+            en.size = .Some((n.w, n.h))
+            en.rotation = .Some(n.rotation)
+            en.flip_x = .Some(n.flip_x)
+            en.flip_y = .Some(n.flip_y)
+            ex.transform = .Some(LayerStateTransform {
+                w: n.w,
+                h: n.h,
+                rotation: n.rotation,
+                flip_x: n.flip_x,
+                flip_y: n.flip_y,
+            })
+        }
+        if want_app {
+            let app = ls_capture_appearance(n)
+            en.opacity = .Some(n.opacity)
+            en.fill_opacity = .Some(n.fill_opacity)
+            en.blend = .Some(n.blend)
+            en.effects_enabled = ls_any_effect_visible(n.effects.view_of())
+            en.effects = .Some(app.effects.clone())
+            en.effect_ext = if app.effect_ext.is_empty() { .None } else { .Some(app.effect_ext.clone()) }
+            en.blend_if = if app.blend_if != (doc.BlendIf {}) { .Some(app.blend_if) } else { .None }
+            en.blend_ext = app.blend_ext
+            en.effect_style_id = app.effect_style_id
+            en.style_id = app.style_id
+            ex.appearance = .Some(move app)
+        }
+        if want_src {
+            let (has_sr, sid, _key) = ls_read_source_state(n)
+            ex.had_source_ref = has_sr
+            if has_sr {
+                en.child_state_id = sid
+            }
+        }
+        entries.push(move en)
+        extras.push(move ex)
+    }
+    let state = doc.LayerState {
+        id,
+        name: name.clone(),
+        comment: comment.clone(),
+        capture_flags: flags,
+        entries: move entries,
+        deleted: false,
+    }
+    let extra = LayerStateExtra {
+        state_id: id,
+        page_id,
+        nodes: move extras,
+    }
+    (move state, move extra, truncated)
+}
+
+priv fn ls_index_extra(extra_opt: Option<LayerStateExtra>) -> Map<geom.NodeId, u64> {
+    let m: Map<geom.NodeId, u64> = Map.new()
+    if extra_opt is .Some(ex) {
+        for i in 0u64..ex.nodes.len() {
+            m.insert(ex.nodes[i].node_id, i)
+        }
+    }
+    m
+}
+
+@inline
+priv fn ls_entry_has_transform(en: doc.LayerStateEntry) -> bool {
+    en.size.is_some() || en.rotation.is_some() || en.flip_x.is_some() || en.flip_y.is_some()
+}
+
+@inline
+priv fn ls_entry_has_appearance(en: doc.LayerStateEntry) -> bool {
+    en.effects.is_some() || en.effect_ext.is_some() || en.blend_if.is_some()
+        || en.blend_ext.is_some() || en.effect_style_id.is_some() || en.style_id.is_some()
+}
+
+priv fn ls_entry_appearance(en: doc.LayerStateEntry, fallback_effects: [doc.Effect]) -> LayerStateAppearance {
+    let effects = match en.effects {
+        .Some(efs) => efs.clone(),
+        .None => {
+            let cp: Vec<doc.Effect> = Vec.with_capacity(fallback_effects.len())
+            for i in 0u64..fallback_effects.len() {
+                let ef = fallback_effects[i]
+                if en.effects_enabled is .Some(fx_on) { ef.visible = fx_on }
+                cp.push(ef)
+            }
+            cp
+        },
+    }
+    let effect_ext = match en.effect_ext { .Some(exs) => exs.clone(), .None => [] }
+    LayerStateAppearance {
+        blend_if: en.blend_if ?? doc.BlendIf {},
+        blend_ext: en.blend_ext,
+        effects: move effects,
+        effect_ext: move effect_ext,
+        effect_style_id: en.effect_style_id,
+        style_id: en.style_id,
+    }
+}
+
+priv fn ls_apply_appearance_ext(mut n: doc.Node, app: LayerStateAppearance) {
+    n.blend_if = app.blend_if
+    n.effects = app.effects.clone()
+    n.effect_style_id = app.effect_style_id
+    let needs_ext = app.blend_ext.is_some() || !app.effect_ext.is_empty() || app.style_id.is_some()
+    if !needs_ext && n.ext is .None { return }
+    let cur = std.mem.replace(mut n.ext, .None)
+    if cur is .Some(b) {
+        let inner = if b.is_empty() { doc.NodeExt {} } else { b.take() }
+        inner.blend_ext = app.blend_ext
+        inner.effect_ext = app.effect_ext.clone()
+        inner.style_id = app.style_id
+        if !inner.is_default() {
+            b.set(move inner)
+            n.ext = .Some(move b)
+        }
+    } else if needs_ext {
+        let inner = doc.NodeExt {
+            blend_ext: app.blend_ext,
+            effect_ext: app.effect_ext.clone(),
+            style_id: app.style_id,
+        }
+        if !inner.is_default() {
+            n.ext = .Some(std.Box.new(move inner))
+        }
+    }
+}
+
+priv fn ls_apply_source_state(mut n: doc.Node, target_id: geom.NodeId) -> bool {
+    let cur = std.mem.replace(mut n.ext, .None)
+    let .Some(b) = cur else { return false }
+    if b.is_empty() { return false }
+    let inner = b.take()
+    let sr_opt = std.mem.replace(mut inner.source_ref, .None)
+    let had = false
+    if sr_opt is .Some(sb) {
+        if !sb.is_empty() {
+            let sr = sb.take()
+            if sr.state_id != target_id {
+                sr.state_id = target_id
+                sr.cache_rev = 0u64
+            }
+            sb.set(move sr)
+            inner.source_ref = .Some(move sb)
+            had = true
+        }
+    }
+    if !inner.is_default() {
+        b.set(move inner)
+        n.ext = .Some(move b)
+    }
+    had
+}
+
+priv fn ls_apply_record(
+    mut d: doc.Doc,
+    state: doc.LayerState,
+    extra_opt: Option<LayerStateExtra>,
+    opts: LayerStateApplyOptions,
+    prev_active_id: geom.NodeId,
+) -> LayerStateApplyResult {
+    let eff_flags = match opts.flags_override {
+        .Some(mask) => state.capture_flags & mask & LS_FLAG_ALL,
+        .None => state.capture_flags & LS_FLAG_ALL,
+    }
+    let do_vis = (eff_flags & LS_FLAG_VISIBILITY) != 0u8
+    let do_pos = (eff_flags & LS_FLAG_POSITION) != 0u8
+    let do_app = (eff_flags & LS_FLAG_APPEARANCE) != 0u8
+    let do_src = (eff_flags & LS_FLAG_SOURCE_STATE) != 0u8
+
+    let page_id = match extra_opt { .Some(ex) => ex.page_id, .None => geom.NodeId.none() }
+    let ex_idx = ls_index_extra(extra_opt)
+    let captured: Set<geom.NodeId> = Set.new()
+    let deltas: Vec<LayerNodeDelta> = []
+    let missing: Vec<geom.NodeId> = []
+    let warnings: Vec<LayerStateWarning> = []
+    let xf_dirty: Vec<geom.NodeId> = []
+
+    for i in 0u64..state.entries.len() {
+        let en = state.entries[i]
+        let nid = en.node_id
+        let _ = captured.insert(nid)
+        let .Some(ni) = d.idx_of(nid) else {
+            missing.push(nid)
+            warnings.push(LayerStateWarning { node_id: nid, kind: .MissingNode })
+            continue
+        }
+        if d.nodes[ni].deleted {
+            missing.push(nid)
+            warnings.push(LayerStateWarning { node_id: nid, kind: .DeletedNode })
+            continue
+        }
+        if opts.respect_locks && (d.nodes[ni].locked || (d.nodes[ni].locks.bits & doc.LOCK_ALL) != 0u8) {
+            warnings.push(LayerStateWarning { node_id: nid, kind: .LockedNodeSkipped })
+            continue
+        }
+
+        let before = d.nodes[ni].clone()
+        let next = before.clone()
+        let pos_changed = false
+        let node_ex: Option<LayerStateNodeExtra> = if extra_opt is .Some(ex) {
+            match ex_idx.lookup(nid) {
+                .Some(ei) => .Some(ex.nodes[ei].clone()),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        if do_vis {
+            if en.visible is .Some(v) { next.visible = v }
+        }
+        if do_pos {
+            let pos_locked = opts.respect_locks && (before.locks.bits & doc.LOCK_POSITION) != 0u8
+            if pos_locked {
+                warnings.push(LayerStateWarning { node_id: nid, kind: .LockedNodeSkipped })
+            } else {
+                if en.pos is .Some((px, py)) {
+                    if next.x != px || next.y != py {
+                        next.x = px
+                        next.y = py
+                        pos_changed = true
+                    }
+                }
+                if ls_entry_has_transform(en) {
+                    if en.size is .Some((sw, sh)) && (next.w != sw || next.h != sh) {
+                        next.w = sw; next.h = sh; pos_changed = true
+                    }
+                    if en.rotation is .Some(rot) && next.rotation != rot {
+                        next.rotation = rot; pos_changed = true
+                    }
+                    if en.flip_x is .Some(fx) && next.flip_x != fx {
+                        next.flip_x = fx; pos_changed = true
+                    }
+                    if en.flip_y is .Some(fy) && next.flip_y != fy {
+                        next.flip_y = fy; pos_changed = true
+                    }
+                } else if node_ex is .Some(nx) && nx.transform is .Some(tf) {
+                    if next.w != tf.w || next.h != tf.h || next.rotation != tf.rotation
+                        || next.flip_x != tf.flip_x || next.flip_y != tf.flip_y
+                    {
+                        next.w = tf.w
+                        next.h = tf.h
+                        next.rotation = tf.rotation
+                        next.flip_x = tf.flip_x
+                        next.flip_y = tf.flip_y
+                        pos_changed = true
+                    }
+                }
+            }
+        }
+        if do_app {
+            if en.opacity is .Some(op) { next.opacity = op }
+            if en.fill_opacity is .Some(fo) { next.fill_opacity = fo }
+            if en.blend is .Some(bm) { next.blend = bm }
+            if ls_entry_has_appearance(en) {
+                let app = ls_entry_appearance(en, before.effects.view_of())
+                ls_apply_appearance_ext(mut next, app)
+            } else if node_ex is .Some(nx) && nx.appearance is .Some(app) {
+                ls_apply_appearance_ext(mut next, app)
+            } else if en.effects_enabled is .Some(fx_on) {
+                for fi in 0u64..next.effects.len() {
+                    next.effects[fi].visible = fx_on
+                }
+            }
+        }
+        if do_src {
+            let (has_sr, _cur_sid, asset_key) = ls_read_source_state(next)
+            if has_sr {
+                if en.child_state_id.is_some() && !ls_has_source_asset(d, asset_key) {
+                    warnings.push(LayerStateWarning { node_id: nid, kind: .MissingSourceAsset })
+                }
+                let _ = ls_apply_source_state(mut next, en.child_state_id)
+            } else if en.child_state_id.is_some() {
+                warnings.push(LayerStateWarning { node_id: nid, kind: .NotSourceLayer })
+            }
+        }
+
+        if next != before {
+            next.rev = before.rev + 1u64
+            let after = next.clone()
+            d.nodes[ni] = move next
+            deltas.push(LayerNodeDelta { id: nid, before: move before, after: move after })
+            if pos_changed { xf_dirty.push(nid) }
+        }
+    }
+
+    // Track live layers created after capture (and optionally hide them when requested).
+    let added: Vec<geom.NodeId> = []
+    let live_ids = ls_collect_target_nodes(d, page_id)
+    for i in 0u64..live_ids.len() {
+        let nid = live_ids[i]
+        if !captured.contains(nid) {
+            added.push(nid)
+            if do_vis && opts.hide_uncaptured {
+                if d.idx_of(nid) is .Some(ni) && d.nodes[ni].visible {
+                    let is_locked = opts.respect_locks && (d.nodes[ni].locked || (d.nodes[ni].locks.bits & doc.LOCK_ALL) != 0u8)
+                    if is_locked {
+                        warnings.push(LayerStateWarning { node_id: nid, kind: .LockedNodeSkipped })
+                    } else {
+                        let before = d.nodes[ni].clone()
+                        d.nodes[ni].visible = false
+                        d.nodes[ni].rev = before.rev + 1u64
+                        let after = d.nodes[ni].clone()
+                        deltas.push(LayerNodeDelta { id: nid, before: move before, after: move after })
+                    }
+                }
+            }
+        }
+    }
+
+    if !xf_dirty.is_empty() {
+        for i in 0u64..xf_dirty.len() {
+            d.recompute_subtree_transforms(xf_dirty[i])
+        }
+        d.bump_layout()
+    } else if !deltas.is_empty() {
+        d.bump()
+    }
+
+    LayerStateApplyResult {
+        state_id: state.id,
+        prev_active_id,
+        applied_flags: eff_flags,
+        node_deltas: move deltas,
+        missing_nodes: move missing,
+        added_nodes: move added,
+        warnings: move warnings,
+    }
+}
+
+priv fn ls_diff_record(d: doc.Doc, state: doc.LayerState, extra_opt: Option<LayerStateExtra>) -> LayerStateDiff {
+    let flags = state.capture_flags & LS_FLAG_ALL
+    let chk_vis = (flags & LS_FLAG_VISIBILITY) != 0u8
+    let chk_pos = (flags & LS_FLAG_POSITION) != 0u8
+    let chk_app = (flags & LS_FLAG_APPEARANCE) != 0u8
+    let chk_src = (flags & LS_FLAG_SOURCE_STATE) != 0u8
+
+    let page_id = match extra_opt { .Some(ex) => ex.page_id, .None => geom.NodeId.none() }
+    let ex_idx = ls_index_extra(extra_opt)
+    let captured: Set<geom.NodeId> = Set.new()
+    let changed: Vec<LayerStateNodeDiff> = []
+    let missing: Vec<geom.NodeId> = []
+    let warnings: Vec<LayerStateWarning> = []
+
+    for i in 0u64..state.entries.len() {
+        let en = state.entries[i]
+        let nid = en.node_id
+        let _ = captured.insert(nid)
+        let .Some(ni) = d.idx_of(nid) else {
+            missing.push(nid)
+            warnings.push(LayerStateWarning { node_id: nid, kind: .MissingNode })
+            continue
+        }
+        let n = d.nodes[ni]
+        if n.deleted {
+            missing.push(nid)
+            warnings.push(LayerStateWarning { node_id: nid, kind: .DeletedNode })
+            continue
+        }
+        let node_ex: Option<LayerStateNodeExtra> = if extra_opt is .Some(ex) {
+            match ex_idx.lookup(nid) {
+                .Some(ei) => .Some(ex.nodes[ei].clone()),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let diff_bits = 0u8
+        if chk_vis {
+            if en.visible is .Some(v) && n.visible != v { diff_bits = diff_bits | LS_FLAG_VISIBILITY }
+        }
+        if chk_pos {
+            let pd = if en.pos is .Some((px, py)) { n.x != px || n.y != py } else { false }
+            let td = if ls_entry_has_transform(en) {
+                let sd = if en.size is .Some((sw, sh)) { n.w != sw || n.h != sh } else { false }
+                let rd = if en.rotation is .Some(rot) { n.rotation != rot } else { false }
+                let fxd = if en.flip_x is .Some(fx) { n.flip_x != fx } else { false }
+                let fyd = if en.flip_y is .Some(fy) { n.flip_y != fy } else { false }
+                sd || rd || fxd || fyd
+            } else if node_ex is .Some(nx) && nx.transform is .Some(tf) {
+                n.w != tf.w || n.h != tf.h || n.rotation != tf.rotation || n.flip_x != tf.flip_x || n.flip_y != tf.flip_y
+            } else {
+                false
+            }
+            if pd || td { diff_bits = diff_bits | LS_FLAG_POSITION }
+        }
+        if chk_app {
+            let ad = false
+            if en.opacity is .Some(op) && n.opacity != op { ad = true }
+            if en.fill_opacity is .Some(fo) && n.fill_opacity != fo { ad = true }
+            if en.blend is .Some(bm) && n.blend != bm { ad = true }
+            if ls_entry_has_appearance(en) {
+                if ls_capture_appearance(n) != ls_entry_appearance(en, n.effects.view_of()) { ad = true }
+            } else if node_ex is .Some(nx) && nx.appearance is .Some(app) {
+                if ls_capture_appearance(n) != app { ad = true }
+            } else if en.effects_enabled is .Some(fx_on) {
+                if ls_any_effect_visible(n.effects.view_of()) != .Some(fx_on) { ad = true }
+            }
+            if ad { diff_bits = diff_bits | LS_FLAG_APPEARANCE }
+        }
+        if chk_src {
+            let (has_sr, cur_sid, asset_key) = ls_read_source_state(n)
+            if has_sr {
+                if cur_sid != en.child_state_id { diff_bits = diff_bits | LS_FLAG_SOURCE_STATE }
+                if en.child_state_id.is_some() && !ls_has_source_asset(d, asset_key) {
+                    warnings.push(LayerStateWarning { node_id: nid, kind: .MissingSourceAsset })
+                }
+            } else if en.child_state_id.is_some() {
+                diff_bits = diff_bits | LS_FLAG_SOURCE_STATE
+                warnings.push(LayerStateWarning { node_id: nid, kind: .NotSourceLayer })
+            }
+        }
+        if diff_bits != 0u8 {
+            changed.push(LayerStateNodeDiff { node_id: nid, changed_flags: diff_bits })
+        }
+    }
+
+    let added: Vec<geom.NodeId> = []
+    let live_ids = ls_collect_target_nodes(d, page_id)
+    for i in 0u64..live_ids.len() {
+        if !captured.contains(live_ids[i]) { added.push(live_ids[i]) }
+    }
+
+    let is_dirty = !changed.is_empty() || !missing.is_empty() || !added.is_empty()
+    LayerStateDiff {
+        state_id: state.id,
+        is_dirty,
+        changed: move changed,
+        missing_nodes: move missing,
+        added_nodes: move added,
+        warnings: move warnings,
+    }
+}
+
+/// Reverts a slice of `LayerNodeDelta`s produced by `layer_state_apply` / `LayerStateBook.apply`
+/// directly on `d` (returning the count of restored nodes). Callers with `pkg/crdt` should instead
+/// wrap `node_deltas` into `crdt.NodeDelta` inside a `crdt.HistoryEntry`.
+pub fn revert_layer_node_deltas(mut d: doc.Doc, deltas: [LayerNodeDelta]) -> u64 {
+    if deltas.is_empty() { return 0u64 }
+    let restored = 0u64
+    let xf_dirty: Vec<geom.NodeId> = []
+    let i = deltas.len()
+    while i > 0u64 {
+        i -= 1u64
+        let nid = deltas[i].id
+        let .Some(ni) = d.idx_of(nid) else { continue }
+        let old_rev = d.nodes[ni].rev
+        let old_children = d.nodes[ni].children.clone()
+        let prev = deltas[i].before.clone()
+        let pos_ch = d.nodes[ni].x != prev.x || d.nodes[ni].y != prev.y
+            || d.nodes[ni].w != prev.w || d.nodes[ni].h != prev.h
+            || d.nodes[ni].rotation != prev.rotation
+            || d.nodes[ni].flip_x != prev.flip_x || d.nodes[ni].flip_y != prev.flip_y
+        prev.children = move old_children
+        prev.rev = old_rev + 1u64
+        d.nodes[ni] = move prev
+        if pos_ch { xf_dirty.push(nid) }
+        restored += 1u64
+    }
+    if !xf_dirty.is_empty() {
+        for k in 0u64..xf_dirty.len() { d.recompute_subtree_transforms(xf_dirty[k]) }
+        d.bump_layout()
+    } else if restored > 0u64 {
+        d.bump()
+    }
+    restored
+}
+
+// --- Standalone `doc.Doc` LayerState helpers ---
+
+/// Returns all non-deleted `doc.LayerState`s in display order.
+pub fn layer_state_list(d: doc.Doc) -> Vec<doc.LayerState> {
+    let out: Vec<doc.LayerState> = []
+    if d.ext is .Some(b) && !b.is_empty() {
+        let all = b.view().layer_states
+        for i in 0u64..all.len() {
+            if !all[i].deleted { out.push(all[i].clone()) }
+        }
+    }
+    out
+}
+
+/// Returns the number of non-deleted `doc.LayerState`s in `d`.
+pub fn layer_state_count(d: doc.Doc) -> u64 {
+    if d.ext is .Some(b) && !b.is_empty() {
+        let all = b.view().layer_states
+        let cnt = 0u64
+        for i in 0u64..all.len() {
+            if !all[i].deleted { cnt += 1u64 }
+        }
+        return cnt
+    }
+    0u64
+}
+
+/// Looks up a non-deleted `doc.LayerState` by ID.
+pub fn layer_state_get(d: doc.Doc, id: geom.NodeId) -> Option<doc.LayerState> {
+    if id.is_none() { return .None }
+    if d.ext is .Some(b) && !b.is_empty() {
+        let all = b.view().layer_states
+        if ls_find_live_idx(all.view_of(), id) is .Some(i) {
+            return .Some(all[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn ls_capture_into_doc(mut d: doc.Doc, spec: LayerStateSpec) -> Result<(LayerStateCaptureResult, LayerStateExtra), str> {
+    let flags = spec.capture_flags & LS_FLAG_ALL
+    if flags == 0u8 { return .Err("layer state must capture at least one flag") }
+    let before = ls_read_all(d)
+    if before.len() >= MAX_LAYER_STATES {
+        return .Err("layer_states exceeds limit")
+    }
+    let live_n = layer_state_count(d)
+    let trimmed = std.text.trim(spec.name)
+    let name = if trimmed.is_empty() {
+        let nm = "Layer State "
+        std.text.push_u64(mut nm, live_n + 1u64)
+        nm
+    } else {
+        trimmed.clone()
+    }
+    ls_validate_text(name, spec.comment)?
+    let id = d.alloc_id()
+    let (state, extra, truncated) = ls_build_snapshot(d, id, name, spec.comment, flags, spec.page_id)
+    let after = before.clone()
+    after.push(state.clone())
+    let delta = LayerStateListDelta { before: move before, after: after.clone() }
+    ls_write_all(mut d, move after)
+    d.bump()
+    .Ok((LayerStateCaptureResult { state: move state, list_delta: move delta, truncated }, move extra))
+}
+
+/// Captures a new `doc.LayerState` directly into `d.ext.layer_states`.
+pub fn layer_state_capture(mut d: doc.Doc, spec: LayerStateSpec) -> Result<doc.LayerState, str> {
+    let (res, _extra) = ls_capture_into_doc(mut d, spec)?
+    .Ok(res.state)
+}
+
+/// Applies a persisted `doc.LayerState` (without `LayerStateBook` sidecar extras) onto `d`.
+pub fn layer_state_apply(
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    options: LayerStateApplyOptions = LayerStateApplyOptions {},
+) -> Result<LayerStateApplyResult, str> {
+    let .Some(state) = layer_state_get(d, id) else {
+        return .Err("layer state not found")
+    }
+    .Ok(ls_apply_record(mut d, state, .None, options, geom.NodeId.none()))
+}
+
+priv fn ls_update_in_doc(
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    flags_override: Option<u8>,
+    page_id: geom.NodeId,
+) -> Result<(LayerStateUpdateResult, LayerStateExtra), str> {
+    let before_list = ls_read_all(d)
+    let .Some(idx) = ls_find_live_idx(before_list.view_of(), id) else {
+        return .Err("layer state not found")
+    }
+    let old = before_list[idx].clone()
+    let flags = match flags_override {
+        .Some(f) => f & LS_FLAG_ALL,
+        .None => old.capture_flags & LS_FLAG_ALL,
+    }
+    if flags == 0u8 { return .Err("layer state must capture at least one flag") }
+    let (fresh, extra, truncated) = ls_build_snapshot(d, id, old.name, old.comment, flags, page_id)
+    let after_list = before_list.clone()
+    after_list[idx] = fresh.clone()
+    let delta = LayerStateListDelta { before: move before_list, after: after_list.clone() }
+    ls_write_all(mut d, move after_list)
+    d.bump()
+    .Ok((LayerStateUpdateResult { before: move old, after: move fresh, list_delta: move delta, truncated }, move extra))
+}
+
+/// Re-captures an existing `doc.LayerState` in place from the current `d`.
+pub fn layer_state_update(
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    flags_override: Option<u8> = .None,
+) -> Result<LayerStateUpdateResult, str> {
+    let (res, _extra) = ls_update_in_doc(mut d, id, flags_override, geom.NodeId.none())?
+    .Ok(res)
+}
+
+/// Renames a `doc.LayerState` (and optionally updates its `comment`), returning the list delta.
+pub fn layer_state_rename(
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    name: str,
+    comment: Option<str> = .None,
+) -> Result<LayerStateListDelta, str> {
+    let trimmed = std.text.trim(name)
+    if trimmed.is_empty() { return .Err("layer state name is empty") }
+    let before = ls_read_all(d)
+    let .Some(idx) = ls_find_live_idx(before.view_of(), id) else {
+        return .Err("layer state not found")
+    }
+    let next_comment = match comment {
+        .Some(c) => c.clone(),
+        .None => before[idx].comment.clone(),
+    }
+    ls_validate_text(trimmed, next_comment)?
+    let after = before.clone()
+    if after[idx].name == trimmed && after[idx].comment == next_comment {
+        return .Ok(LayerStateListDelta { before: move before, after: move after })
+    }
+    after[idx].name = trimmed.clone()
+    after[idx].comment = move next_comment
+    let delta = LayerStateListDelta { before: move before, after: after.clone() }
+    ls_write_all(mut d, move after)
+    d.bump()
+    .Ok(move delta)
+}
+
+/// Deletes a `doc.LayerState` (`soft = true` marks `deleted = true` for CRDT tombstones;
+/// `soft = false` removes it from `DocExt.layer_states` and prunes `d.ext` when default).
+pub fn layer_state_delete(mut d: doc.Doc, id: geom.NodeId, soft: bool = true) -> Result<LayerStateListDelta, str> {
+    let before = ls_read_all(d)
+    let .Some(idx) = ls_find_live_idx(before.view_of(), id) else {
+        return .Err("layer state not found")
+    }
+    let after = before.clone()
+    if soft {
+        after[idx].deleted = true
+    } else {
+        let _ = after.try_remove(idx)
+    }
+    let delta = LayerStateListDelta { before: move before, after: after.clone() }
+    ls_write_all(mut d, move after)
+    d.bump()
+    .Ok(move delta)
+}
+
+/// Moves `id` to `to_live_index` (clamped to `0..live_count`) among live layer states while keeping
+/// tombstone positions intact.
+pub fn layer_state_reorder(mut d: doc.Doc, id: geom.NodeId, to_live_index: u64) -> Result<LayerStateListDelta, str> {
+    let before = ls_read_all(d)
+    let slots: Vec<u64> = []
+    let from_live: Option<u64> = .None
+    for i in 0u64..before.len() {
+        if !before[i].deleted {
+            if before[i].id == id { from_live = .Some(slots.len()) }
+            slots.push(i)
+        }
+    }
+    let .Some(from_i) = from_live else { return .Err("layer state not found") }
+    let last = slots.len() - 1u64
+    let to_i = if to_live_index > last { last } else { to_live_index }
+    let after = before.clone()
+    if from_i == to_i {
+        return .Ok(LayerStateListDelta { before: move before, after: move after })
+    }
+    let live: Vec<doc.LayerState> = Vec.with_capacity(slots.len())
+    for k in 0u64..slots.len() { live.push(before[slots[k]].clone()) }
+    let .Some(item) = live.try_remove(from_i) else { return .Err("layer state reorder failed") }
+    live.insert(to_i, move item) catch { _ => return .Err("layer state reorder failed") }
+    for k in 0u64..slots.len() {
+        after[slots[k]] = live[k].clone()
+    }
+    let delta = LayerStateListDelta { before: move before, after: after.clone() }
+    ls_write_all(mut d, move after)
+    d.bump()
+    .Ok(move delta)
+}
+
+priv fn ls_duplicate_in_doc(mut d: doc.Doc, id: geom.NodeId, new_name: str) -> Result<LayerStateCaptureResult, str> {
+    let before = ls_read_all(d)
+    if before.len() >= MAX_LAYER_STATES {
+        return .Err("layer_states exceeds limit")
+    }
+    let .Some(idx) = ls_find_live_idx(before.view_of(), id) else {
+        return .Err("layer state not found")
+    }
+    let trimmed = std.text.trim(new_name)
+    let name = if trimmed.is_empty() {
+        ls_default_copy_name(before[idx].name)
+    } else {
+        trimmed.clone()
+    }
+    ls_validate_text(name, before[idx].comment)?
+    let copy = before[idx].clone()
+    copy.id = d.alloc_id()
+    copy.name = move name
+    copy.deleted = false
+    let after = before.clone()
+    after.insert(idx + 1u64, copy.clone()) catch { _ => return .Err("layer state insert failed") }
+    let delta = LayerStateListDelta { before: move before, after: after.clone() }
+    ls_write_all(mut d, move after)
+    d.bump()
+    .Ok(LayerStateCaptureResult { state: move copy, list_delta: move delta, truncated: false })
+}
+
+/// Duplicates an existing `doc.LayerState` immediately after the source entry.
+pub fn layer_state_duplicate(mut d: doc.Doc, id: geom.NodeId, new_name: str = "") -> Result<doc.LayerState, str> {
+    let res = ls_duplicate_in_doc(mut d, id, new_name)?
+    .Ok(res.state)
+}
+
+/// Computes a dirty-check diff between `id` and the live `d` (without `LayerStateBook` extras).
+pub fn layer_state_diff(d: doc.Doc, id: geom.NodeId) -> Option<LayerStateDiff> {
+    let .Some(state) = layer_state_get(d, id) else { return .None }
+    .Some(ls_diff_record(d, state, .None))
+}
+
+/// Returns `true` if `id` exists and differs from the live `d`.
+pub fn layer_state_is_dirty(d: doc.Doc, id: geom.NodeId) -> bool {
+    match layer_state_diff(d, id) {
+        .Some(df) => df.is_dirty,
+        .None => false,
+    }
+}
+
+// --- `LayerStateBook` (full-fidelity sidecar + `last_document_state`) ---
+
+pub fn LayerStateBook.new() -> LayerStateBook { LayerStateBook {} }
+
+priv fn ls_book_extra_idx(b: LayerStateBook, state_id: geom.NodeId) -> Option<u64> {
+    if state_id.is_none() { return .None }
+    for i in 0u64..b.extras.len() {
+        if b.extras[i].state_id == state_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ls_book_get_extra(b: LayerStateBook, state_id: geom.NodeId) -> Option<LayerStateExtra> {
+    let .Some(i) = ls_book_extra_idx(b, state_id) else { return .None }
+    .Some(b.extras[i].clone())
+}
+
+priv fn ls_book_put_extra(mut b: LayerStateBook, move extra: LayerStateExtra) {
+    if ls_book_extra_idx(b, extra.state_id) is .Some(i) {
+        b.extras[i] = move extra
+    } else {
+        b.extras.push(move extra)
+    }
+}
+
+priv fn ls_book_remove_extra(mut b: LayerStateBook, state_id: geom.NodeId) {
+    if ls_book_extra_idx(b, state_id) is .Some(i) {
+        let _ = b.extras.try_remove(i)
+    }
+}
+
+/// Captures the current live document into `b.last_document_state` with all 4 flags and full extras.
+pub fn LayerStateBook.save_last_document_state(mut b: LayerStateBook, d: doc.Doc) {
+    let (state, extra, _trunc) = ls_build_snapshot(
+        d,
+        geom.NodeId.none(),
+        "Last document state",
+        "",
+        LS_FLAG_ALL,
+        geom.NodeId.none(),
+    )
+    b.last_document_state = .Some(LayerStateBackup { state: move state, extra: move extra })
+}
+
+pub fn LayerStateBook.has_last_document_state(b: LayerStateBook) -> bool {
+    b.last_document_state.is_some()
+}
+
+pub fn LayerStateBook.clear_last_document_state(mut b: LayerStateBook) {
+    b.last_document_state = .None
+}
+
+/// Captures a new `doc.LayerState` into `d.ext.layer_states`, saves its full-fidelity sidecar in
+/// `b`, and marks it active.
+pub fn LayerStateBook.capture(mut b: LayerStateBook, mut d: doc.Doc, spec: LayerStateSpec) -> Result<LayerStateCaptureResult, str> {
+    let (res, extra) = ls_capture_into_doc(mut d, spec)?
+    b.active_id = res.state.id
+    ls_book_put_extra(mut b, move extra)
+    .Ok(move res)
+}
+
+/// Computes a full-fidelity diff (including transform, full effects/styles, `BlendIf`, and
+/// `BlendExt`/knockout when a sidecar is present).
+pub fn LayerStateBook.diff(b: LayerStateBook, d: doc.Doc, id: geom.NodeId) -> Option<LayerStateDiff> {
+    let .Some(state) = layer_state_get(d, id) else { return .None }
+    let ex = ls_book_get_extra(b, id)
+    .Some(ls_diff_record(d, state, ex))
+}
+
+pub fn LayerStateBook.is_dirty(b: LayerStateBook, d: doc.Doc, id: geom.NodeId) -> bool {
+    match b.diff(d, id) {
+        .Some(df) => df.is_dirty,
+        .None => false,
+    }
+}
+
+/// Applies `id` onto `d` (with full-fidelity sidecar when present), recording `last_document_state`
+/// first when leaving an unselected or dirty document state, and returns an undoable result.
+pub fn LayerStateBook.apply(
+    mut b: LayerStateBook,
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    options: LayerStateApplyOptions = LayerStateApplyOptions {},
+) -> Result<LayerStateApplyResult, str> {
+    let .Some(state) = layer_state_get(d, id) else {
+        return .Err("layer state not found")
+    }
+    if options.record_last_state {
+        let should_save = b.last_document_state.is_none()
+            || b.active_id.is_none()
+            || b.is_dirty(d, b.active_id)
+        if should_save {
+            b.save_last_document_state(d)
+        }
+    }
+    let prev_active = b.active_id
+    let ex = ls_book_get_extra(b, id)
+    let res = ls_apply_record(mut d, state, ex, options, prev_active)
+    b.active_id = id
+    .Ok(move res)
+}
+
+/// Restores `b.last_document_state` onto `d`, clearing `b.active_id`, and returns an undoable delta.
+pub fn LayerStateBook.restore_last_document_state(mut b: LayerStateBook, mut d: doc.Doc) -> Result<LayerStateApplyResult, str> {
+    let .Some(backup) = b.last_document_state else {
+        return .Err("no last document state recorded")
+    }
+    let st = backup.state.clone()
+    let ex = backup.extra.clone()
+    let prev_active = b.active_id
+    let opts = LayerStateApplyOptions { record_last_state: false }
+    let res = ls_apply_record(mut d, st, .Some(move ex), opts, prev_active)
+    b.active_id = geom.NodeId.none()
+    .Ok(move res)
+}
+
+/// Re-captures `id` (both `doc.LayerState` and its full-fidelity sidecar) from the current `d`.
+pub fn LayerStateBook.update(
+    mut b: LayerStateBook,
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    flags_override: Option<u8> = .None,
+) -> Result<LayerStateUpdateResult, str> {
+    let page_id = match ls_book_extra_idx(b, id) {
+        .Some(i) => b.extras[i].page_id,
+        .None => geom.NodeId.none(),
+    }
+    let (res, extra) = ls_update_in_doc(mut d, id, flags_override, page_id)?
+    ls_book_put_extra(mut b, move extra)
+    b.active_id = id
+    .Ok(move res)
+}
+
+pub fn LayerStateBook.rename(
+    mut _b: LayerStateBook,
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    name: str,
+    comment: Option<str> = .None,
+) -> Result<LayerStateListDelta, str> {
+    layer_state_rename(mut d, id, name, comment)
+}
+
+pub fn LayerStateBook.delete(
+    mut b: LayerStateBook,
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    soft: bool = true,
+) -> Result<LayerStateListDelta, str> {
+    let delta = layer_state_delete(mut d, id, soft)?
+    ls_book_remove_extra(mut b, id)
+    if b.active_id == id { b.active_id = geom.NodeId.none() }
+    .Ok(move delta)
+}
+
+pub fn LayerStateBook.reorder(
+    mut _b: LayerStateBook,
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    to_live_index: u64,
+) -> Result<LayerStateListDelta, str> {
+    layer_state_reorder(mut d, id, to_live_index)
+}
+
+/// Duplicates `id` in `d.ext.layer_states` and clones its full-fidelity sidecar in `b`.
+pub fn LayerStateBook.duplicate(
+    mut b: LayerStateBook,
+    mut d: doc.Doc,
+    id: geom.NodeId,
+    new_name: str = "",
+) -> Result<LayerStateCaptureResult, str> {
+    let res = ls_duplicate_in_doc(mut d, id, new_name)?
+    if ls_book_get_extra(b, id) is .Some(ex) {
+        let copy_ex = move ex
+        copy_ex.state_id = res.state.id
+        ls_book_put_extra(mut b, move copy_ex)
+    }
+    .Ok(move res)
+}
+
+/// Drops sidecar entries whose `state_id` is no longer a live entry in `d.ext.layer_states`.
+pub fn LayerStateBook.prune_orphans(mut b: LayerStateBook, d: doc.Doc) {
+    let live: Set<geom.NodeId> = Set.new()
+    if d.ext is .Some(eb) && !eb.is_empty() {
+        let all = eb.view().layer_states
+        for i in 0u64..all.len() {
+            if !all[i].deleted { let _ = live.insert(all[i].id) }
+        }
+    }
+    let i = 0u64
+    while i < b.extras.len() {
+        if !live.contains(b.extras[i].state_id) {
+            let _ = b.extras.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    if b.active_id.is_some() && !live.contains(b.active_id) {
+        b.active_id = geom.NodeId.none()
+    }
+}
+
+pub fn LayerStateBook.clear(mut b: LayerStateBook) {
+    b.extras.clear()
+    b.active_id = geom.NodeId.none()
+    b.last_document_state = .None
+}
+
+// ============================================================================
+// 3. Tests
+// ============================================================================
+
+test "layer_states: CoW TileSnapshotStore bit-identical restore for v1, mask, and v2 with zero copy and zero leaks" {
+    let st = PhotoStore.new()
+    let ss = TileSnapshotStore.with_max(100u64)
+    assert ss.max_snapshots == 64u64
+
+    // 1. Create v1 surface (512x256 = 2 tiles), mask (512x256), and v2 Rgba8 + Rgba16F surfaces.
+    let sid = st.create_surface(512u32, 256u32)
+    let .Some(si0) = st.surface_idx(sid) else { assert false; return }
+    let s0 = st.take_surface_at(si0)
+    s0.set_px(mut st.arena, 10i32, 20i32, 11u8, 22u8, 33u8, 255u8)
+    s0.set_px(mut st.arena, 300i32, 40i32, 99u8, 88u8, 77u8, 200u8)
+    st.replace_surface_at(si0, move s0)
+
+    let mid = st.create_mask(512u32, 256u32, 128u8)
+    let .Some(mi0) = st.mask_idx(mid) else { assert false; return }
+    let m0 = st.take_mask_at(mi0)
+    m0.set(mut st.arena, 5i32, 6i32, 240u8)
+    st.replace_mask_at(mi0, move m0)
+
+    let v2 = TileSurfaceV2.new(mut st.arena, 0u64, 512u32, 256u32, .Rgba8, .Straight)
+    assert v2.set_px_rgba8(mut st.arena, 12i32, 13i32, 1u8, 2u8, 3u8, 4u8) is .Ok(_)
+    let vid = st.insert_surface_v2(move v2)
+    assert vid != 0u64
+
+    let v2_16 = TileSurfaceV2.new(mut st.arena, 0u64, 256u32, 256u32, .Rgba16F, .Premultiplied)
+    let solid16: [u8; 16] = [0x00u8, 0x3cu8, 0x00u8, 0x38u8, 0x00u8, 0x00u8, 0x00u8, 0x3cu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let _ = v2_16.put_solid_tile(mut st.arena, 0i32, 0i32, solid16)
+    let vid16 = st.insert_surface_v2(move v2_16)
+    assert vid16 != 0u64
+
+    // Record exact arena stats BEFORE capture: capture MUST allocate 0 new tile entries/slab slots!
+    let stats_pre = st.arena.stats()
+    let cap1 = ss.capture_store(mut st, true)
+    let stats_post = st.arena.stats()
+    assert cap1.tile_count == 5u64
+    assert stats_post.total_allocs == stats_pre.total_allocs
+    assert stats_post.slab_live_slots == stats_pre.slab_live_slots
+    assert stats_post.resident_bytes == stats_pre.resident_bytes
+    assert stats_post.live_surfaces == stats_pre.live_surfaces
+    assert st.arena.check_invariants()
+
+    // Verify pinned handle/key reporting and History Brush sampling.
+    let h_tile0 = ss.tile_handle_at(cap1.snap_id, sid, 0i32, 0i32)
+    let h_tile1 = ss.tile_handle_at(cap1.snap_id, sid, 1i32, 0i32)
+    assert !h_tile0.is_none() && !h_tile1.is_none()
+    assert ss.is_handle_pinned(h_tile0)
+    assert ss.pinned_handles().len() == 5u64
+    assert ss.pinned_tile_keys().len() == 5u64
+    assert ss.pinned_surface_ids().len() == 4u64
+    assert ss.sample_px_rgba8(st.arena, cap1.snap_id, sid, 10i32, 20i32) == .Some((11u8, 22u8, 33u8, 255u8))
+    assert ss.sample_px_rgba8(st.arena, cap1.snap_id, vid, 12i32, 13i32) == .Some((1u8, 2u8, 3u8, 4u8))
+
+    // 2. Mutate ONLY tile (0,0) of v1 -> CoW copies 1 tile; tile (1,0) stays shared!
+    let .Some(si1) = st.surface_idx(sid) else { assert false; return }
+    let s1 = st.take_surface_at(si1)
+    s1.set_px(mut st.arena, 10i32, 20i32, 250u8, 0u8, 0u8, 255u8)
+    s1.set_px(mut st.arena, 0i32, 300i32, 7u8, 7u8, 7u8, 7u8) // extra tile (0,1)
+    let h_tile1_after = s1.tile_handle_at(1i32, 0i32)
+    assert h_tile1_after == h_tile1
+    assert s1.tile_handle_at(0i32, 0i32) != h_tile0
+    st.replace_surface_at(si1, move s1)
+    // Old tile (0,0) is now UNDO_ONLY and still readable from snapshot!
+    assert st.arena.is_undo_only(h_tile0)
+    assert ss.sample_px_rgba8(st.arena, cap1.snap_id, sid, 10i32, 20i32) == .Some((11u8, 22u8, 33u8, 255u8))
+
+    // Mutate mask, delete v2 Rgba8, overwrite v2 Rgba16F, and add a post-snapshot surface + transient surface.
+    let .Some(mi1) = st.mask_idx(mid) else { assert false; return }
+    let m1 = st.take_mask_at(mi1)
+    m1.set(mut st.arena, 5i32, 6i32, 0u8)
+    m1.default_val = 0u8
+    st.replace_mask_at(mi1, move m1)
+
+    st.delete_surface_v2(vid)
+    let .Some(vi16) = st.surface_v2_idx(vid16) else { assert false; return }
+    let sv2_tmp = std.mem.replace(mut st.surfaces_v2, Vec.new<TileSurfaceV2>())
+    let other16: [u8; 16] = [0xffu8; 16]
+    let _ = sv2_tmp[vi16].put_solid_tile(mut st.arena, 0i32, 0i32, other16)
+    st.surfaces_v2 = move sv2_tmp
+
+    let extra_sid = st.create_surface(256u32, 256u32)
+    let trans_s = TileSurface.new_in(mut st.arena, 0u64, 256u32, 256u32)
+    trans_s.transient = true
+    let trans_id = st.insert_surface(move trans_s)
+
+    // 3. Restore cap1: MUST allocate 0 new tile entries (pure retain_live!), restore bit-identically,
+    //    remove extra_sid, keep trans_id, and record removed tile (0,1) on sid!
+    let allocs_before_restore = st.arena.stats().total_allocs
+    let rr = ss.restore(cap1.snap_id, mut st)
+    assert rr.ok && rr.missing_handles == 0u64
+    assert rr.restored_surfaces == 1u64 && rr.restored_masks == 1u64 && rr.restored_typed == 2u64
+    assert rr.removed_ids == [extra_sid]
+    assert st.arena.stats().total_allocs == allocs_before_restore
+    assert st.surface_idx(extra_sid).is_none()
+    assert st.surface_idx(trans_id).is_some()
+    assert !st.arena.is_undo_only(h_tile0)
+    assert st.arena.check_invariants()
+
+    let .Some(si2) = st.surface_idx(sid) else { assert false; return }
+    assert st.surfaces[si2].get_px(st.arena, 10i32, 20i32) == (11u8, 22u8, 33u8, 255u8)
+    assert st.surfaces[si2].get_px(st.arena, 300i32, 40i32) == (99u8, 88u8, 77u8, 200u8)
+    assert !st.surfaces[si2].has_tile(0i32, 1i32)
+    assert st.surfaces[si2].removed.contains(TileCoord { tx: 0i32, ty: 1i32 })
+
+    let .Some(mi2) = st.mask_idx(mid) else { assert false; return }
+    assert st.masks[mi2].default_val == 128u8
+    assert st.masks[mi2].get(st.arena, 5i32, 6i32) == 240u8
+
+    let .Some(vi2) = st.surface_v2_idx(vid) else { assert false; return }
+    assert st.surfaces_v2[vi2].get_px_rgba8(st.arena, 12i32, 13i32) == .Ok((1u8, 2u8, 3u8, 4u8))
+
+    let .Some(vi16_r) = st.surface_v2_idx(vid16) else { assert false; return }
+    let .Some(h16_r) = st.surfaces_v2[vi16_r].get_tile(0u8, 0i32, 0i32) else { assert false; return }
+    assert st.arena.solid_px(h16_r) == .Some(solid16)
+
+    // 4. Single-layer snapshot restores only that layer, leaving a second layer untouched.
+    let sid2 = st.create_surface(256u32, 256u32)
+    let .Some(s2i) = st.surface_idx(sid2) else { assert false; return }
+    let s2 = st.take_surface_at(s2i)
+    s2.set_px(mut st.arena, 1i32, 1i32, 50u8, 60u8, 70u8, 255u8)
+    st.replace_surface_at(s2i, move s2)
+
+    let layer_cap = ss.capture_layer(mut st, sid, mid)
+    let .Some(si3) = st.surface_idx(sid) else { assert false; return }
+    let s3 = st.take_surface_at(si3)
+    s3.set_px(mut st.arena, 10i32, 20i32, 1u8, 1u8, 1u8, 1u8)
+    st.replace_surface_at(si3, move s3)
+    let .Some(s2i2) = st.surface_idx(sid2) else { assert false; return }
+    let s2b = st.take_surface_at(s2i2)
+    s2b.set_px(mut st.arena, 1i32, 1i32, 200u8, 201u8, 202u8, 255u8)
+    st.replace_surface_at(s2i2, move s2b)
+
+    let lr = ss.restore(layer_cap.snap_id, mut st)
+    assert lr.ok && lr.scope is .SingleLayer && lr.removed_ids.is_empty()
+    let .Some(si4) = st.surface_idx(sid) else { assert false; return }
+    let .Some(s2i3) = st.surface_idx(sid2) else { assert false; return }
+    assert st.surfaces[si4].get_px(st.arena, 10i32, 20i32) == (11u8, 22u8, 33u8, 255u8)
+    assert st.surfaces[s2i3].get_px(st.arena, 1i32, 1i32) == (200u8, 201u8, 202u8, 255u8)
+
+    // 5. Eviction preserves is_initial snapshot, delete/clear release all refs, 0 leaks!
+    let ev_set = ss.set_max(mut st.arena, 2u64)
+    assert ev_set.is_empty() && ss.len() == 2u64
+    let cap3 = ss.capture_merged(mut st, sid2)
+    assert cap3.evicted_ids == [layer_cap.snap_id]
+    assert ss.contains(cap1.snap_id) && ss.contains(cap3.snap_id)
+    assert ss.delete(mut st.arena, cap3.snap_id)
+    assert !ss.delete(mut st.arena, 99999u64)
+    let ev_bytes = ss.evict_to_bytes(mut st.arena, 0u64)
+    assert ev_bytes == [cap1.snap_id] && ss.is_empty()
+    assert ss.total_retained_refs() == 0u64
+
+    // Cap == 1 evicts the prior initial snapshot instead of the newly inserted one.
+    let _ = ss.set_max(mut st.arena, 1u64)
+    let c_init = ss.capture_store(mut st, true)
+    let px_node = doc.Node.new(geom.NodeId.new(1u64, 1u64), .Pixel, "L")
+    px_node.pixel = .Some(doc.PixelRef { surface_id: sid, mask_surface_id: mid, width: 512u32, height: 256u32 })
+    let c_node = ss.capture_layer_node(mut st, px_node)
+    assert c_node.evicted_ids == [c_init.snap_id] && ss.contains(c_node.snap_id)
+    assert ss.evict_oldest(mut st.arena) == .Some(c_node.snap_id) && ss.is_empty()
+    let _ = ss.set_max(mut st.arena, 8u64)
+
+    // Also test clearing snapshot store AFTER releasing PhotoStore (reverse teardown order).
+    let _ = ss.capture_store(mut st)
+    st.release_all()
+    assert st.arena.leak_count() > 0u64 // still pinned by snapshot!
+    assert st.arena.check_invariants()
+    ss.clear(mut st.arena)
+    assert st.arena.check_invariants()
+    assert st.arena.leak_count() == 0u64
+    assert !st.arena.has_leaks()
+}
+
+test "layer_states: capture, apply, update, all 4 flags, full appearance/transform, CRUD, diff, deleted nodes, and last_document_state" {
+    let d = doc.Doc.new("ls", "LayerStates", 1u64)
+    let page = d.pages[0u64]
+    let n1_init = doc.Node.new(geom.NodeId.none(), .Rect, "Hero")
+    n1_init.x = 10.0
+    n1_init.y = 20.0
+    n1_init.w = 120.0
+    n1_init.h = 80.0
+    n1_init.rotation = 15.0
+    n1_init.flip_x = true
+    n1_init.opacity = 0.9f32
+    n1_init.fill_opacity = 0.6f32
+    n1_init.blend = .Multiply
+    n1_init.blend_if = doc.BlendIf { this_lo_a: 20u8, this_lo_b: 40u8 }
+    n1_init.effects = [doc.Effect.default_for(.DropShadow, 1u32)]
+    n1_init.with_ext_mut({ ne =>
+        ne.blend_ext = .Some(doc.BlendExt { knockout: .Deep })
+    })
+    let n1 = d.add_node(page, move n1_init)
+
+    // Source layer node with nested state_id.
+    let child_s1 = geom.NodeId.new(2u64, 10u64)
+    let child_s2 = geom.NodeId.new(2u64, 20u64)
+    let src_init = doc.Node.new(geom.NodeId.none(), .Frame, "Embedded")
+    src_init.with_ext_mut({ ne =>
+        ne.source_ref = .Some(std.Box.new(doc.SourceLayerRef {
+            asset_key: "",
+            state_id: child_s1,
+            cache_rev: 5u64,
+        }))
+    })
+    let ns = d.add_node(page, move src_init)
+
+    let n_del = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Rect, "Temp"))
+
+    let book = LayerStateBook.new()
+    // Capture State A with all 4 flags.
+    let .Ok(ca) = book.capture(mut d, LayerStateSpec {
+        name: "State A",
+        comment: "Baseline",
+        capture_flags: LayerStateFlags.all().to_bits(),
+    }) else { assert false; return }
+    assert ca.state.capture_flags == LS_FLAG_ALL
+    assert !book.is_dirty(d, ca.state.id)
+    assert layer_state_count(d) == 1u64
+
+    // Mutate all 4 categories on n1 and ns, then capture State B (visibility-only) and State C (all).
+    let .Some(i1) = d.idx_of(n1) else { assert false; return }
+    d.nodes[i1].visible = false
+    d.nodes[i1].x = 200.0
+    d.nodes[i1].y = 300.0
+    d.nodes[i1].rotation = 45.0
+    d.nodes[i1].flip_x = false
+    d.nodes[i1].opacity = 0.25f32
+    d.nodes[i1].fill_opacity = 1.0f32
+    d.nodes[i1].blend = .Screen
+    d.nodes[i1].blend_if = doc.BlendIf {}
+    d.nodes[i1].effects = []
+    d.nodes[i1].with_ext_mut({ ne => ne.blend_ext = .None })
+
+    let .Some(isrc) = d.idx_of(ns) else { assert false; return }
+    d.nodes[isrc].with_ext_mut({ ne =>
+        if std.mem.replace(mut ne.source_ref, .None) is .Some(sb) {
+            let sr = sb.take()
+            sr.state_id = child_s2
+            sr.cache_rev = 9u64
+            sb.set(move sr)
+            ne.source_ref = .Some(move sb)
+        }
+    })
+
+    // Diff against State A reports exact changed flag bits.
+    let .Some(df) = book.diff(d, ca.state.id) else { assert false; return }
+    assert df.is_dirty && df.changed.len() == 2u64
+    let n1_bits = for k in 0u64..df.changed.len() {
+        if df.changed[k].node_id == n1 { break df.changed[k].changed_flags }
+    } else { 0u8 }
+    let ns_bits = for k in 0u64..df.changed.len() {
+        if df.changed[k].node_id == ns { break df.changed[k].changed_flags }
+    } else { 0u8 }
+    assert n1_bits == (LS_FLAG_VISIBILITY | LS_FLAG_POSITION | LS_FLAG_APPEARANCE)
+    assert ns_bits == LS_FLAG_SOURCE_STATE
+
+    // Capture visibility-only State B (must NOT touch position/appearance/source_state on apply).
+    let .Ok(cb) = book.capture(mut d, LayerStateSpec {
+        name: "Vis Only",
+        capture_flags: LS_FLAG_VISIBILITY,
+    }) else { assert false; return }
+
+    // Apply State A with flags_override = POSITION only -> only x/y/transform revert!
+    let .Ok(ap_pos) = book.apply(mut d, ca.state.id, LayerStateApplyOptions {
+        flags_override: .Some(LS_FLAG_POSITION),
+    }) else { assert false; return }
+    assert ap_pos.node_deltas.len() == 1u64
+    let .Some(r_pos) = d.get_cloned(n1) else { assert false; return }
+    assert r_pos.x == 10.0 && r_pos.y == 20.0 && r_pos.rotation == 15.0 && r_pos.flip_x
+    assert !r_pos.visible && r_pos.opacity == 0.25f32 && r_pos.blend is .Screen
+    // Revert via returned undoable node_deltas.
+    assert revert_layer_node_deltas(mut d, ap_pos.node_deltas.view_of()) == 1u64
+    let .Some(r_rev) = d.get_cloned(n1) else { assert false; return }
+    assert r_rev.x == 200.0 && r_rev.rotation == 45.0
+
+    // Delete n_del, add a brand new node, and save live state as last_document_state on full apply of A.
+    assert d.delete_node(n_del)
+    let n_new = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Rect, "Added"))
+    book.active_id = geom.NodeId.none()
+    let .Ok(ap_a) = book.apply(mut d, ca.state.id) else { assert false; return }
+    assert book.has_last_document_state()
+    assert ap_a.missing_nodes == [n_del]
+    assert ap_a.added_nodes == [n_new]
+    assert ap_a.warnings.contains(LayerStateWarning { node_id: n_del, kind: .DeletedNode })
+
+    let .Some(ra) = d.get_cloned(n1) else { assert false; return }
+    assert ra.visible && ra.x == 10.0 && ra.y == 20.0 && ra.rotation == 15.0 && ra.flip_x
+    assert ra.opacity == 0.9f32 && ra.fill_opacity == 0.6f32 && ra.blend is .Multiply
+    assert ra.blend_if.this_lo_a == 20u8 && ra.effects.len() == 1u64
+    let .Some(ra_ext) = ra.ext else { assert false; return }
+    assert ra_ext.view().blend_ext == .Some(doc.BlendExt { knockout: .Deep })
+
+    let .Some(rs) = d.get_cloned(ns) else { assert false; return }
+    let (has_sr, got_sid, _) = ls_read_source_state(rs)
+    assert has_sr && got_sid == child_s1
+    if rs.ext is .Some(eb) && eb.view().source_ref is .Some(sb) {
+        assert sb.view().cache_rev == 0u64 // invalidated on state_id change!
+    } else {
+        assert false
+    }
+
+    // Apply Vis Only (State B) -> flips n1.visible to false, keeps position/appearance/source_state!
+    let .Ok(_ap_b) = book.apply(mut d, cb.state.id, LayerStateApplyOptions { record_last_state: false }) else { assert false; return }
+    let .Some(rb) = d.get_cloned(n1) else { assert false; return }
+    assert !rb.visible && rb.x == 10.0 && rb.opacity == 0.9f32 && rb.effects.len() == 1u64
+
+    // Restore last_document_state -> returns to the unsaved edited state (x=200, opacity=0.25, child_s2).
+    let .Ok(_rl) = book.restore_last_document_state(mut d) else { assert false; return }
+    assert book.active_id.is_none()
+    let .Some(rl_n1) = d.get_cloned(n1) else { assert false; return }
+    assert rl_n1.x == 200.0 && rl_n1.opacity == 0.25f32 && rl_n1.effects.is_empty() && rl_n1.ext.is_none()
+    let .Some(rl_ns) = d.get_cloned(ns) else { assert false; return }
+    let (_, rl_sid, _) = ls_read_source_state(rl_ns)
+    assert rl_sid == child_s2
+
+    // Update State A to match current doc -> no longer dirty (and n_del is gone, n_new is captured).
+    let .Ok(up) = book.update(mut d, ca.state.id) else { assert false; return }
+    assert up.after.entries.len() == 3u64
+    assert !book.is_dirty(d, ca.state.id)
+
+    // Rename, duplicate, reorder, soft-delete, hard-delete, and prune_orphans.
+    assert book.rename(mut d, ca.state.id, "State A2", .Some("Updated")) is .Ok(_)
+    let .Ok(dup) = book.duplicate(mut d, ca.state.id) else { assert false; return }
+    assert dup.state.name == "State A2 copy"
+    assert layer_state_count(d) == 3u64
+    // Order is [A2, A2 copy, Vis Only]; move Vis Only to index 0 -> [Vis Only, A2, A2 copy].
+    assert book.reorder(mut d, cb.state.id, 0u64) is .Ok(_)
+    let ordered = layer_state_list(d)
+    assert ordered[0u64].id == cb.state.id && ordered[1u64].id == ca.state.id && ordered[2u64].id == dup.state.id
+
+    // Soft delete keeps tombstone in DocExt.layer_states and hides from layer_state_list.
+    assert book.delete(mut d, ca.state.id, true) is .Ok(_)
+    assert book.active_id.is_none()
+    assert layer_state_count(d) == 2u64
+    assert layer_state_get(d, ca.state.id).is_none()
+    // Reorder still works cleanly around the tombstone.
+    assert book.reorder(mut d, dup.state.id, 0u64) is .Ok(_)
+    let ordered2 = layer_state_list(d)
+    assert ordered2[0u64].id == dup.state.id && ordered2[1u64].id == cb.state.id
+
+    // Hard delete remaining + prune_orphans.
+    assert layer_state_delete(mut d, dup.state.id, false) is .Ok(_)
+    book.prune_orphans(d)
+    assert book.extras.len() == 1u64
+    assert book.delete(mut d, cb.state.id, false) is .Ok(_)
+    assert layer_state_count(d) == 0u64
+    assert book.extras.is_empty()
+
+    // JSON round-trip compatibility of doc.LayerState inside DocExt.
+    let .Ok(rt_s) = layer_state_capture(mut d, LayerStateSpec { name: "Saved", capture_flags: LS_FLAG_ALL }) else { assert false; return }
+    let encoded = doc.encode_doc_full(d)
+    let .Ok(decoded) = doc.decode_doc(encoded) else { assert false; return }
+    assert layer_state_get(decoded, rt_s.id) == .Some(rt_s)
+
+    // Standalone apply (without sidecar) toggles effects_enabled and honors hide_uncaptured + respect_locks.
+    let .Some(i1_s) = d.idx_of(n1) else { assert false; return }
+    d.nodes[i1_s].effects = [doc.Effect.default_for(.DropShadow, 2u32)]
+    d.nodes[i1_s].effects[0u64].visible = false
+    let .Ok(fx_off) = layer_state_capture(mut d, LayerStateSpec { name: "FX Off", capture_flags: LS_FLAG_VISIBILITY | LS_FLAG_APPEARANCE }) else { assert false; return }
+    d.nodes[i1_s].effects[0u64].visible = true
+    let n_late = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Rect, "Late"))
+    d.nodes[i1_s].set_locked(true)
+    let .Ok(ap_lk) = layer_state_apply(mut d, fx_off.id, LayerStateApplyOptions { hide_uncaptured: true, respect_locks: true }) else { assert false; return }
+    assert ap_lk.warnings.contains(LayerStateWarning { node_id: n1, kind: .LockedNodeSkipped })
+    let .Some(nl) = d.get_cloned(n_late) else { assert false; return }
+    assert !nl.visible
+    d.nodes[i1_s].set_locked(false)
+    let .Ok(_ap_fx) = layer_state_apply(mut d, fx_off.id) else { assert false; return }
+    let .Some(n1_fx) = d.get_cloned(n1) else { assert false; return }
+    assert !n1_fx.effects[0u64].visible
+
+    // Switching between two clean saved states preserves the original last_document_state.
+    let d2 = doc.Doc.new("ls2", "Clean", 1u64)
+    let p2 = d2.pages[0u64]
+    let k = d2.add_node(p2, doc.Node.new(geom.NodeId.none(), .Rect, "K"))
+    let .Some(ki) = d2.idx_of(k) else { assert false; return }
+    let b2 = LayerStateBook.new()
+    d2.nodes[ki].x = 1.0
+    let .Ok(ks1) = b2.capture(mut d2, LayerStateSpec { name: "S1", capture_flags: LS_FLAG_POSITION, page_id: p2 }) else { assert false; return }
+    d2.nodes[ki].x = 2.0
+    let .Ok(ks2) = b2.capture(mut d2, LayerStateSpec { name: "S2", capture_flags: LS_FLAG_POSITION, page_id: p2 }) else { assert false; return }
+    d2.nodes[ki].x = 99.0 // unsaved user edit (makes S2 dirty)
+    assert b2.apply(mut d2, ks1.state.id) is .Ok(_)
+    assert b2.apply(mut d2, ks2.state.id) is .Ok(_) // S1 was clean -> keeps x=99 backup!
+    assert b2.restore_last_document_state(mut d2) is .Ok(_)
+    let .Some(kr) = d2.get_cloned(k) else { assert false; return }
+    assert kr.x == 99.0
+}
+
+test "photo.layer_states: persisted appearance/transform survives reload & update-undo; merged_layers guard" {
+    // 1. Full appearance + transform survives JSON reload, prune_orphans, and update-undo without sidecar loss.
+    let d = doc.Doc.new("lsp", "LSP", 1u64)
+    let pg = d.pages[0u64]
+    let nid = d.add_node(pg, doc.Node.new(geom.NodeId.none(), .Rect, "Hero"))
+    let ef_sid = d.alloc_id()
+    let st_sid = d.alloc_id()
+    let .Some(ni) = d.idx_of(nid) else { assert false; return }
+    d.nodes[ni].x = 10.0; d.nodes[ni].y = 20.0; d.nodes[ni].w = 150.0; d.nodes[ni].h = 80.0
+    d.nodes[ni].rotation = 15.0; d.nodes[ni].flip_x = true; d.nodes[ni].flip_y = false
+    d.nodes[ni].blend_if = doc.BlendIf { channel: 2u8, this_lo_a: 12u8, this_lo_b: 34u8 }
+    d.nodes[ni].effects = [doc.Effect { id: 5u32, kind: .ColorOverlay, flags: doc.EF_STYLE_STROKE | doc.EF_HAS_EXT, radius: 4.0 }]
+    d.nodes[ni].effect_style_id = ef_sid
+    let be = doc.BlendExt { knockout: .Deep, channel_mask: 0x05u8 }
+    d.nodes[ni].with_ext_mut { ne =>
+        ne.blend_ext = .Some(be)
+        ne.effect_ext = [doc.EffectExt { effect_id: 5u32, soften_px: 2.0f32 }]
+        ne.style_id = st_sid
+    }
+    let book = LayerStateBook.new()
+    let .Ok(cap) = book.capture(mut d, LayerStateSpec { name: "A", capture_flags: LS_FLAG_ALL, page_id: pg }) else { assert false; return }
+    let sid = cap.state.id
+
+    // Mutate node, update state (overwriting book.extras), then simulate undo of doc.layer_states.
+    d.nodes[ni].w = 300.0; d.nodes[ni].rotation = 90.0; d.nodes[ni].flip_x = false
+    d.nodes[ni].effects = []
+    d.nodes[ni].blend_if = doc.BlendIf {}
+    d.nodes[ni].effect_style_id = geom.NodeId.none()
+    d.nodes[ni].ext = .None
+    let .Ok(upd) = book.update(mut d, sid) else { assert false; return }
+    ls_write_all(mut d, upd.list_delta.before.clone()) // undo update on doc while book.extras holds stale copy
+    assert book.is_dirty(d, sid)
+    assert book.apply(mut d, sid) is .Ok(_)
+    let .Some(after_undo) = d.get_cloned(nid) else { assert false; return }
+    assert after_undo.w == 150.0 && after_undo.rotation == 15.0 && after_undo.flip_x
+    assert after_undo.effects.len() == 1u64 && after_undo.effect_style_id == ef_sid
+    assert after_undo.blend_if.this_lo_a == 12u8
+    let .Some(aue) = after_undo.ext else { assert false; return }
+    assert aue.view().blend_ext == .Some(be) && aue.view().style_id == st_sid
+    assert aue.view().effect_ext.len() == 1u64 && aue.view().effect_ext[0u64].soften_px == 2.0f32
+
+    // Reload from JSON with a brand-new empty LayerStateBook.
+    let .Ok(dr) = doc.decode_doc(doc.encode_doc_full(d)) else { assert false; return }
+    let .Some(rni) = dr.idx_of(nid) else { assert false; return }
+    dr.nodes[rni].w = 10.0; dr.nodes[rni].effects = []; dr.nodes[rni].ext = .None
+    let fresh = LayerStateBook.new()
+    assert fresh.is_dirty(dr, sid)
+    assert fresh.apply(mut dr, sid) is .Ok(_)
+    let .Some(rn) = dr.get_cloned(nid) else { assert false; return }
+    assert rn.w == 150.0 && rn.h == 80.0 && rn.effects.len() == 1u64 && rn.effect_style_id == ef_sid
+    let .Some(rne) = rn.ext else { assert false; return }
+    assert rne.view().blend_ext == .Some(be) && rne.view().style_id == st_sid
+
+    // 2. merged_layers snapshot rejects non-pixel nodes, 0, missing, and mask IDs, and never deletes later surfaces.
+    let st = PhotoStore.new()
+    let ss = TileSnapshotStore.new()
+    let s1 = st.create_surface(16u32, 16u32)
+    let m1 = st.create_mask(16u32, 16u32, 255u8)
+    let rect_node = doc.Node.new(geom.NodeId.none(), .Rect, "NotPixel")
+    assert ss.try_capture_merged_node(mut st, rect_node) is .Err(_)
+    assert ss.try_capture_merged(mut st, 0u64) is .Err(_)
+    assert ss.try_capture_merged(mut st, 9999u64) is .Err(_)
+    assert ss.try_capture_merged(mut st, m1) is .Err(_)
+    assert ss.capture_merged(mut st, 0u64).snap_id == 0u64
+    assert ss.is_empty()
+
+    let px_node = doc.Node.new(geom.NodeId.none(), .Pixel, "Px")
+    px_node.pixel = .Some(doc.PixelRef { surface_id: s1, width: 16u32, height: 16u32 })
+    let .Ok(mc) = ss.try_capture_merged_node(mut st, px_node) else { assert false; return }
+    let s_later = st.create_surface(16u32, 16u32)
+    let rr = ss.restore(mc.snap_id, mut st)
+    assert rr.ok && rr.scope is .Merged && rr.removed_ids.is_empty()
+    assert st.surface_idx(s_later).is_some()
+    ss.clear(mut st.arena)
+    st.release_all()
+    assert !st.arena.has_leaks() && st.arena.check_invariants()
+}

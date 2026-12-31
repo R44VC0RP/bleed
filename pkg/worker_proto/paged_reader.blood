@@ -1,0 +1,485 @@
+/// Pure-Blood cached random-access reader over `ByteStore` (8 x 256 KiB = 2 MiB
+/// LRU page cache) with per-worker cache-byte budget enforcement, direct bypass
+/// for reads `>= 256 KiB` (clamped to 4 MiB chunks), overflow-safe `u64` math,
+/// and zero recursion.
+namespace worker_proto
+
+/// Number of LRU slots in a full `PagedReader`.
+pub const PAGED_READER_SLOTS: u64 = 8u64
+/// `log2` of the 256 KiB page size.
+pub const PAGED_READER_PAGE_SHIFT: u32 = 18u32
+/// Single cached page size in bytes (256 KiB).
+pub const PAGED_READER_PAGE_BYTES: u64 = 262_144u64
+/// Maximum cache footprint of one `PagedReader` (8 x 256 KiB = 2 MiB).
+pub const PAGED_READER_CACHE_BYTES: u64 = 2_097_152u64
+/// Default per-worker aggregate `PagedReader` cache cap (16 MiB = 8 full readers).
+pub const PAGED_READER_DEFAULT_WORKER_CAP: u64 = 16_777_216u64
+
+/// Per-worker aggregate byte cap for `PagedReader` caches.
+@derive(Copy, Eq, Show)
+pub struct ReaderBudget {
+    pub cap_bytes: u64
+    pub used_bytes: u64 = 0u64
+}
+
+pub fn ReaderBudget.new(cap_bytes: u64) -> ReaderBudget {
+    ReaderBudget { cap_bytes, used_bytes: 0u64 }
+}
+
+/// Derives a per-worker `PagedReader` cache cap from `bdw_init`'s `max_heap_bytes`
+/// (`min(16 MiB, max_heap_bytes / 16)`, or `16 MiB` when `max_heap_bytes == 0`).
+pub fn ReaderBudget.from_worker_heap(max_heap_bytes: u64) -> ReaderBudget {
+    if max_heap_bytes == 0u64 {
+        return ReaderBudget.new(PAGED_READER_DEFAULT_WORKER_CAP)
+    }
+    let share = max_heap_bytes / 16u64
+    let cap = if share < PAGED_READER_DEFAULT_WORKER_CAP { share } else { PAGED_READER_DEFAULT_WORKER_CAP }
+    ReaderBudget.new(cap)
+}
+
+@inline
+pub fn ReaderBudget.remaining(b: ReaderBudget) -> u64 {
+    std.u64.saturating_sub(b.cap_bytes, b.used_bytes)
+}
+
+pub fn ReaderBudget.try_reserve(mut b: ReaderBudget, bytes: u64) -> bool {
+    let next = std.u64.checked_add(b.used_bytes, bytes) catch { _ => return false }
+    if next > b.cap_bytes { return false }
+    b.used_bytes = next
+    true
+}
+
+pub fn ReaderBudget.release(mut b: ReaderBudget, bytes: u64) {
+    b.used_bytes = std.u64.saturating_sub(b.used_bytes, bytes)
+}
+
+/// Cache-hit/miss/bypass counters for diagnostics and verification.
+@derive(Copy, Eq, Show)
+pub struct PagedReaderStats {
+    pub slot_count: u64
+    pub cache_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub bypass_reads: u64
+}
+
+/// Cached random-access reader over `ByteStore`.
+///
+/// Small reads (`< 256 KiB`) go through an up-to-8-slot x 256 KiB LRU cache so
+/// parsers reading 4-byte tags or 4 KiB records avoid per-tag host calls.
+/// Large reads (`>= 256 KiB`) bypass the cache directly in `<= 4 MiB` chunks.
+pub struct PagedReader {
+    pub file_id: u32
+    pub file_len: u64
+    pub page_shift: u32 = 18u32
+    priv slots: u64 = 0u64
+    priv reserved_bytes: u64 = 0u64
+    priv tags: [u64; 8] = [0u64; 8]      // page_idx + 1 (0 = empty)
+    priv valid_len: [u64; 8] = [0u64; 8] // loaded bytes in each slot
+    priv stamp: [u64; 8] = [0u64; 8]
+    priv clock: u64 = 0u64
+    priv hits: u64 = 0u64
+    priv misses: u64 = 0u64
+    priv bypass_reads: u64 = 0u64
+    priv data: Vec<u8> = []
+}
+
+priv fn pr_needed_slots(file_len: u64) -> u64 {
+    if file_len == 0u64 { return 0u64 }
+    let full = file_len / PAGED_READER_PAGE_BYTES
+    let rem = file_len % PAGED_READER_PAGE_BYTES
+    let pages = if rem > 0u64 { std.u64.saturating_add(full, 1u64) } else { full }
+    if pages < PAGED_READER_SLOTS { pages } else { PAGED_READER_SLOTS }
+}
+
+/// Opens a `PagedReader` with up to 8 x 256 KiB (2 MiB) of cache, sized down
+/// for files smaller than 2 MiB (0 B for empty files).
+pub fn PagedReader.open(file_id: u32) -> Result<PagedReader, IoErr> needs { ByteStore } {
+    PagedReader.open_capped(file_id, PAGED_READER_CACHE_BYTES)
+}
+
+/// Opens a `PagedReader` capped at `max_cache_bytes` (clamped to `2 MiB`).
+/// Returns `.Err(.Quota)` when `file_len > 0` and `max_cache_bytes < 256 KiB`.
+pub fn PagedReader.open_capped(file_id: u32, max_cache_bytes: u64) -> Result<PagedReader, IoErr> needs { ByteStore } {
+    let file_len = ByteStore.size(file_id)?
+    if file_len > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let want = pr_needed_slots(file_len)
+    if want == 0u64 {
+        return .Ok(PagedReader { file_id, file_len })
+    }
+    let avail = max_cache_bytes / PAGED_READER_PAGE_BYTES
+    if avail == 0u64 { return .Err(.Quota) }
+    let slots = if avail < want { avail } else { want }
+    let cache_bytes = slots * PAGED_READER_PAGE_BYTES
+    .Ok(PagedReader {
+        file_id,
+        file_len,
+        slots,
+        reserved_bytes: cache_bytes,
+        data: wp_zeroed_vec(cache_bytes),
+    })
+}
+
+/// Opens a `PagedReader` charging its page cache against a per-worker `ReaderBudget`.
+/// Shrinks to the available whole-page slots when `< 2 MiB` remains, and fails
+/// with `.Err(.Quota)` when `file_len > 0` and fewer than 256 KiB remain.
+pub fn PagedReader.open_with_budget(file_id: u32, mut budget: ReaderBudget) -> Result<PagedReader, IoErr> needs { ByteStore } {
+    let file_len = ByteStore.size(file_id)?
+    if file_len > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let want = pr_needed_slots(file_len)
+    if want == 0u64 {
+        return .Ok(PagedReader { file_id, file_len })
+    }
+    let avail = budget.remaining() / PAGED_READER_PAGE_BYTES
+    if avail == 0u64 { return .Err(.Quota) }
+    let slots = if avail < want { avail } else { want }
+    let cache_bytes = slots * PAGED_READER_PAGE_BYTES
+    if !budget.try_reserve(cache_bytes) { return .Err(.Quota) }
+    .Ok(PagedReader {
+        file_id,
+        file_len,
+        slots,
+        reserved_bytes: cache_bytes,
+        data: wp_zeroed_vec(cache_bytes),
+    })
+}
+
+/// Frees the reader's cache buffer and returns its reserved bytes to `budget` (idempotent).
+pub fn PagedReader.release(mut r: PagedReader, mut budget: ReaderBudget) {
+    if r.reserved_bytes > 0u64 {
+        budget.release(r.reserved_bytes)
+        r.reserved_bytes = 0u64
+    }
+    r.slots = 0u64
+    r.tags = [0u64; 8]
+    r.valid_len = [0u64; 8]
+    r.stamp = [0u64; 8]
+    r.data = []
+}
+
+/// Drops all cached page tags without freeing the backing buffer.
+pub fn PagedReader.invalidate(mut r: PagedReader) {
+    r.tags = [0u64; 8]
+    r.valid_len = [0u64; 8]
+    r.stamp = [0u64; 8]
+    r.clock = 0u64
+}
+
+@inline
+pub fn PagedReader.cache_bytes(r: PagedReader) -> u64 {
+    r.reserved_bytes
+}
+
+@inline
+pub fn PagedReader.slot_count(r: PagedReader) -> u64 {
+    r.slots
+}
+
+pub fn PagedReader.stats(r: PagedReader) -> PagedReaderStats {
+    PagedReaderStats {
+        slot_count: r.slots,
+        cache_bytes: r.reserved_bytes,
+        hits: r.hits,
+        misses: r.misses,
+        bypass_reads: r.bypass_reads,
+    }
+}
+
+/// Advances the LRU clock, compacting stamps in-place on `u64::MAX` to preserve
+/// exact relative recency without ever overflowing.
+priv fn pr_tick(mut r: PagedReader) -> u64 {
+    if r.clock == std.u64.MAX {
+        let ranks: [u64; 8] = [0u64; 8]
+        for i in 0u64..r.slots {
+            if r.tags[i] == 0u64 { continue }
+            let rank = 1u64
+            for j in 0u64..r.slots {
+                if r.tags[j] != 0u64 && r.stamp[j] < r.stamp[i] { rank += 1u64 }
+            }
+            ranks[i] = rank
+        }
+        r.stamp = ranks
+        r.clock = r.slots
+    }
+    r.clock += 1u64
+    r.clock
+}
+
+priv fn pr_ensure_page(mut r: PagedReader, page_idx: u64) -> Result<u64, IoErr> needs { ByteStore } {
+    if r.slots == 0u64 { return .Err(.Quota) }
+    // `page_idx = off / 262_144`, so `page_idx + 1` cannot overflow `u64`.
+    let tag = page_idx + 1u64
+    for s in 0u64..r.slots {
+        if r.tags[s] == tag {
+            r.hits = std.u64.saturating_add(r.hits, 1u64)
+            r.stamp[s] = pr_tick(mut r)
+            return .Ok(s)
+        }
+    }
+
+    r.misses = std.u64.saturating_add(r.misses, 1u64)
+    let victim = 0u64
+    let best_stamp = r.stamp[0u64]
+    let found_empty = false
+    for s in 0u64..r.slots {
+        if r.tags[s] == 0u64 {
+            victim = s
+            found_empty = true
+            break
+        }
+        if r.stamp[s] < best_stamp {
+            best_stamp = r.stamp[s]
+            victim = s
+        }
+    }
+    let _ = found_empty
+
+    let page_off = std.u64.checked_mul(page_idx, PAGED_READER_PAGE_BYTES) catch { _ => return .Err(.Range) }
+    if page_off >= r.file_len { return .Err(.Range) }
+    let avail = r.file_len - page_off
+    let want = if avail < PAGED_READER_PAGE_BYTES { avail } else { PAGED_READER_PAGE_BYTES }
+    let base = victim * PAGED_READER_PAGE_BYTES
+
+    // Invalidate before I/O so a failed read never leaves partial bytes marked valid.
+    r.tags[victim] = 0u64
+    r.valid_len[victim] = 0u64
+    {
+        let sl = r.data.slice_mut(base, base + want)
+        read_exact_at(r.file_id, page_off, mut sl)?
+    }
+    r.tags[victim] = tag
+    r.valid_len[victim] = want
+    r.stamp[victim] = pr_tick(mut r)
+    .Ok(victim)
+}
+
+/// Reads exactly `dst.len()` bytes at `off` (iterative, zero recursion).
+pub fn PagedReader.read_exact_at(mut r: PagedReader, off: u64, mut dst: [u8]) -> Result<(), IoErr> needs { ByteStore } {
+    if off > r.file_len || off > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let total = dst.len()
+    let end = std.u64.checked_add(off, total) catch { _ => return .Err(.Range) }
+    if end > r.file_len || end > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    if total == 0u64 { return .Ok(()) }
+
+    // Direct bypass for reads >= 256 KiB (keeps large scans from thrashing the LRU).
+    if total >= PAGED_READER_PAGE_BYTES {
+        r.bypass_reads = std.u64.saturating_add(r.bypass_reads, 1u64)
+        return read_exact_at(r.file_id, off, mut dst)
+    }
+
+    let written = 0u64
+    while written < total {
+        let cur = off + written
+        let page_idx = cur / PAGED_READER_PAGE_BYTES
+        let in_page = cur % PAGED_READER_PAGE_BYTES
+        let slot = pr_ensure_page(mut r, page_idx)?
+        let vlen = r.valid_len[slot]
+        if in_page >= vlen { return .Err(.Range) }
+        let page_rem = vlen - in_page
+        let rem = total - written
+        let take = if rem < page_rem { rem } else { page_rem }
+        let src_lo = slot * PAGED_READER_PAGE_BYTES + in_page
+        let _ = std.slice.copy_bytes(mut dst[written..written + take], r.data.view_of()[src_lo..src_lo + take])
+        written += take
+    }
+    .Ok(())
+}
+
+/// Reads up to `dst.len()` bytes at `off`, returning `0` at EOF.
+pub fn PagedReader.read_at(mut r: PagedReader, off: u64, mut dst: [u8]) -> Result<u64, IoErr> needs { ByteStore } {
+    if off > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    if dst.len() == 0u64 || off >= r.file_len { return .Ok(0u64) }
+    let avail = r.file_len - off
+    let take = if dst.len() < avail { dst.len() } else { avail }
+    r.read_exact_at(off, mut dst[0u64..take])?
+    .Ok(take)
+}
+
+/// Allocates and reads `len` bytes at `off`, enforcing `len <= max_len` before allocating.
+pub fn PagedReader.read_vec_at(mut r: PagedReader, off: u64, len: u64, max_len: u64) -> Result<Vec<u8>, IoErr> needs { ByteStore } {
+    if len > max_len { return .Err(.Quota) }
+    if off > r.file_len || off > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let end = std.u64.checked_add(off, len) catch { _ => return .Err(.Range) }
+    if end > r.file_len || end > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    if len == 0u64 { return .Ok([]) }
+    let out = wp_zeroed_vec(len)
+    {
+        let sl = out.slice_mut(0u64, len)
+        r.read_exact_at(off, mut sl)?
+    }
+    .Ok(move out)
+}
+
+pub fn PagedReader.read_u8(mut r: PagedReader, off: u64) -> Result<u8, IoErr> needs { ByteStore } {
+    let tmp: [u8; 1] = [0u8]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(tmp[0u64])
+}
+
+pub fn PagedReader.read_u16_le(mut r: PagedReader, off: u64) -> Result<u16, IoErr> needs { ByteStore } {
+    let tmp: [u8; 2] = [0u8; 2]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(std.bytes.load_u16_le(tmp, 0u64))
+}
+
+pub fn PagedReader.read_u16_be(mut r: PagedReader, off: u64) -> Result<u16, IoErr> needs { ByteStore } {
+    let tmp: [u8; 2] = [0u8; 2]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(std.bytes.load_u16_be(tmp, 0u64))
+}
+
+pub fn PagedReader.read_u32_le(mut r: PagedReader, off: u64) -> Result<u32, IoErr> needs { ByteStore } {
+    let tmp: [u8; 4] = [0u8; 4]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(std.bytes.load_u32_le(tmp, 0u64))
+}
+
+pub fn PagedReader.read_u32_be(mut r: PagedReader, off: u64) -> Result<u32, IoErr> needs { ByteStore } {
+    let tmp: [u8; 4] = [0u8; 4]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(std.bytes.load_u32_be(tmp, 0u64))
+}
+
+pub fn PagedReader.read_i32_le(mut r: PagedReader, off: u64) -> Result<i32, IoErr> needs { ByteStore } {
+    let tmp: [u8; 4] = [0u8; 4]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(std.bytes.load_i32_le(tmp, 0u64))
+}
+
+pub fn PagedReader.read_i32_be(mut r: PagedReader, off: u64) -> Result<i32, IoErr> needs { ByteStore } {
+    let tmp: [u8; 4] = [0u8; 4]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(std.bytes.load_i32_be(tmp, 0u64))
+}
+
+pub fn PagedReader.read_u64_le(mut r: PagedReader, off: u64) -> Result<u64, IoErr> needs { ByteStore } {
+    let tmp: [u8; 8] = [0u8; 8]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(std.bytes.load_u64_le(tmp, 0u64))
+}
+
+pub fn PagedReader.read_u64_be(mut r: PagedReader, off: u64) -> Result<u64, IoErr> needs { ByteStore } {
+    let tmp: [u8; 8] = [0u8; 8]
+    r.read_exact_at(off, mut tmp)?
+    .Ok(std.bytes.load_u64_be(tmp, 0u64))
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "worker_proto.paged_reader: 8x256KiB LRU, cross-page, bypass, short-read, error safety, and budget" {
+    // 10 full pages + 137-byte partial tail = 2,621,577 B.
+    let flen = 10u64 * PAGED_READER_PAGE_BYTES + 137u64
+    let raw = wp_zeroed_vec(flen)
+    for p in 0u64..10u64 {
+        let base = p * PAGED_READER_PAGE_BYTES
+        raw[base] = (p + 1u64).to_u8()
+        raw[base + 1u64] = 0x11u8
+        raw[base + 2u64] = 0x22u8
+        raw[base + 3u64] = 0x33u8
+        raw[base + PAGED_READER_PAGE_BYTES - 2u64] = 0xAAu8
+        raw[base + PAGED_READER_PAGE_BYTES - 1u64] = (0xE0u64 + p).to_u8()
+    }
+    raw[10u64 * PAGED_READER_PAGE_BYTES] = 0x7Fu8
+    raw[flen - 1u64] = 0x55u8
+
+    let store = MemByteStore.new()
+    assert store.put_vec(1u32, move raw, false) is .Ok(())
+    assert store.put_ro(2u32, []) is .Ok(())
+
+    provide { MemByteStoreLayer(store) } {
+        // Per-worker budget: 2 MiB fits one full 8-slot reader; second fails with Quota.
+        let budget = ReaderBudget.new(PAGED_READER_CACHE_BYTES)
+        let .Ok(r) = PagedReader.open_with_budget(1u32, mut budget) else { assert false; return }
+        assert r.slot_count() == 8u64 && r.cache_bytes() == PAGED_READER_CACHE_BYTES
+        assert budget.remaining() == 0u64
+        assert PagedReader.open_with_budget(1u32, mut budget) is .Err(.Quota)
+        // Empty file requires 0 cache bytes even when budget is exhausted.
+        let .Ok(empty_r) = PagedReader.open_with_budget(2u32, mut budget) else { assert false; return }
+        assert empty_r.cache_bytes() == 0u64
+        assert empty_r.read_u8(0u64) == .Err(.Range)
+
+        // Fill 8 slots with pages 0..8 (8 misses).
+        for p in 0u64..8u64 {
+            assert r.read_u8(p * PAGED_READER_PAGE_BYTES) == .Ok((p + 1u64).to_u8())
+        }
+        assert r.stats().misses == 8u64 && r.stats().hits == 0u64
+
+        // Touch page 0 (hit) so page 1 becomes LRU.
+        assert r.read_u32_be(0u64) == .Ok(0x0111_2233u32)
+        assert r.read_u32_le(0u64) == .Ok(0x3322_1101u32)
+        assert r.stats().hits == 2u64
+
+        // Load page 8 -> evicts page 1, keeps page 0.
+        assert r.read_u8(8u64 * PAGED_READER_PAGE_BYTES) == .Ok(9u8)
+        assert r.stats().misses == 9u64
+        assert r.read_u8(0u64) == .Ok(1u8)
+        assert r.stats().hits == 3u64
+        // Page 1 must now miss.
+        assert r.read_u8(1u64 * PAGED_READER_PAGE_BYTES) == .Ok(2u8)
+        assert r.stats().misses == 10u64
+
+        // Cross-page read spanning end of page 0 into start of page 1 (both cached).
+        let cross: [u8; 4] = [0u8; 4]
+        assert r.read_exact_at(PAGED_READER_PAGE_BYTES - 2u64, mut cross) == .Ok(())
+        assert cross[0u64] == 0xAAu8 && cross[1u64] == 0xE0u8 && cross[2u64] == 2u8 && cross[3u64] == 0x11u8
+
+        // Partial tail page (page 10, 137 B) with simulated short reads.
+        store.set_max_read_chunk(50u64)
+        assert r.read_u8(flen - 1u64) == .Ok(0x55u8)
+        assert r.read_u8(10u64 * PAGED_READER_PAGE_BYTES) == .Ok(0x7Fu8)
+        store.set_max_read_chunk(0u64)
+
+        // Failed page read must NOT poison the slot with a valid tag.
+        store.set_fail_next_read(.Some(.Io))
+        assert r.read_u8(9u64 * PAGED_READER_PAGE_BYTES) == .Err(.Io)
+        assert r.read_u8(9u64 * PAGED_READER_PAGE_BYTES) == .Ok(10u8)
+
+        // Direct bypass for >= 256 KiB read does not change hits/misses.
+        let before = r.stats()
+        let .Ok(big) = r.read_vec_at(0u64, PAGED_READER_PAGE_BYTES, PAGED_READER_PAGE_BYTES) else { assert false; return }
+        assert big.len() == PAGED_READER_PAGE_BYTES && big[0u64] == 1u8 && big[PAGED_READER_PAGE_BYTES - 1u64] == 0xE0u8
+        let after = r.stats()
+        assert after.bypass_reads == before.bypass_reads + 1u64
+        assert after.hits == before.hits && after.misses == before.misses
+
+        // Overflow & bounds checks.
+        assert r.read_u64_le(std.u64.MAX) == .Err(.Range)
+        assert r.read_u64_be(std.u64.MAX - 3u64) == .Err(.Range)
+        assert r.read_u64_le(flen - 7u64) == .Err(.Range)
+        assert r.read_vec_at(0u64, 100u64, 64u64) is .Err(.Quota)
+        let tail: [u8; 8] = [0u8; 8]
+        assert r.read_at(flen - 1u64, mut tail) == .Ok(1u64) && tail[0u64] == 0x55u8
+        assert r.read_at(flen, mut tail) == .Ok(0u64)
+
+        // Release is idempotent and frees budget for a shrunk 2-slot reader.
+        r.release(mut budget)
+        r.release(mut budget)
+        assert budget.used_bytes == 0u64
+        assert r.read_u8(0u64) == .Err(.Quota)
+
+        let tight = ReaderBudget.new(2u64 * PAGED_READER_PAGE_BYTES)
+        let .Ok(rt) = PagedReader.open_with_budget(1u32, mut tight) else { assert false; return }
+        assert rt.slot_count() == 2u64 && tight.used_bytes == 2u64 * PAGED_READER_PAGE_BYTES
+        assert rt.read_u16_be(0u64) == .Ok(0x0111u16)
+        assert rt.read_u16_le(0u64) == .Ok(0x1101u16)
+        rt.release(mut tight)
+        assert PagedReader.open_capped(1u32, PAGED_READER_PAGE_BYTES - 1u64) is .Err(.Quota)
+    }
+
+    // 4 MiB chunk clamping on > 4 MiB direct bypass read (5 MiB => 2 read_at calls).
+    let five_mib = 5u64 * 1_048_576u64
+    let big_src = wp_zeroed_vec(five_mib)
+    big_src[0u64] = 0x12u8
+    big_src[five_mib - 1u64] = 0x34u8
+    assert store.put_vec(3u32, move big_src, false) is .Ok(())
+    let calls_before = store.stats().read_calls
+    provide { MemByteStoreLayer(store) } {
+        let .Ok(r3) = PagedReader.open(3u32) else { assert false; return }
+        let .Ok(got) = r3.read_vec_at(0u64, five_mib, five_mib) else { assert false; return }
+        assert got[0u64] == 0x12u8 && got[five_mib - 1u64] == 0x34u8
+    }
+    assert store.stats().read_calls - calls_before == 2u64
+    let _ = store.close()
+}

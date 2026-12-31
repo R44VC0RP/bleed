@@ -247,6 +247,11 @@ export function createImgWorkerCore(post) {
     const s = raw.trim();
     if (!s || /[\x00-\x1f\x7f]/.test(s)) return false;
     if (s.startsWith("/")) return !s.startsWith("//") && !s.startsWith("/\\");
+    // Dedicated workers run under WORKER_CSP (connect-src 'self'); bd-img.js resolves
+    // blob: and data:image/ on the main thread and posts the resulting Blob via "put".
+    if (typeof WorkerGlobalScope !== "undefined" && typeof self !== "undefined" && self instanceof WorkerGlobalScope) {
+      return false;
+    }
     const lo = s.toLowerCase();
     return lo.startsWith("blob:") || lo.startsWith("data:image/");
   }

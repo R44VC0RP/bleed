@@ -1,0 +1,1169 @@
+/// Schema-driven `x-bleed-path` filesystem gate (C-C2), catalog permission and
+/// cross-document boundary (C-C1), and user-global state guard (A-M37).
+///
+/// Pure Blood (`caps: []`, zero FFI, zero Layer 4 dependencies). Enforced
+/// solely inside `dispatch_rpc` (post-E2EE-decrypt), `batch.run` steps (after
+/// `$ref` substitution), and `command.run` targets. Native hosts MUST still
+/// open every `CheckedPath` through `pkg/fs_guard` (`DirFd`, `O_NOFOLLOW`).
+namespace agent
+
+/// Maximum number of explicit read or write roots attached to one session.
+pub const MAX_FS_ROOTS: u64 = 64u64
+
+/// Maximum number of session-created file paths remembered for overwrite checks.
+pub const MAX_SESSION_CREATED_FILES: u64 = 1_024u64
+
+/// Maximum number of queued one-shot human confirmations for user-global writes.
+pub const MAX_GLOBAL_CONFIRMS: u64 = 32u64
+
+/// Maximum recursion depth when walking JSON schemas and parameter objects.
+priv const PG_MAX_DEPTH: u32 = 32u32
+
+/// Maximum path length in bytes (matches `path_safe.MAX_REL_PATH_BYTES`).
+priv const PG_MAX_PATH_BYTES: u64 = 4_096u64
+
+/// Maximum path segments (matches `path_safe.MAX_REL_SEGMENTS`).
+priv const PG_MAX_SEGMENTS: u64 = 128u64
+
+/// Access direction declared by `"x-bleed-path": "read" | "write"`.
+@derive(Copy, Eq, Show)
+pub enum PathAccess {
+    Read
+    Write
+}
+
+pub fn PathAccess.tag(a: PathAccess) -> str {
+    match a {
+        .Read => "read",
+        .Write => "write",
+    }
+}
+
+pub fn PathAccess.from_tag(s: str) -> Option<PathAccess> {
+    match s {
+        "read" => .Some(.Read),
+        "write" => .Some(.Write),
+        _ => .None,
+    }
+}
+
+/// One `"x-bleed-path"` annotation discovered inside a `CmdSpec.params_schema`.
+@derive(Eq, Show)
+pub struct PathParamSpec {
+    pub field_path: str
+    pub access: PathAccess
+}
+
+/// One lexically validated and root-checked path emitted for a native host.
+/// Hosts MUST resolve `(root, rel)` (or `normalized` on unrestricted `LocalCli`)
+/// through `pkg/fs_guard` with `DirFd` and `O_NOFOLLOW` (`requires_nofollow`).
+@derive(Eq, Show)
+pub struct CheckedPath {
+    pub field: str
+    pub access: PathAccess
+    pub raw: str
+    pub normalized: str
+    pub root: str = ""
+    pub rel: str = ""
+    pub allow_overwrite: bool = false
+    pub requires_nofollow: bool = true
+}
+
+/// Effective per-call filesystem policy derived from the authoritative
+/// `SessionStore` entry (never from request JSON).
+@derive(Eq, Show)
+pub struct PathPolicy {
+    pub trust: HostTrust = .RemoteRelay
+    pub scope: Scope = .Read
+    pub allow_read_roots: Vec<str> = []
+    pub allow_write_roots: Vec<str> = []
+    pub created_files: Vec<str> = []
+    pub restrict_cli_roots: bool = false
+}
+
+/// Public error returned by standalone `validate_path_value`.
+@derive(Eq, Show)
+pub struct PathGateErr {
+    pub code: str
+    pub message: str
+    pub field: str = ""
+    pub hint: str = ""
+}
+
+priv fn pg_err_to_rpc(e: PathGateErr) -> RpcErr {
+    err_hint(e.code, e.message, e.field, e.hint)
+}
+
+@inline
+priv fn pg_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn pg_to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Returns `true` for non-rules commands that are strictly human-only (§1.7).
+priv fn pg_is_human_only_cmd(canon: str) -> bool {
+    match canon {
+        "limits.save_for_desktop" | "photos.link" => true,
+        _ => false,
+    }
+}
+
+priv fn pg_human_only_msg(canon: str) -> str {
+    match canon {
+        "limits.save_for_desktop" => "Saving a copy to hand off to the desktop app requires a human action.",
+        "photos.link" => "Linking a local photo folder requires a human action.",
+        _ => "Only a human can perform this action.",
+    }
+}
+
+/// Validates and normalizes an absolute (or, when `allow_relative`, relative)
+/// filesystem path without performing I/O.
+///
+/// Rejects empty strings, paths over 4096 bytes, NUL and ASCII control bytes,
+/// UNC/device prefixes (`\\`, `//`), backslashes outside Windows drive paths
+/// (`C:\...`), leading `~`, `.` / `..` / `.git` segments, empty segments,
+/// trailing dots/spaces, and Windows reserved names via `path_safe`.
+/// Returns `(normalized_path, is_absolute)`.
+pub fn normalize_fs_path(raw: str, allow_relative: bool) -> Result<(str, bool), str> {
+    let n = raw.len()
+    if n == 0u64 { return .Err("path is empty") }
+    if n > PG_MAX_PATH_BYTES { return .Err("path exceeds maximum length of 4096 bytes") }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b == 0u8 { return .Err("path contains a NUL byte") }
+        if b < 0x20u8 || b == 0x7fu8 { return .Err("path contains a control character") }
+    }
+    let b0 = raw.byte(0u64)
+    // Reject UNC and device-namespace paths (`\\server\share`, `//server/share`, `\\?\`, `\\.\`).
+    if b0 == '\\' {
+        return .Err("UNC and leading-backslash paths are not allowed")
+    }
+    if b0 == '/' && n >= 2u64 && raw.byte(1u64) == '/' {
+        return .Err("UNC and double-slash paths are not allowed")
+    }
+    if b0 == '~' && (n == 1u64 || raw.byte(1u64) == '/' || raw.byte(1u64) == '\\') {
+        return .Err("tilde home-directory paths are not allowed; pass an explicit path")
+    }
+
+    let is_win_drive = n >= 2u64 && pg_is_alpha(b0) && raw.byte(1u64) == ':'
+    let is_posix_abs = b0 == '/'
+    if is_win_drive {
+        if n < 3u64 || (raw.byte(2u64) != '/' && raw.byte(2u64) != '\\') {
+            return .Err("drive-relative paths are not allowed")
+        }
+        if n >= 4u64 && (raw.byte(3u64) == '/' || raw.byte(3u64) == '\\') {
+            return .Err("path contains an empty segment")
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_byte(pg_to_lower_ascii(b0))
+        out.push_byte(':')
+        out.push_byte('/')
+        // Allow a single trailing separator on directory paths (e.g. `C:\dir\`).
+        let end = if n > 3u64 && (raw.byte(n - 1u64) == '/' || raw.byte(n - 1u64) == '\\') {
+            n - 1u64
+        } else {
+            n
+        }
+        if end == 3u64 {
+            return .Err("bare filesystem root is not allowed")
+        }
+        let segs: u64 = 0u64
+        let start: u64 = 3u64
+        let i: u64 = 3u64
+        while i <= end {
+            let is_sep = i == end || raw.byte(i) == '/' || raw.byte(i) == '\\'
+            if is_sep {
+                if i == start { return .Err("path contains an empty segment") }
+                segs += 1u64
+                if segs > PG_MAX_SEGMENTS { return .Err("path exceeds maximum depth") }
+                let seg = raw[start..i].clone()
+                if path_safe.validate_leaf(seg) is .Err(pe) {
+                    return .Err("invalid path segment: ${pe.message()}")
+                }
+                if segs > 1u64 { out.push_byte('/') }
+                out.push_str(seg)
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        return .Ok((std.bytes.Bytes.into_str_lossy(move out), true))
+    }
+
+    if is_posix_abs {
+        if n == 1u64 { return .Err("bare filesystem root is not allowed") }
+        let end = if raw.byte(n - 1u64) == '/' { n - 1u64 } else { n }
+        if end <= 1u64 { return .Err("bare filesystem root is not allowed") }
+        let tail = raw[1u64..end].clone()
+        if path_safe.validate_rel_path_with(tail, PG_MAX_PATH_BYTES, path_safe.MAX_LEAF_BYTES, PG_MAX_SEGMENTS) is .Err(pe) {
+            return .Err("invalid path: ${pe.message()}")
+        }
+        return .Ok(("/$tail", true))
+    }
+
+    if !allow_relative {
+        return .Err("path must be an explicit absolute path inside an allowed root")
+    }
+    let end = if raw.byte(n - 1u64) == '/' { n - 1u64 } else { n }
+    if end == 0u64 { return .Err("path is empty") }
+    let rel = raw[0u64..end].clone()
+    if path_safe.validate_rel_path_with(rel, PG_MAX_PATH_BYTES, path_safe.MAX_LEAF_BYTES, PG_MAX_SEGMENTS) is .Err(pe) {
+        return .Err("invalid relative path: ${pe.message()}")
+    }
+    .Ok((rel, false))
+}
+
+/// Validates and normalizes an explicit human-granted directory root.
+/// Rejects relative paths, bare `/` or `C:/`, UNC paths, NUL, and `..`.
+pub fn normalize_fs_root(raw: str) -> Result<str, str> {
+    let (norm, is_abs) = normalize_fs_path(raw.trim(), false)?
+    if !is_abs { return .Err("allowed root must be absolute") }
+    .Ok(norm)
+}
+
+/// Matches a normalized absolute path against normalized explicit roots using
+/// strict segment boundaries (`/a/b` never matches `/a/bc`). Returns `(root, rel)`
+/// where `rel` is `""` when `norm_abs == root`.
+pub fn match_allowed_root(norm_abs: str, roots: [str]) -> Option<(str, str)> {
+    for i in 0u64..roots.len() {
+        let .Ok(root) = normalize_fs_root(roots[i]) else { continue }
+        if norm_abs == root {
+            return .Some((root, ""))
+        }
+        let rlen = root.len()
+        if norm_abs.len() > rlen && norm_abs.starts_with(root) && norm_abs.byte(rlen) == '/' {
+            let rel = norm_abs[(rlen + 1u64)..norm_abs.len()].clone()
+            if path_safe.is_valid_rel_path(rel) {
+                return .Some((root, rel))
+            }
+        }
+    }
+    .None
+}
+
+/// Validates one filesystem path value against `policy` and `access`.
+pub fn validate_path_value(
+    raw: str,
+    access: PathAccess,
+    field: str,
+    wants_overwrite: bool,
+    policy: PathPolicy,
+) -> Result<CheckedPath, PathGateErr> {
+    if !policy.trust.allows_fs_paths() {
+        return .Err(PathGateErr {
+            code: "local_only",
+            message: "Filesystem paths are only allowed in local CLI or approved desktop sessions; pass data_base64, asset_hash, blob_ref, or upload_id.",
+            field: field.clone(),
+            hint: "Remove '$field' or run from a local desktop/CLI session with an approved folder.",
+        })
+    }
+    if access is .Write && !policy.scope.allows(.Edit) {
+        return .Err(PathGateErr {
+            code: "forbidden_scope",
+            message: "Writing filesystem path '$field' requires 'edit' scope (have '${policy.scope.tag()}').",
+            field: field.clone(),
+            hint: "Read-scope sessions may only call byte-returning commands.",
+        })
+    }
+    let enforce_roots = match policy.trust {
+        .DesktopLoopback => true,
+        .LocalCli => policy.restrict_cli_roots || !policy.allow_read_roots.is_empty() || !policy.allow_write_roots.is_empty(),
+        .RemoteRelay | .BrowserLocal => true,
+    }
+    let allow_rel = (policy.trust is .LocalCli) && !enforce_roots
+    let (norm, is_abs) = match normalize_fs_path(raw, allow_rel) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(PathGateErr {
+            code: "forbidden_path",
+            message: "Rejected filesystem path in '$field': $msg",
+            field: field.clone(),
+            hint: "Use a clean path without '..', NUL bytes, UNC prefixes, or '.git' segments.",
+        }),
+    }
+    let matched_root = ""
+    let matched_rel = ""
+    if enforce_roots {
+        if !is_abs {
+            return .Err(PathGateErr {
+                code: "forbidden_path",
+                message: "Path in '$field' must be absolute and inside an explicitly granted ${access.tag()} folder.",
+                field: field.clone(),
+                hint: "Grant an explicit ${access.tag()} folder in Bleed before passing filesystem paths.",
+            })
+        }
+        let roots = match access {
+            .Read => policy.allow_read_roots.view_of(),
+            .Write => policy.allow_write_roots.view_of(),
+        }
+        let .Some((rt, rel)) = match_allowed_root(norm, roots) else {
+            return .Err(PathGateErr {
+                code: "forbidden_path",
+                message: "Path in '$field' is outside this session's explicitly granted ${access.tag()} roots.",
+                field: field.clone(),
+                hint: if roots.is_empty() {
+                    "No ${access.tag()} roots are granted to this session (there are no implicit roots)."
+                } else {
+                    "Choose a path inside an explicitly granted ${access.tag()} folder."
+                },
+            })
+        }
+        matched_root = rt
+        matched_rel = rel
+    }
+    let allow_overwrite = false
+    if access is .Write && wants_overwrite {
+        let owned = policy.created_files.contains(norm)
+        if !owned {
+            return .Err(PathGateErr {
+                code: "forbidden_overwrite",
+                message: "Cannot overwrite '$field': a session may only overwrite files it created.",
+                field: field.clone(),
+                hint: "Use conflict: 'fail', 'rename', or 'skip', or write to a new filename.",
+            })
+        }
+        allow_overwrite = true
+    }
+    .Ok(CheckedPath {
+        field: field.clone(),
+        access,
+        raw: raw.clone(),
+        normalized: norm,
+        root: matched_root,
+        rel: matched_rel,
+        allow_overwrite,
+        requires_nofollow: true,
+    })
+}
+
+priv fn pg_schema_access(schema: std.json.DocNode, field_path: str) -> Result<Option<PathAccess>, str> {
+    let .Some(xv) = schema.get("x-bleed-path") else { return .Ok(.None) }
+    let .Some(xs) = xv.as_str() else {
+        return .Err("x-bleed-path at '$field_path' must be \"read\" or \"write\"")
+    }
+    let .Some(acc) = PathAccess.from_tag(xs) else {
+        return .Err("invalid x-bleed-path '$xs' at '$field_path' (expected \"read\" or \"write\")")
+    }
+    .Ok(.Some(acc))
+}
+
+priv fn pg_collect_schema_paths(
+    schema: std.json.DocNode,
+    prefix: str,
+    depth: u32,
+    mut out: Vec<PathParamSpec>,
+) -> Result<(), str> {
+    if depth > PG_MAX_DEPTH || !schema.is_object() { return .Ok(()) }
+    if pg_schema_access(schema, prefix)? is .Some(acc) {
+        out.push(PathParamSpec { field_path: prefix.clone(), access: acc })
+    }
+    if schema.get("properties") is .Some(props) && props.is_object() {
+        let it = props.fields()
+        while it.next(props) is .Some(f) {
+            let k = f.key_str()
+            let next = if prefix.is_empty() { k } else { "$prefix.$k" }
+            pg_collect_schema_paths(f.value, next, depth + 1u32, mut out)?
+        }
+    }
+    if schema.get("items") is .Some(items) && items.is_object() {
+        let next = if prefix.is_empty() { "[]" } else { "$prefix[]" }
+        pg_collect_schema_paths(items, next, depth + 1u32, mut out)?
+    }
+    .Ok(())
+}
+
+/// Extracts every `"x-bleed-path"` annotation from a JSON Schema string.
+/// Fails if the schema is invalid JSON or uses a value other than `"read"`/`"write"`.
+pub fn extract_schema_path_params(params_schema: str) -> Result<Vec<PathParamSpec>, str> {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(sd) = (try std.json.Doc.parse_with(params_schema, opts)) else {
+        return .Err("invalid params_schema JSON")
+    }
+    let out: Vec<PathParamSpec> = []
+    pg_collect_schema_paths(sd.root(), "", 0u32, mut out)?
+    .Ok(move out)
+}
+
+/// Returns `true` when `params_schema` contains at least one `"x-bleed-path"` field.
+pub fn schema_has_path_params(params_schema: str) -> bool {
+    if !params_schema.contains("x-bleed-path") { return false }
+    match extract_schema_path_params(params_schema) {
+        .Ok(v) => !v.is_empty(),
+        .Err(_) => true, // Fail closed on malformed annotation.
+    }
+}
+
+priv fn pg_obj_wants_overwrite(obj: std.json.DocNode, inherited: bool) -> Result<bool, RpcErr> {
+    let wants = inherited
+    if obj.get("conflict") is .Some(cv) && !cv.is_null() {
+        let .Some(cs) = cv.as_str() else {
+            return .Err(err_hint("bad_args", "'conflict' must be a string", "conflict", "Valid values: fail, rename, skip, overwrite."))
+        }
+        let lo = std.text.ascii_lower_str(cs.trim())
+        match lo {
+            "fail" | "rename" | "skip" => { wants = false }
+            "overwrite" => { wants = true }
+            _ => return .Err(err_hint("bad_args", "Invalid conflict mode: '$cs'", "conflict", "Valid values: fail, rename, skip, overwrite.")),
+        }
+    }
+    if obj.get("overwrite") is .Some(ov) && !ov.is_null() {
+        if ov.as_bool() is .Some(b) {
+            if b { wants = true }
+        }
+    }
+    .Ok(wants)
+}
+
+priv fn pg_check_path_node(
+    val: std.json.DocNode,
+    access: PathAccess,
+    field: str,
+    wants_overwrite: bool,
+    policy: PathPolicy,
+    mut out: Vec<CheckedPath>,
+) -> Result<(), RpcErr> {
+    if val.is_null() { return .Ok(()) }
+    // Check host trust first so remote callers always receive `local_only` for any non-null path param.
+    if !policy.trust.allows_fs_paths() {
+        return .Err(err_hint(
+            "local_only",
+            "Filesystem paths are only allowed in local CLI or approved desktop sessions; pass data_base64, asset_hash, blob_ref, or upload_id.",
+            field,
+            "Remove '$field' or run from a local desktop/CLI session with an approved folder.",
+        ))
+    }
+    if val.as_str() is .Some(s) {
+        match validate_path_value(s, access, field, wants_overwrite, policy) {
+            .Ok(cp) => { out.push(move cp); return .Ok(()) }
+            .Err(e) => return .Err(pg_err_to_rpc(e)),
+        }
+    }
+    if val.is_array() {
+        for i in 0u64..val.len() {
+            let .Some(el) = val.at(i) else { continue }
+            if el.is_null() { continue }
+            let ef = "$field[$i]"
+            let .Some(s) = el.as_str() else {
+                return .Err(err_hint("bad_args", "Path entry '$ef' must be a string", ef, ""))
+            }
+            match validate_path_value(s, access, ef, wants_overwrite, policy) {
+                .Ok(cp) => out.push(move cp),
+                .Err(e) => return .Err(pg_err_to_rpc(e)),
+            }
+        }
+        return .Ok(())
+    }
+    .Err(err_hint("bad_args", "Path parameter '$field' must be a string", field, ""))
+}
+
+priv fn pg_walk_value(
+    cmd: str,
+    schema: std.json.DocNode,
+    val: std.json.DocNode,
+    prefix: str,
+    strict_unknown: bool,
+    inherited_overwrite: bool,
+    policy: PathPolicy,
+    depth: u32,
+    mut out: Vec<CheckedPath>,
+) -> Result<(), RpcErr> {
+    if depth > PG_MAX_DEPTH {
+        return .Err(bad_args("Parameter nesting depth exceeds limit"))
+    }
+    if val.is_null() || !schema.is_object() { return .Ok(()) }
+    let acc_opt = match pg_schema_access(schema, prefix) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err(err_of("internal", "Invalid schema for '$cmd': $msg")),
+    }
+    if acc_opt is .Some(acc) {
+        return pg_check_path_node(val, acc, prefix, inherited_overwrite, policy, mut out)
+    }
+    if val.is_object() {
+        let wants_ow = pg_obj_wants_overwrite(val, inherited_overwrite)?
+        let props_opt: Option<std.json.DocNode> = if schema.get("properties") is .Some(pr) && pr.is_object() { .Some(pr) } else { .None }
+        let allow_extra = if schema.get("additionalProperties") is .Some(ap) { ap.as_bool() ?? false } else { false }
+        let seen: Vec<str> = []
+        let it = val.fields()
+        while it.next(val) is .Some(f) {
+            let k = f.key_str()
+            let fp = if prefix.is_empty() { k.clone() } else { "$prefix.$k" }
+            if seen.contains(k) {
+                return .Err(err_hint("bad_args", "Duplicate parameter '$fp' is not allowed", fp, "Provide each parameter key at most once."))
+            }
+            seen.push(k.clone())
+            if props_opt is .Some(props) {
+                if props.get(k) is .Some(sub_schema) {
+                    pg_walk_value(cmd, sub_schema, f.value, fp, strict_unknown, wants_ow, policy, depth + 1u32, mut out)?
+                } else if strict_unknown && !allow_extra {
+                    let hint = if k == "out_path" || k == "out_dir" {
+                        "Use the edit-scoped *.save variant (for example io.export_save, io.package_save, or io.save_for_web_file) to write files."
+                    } else {
+                        "Call agent.schema for '$cmd' to inspect supported parameters."
+                    }
+                    return .Err(err_hint("unknown_param", "Unknown parameter '$fp' for '$cmd'", fp, hint))
+                }
+            }
+        }
+        return .Ok(())
+    }
+    if val.is_array() {
+        if schema.get("items") is .Some(item_schema) && item_schema.is_object() {
+            for i in 0u64..val.len() {
+                let .Some(el) = val.at(i) else { continue }
+                let fp = if prefix.is_empty() { "[$i]" } else { "$prefix[$i]" }
+                pg_walk_value(cmd, item_schema, el, fp, strict_unknown, inherited_overwrite, policy, depth + 1u32, mut out)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Validates `p` against `params_schema`, enforcing duplicate-key rejection,
+/// strict unknown-parameter rejection (when `strict_unknown` is true), and
+/// every `"x-bleed-path"` annotation (per path param, never per command).
+priv fn pg_check_schema_and_paths(
+    cmd: str,
+    params_schema: str,
+    p: std.json.DocNode,
+    strict_unknown: bool,
+    policy: PathPolicy,
+) -> Result<Vec<CheckedPath>, RpcErr> {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(sd) = (try std.json.Doc.parse_with(params_schema, opts)) else {
+        return .Err(err_of("internal", "Failed to parse params_schema for '$cmd'"))
+    }
+    let out: Vec<CheckedPath> = []
+    pg_walk_value(cmd, sd.root(), p, "", strict_unknown, false, policy, 0u32, mut out)?
+    .Ok(move out)
+}
+
+/// Builds the authoritative `PathPolicy` for this call. Registered sessions
+/// ALWAYS take `trust`, split roots, and `created_files` from `SessionStore`.
+priv fn pg_policy_for(ctx: AgentCtx, sessions: SessionStore) -> PathPolicy {
+    if !ctx.agent_sid.is_empty() && sessions.find_by_sid(ctx.agent_sid) is .Some(si) {
+        let ss = sessions.sessions[si]
+        let eff_scope = if ss.scope.allows(ctx.scope) { ctx.scope } else { ss.scope }
+        return PathPolicy {
+            trust: ss.trust,
+            scope: eff_scope,
+            allow_read_roots: ss.allow_read_roots.clone(),
+            allow_write_roots: ss.allow_write_roots.clone(),
+            created_files: ss.created_files.clone(),
+            restrict_cli_roots: ctx.restrict_cli_roots,
+        }
+    }
+    PathPolicy {
+        trust: ctx.trust,
+        scope: ctx.scope,
+        allow_read_roots: ctx.allow_read_roots.clone(),
+        allow_write_roots: ctx.allow_write_roots.clone(),
+        created_files: [],
+        restrict_cli_roots: ctx.restrict_cli_roots,
+    }
+}
+
+/// Returns the authoritative `HostTrust` for `ctx` (registered session wins).
+priv fn pg_trust_for(ctx: AgentCtx, sessions: SessionStore) -> HostTrust {
+    if !ctx.agent_sid.is_empty() && sessions.find_by_sid(ctx.agent_sid) is .Some(si) {
+        return sessions.sessions[si].trust
+    }
+    ctx.trust
+}
+
+/// Returns the authoritative `CatalogGrant` for `ctx` (empty by default).
+priv fn pg_grant_for(ctx: AgentCtx, sessions: SessionStore) -> Option<CatalogGrant> {
+    if !ctx.agent_sid.is_empty() && sessions.find_by_sid(ctx.agent_sid) is .Some(si) {
+        return sessions.sessions[si].catalog_grant.clone()
+    }
+    .None
+}
+
+priv fn pg_has_target_item_id(p: std.json.DocNode) -> bool {
+    if !p.is_object() { return false }
+    if p.get("target") is .Some(tv) && tv.is_object() {
+        if tv.get("item_id") is .Some(iv) && !iv.is_null() { return true }
+    }
+    if p.get("targets") is .Some(arr) && arr.is_array() {
+        let n = if arr.len() > 1_024u64 { 1_024u64 } else { arr.len() }
+        for i in 0u64..n {
+            if arr.at(i) is .Some(el) && el.is_object() {
+                if el.get("item_id") is .Some(iv) && !iv.is_null() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn pg_is_catalog_read_name(canon: str) -> bool {
+    match canon {
+        "catalog.get" | "catalog.query" | "catalog.search" | "catalog.list" |
+        "catalog.stats" | "catalog.status" | "catalog.verify" | "catalog.export_bundle" => true,
+        _ => false,
+    }
+}
+
+priv fn pg_extract_i64(n: std.json.DocNode, k: str) -> Option<i64> {
+    if n.get(k) is .Some(v) && !v.is_null() {
+        return v.as_i64()
+    }
+    .None
+}
+
+/// Enforces the C-C1 catalog permission boundary and cross-document isolation.
+priv fn pg_check_catalog_and_boundary(
+    canon: str,
+    p: std.json.DocNode,
+    trust: HostTrust,
+    grant: Option<CatalogGrant>,
+    active_catalog_id: str,
+    known_scope: Option<Scope>,
+) -> Result<(), RpcErr> {
+    let sandboxed = !trust.is_local_host() // RemoteRelay or BrowserLocal
+    if sandboxed {
+        if canon == "catalog.open" {
+            return .Err(err_hint("local_only", "catalog.open is not allowed from a remote or browser-local session.", "cmd", commands.LIBRARY_PRIVACY_COPY))
+        }
+        if canon == "io.open" {
+            return .Err(err_hint("local_only", "Opening another document is not allowed from a remote or browser-local document session.", "cmd", "Use io.place to place content into the active document, or open from a local session."))
+        }
+        if canon == "history.snapshot_to_doc" {
+            return .Err(err_hint("local_only", "history.snapshot_to_doc is not allowed from a remote or browser-local document session.", "cmd", "Use history.snapshot and history.restore within the active document."))
+        }
+        if canon == "io.import" {
+            let intent = std.text.ascii_lower_str((j_str(p, "intent") ?? "").trim())
+            if intent == "open" {
+                return .Err(err_hint("local_only", "io.import with intent 'open' is not allowed from a remote or browser-local document session.", "intent", "Use intent 'place' or 'source_layer' instead."))
+            }
+        }
+        if canon == "action.batch" {
+            let src_tag = std.text.ascii_lower_str((j_str(p, "source") ?? "").trim())
+            if src_tag == "open_docs" {
+                return .Err(err_hint("local_only", "action.batch with source 'open_docs' is not allowed from a remote or browser-local document session.", "source", ""))
+            }
+        }
+        if canon == "ui.set" {
+            let scr = std.text.ascii_lower_str((j_str(p, "screen") ?? "").trim())
+            if scr == "library" {
+                return .Err(err_hint("local_only", "Switching to the Library screen is not allowed from a remote or browser-local document session.", "screen", commands.LIBRARY_PRIVACY_COPY))
+            }
+            if scr == "files" {
+                return .Err(err_hint("local_only", "Switching to the Files screen is not allowed from a remote or browser-local document session.", "screen", ""))
+            }
+        }
+    }
+
+    let is_cat_cmd = canon.starts_with("catalog.")
+    let is_cat_import = canon == "io.import" && std.text.ascii_lower_str((j_str(p, "intent") ?? "").trim()) == "catalog"
+    let has_item_id = pg_has_target_item_id(p)
+    if !is_cat_cmd && !is_cat_import && !has_item_id {
+        return .Ok(())
+    }
+    if trust is .LocalCli {
+        return .Ok(())
+    }
+    let .Some(g) = grant else {
+        return .Err(err_hint(
+            "catalog_grant_required",
+            "Library access requires an explicit human-granted catalog_grant on this session.",
+            "catalog_grant",
+            commands.LIBRARY_PRIVACY_COPY,
+        ))
+    }
+    if g.catalog_id.is_empty() {
+        return .Err(err_hint(
+            "catalog_grant_required",
+            "Session catalog_grant has no library ID.",
+            "catalog_grant",
+            commands.LIBRARY_PRIVACY_COPY,
+        ))
+    }
+    let req_cat = j_str(p, "catalog_id") ?? ""
+    if req_cat.is_empty() && p.get("target") is .Some(tv) && tv.is_object() {
+        req_cat = j_str(tv, "catalog_id") ?? ""
+    }
+    if req_cat.is_empty() {
+        req_cat = active_catalog_id.clone()
+    }
+    if !req_cat.is_empty() && g.catalog_id != req_cat {
+        return .Err(err_hint(
+            "catalog_grant_required",
+            "Session catalog_grant does not cover the requested library.",
+            "catalog_id",
+            commands.LIBRARY_PRIVACY_COPY,
+        ))
+    }
+    let need: Scope = match known_scope {
+        .Some(sc) => sc,
+        .None => if pg_is_catalog_read_name(canon) { Scope.Read } else { Scope.Edit },
+    }
+    if !g.scope.allows(need) {
+        return .Err(err_hint(
+            "forbidden_scope",
+            "Session catalog_grant requires '${need.tag()}' scope (have '${g.scope.tag()}').",
+            "catalog_grant",
+            "",
+        ))
+    }
+    let col_opt: Option<i64> = if pg_extract_i64(p, "collection_id") is .Some(c) {
+        .Some(c)
+    } else if pg_extract_i64(p, "album_id") is .Some(a) {
+        .Some(a)
+    } else if p.get("target") is .Some(tv) && tv.is_object() {
+        if pg_extract_i64(tv, "collection_id") is .Some(c) { .Some(c) } else { pg_extract_i64(tv, "album_id") }
+    } else {
+        .None
+    }
+    if col_opt is .Some(cid) && !g.allows_collection(cid) {
+        return .Err(err_hint(
+            "catalog_grant_required",
+            "Session catalog_grant does not include album $cid.",
+            "album_id",
+            "",
+        ))
+    }
+    .Ok(())
+}
+
+/// Returns `true` when `(canon, p)` mutates user-global (profile-wide) state (A-M37).
+priv fn pg_is_user_global_write(canon: str, flags: CmdFlags, p: std.json.DocNode) -> bool {
+    if canon == "workspace.preset" {
+        let op = std.text.ascii_lower_str((j_str(p, "op") ?? "").trim())
+        return op != "list" && op != "export"
+    }
+    if canon == "workspace.shortcuts" {
+        let op = std.text.ascii_lower_str((j_str(p, "op") ?? "").trim())
+        return op != "list"
+    }
+    if canon == "ui.set" {
+        if !p.is_object() { return false }
+        let it = p.fields()
+        while it.next(p) is .Some(f) {
+            if f.key_str() == "toolkit" && !f.value.is_null() { return true }
+        }
+        return false
+    }
+    if w4_is_user_global_write(canon, flags, p) { return true }
+    if flags.mutates_prefs { return true }
+    let sc = std.text.ascii_lower_str((j_str(p, "scope") ?? "").trim())
+    match canon {
+        "limits.set_budget" | "limits.set_prefs" |
+        "workspace.set" | "workspace.toolbar" | "workspace.sidebar" |
+        "workspace.reset" | "workspace.import" |
+        "icc.delete" | "swatch.delete_book" | "swatch.install_book" => true,
+        "icc.import" | "style.swatch_book" => sc == "user",
+        "io.import" => {
+            let intent = std.text.ascii_lower_str((j_str(p, "intent") ?? "").trim())
+            intent == "install_preset" && (sc.is_empty() || sc == "user")
+        }
+        _ => sc == "user" && (canon.ends_with(".import") || canon.ends_with(".install") || canon.ends_with(".delete")),
+    }
+}
+
+/// Enforces A-M37: user-global mutations require a local OS session
+/// (`DesktopLoopback` or `LocalCli`) or an explicit host-stamped human confirmation.
+/// Never reads confirmation flags from RPC request JSON.
+priv fn pg_check_user_global(
+    canon: str,
+    flags: CmdFlags,
+    p: std.json.DocNode,
+    ctx: AgentCtx,
+    mut sessions: SessionStore,
+) -> Result<(), RpcErr> {
+    if !pg_is_user_global_write(canon, flags, p) { return .Ok(()) }
+    let trust = pg_trust_for(ctx, sessions)
+    if trust.is_local_host() { return .Ok(()) }
+    if ctx.human_confirmed_global { return .Ok(()) }
+    if !ctx.agent_sid.is_empty() && sessions.consume_user_global_confirm(ctx.agent_sid, canon) {
+        return .Ok(())
+    }
+    .Err(err_hint(
+        "confirmation_required",
+        "Command '$canon' changes user-global preferences and requires a local session or explicit human confirmation.",
+        "scope",
+        "Approve this change in Bleed or run it from a local desktop or CLI session.",
+    ))
+}
+
+/// Returns `true` when GPS, camera serials, and `legacy_abs_path` must be
+/// stripped from catalog/metadata responses for `(trust, grant)` (C-C1).
+pub fn should_strip_catalog_private(trust: HostTrust, grant: Option<CatalogGrant>) -> bool {
+    if trust is .LocalCli { return false }
+    if grant is .Some(g) && g.allow_gps { return false }
+    true
+}
+
+priv fn pg_is_private_catalog_key(k: str) -> bool {
+    match k {
+        "gps" | "gps_lat" | "gps_lon" | "gps_alt" | "has_gps" |
+        "latitude" | "longitude" | "altitude" |
+        "camera_serial" | "body_serial" | "lens_serial" | "serial_number" |
+        "legacy_abs_path" => true,
+        _ => false,
+    }
+}
+
+priv fn pg_push_stripped_json(node: std.json.DocNode, depth: u32, mut out: std.bytes.Bytes) {
+    if depth > PG_MAX_DEPTH {
+        out.push_str("null")
+        return
+    }
+    if node.is_object() {
+        out.push_byte('{')
+        let first = true
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            let k = f.key_str()
+            if pg_is_private_catalog_key(k) { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            doc.push_json_str(mut out, k)
+            out.push_byte(':')
+            pg_push_stripped_json(f.value, depth + 1u32, mut out)
+        }
+        out.push_byte('}')
+        return
+    }
+    if node.is_array() {
+        out.push_byte('[')
+        for i in 0u64..node.len() {
+            if i > 0u64 { out.push_byte(',') }
+            if node.at(i) is .Some(el) {
+                pg_push_stripped_json(el, depth + 1u32, mut out)
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_byte(']')
+        return
+    }
+    out.push_bytes(node.raw_bytes())
+}
+
+/// Strips GPS, camera serial numbers, and `legacy_abs_path` from a JSON payload
+/// unless `trust == .LocalCli` or `grant.allow_gps == true` (C-C1).
+pub fn strip_catalog_private_json(json: str, trust: HostTrust, grant: Option<CatalogGrant>) -> str {
+    if !should_strip_catalog_private(trust, grant) { return json.clone() }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(json, opts)) else { return "{}" }
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    pg_push_stripped_json(jd.root(), 0u32, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Returns `true` if the leaf filename of `raw` is `rules.json` (case-insensitive, RED-18).
+priv fn pg_is_rules_json_name(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    let start: u64 = 0u64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == '/' || b == '\\' { start = i + 1u64 }
+    }
+    if start >= t.len() { return false }
+    let raw_leaf = t[start..t.len()].clone()
+    let leaf = std.text.ascii_lower_str(raw_leaf)
+    leaf == "rules.json"
+}
+
+// ============================================================================
+// Inline tests (C-C1, C-C2, A-M37, C-M18)
+// ============================================================================
+
+priv fn pg_test_build_path_params_json(field_path: str, val: str) -> str {
+    // Supports top-level `foo` and nested `items[].path` / `a.b`.
+    if field_path == "items[].path" {
+        return "{\"items\":[{\"path\":${doc.json_escape(val)}}]}"
+    }
+    let dot: Option<u64> = .None
+    for i in 0u64..field_path.len() {
+        if field_path.byte(i) == '.' { dot = .Some(i); break }
+    }
+    if dot is .Some(di) {
+        let head = field_path[0u64..di].clone()
+        let tail = field_path[(di + 1u64)..field_path.len()].clone()
+        let inner = pg_test_build_path_params_json(tail, val)
+        if head.ends_with("[]") {
+            let k = head[0u64..(head.len() - 2u64)].clone()
+            return "{${doc.json_escape(k)}:[$inner]}"
+        }
+        return "{${doc.json_escape(head)}:$inner}"
+    }
+    if field_path.ends_with("[]") {
+        let k = field_path[0u64..(field_path.len() - 2u64)].clone()
+        return "{${doc.json_escape(k)}:[${doc.json_escape(val)}]}"
+    }
+    "{${doc.json_escape(field_path)}:${doc.json_escape(val)}}"
+}
+
+test "path_gate: per-path-param local_only, Read cannot write, split roots, overwrite, and traversal (C-C2)" {
+    let d = doc.Doc.new("pg1", "PathGate", 1u64)
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let now = 5_000u64
+
+    // 1. Every single x-bleed-path parameter in command_catalog() MUST fail with local_only
+    //    on BOTH RemoteRelay and BrowserLocal (even with Edit scope).
+    let cat = command_catalog()
+    let tested_params: u64 = 0u64
+    let trusts: [HostTrust; 2] = [.RemoteRelay, .BrowserLocal]
+    for i in 0u64..cat.len() {
+        let sp = cat[i]
+        let .Ok(pps) = extract_schema_path_params(sp.params_schema) else { assert false; return }
+        if !pps.is_empty() {
+            assert sp.flags.local_path_param
+            assert sp.flags.strict_params
+        }
+        if sp.flags.local_path_param {
+            assert !pps.is_empty()
+        }
+        for j in 0u64..pps.len() {
+            // No Read or Comment command may ever declare a write path.
+            if pps[j].access is .Write {
+                assert sp.scope is .Edit
+            }
+            let pj = pg_test_build_path_params_json(pps[j].field_path, "/Users/test/file.png")
+            let req = "{\"v\":1,\"id\":1,\"cmd\":${doc.json_escape(sp.name)},\"params\":$pj}"
+            for ti in 0u64..trusts.len {
+                let ctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, trust: trusts[ti], now_ms: now }
+                let rep = dispatch_rpc(req, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+                assert rep.contains(r#""code":"local_only""#)
+            }
+            tested_params += 1u64
+        }
+    }
+    assert tested_params >= 8u64 // inspect.path, import.items[].path, open.path, place.path, export_save.out_path, package_save.{out_path,out_dir}, save_for_web_file.out_path
+    assert sessions.jobs.len() == 0u64
+
+    // 2. Non-path calls to L-flagged commands still work remotely (per-param, not per-command, C-M18).
+    let rctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, trust: .RemoteRelay, now_ms: now }
+    let r_ok = dispatch_rpc(r#"{"v":1,"id":2,"cmd":"io.probe","params":{"name":"photo.png","size":1024}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_ok.contains(r#""ok":true"#) && r_ok.contains(r#""format":"png""#)
+
+    // 3. Registered session trust is authoritative and cannot be escalated via ctx or envelope JSON.
+    let tok_rem = "bda_remote_secret_000000000000000000"
+    assert sessions.register("sid_rem", "Remote", .Edit, hash_token_hex(tok_rem), 10u64, now, now + 60_000u64)
+    assert sessions.trust_of("sid_rem") is .RemoteRelay
+    assert !sessions.add_read_root("sid_rem", "/Users/test/in")
+    let spoof_ctx = AgentCtx {
+        page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_rem",
+        trust: .LocalCli, allow_read_roots: ["/Users/test/in"], now_ms: now,
+    }
+    let spoof_rep = dispatch_rpc(r#"{"v":1,"id":3,"trust":"local_cli","cmd":"io.inspect","params":{"path":"/Users/test/in/a.png"}}"#, mut spoof_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert spoof_rep.contains(r#""code":"local_only""#)
+    assert spoof_ctx.trust is .RemoteRelay
+
+    let mcp_b = McpBridge.new()
+    let env_rep = dispatch_envelope(
+        r#"{"__bd_sid":"sid_rem","__bd_kind":"rpc","__bd_trust":"local_cli","body":{"v":1,"id":4,"cmd":"io.inspect","params":{"path":"/Users/test/in/a.png"}}}"#,
+        mut spoof_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut mcp_b,
+    )
+    assert env_rep.contains(r#""code":"local_only""#)
+
+    // local_qa gets BrowserLocal (still no OS paths).
+    let qa_ctx = AgentCtx { page_id: d.pages[0u64], trust: .LocalCli, now_ms: now }
+    let qa_rep = dispatch_envelope(
+        r#"{"__bd_local_qa":true,"__bd_kind":"rpc","body":{"v":1,"id":5,"cmd":"io.inspect","params":{"path":"/Users/test/in/a.png"}}}"#,
+        mut qa_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut mcp_b,
+    )
+    assert qa_rep.contains(r#""code":"local_only""#)
+    assert qa_ctx.trust is .BrowserLocal
+
+    // 4. DesktopLoopback has NO implicit roots; split read/write roots are enforced strictly.
+    assert sessions.register_with_trust("sid_desk", "Desk", .Edit, hash_token_hex("bda_desk_1"), 20u64, now, now + 60_000u64, .DesktopLoopback)
+    let dctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_desk", now_ms: now }
+    let no_root_r = dispatch_rpc(r#"{"v":1,"id":6,"cmd":"io.inspect","params":{"path":"/Users/test/in/a.png"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert no_root_r.contains(r#""code":"forbidden_path""#)
+    let no_root_w = dispatch_rpc(r#"{"v":1,"id":7,"cmd":"io.export_save","params":{"format":"png","out_path":"/Users/test/out/a.png"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert no_root_w.contains(r#""code":"forbidden_path""#)
+
+    // Reject bare roots, relative roots, UNC, and traversal roots.
+    assert !sessions.add_read_root("sid_desk", "/")
+    assert !sessions.add_read_root("sid_desk", "C:/")
+    assert !sessions.add_read_root("sid_desk", "relative/dir")
+    assert !sessions.add_read_root("sid_desk", "\\\\server\\share")
+    assert !sessions.add_read_root("sid_desk", "/Users/test/../etc")
+    assert sessions.set_fs_roots("sid_desk", ["/Users/test/in/"], ["/Users/test/out"])
+
+    // Read root cannot write; write root cannot read; sibling prefix cannot match.
+    let rw_cross = dispatch_rpc(r#"{"v":1,"id":8,"cmd":"io.export_save","params":{"format":"png","out_path":"/Users/test/in/a.png"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert rw_cross.contains(r#""code":"forbidden_path""#)
+    let wr_cross = dispatch_rpc(r#"{"v":1,"id":9,"cmd":"io.inspect","params":{"path":"/Users/test/out/a.png"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert wr_cross.contains(r#""code":"forbidden_path""#)
+    let sib = dispatch_rpc(r#"{"v":1,"id":10,"cmd":"io.inspect","params":{"path":"/Users/test/in2/a.png"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert sib.contains(r#""code":"forbidden_path""#)
+
+    // Traversal, NUL, control char, UNC, backslash, tilde, .git, reserved name, duplicate key.
+    let bad_paths: [str; 10] = [
+        "/Users/test/in/../out/a.png",
+        "/Users/test/in/./a.png",
+        "/Users/test/in//a.png",
+        "/Users/test/in/.git/config",
+        "/Users/test/in/CON.png",
+        "/Users/test/in/a\\b.png",
+        "\\\\server\\share\\a.png",
+        "//server/share/a.png",
+        "~/a.png",
+        "C:relative.png",
+    ]
+    for bi in 0u64..bad_paths.len {
+        let req = "{\"v\":1,\"id\":11,\"cmd\":\"io.inspect\",\"params\":{\"path\":${doc.json_escape(bad_paths[bi])}}}"
+        let br = dispatch_rpc(req, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+        assert br.contains(r#""code":"forbidden_path""#)
+    }
+    let nul_rep = dispatch_rpc(r#"{"v":1,"id":12,"cmd":"io.inspect","params":{"path":"/Users/test/in/a\u0000.png"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert nul_rep.contains(r#""code":"forbidden_path""#)
+    let dup_rep = dispatch_rpc(r#"{"v":1,"id":13,"cmd":"io.inspect","params":{"path":"/Users/test/in/a.png","path":"/etc/passwd"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert dup_rep.contains(r#""code":"bad_args""#)
+
+    // Valid read and write inside granted roots succeed and mark requires_nofollow.
+    let ok_r = dispatch_rpc(r#"{"v":1,"id":14,"cmd":"io.inspect","params":{"path":"/Users/test/in/sub/a.png"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ok_r.contains(r#""ok":true"#) && ok_r.contains(r#""job_id":"job_"#)
+    assert dctx.pending_jobs[0u64].checked_paths[0u64].root == "/Users/test/in"
+    assert dctx.pending_jobs[0u64].checked_paths[0u64].rel == "sub/a.png"
+    assert dctx.pending_jobs[0u64].checked_paths[0u64].requires_nofollow
+
+    // 5. Overwrite forbidden on non-session files; allowed only for files created by THIS session.
+    let ow_deny = dispatch_rpc(r#"{"v":1,"id":15,"cmd":"io.export_save","params":{"format":"png","out_path":"/Users/test/out/orig.png","conflict":"overwrite"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ow_deny.contains(r#""code":"forbidden_overwrite""#)
+    assert sessions.record_created_file("sid_desk", "/Users/test/out/mine.png")
+    let ow_ok = dispatch_rpc(r#"{"v":1,"id":16,"cmd":"io.export_save","params":{"format":"png","out_path":"/Users/test/out/mine.png","conflict":"overwrite"}}"#, mut dctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ow_ok.contains(r#""ok":true"#)
+    // Another session still cannot overwrite sid_desk's file.
+    assert sessions.register_with_trust("sid_desk2", "Desk2", .Edit, hash_token_hex("bda_desk_2"), 21u64, now, now + 60_000u64, .DesktopLoopback)
+    assert sessions.add_write_root("sid_desk2", "/Users/test/out")
+    let dctx2 = AgentCtx { page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_desk2", now_ms: now }
+    let ow_other = dispatch_rpc(r#"{"v":1,"id":17,"cmd":"io.export_save","params":{"format":"png","out_path":"/Users/test/out/mine.png","conflict":"overwrite"}}"#, mut dctx2, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ow_other.contains(r#""code":"forbidden_overwrite""#)
+
+    // 6. Read (and Comment) scope can NEVER write files, even with write roots or LocalCli.
+    assert sessions.register_with_trust("sid_ro", "RO", .Read, hash_token_hex("bda_ro_1"), 22u64, now, now + 60_000u64, .DesktopLoopback)
+    assert sessions.add_write_root("sid_ro", "/Users/test/out")
+    let ro_ctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_ro", now_ms: now } // clamped to .Read!
+    assert dispatch_rpc(r#"{"v":1,"id":18,"cmd":"io.export_save","params":{"format":"png","out_path":"/Users/test/out/x.png"}}"#, mut ro_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"forbidden_scope""#)
+    assert dispatch_rpc(r#"{"v":1,"id":19,"cmd":"io.package_save","params":{"out_dir":"/Users/test/out"}}"#, mut ro_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"forbidden_scope""#)
+    assert dispatch_rpc(r#"{"v":1,"id":20,"cmd":"io.save_for_web_file","params":{"format":"png24","out_path":"/Users/test/out/x.png"}}"#, mut ro_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"forbidden_scope""#)
+    // Byte-returning Read commands reject out_path / out_dir as unknown_param.
+    assert dispatch_rpc(r#"{"v":1,"id":21,"cmd":"io.export","params":{"format":"svg","out_path":"/Users/test/out/x.svg"}}"#, mut ro_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unknown_param""#)
+    assert dispatch_rpc(r#"{"v":1,"id":22,"cmd":"io.package","params":{"out_dir":"/Users/test/out"}}"#, mut ro_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unknown_param""#)
+    assert dispatch_rpc(r#"{"v":1,"id":23,"cmd":"io.save_for_web","params":{"format":"svg","out_path":"/Users/test/out/x.svg"}}"#, mut ro_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unknown_param""#)
+    // Direct validate_path_value defense-in-depth on LocalCli with Read/Comment scope.
+    let ro_pol = PathPolicy { trust: .LocalCli, scope: .Read }
+    assert validate_path_value("/Users/test/out/x.png", .Write, "out_path", false, ro_pol) is .Err(e1) && e1.code == "forbidden_scope"
+    let cm_pol = PathPolicy { trust: .LocalCli, scope: .Comment }
+    assert validate_path_value("/Users/test/out/x.png", .Write, "out_path", false, cm_pol) is .Err(e2) && e2.code == "forbidden_scope"
+
+    // 7. Unknown-param rejection on ALL strict_params / x-bleed-path commands (incl. nested).
+    let cli_ctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, trust: .LocalCli, now_ms: now }
+    let strict_checked: u64 = 0u64
+    for i in 0u64..cat.len() {
+        let sp = cat[i]
+        if !sp.flags.strict_params && !sp.flags.local_path_param { continue }
+        let req = "{\"v\":1,\"id\":24,\"cmd\":${doc.json_escape(sp.name)},\"params\":{\"__unknown_field_xyz\":1}}"
+        let ur = dispatch_rpc(req, mut cli_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+        assert ur.contains(r#""code":"unknown_param""#)
+        strict_checked += 1u64
+    }
+    assert strict_checked >= 39u64 // 5 job + 19 suite + 15 io
+    let nested_u = dispatch_rpc(r#"{"v":1,"id":25,"cmd":"io.import","params":{"items":[{"name":"a.png","data_base64":"AA==","sneaky_path":"/etc/passwd"}]}}"#, mut cli_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert nested_u.contains(r#""code":"unknown_param""#)
+
+    // 8. batch.run enforces x-bleed-path on inner steps (cannot bypass via batch).
+    let b_rep = dispatch_rpc(r#"{"v":1,"id":26,"cmd":"batch.run","params":{"allow_async":true,"commands":[{"cmd":"io.inspect","params":{"path":"/Users/test/in/a.png"}}]}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert b_rep.contains(r#""code":"local_only""#)
+
+    // 9. Windows drive normalization works when matching a granted Windows root.
+    let win_pol = PathPolicy { trust: .DesktopLoopback, scope: .Read, allow_read_roots: ["C:\\Users\\Alice\\Photos"] }
+    assert validate_path_value("c:\\Users\\Alice\\Photos\\shot.dng", .Read, "path", false, win_pol) is .Ok(wcp) && wcp.rel == "shot.dng"
+    assert validate_path_value("C:\\Users\\Alice\\Photos2\\shot.dng", .Read, "path", false, win_pol) is .Err(_)
+}
+
+test "path_gate: catalog_grant (C-C1), privacy stripping, and user-global guard (A-M37)" {
+    let d = doc.Doc.new("pg2", "CatalogAndGlobal", 1u64)
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let now = 10_000u64
+
+    assert sessions.register("sid_r", "Rem", .Edit, hash_token_hex("bda_r"), 1u64, now, now + 60_000u64)
+    assert sessions.catalog_grant_of("sid_r") is .None
+    let rctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_r", now_ms: now }
+
+    // Missing catalog_grant fails on catalog.*, target.item_id, targets[].item_id, and io.import(intent=catalog).
+    assert dispatch_rpc(r#"{"v":1,"id":1,"cmd":"catalog.query","params":{}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"catalog_grant_required""#)
+    assert dispatch_rpc(r#"{"v":1,"id":2,"cmd":"doc.info","params":{"target":{"item_id":42}}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"catalog_grant_required""#)
+    assert dispatch_rpc(r#"{"v":1,"id":3,"cmd":"doc.info","params":{"targets":[{"item_id":42}]}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"catalog_grant_required""#)
+    assert dispatch_rpc(r#"{"v":1,"id":4,"cmd":"io.import","params":{"intent":"catalog","items":[{"name":"a.jpg","data_base64":"AA=="}]}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"catalog_grant_required""#)
+
+    // Cross-document / library screen boundary refused on RemoteRelay and BrowserLocal.
+    let bctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, trust: .BrowserLocal, now_ms: now }
+    let blocked_reqs: [str; 7] = [
+        r#"{"v":1,"id":10,"cmd":"catalog.open","params":{}}"#,
+        r#"{"v":1,"id":11,"cmd":"io.open","params":{"name":"a.bleed","data_base64":"AA=="}}"#,
+        r#"{"v":1,"id":12,"cmd":"io.import","params":{"intent":"open","items":[{"name":"a.png","data_base64":"AA=="}]}}"#,
+        r#"{"v":1,"id":13,"cmd":"action.batch","params":{"source":"open_docs"}}"#,
+        r#"{"v":1,"id":14,"cmd":"history.snapshot_to_doc","params":{}}"#,
+        r#"{"v":1,"id":15,"cmd":"ui.set","params":{"screen":"library"}}"#,
+        r#"{"v":1,"id":16,"cmd":"ui.set","params":{"screen":"files"}}"#,
+    ]
+    for i in 0u64..blocked_reqs.len {
+        assert dispatch_rpc(blocked_reqs[i], mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"local_only""#)
+        assert dispatch_rpc(blocked_reqs[i], mut bctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"local_only""#)
+    }
+
+    // Read-only grant for cat-1, album [7]: blocks wrong catalog, wrong album, and Edit; allows matching Read.
+    assert !sessions.set_catalog_grant("sid_r", .Some(CatalogGrant { catalog_id: "   " }))
+    assert sessions.set_catalog_grant("sid_r", .Some(CatalogGrant { catalog_id: "cat-1", scope: .Read, collections: [7i64] }))
+    assert dispatch_rpc(r#"{"v":1,"id":20,"cmd":"doc.info","params":{"target":{"item_id":1,"catalog_id":"cat-2"}}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"catalog_grant_required""#)
+    assert dispatch_rpc(r#"{"v":1,"id":21,"cmd":"doc.info","params":{"target":{"item_id":1,"catalog_id":"cat-1","album_id":99}}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"catalog_grant_required""#)
+    assert dispatch_rpc(r#"{"v":1,"id":22,"cmd":"io.import","params":{"intent":"catalog","catalog_id":"cat-1","items":[{"name":"a.jpg","data_base64":"AA=="}]}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"forbidden_scope""#)
+    assert dispatch_rpc(r#"{"v":1,"id":23,"cmd":"doc.info","params":{"target":{"item_id":1,"catalog_id":"cat-1","album_id":7}}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+
+    // Privacy stripping (GPS, serials, legacy_abs_path).
+    let raw_meta = r#"{"id":1,"title":"Coast","gps":{"lat":1,"lon":2},"gps_lat":37.7,"camera_serial":"SN123","lens_serial":"LS9","legacy_abs_path":"/Users/a/x.dng","nested":[{"body_serial":"B1","ok":true}]}"#
+    let stripped = strip_catalog_private_json(raw_meta, .RemoteRelay, sessions.catalog_grant_of("sid_r"))
+    assert stripped.contains("Coast") && stripped.contains(r#""ok":true"#)
+    assert !stripped.contains("gps") && !stripped.contains("SN123") && !stripped.contains("LS9") && !stripped.contains("B1") && !stripped.contains("legacy_abs_path")
+    let kept_cli = strip_catalog_private_json(raw_meta, .LocalCli, .None)
+    assert kept_cli.contains("SN123") && kept_cli.contains("legacy_abs_path")
+    let kept_gps = strip_catalog_private_json(raw_meta, .RemoteRelay, .Some(CatalogGrant { catalog_id: "cat-1", allow_gps: true }))
+    assert kept_gps.contains("SN123") && kept_gps.contains("gps_lat")
+
+    // A-M37: user-global writes refused on RemoteRelay unless host stamps a one-shot confirmation.
+    let global_reqs: [str; 9] = [
+        r#"{"v":1,"id":30,"cmd":"limits.set_budget","params":{"ram_budget_bytes":134217728}}"#,
+        r#"{"v":1,"id":31,"cmd":"limits.set_prefs","params":{"off":true}}"#,
+        r#"{"v":1,"id":32,"cmd":"workspace.set","params":{"toolkit":"full"}}"#,
+        r#"{"v":1,"id":33,"cmd":"workspace.preset","params":{"op":"save","name":"Mine"}}"#,
+        r#"{"v":1,"id":34,"cmd":"workspace.toolbar","params":{"reset":true}}"#,
+        r#"{"v":1,"id":35,"cmd":"workspace.sidebar","params":{"reset":true}}"#,
+        r#"{"v":1,"id":36,"cmd":"workspace.shortcuts","params":{"op":"keyset","keyset":"classic-photo"}}"#,
+        r#"{"v":1,"id":37,"cmd":"workspace.reset","params":{}}"#,
+        r#"{"v":1,"id":45,"cmd":"ui.set","params":{"toolkit":"full"}}"#,
+    ]
+    for i in 0u64..global_reqs.len {
+        assert dispatch_rpc(global_reqs[i], mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"confirmation_required""#)
+    }
+    // ui.set without toolkit stays allowed on RemoteRelay; null toolkit is rejected as bad_args, not confirmation_required.
+    assert dispatch_rpc(r#"{"v":1,"id":46,"cmd":"ui.set","params":{"mode":"photo"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert dispatch_rpc(r#"{"v":1,"id":47,"cmd":"ui.set","params":{"toolkit":null}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"bad_args""#)
+    // Read-only ops on workspace.preset / workspace.shortcuts and doc-scoped preset import stay allowed.
+    assert dispatch_rpc(r#"{"v":1,"id":38,"cmd":"workspace.preset","params":{"op":"list"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert dispatch_rpc(r#"{"v":1,"id":39,"cmd":"workspace.shortcuts","params":{"op":"list"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert dispatch_rpc(r#"{"v":1,"id":40,"cmd":"io.import","params":{"intent":"install_preset","scope":"user","items":[{"name":"p.cube","data_base64":"AA=="}]}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"confirmation_required""#)
+    assert dispatch_rpc(r#"{"v":1,"id":41,"cmd":"io.import","params":{"intent":"install_preset","scope":"doc","items":[{"name":"p.cube","data_base64":"AA=="}]}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+
+    // One-shot human confirmation is NOT consumed by dry_run, then allows exactly one real call.
+    assert sessions.confirm_user_global_once("sid_r", "limits.set_prefs")
+    assert dispatch_rpc(r#"{"v":1,"id":42,"dry_run":true,"cmd":"limits.set_prefs","params":{"off":true}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert !sessions.limit_prefs.off
+    assert dispatch_rpc(r#"{"v":1,"id":43,"cmd":"limits.set_prefs","params":{"off":true}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert sessions.limit_prefs.off
+    assert dispatch_rpc(r#"{"v":1,"id":44,"cmd":"limits.set_prefs","params":{"off":false}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"confirmation_required""#)
+}

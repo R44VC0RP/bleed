@@ -1,0 +1,1103 @@
+/// Deterministic, clean-room DNG (TIFF 6.0 & BigTIFF) and standalone `.dcp`
+/// (`0x4352`) writer.
+///
+/// Hard invariants:
+/// - **Refuses** `EmbedPolicy.EmbedNever` (`2`) with `RawErrKind.EmbedForbidden`
+///   (`code = 2`). Allows `0` (`AllowCopying`), `1` (`EmbedIfUsed`), and
+///   `3` (`NoRestrictions`).
+/// - Preserves `DcpProfile.copyright` (`0xC6FE`) and image `copyright` (`0x8298`).
+/// - **Refuses** gain-map IFDs (`NewSubfileType = 32`) in scene-referred DNGs
+///   (`ColorimetricReference == 0`); allowed only in output-referred (`1` or `2`).
+/// - Strictly ascending tag IDs, 2-byte aligned non-overlapping out-of-line
+///   values, auto-upgrade to BigTIFF when output would exceed `0xFFFF_0000`
+///   (or when `force_bigtiff == true`), byte-identical across repeated calls.
+/// - Never mutates input originals (`write_dng_to_store` rejects `dst == src`).
+///
+/// Zero recursion.
+namespace raw
+
+@derive(Copy, Eq, Show)
+pub enum DngCompression {
+    Uncompressed
+    Deflate
+    LosslessJpeg
+}
+
+/// Optional auxiliary SubIFD to embed (transparency mask, depth map, semantic
+/// mask, or output-referred-only DNG 1.7 gain map).
+@derive(Eq, Show)
+pub struct DngAuxWrite {
+    pub kind: AuxKind
+    pub width: u32
+    pub height: u32
+    pub planes: u8 = 1u8
+    pub bits: u8 = 8u8
+    pub is_float: bool = false
+    pub use_deflate: bool = true
+    pub name: str = ""          // SemanticName (for SemanticMask)
+    pub instance_id: str = ""   // SemanticInstanceID
+    pub depth_format: u16 = 0u16
+    pub sub_area: [u32; 4] = [0u32; 4]
+    /// Native LE sample bytes (`u8`/`u16`/`u32` or `f32` when `is_float`).
+    pub data: Vec<u8>
+}
+
+/// Parameters for `write_dng` / `write_dng_to_store`.
+/// Input `pixels` passed to `write_dng` are chunky native little-endian:
+/// - `is_float == true`: `f32` (4 B/sample), converted to `bits` (`16/24/32`).
+/// - `is_float == false`: `u8` (for `bits == 8`), `u16` (for `10/12/14/16`),
+///   or `u32` (for `24/32`).
+pub struct DngWriteSpec {
+    pub width: u32
+    pub height: u32
+    pub planes: u8 = 1u8
+    pub bits: u8 = 16u8
+    pub is_float: bool = false
+    pub compression: DngCompression = .Uncompressed
+    pub deflate_level: u8 = 6u8
+    pub deflate_predictor: u32 = 0u32 // 0 = auto (3 float, 2 int)
+    pub ljpeg_predictor: u8 = 1u8
+    pub tile_w: u32 = 0u32            // 0 = single strip
+    pub tile_h: u32 = 0u32
+    pub force_bigtiff: bool = false
+    pub order: tiff_ifd.ByteOrder = .Little
+    pub dng_version: [u8; 4] = [1u8, 4u8, 0u8, 0u8]
+    pub make: str = ""
+    pub model: str = ""
+    pub unique_model: str = ""
+    pub software: str = "Bleed"
+    pub copyright: str = ""
+    pub orientation: u8 = 1u8
+    pub cfa: CfaPattern = CfaPattern {}
+    pub colorimetric_ref: ColorimetricRef = .SceneReferred
+    pub active_area: Option<[u32; 4]> = .None
+    pub masked_areas: Vec<u32> = []   // 4 * k: [top, left, bottom, right, ...]
+    pub default_crop: Option<[f64; 4]> = .None // [x, y, w, h] relative to active_area
+    pub default_scale: [f64; 2] = [1.0, 1.0]
+    pub black_dim: [u8; 2] = [1u8, 1u8]
+    pub black_level: Vec<f32> = []
+    pub black_delta_h: Vec<f32> = []
+    pub black_delta_v: Vec<f32> = []
+    pub white_level: Vec<u32> = []
+    pub linear_limit: f32 = 1.0f32
+    pub lin_table: Vec<u16> = []
+    pub analog_balance: [f64; 3] = [1.0, 1.0, 1.0]
+    pub as_shot_neutral: Option<[f64; 3]> = .None
+    pub as_shot_xy: Option<[f64; 2]> = .None
+    pub baseline_ev: f64 = 0.0
+    pub profile: Option<DcpProfile> = .None
+    pub gain_table: Option<GainTableMap> = .None
+    pub opcodes1: Vec<OpcodeEntry> = []
+    pub opcodes2: Vec<OpcodeEntry> = []
+    pub opcodes3: Vec<OpcodeEntry> = []
+    pub preview_jpeg: Vec<u8> = []
+    pub preview_w: u32 = 0u32
+    pub preview_h: u32 = 0u32
+    pub aux_ifds: Vec<DngAuxWrite> = []
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic TIFF/BigTIFF IFD serializer
+// ---------------------------------------------------------------------------
+
+priv const DW_T_BYTE: u16 = 1u16
+priv const DW_T_ASCII: u16 = 2u16
+priv const DW_T_SHORT: u16 = 3u16
+priv const DW_T_LONG: u16 = 4u16
+priv const DW_T_RATIONAL: u16 = 5u16
+priv const DW_T_UNDEFINED: u16 = 7u16
+priv const DW_T_SRATIONAL: u16 = 10u16
+priv const DW_T_FLOAT: u16 = 11u16
+priv const DW_T_LONG8: u16 = 16u16
+priv const DW_T_IFD8: u16 = 18u16
+
+priv struct DwEntry {
+    tag: u16
+    ftype: u16
+    count: u64
+    bytes: Vec<u8>
+}
+
+@inline
+priv fn dw_push_u16(mut b: Vec<u8>, o: tiff_ifd.ByteOrder, v: u16) {
+    if o is .Little { b.push_u16_le(v) } else { b.push_u16_be(v) }
+}
+
+@inline
+priv fn dw_push_u32(mut b: Vec<u8>, o: tiff_ifd.ByteOrder, v: u32) {
+    if o is .Little { b.push_u32_le(v) } else { b.push_u32_be(v) }
+}
+
+@inline
+priv fn dw_push_u64(mut b: Vec<u8>, o: tiff_ifd.ByteOrder, v: u64) {
+    if o is .Little { b.push_u64_le(v) } else { b.push_u64_be(v) }
+}
+
+@inline
+priv fn dw_put_u32(mut b: Vec<u8>, o: tiff_ifd.ByteOrder, at: u64, v: u32) {
+    let sl = b.slice_mut(at, at + 4u64)
+    if o is .Little { std.bytes.store_u32_le_slice(mut sl, 0u64, v) }
+    else { std.bytes.store_u32_be_slice(mut sl, 0u64, v) }
+}
+
+@inline
+priv fn dw_put_u64(mut b: Vec<u8>, o: tiff_ifd.ByteOrder, at: u64, v: u64) {
+    let sl = b.slice_mut(at, at + 8u64)
+    if o is .Little { std.bytes.store_u64_le_slice(mut sl, 0u64, v) }
+    else { std.bytes.store_u64_be_slice(mut sl, 0u64, v) }
+}
+
+@inline
+priv fn dw_gcd(a0: u64, b0: u64) -> u64 {
+    let a = a0
+    let b = b0
+    while b != 0u64 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    if a == 0u64 { 1u64 } else { a }
+}
+
+priv fn dw_to_urat(v_in: f64) -> (u32, u32) {
+    if !std.f64.is_finite(v_in) || v_in <= 0.0 { return (0u32, 1u32) }
+    let v = clamp_f64(v_in, 0.0, 4_000_000.0)
+    let den: u64 = if v <= 100.0 { 10_000_000u64 } else if v <= 1000.0 { 1_000_000u64 } else { 1_000u64 }
+    let nf = std.f64.round(v * den.to_f64())
+    if nf >= 4294967295.0 { return (0xFFFF_FFFFu32, 1u32) }
+    let num = nf.to_u64()
+    let g = dw_gcd(num, den)
+    ((num / g).to_u32(), (den / g).to_u32())
+}
+
+priv fn dw_to_srat(v_in: f64) -> (i32, i32) {
+    if !std.f64.is_finite(v_in) || v_in == 0.0 { return (0i32, 1i32) }
+    let neg = v_in < 0.0
+    let av = clamp_f64(v_in.abs(), 0.0, 2_000_000.0)
+    let den: u64 = if av <= 100.0 { 10_000_000u64 } else if av <= 1000.0 { 1_000_000u64 } else { 1_000u64 }
+    let nf = std.f64.round(av * den.to_f64())
+    let num = if nf > 2147483647.0 { 2147483647u64 } else { nf.to_u64() }
+    let g = dw_gcd(num, den)
+    let n32 = (num / g).to_i32()
+    (if neg { -n32 } else { n32 }, (den / g).to_i32())
+}
+
+priv fn dw_add_bytes(mut es: Vec<DwEntry>, tag: u16, ftype: u16, data: [u8]) {
+    let b = std.Vec.with_capacity_u8(data.len())
+    for i in 0u64..data.len() { b.push_byte(data[i]) }
+    es.push(DwEntry { tag, ftype, count: data.len(), bytes: move b })
+}
+
+priv fn dw_add_str(mut es: Vec<DwEntry>, tag: u16, s: str) {
+    let n = std.text.len(s)
+    if n == 0u64 { return }
+    let b = std.Vec.with_capacity_u8(n + 1u64)
+    let all_ascii = true
+    for i in 0u64..n {
+        let ch = std.text.byte(s, i)
+        if ch >= 0x80u8 { all_ascii = false }
+        b.push_byte(ch)
+    }
+    b.push_byte(0u8)
+    // DNG allows BYTE for UTF-8 profile/semantic strings; ASCII for 7-bit.
+    let ft = if all_ascii { DW_T_ASCII } else { DW_T_BYTE }
+    es.push(DwEntry { tag, ftype: ft, count: n + 1u64, bytes: move b })
+}
+
+priv fn dw_add_short(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, tag: u16, v: u16) {
+    let b: Vec<u8> = []
+    dw_push_u16(mut b, o, v)
+    es.push(DwEntry { tag, ftype: DW_T_SHORT, count: 1u64, bytes: move b })
+}
+
+priv fn dw_add_shorts(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, tag: u16, vs: [u16]) {
+    let b = std.Vec.with_capacity_u8(vs.len() * 2u64)
+    for i in 0u64..vs.len() { dw_push_u16(mut b, o, vs[i]) }
+    es.push(DwEntry { tag, ftype: DW_T_SHORT, count: vs.len(), bytes: move b })
+}
+
+priv fn dw_add_long(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, tag: u16, v: u32) {
+    let b: Vec<u8> = []
+    dw_push_u32(mut b, o, v)
+    es.push(DwEntry { tag, ftype: DW_T_LONG, count: 1u64, bytes: move b })
+}
+
+priv fn dw_add_longs(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, tag: u16, vs: [u32]) {
+    let b = std.Vec.with_capacity_u8(vs.len() * 4u64)
+    for i in 0u64..vs.len() { dw_push_u32(mut b, o, vs[i]) }
+    es.push(DwEntry { tag, ftype: DW_T_LONG, count: vs.len(), bytes: move b })
+}
+
+priv fn dw_add_offsets(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, big: bool, tag: u16, vs: [u64], is_ifd: bool) {
+    if big {
+        let b = std.Vec.with_capacity_u8(vs.len() * 8u64)
+        for i in 0u64..vs.len() { dw_push_u64(mut b, o, vs[i]) }
+        es.push(DwEntry { tag, ftype: if is_ifd { DW_T_IFD8 } else { DW_T_LONG8 }, count: vs.len(), bytes: move b })
+    } else {
+        let b = std.Vec.with_capacity_u8(vs.len() * 4u64)
+        for i in 0u64..vs.len() { dw_push_u32(mut b, o, vs[i].to_u32()) }
+        es.push(DwEntry { tag, ftype: DW_T_LONG, count: vs.len(), bytes: move b })
+    }
+}
+
+priv fn dw_add_urats(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, tag: u16, vs: [f64]) {
+    let b = std.Vec.with_capacity_u8(vs.len() * 8u64)
+    for i in 0u64..vs.len() {
+        let (n, d) = dw_to_urat(vs[i])
+        dw_push_u32(mut b, o, n)
+        dw_push_u32(mut b, o, d)
+    }
+    es.push(DwEntry { tag, ftype: DW_T_RATIONAL, count: vs.len(), bytes: move b })
+}
+
+priv fn dw_add_srats(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, tag: u16, vs: [f64]) {
+    let b = std.Vec.with_capacity_u8(vs.len() * 8u64)
+    for i in 0u64..vs.len() {
+        let (n, d) = dw_to_srat(vs[i])
+        dw_push_u32(mut b, o, n.to_u32())
+        dw_push_u32(mut b, o, d.to_u32())
+    }
+    es.push(DwEntry { tag, ftype: DW_T_SRATIONAL, count: vs.len(), bytes: move b })
+}
+
+priv fn dw_add_f32s(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, tag: u16, vs: [f32]) {
+    let b = std.Vec.with_capacity_u8(vs.len() * 4u64)
+    for i in 0u64..vs.len() { dw_push_u32(mut b, o, sanitize_f32(vs[i]).to_bits()) }
+    es.push(DwEntry { tag, ftype: DW_T_FLOAT, count: vs.len(), bytes: move b })
+}
+
+priv fn dw_sort_entries(mut es: Vec<DwEntry>) {
+    let n = es.len()
+    if n < 2u64 { return }
+    // Sort by ascending tag ID via index permutation (avoids moving non-Copy Vecs awkwardly).
+    let order = std.Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    let i: u64 = 1u64
+    while i < n {
+        let ki = order[i]
+        let kt = es[ki].tag
+        let j = i
+        while j > 0u64 && es[order[j - 1u64]].tag > kt {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = ki
+        i += 1u64
+    }
+    let sorted = std.Vec.with_capacity<DwEntry>(n)
+    for k in 0u64..n {
+        let src = es[order[k]]
+        sorted.push(DwEntry { tag: src.tag, ftype: src.ftype, count: src.count, bytes: src.bytes.clone() })
+    }
+    es = move sorted
+}
+
+@inline
+priv fn dw_align2(v: u64) -> u64 {
+    if (v & 1u64) != 0u64 { v + 1u64 } else { v }
+}
+
+/// Appends a sorted IFD and its 2-byte-aligned out-of-line values onto `out`.
+/// Returns `(ifd_offset, value_slot_offset_for_tag)` where `track_tag` gets its
+/// value payload start offset (for patching `StripOffsets`/`TileOffsets`/`SubIFDs`).
+priv fn dw_emit_ifd(
+    mut out: Vec<u8>,
+    move es: Vec<DwEntry>,
+    o: tiff_ifd.ByteOrder,
+    big: bool,
+    track_tag1: u16,
+    track_tag2: u16,
+) -> Result<(u64, u64, u64), Error> {
+    if (out.len() & 1u64) != 0u64 { out.push_byte(0u8) }
+    dw_sort_entries(mut es)
+    let ifd_off = out.len()
+    let n = es.len()
+    let cnt_sz: u64 = if big { 8u64 } else { 2u64 }
+    let ent_sz: u64 = if big { 20u64 } else { 12u64 }
+    let nxt_sz: u64 = if big { 8u64 } else { 4u64 }
+    let inl_cap: u64 = if big { 8u64 } else { 4u64 }
+    if !big && n > 65535u64 {
+        return .Err(raw_err(.LimitExceeded, ifd_off, "too many IFD entries for classic TIFF"))
+    }
+    let dir_len = checked_add(checked_add(cnt_sz, checked_mul(n, ent_sz)?)?, nxt_sz)?
+    let data_cursor = dw_align2(checked_add(ifd_off, dir_len)?)
+    let t1_off: u64 = 0u64
+    let t2_off: u64 = 0u64
+
+    if big { dw_push_u64(mut out, o, n) } else { dw_push_u16(mut out, o, n.to_u16()) }
+    for i in 0u64..n {
+        let e = es[i]
+        let blen = e.bytes.len()
+        dw_push_u16(mut out, o, e.tag)
+        dw_push_u16(mut out, o, e.ftype)
+        if big { dw_push_u64(mut out, o, e.count) } else { dw_push_u32(mut out, o, e.count.to_u32()) }
+        let val_field_pos = out.len()
+        if blen <= inl_cap {
+            for k in 0u64..blen { out.push_byte(e.bytes[k]) }
+            for _ in blen..inl_cap { out.push_byte(0u8) }
+            if e.tag == track_tag1 { t1_off = val_field_pos }
+            if e.tag == track_tag2 { t2_off = val_field_pos }
+        } else {
+            if !big && data_cursor > 0xFFFF_FFFFu64 {
+                return .Err(raw_err(.LimitExceeded, data_cursor, "classic TIFF 4 GiB offset overflow"))
+            }
+            if big { dw_push_u64(mut out, o, data_cursor) } else { dw_push_u32(mut out, o, data_cursor.to_u32()) }
+            if e.tag == track_tag1 { t1_off = data_cursor }
+            if e.tag == track_tag2 { t2_off = data_cursor }
+            data_cursor = dw_align2(checked_add(data_cursor, blen)?)
+        }
+    }
+    if big { dw_push_u64(mut out, o, 0u64) } else { dw_push_u32(mut out, o, 0u32) }
+    while out.len() < dw_align2(ifd_off + dir_len) { out.push_byte(0u8) }
+
+    for i in 0u64..n {
+        let e = es[i]
+        if e.bytes.len() > inl_cap {
+            for k in 0u64..e.bytes.len() { out.push_byte(e.bytes[k]) }
+            if (out.len() & 1u64) != 0u64 { out.push_byte(0u8) }
+        }
+    }
+    .Ok((ifd_off, t1_off, t2_off))
+}
+
+priv fn dw_add_illum_data(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, tag: u16, xy: [f64; 2]) {
+    let b = std.Vec.with_capacity_u8(18u64)
+    dw_push_u16(mut b, o, 0u16) // DataType = 0 (xy)
+    let (xn, xd) = dw_to_urat(xy[0u64])
+    let (yn, yd) = dw_to_urat(xy[1u64])
+    dw_push_u32(mut b, o, xn); dw_push_u32(mut b, o, xd)
+    dw_push_u32(mut b, o, yn); dw_push_u32(mut b, o, yd)
+    es.push(DwEntry { tag, ftype: DW_T_UNDEFINED, count: 18u64, bytes: move b })
+}
+
+priv fn dw_add_profile_tags(mut es: Vec<DwEntry>, o: tiff_ifd.ByteOrder, p: DcpProfile, include_unique_model: bool) {
+    if include_unique_model && std.text.len(p.unique_model) > 0u64 {
+        dw_add_str(mut es, TAG_UNIQUE_CAMERA_MODEL, p.unique_model)
+    }
+    let ic = if p.illum_count > 3u8 { 3u8 } else { p.illum_count }
+    let cm_tags: [u16; 3] = [TAG_COLOR_MATRIX_1, TAG_COLOR_MATRIX_2, TAG_COLOR_MATRIX_3]
+    let cc_tags: [u16; 3] = [TAG_CAMERA_CALIBRATION_1, TAG_CAMERA_CALIBRATION_2, TAG_CAMERA_CALIBRATION_3]
+    let fm_tags: [u16; 3] = [TAG_FORWARD_MATRIX_1, TAG_FORWARD_MATRIX_2, TAG_FORWARD_MATRIX_3]
+    let il_tags: [u16; 3] = [TAG_CALIBRATION_ILLUMINANT_1, TAG_CALIBRATION_ILLUMINANT_2, TAG_CALIBRATION_ILLUMINANT_3]
+    let id_tags: [u16; 3] = [TAG_ILLUMINANT_DATA_1, TAG_ILLUMINANT_DATA_2, TAG_ILLUMINANT_DATA_3]
+    for i in 0u64..ic.to_u64() {
+        dw_add_srats(mut es, o, cm_tags[i], p.color_matrix[i].m)
+        if !cms.mat3_is_identity(p.cam_calib[i].m, 1.0e-12) {
+            dw_add_srats(mut es, o, cc_tags[i], p.cam_calib[i].m)
+        }
+        if p.has_forward[i] {
+            dw_add_srats(mut es, o, fm_tags[i], p.forward_matrix[i].m)
+        }
+        dw_add_short(mut es, o, il_tags[i], p.illum_codes[i])
+        if p.illum_codes[i] == 255u16 {
+            dw_add_illum_data(mut es, o, id_tags[i], dcp_illuminant_xy(p, i))
+        }
+    }
+    if std.text.len(p.calibration_sig) > 0u64 { dw_add_str(mut es, TAG_PROFILE_CALIBRATION_SIG, p.calibration_sig) }
+    if std.text.len(p.name) > 0u64 { dw_add_str(mut es, TAG_PROFILE_NAME, p.name) }
+    if std.text.len(p.group) > 0u64 { dw_add_str(mut es, TAG_PROFILE_GROUP_NAME, p.group) }
+    dw_add_long(mut es, o, TAG_PROFILE_EMBED_POLICY, p.embed_policy.to_u32())
+    if std.text.len(p.copyright) > 0u64 { dw_add_str(mut es, TAG_PROFILE_COPYRIGHT, p.copyright) }
+
+    if p.hsm_dims[0u64] >= 1u32 && p.hsm_dims[1u64] >= 2u32 && p.hsm_dims[2u64] >= 1u32 && !p.hsm_data1.is_empty() {
+        dw_add_longs(mut es, o, TAG_PROFILE_HUE_SAT_MAP_DIMS, p.hsm_dims)
+        dw_add_f32s(mut es, o, TAG_PROFILE_HUE_SAT_MAP_DATA_1, p.hsm_data1.view_of())
+        if !p.hsm_data2.is_empty() { dw_add_f32s(mut es, o, TAG_PROFILE_HUE_SAT_MAP_DATA_2, p.hsm_data2.view_of()) }
+        if !p.hsm_data3.is_empty() { dw_add_f32s(mut es, o, TAG_PROFILE_HUE_SAT_MAP_DATA_3, p.hsm_data3.view_of()) }
+        if p.hsm_encoding != 0u8 { dw_add_long(mut es, o, TAG_PROFILE_HUE_SAT_MAP_ENCODING, p.hsm_encoding.to_u32()) }
+    }
+    if p.look_dims[0u64] >= 1u32 && p.look_dims[1u64] >= 2u32 && p.look_dims[2u64] >= 1u32 && !p.look_data.is_empty() {
+        dw_add_longs(mut es, o, TAG_PROFILE_LOOK_TABLE_DIMS, p.look_dims)
+        dw_add_f32s(mut es, o, TAG_PROFILE_LOOK_TABLE_DATA, p.look_data.view_of())
+        if p.look_encoding != 0u8 { dw_add_long(mut es, o, TAG_PROFILE_LOOK_TABLE_ENCODING, p.look_encoding.to_u32()) }
+    }
+    if p.tone_curve.len() >= 4u64 && (p.tone_curve.len() & 1u64) == 0u64 {
+        dw_add_f32s(mut es, o, TAG_PROFILE_TONE_CURVE, p.tone_curve.view_of())
+    }
+    if !(p.tone_method is .Unspecified) {
+        dw_add_long(mut es, o, TAG_PROFILE_TONE_METHOD, p.tone_method.to_u8().to_u32())
+    }
+    if p.baseline_ev_offset != 0.0 {
+        dw_add_srats(mut es, o, TAG_BASELINE_EXPOSURE_OFFSET, [p.baseline_ev_offset])
+    }
+    if p.default_black_render != 0u8 {
+        dw_add_long(mut es, o, TAG_DEFAULT_BLACK_RENDER, p.default_black_render.to_u32())
+    }
+    if p.is_hdr {
+        let pdr = std.Vec.with_capacity_u8(8u64)
+        pdr.push_u16_be(1u16)
+        pdr.push_u16_be(1u16)
+        pdr.push_u32_be(std.f32.max(1.0f32, sanitize_f32(p.hdr_max_hint)).to_bits())
+        es.push(DwEntry { tag: TAG_PROFILE_DYNAMIC_RANGE, ftype: DW_T_UNDEFINED, count: 8u64, bytes: move pdr })
+    }
+}
+
+/// Serializes a standalone `.dcp` camera profile (`MAGIC_DCP = 0x4352`, LE or BE).
+pub fn write_dcp(profile: DcpProfile, order: tiff_ifd.ByteOrder = .Little) -> Result<Vec<u8>, Error> {
+    let out: Vec<u8> = std.Vec.with_capacity_u8(512u64)
+    if order is .Little { out.push_byte('I'); out.push_byte('I') } else { out.push_byte('M'); out.push_byte('M') }
+    dw_push_u16(mut out, order, tiff_ifd.MAGIC_DCP)
+    dw_push_u32(mut out, order, 8u32)
+    let es: Vec<DwEntry> = []
+    dw_add_profile_tags(mut es, order, profile, true)
+    let _ = dw_emit_ifd(mut out, move es, order, false, 0u16, 0u16)?
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Tile/strip encoding
+// ---------------------------------------------------------------------------
+
+priv fn dw_input_elem_size(bits: u8, is_float: bool) -> Result<u64, Error> {
+    if is_float {
+        if bits == 16u8 || bits == 24u8 || bits == 32u8 { return .Ok(4u64) }
+        return .Err(raw_err_code(.InvalidInput, 0u64, bits.to_u32(), "float DNG bits must be 16, 24, or 32"))
+    }
+    match bits {
+        8u8 => .Ok(1u64),
+        10u8 | 12u8 | 14u8 | 16u8 => .Ok(2u64),
+        24u8 | 32u8 => .Ok(4u64),
+        _ => .Err(raw_err_code(.InvalidInput, 0u64, bits.to_u32(), "int DNG bits must be 8/10/12/14/16/24/32")),
+    }
+}
+
+priv fn dw_extract_tile_le(
+    pixels: [u8],
+    full_w: u32,
+    full_h: u32,
+    planes: u8,
+    elem: u64,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+) -> Vec<u8> {
+    let pl = planes.to_u64()
+    let px_sz = pl * elem
+    let out = zeroed_u8(tw.to_u64() * th.to_u64() * px_sz)
+    let fw = full_w.to_u64()
+    let tw64 = tw.to_u64()
+    for y in 0u32..th {
+        let sy = if ty + y < full_h { ty + y } else { full_h - 1u32 }
+        let srow = sy.to_u64() * fw * px_sz
+        let drow = y.to_u64() * tw64 * px_sz
+        for x in 0u32..tw {
+            let sx = if tx + x < full_w { tx + x } else { full_w - 1u32 }
+            let so = srow + sx.to_u64() * px_sz
+            let do_ = drow + x.to_u64() * px_sz
+            for b in 0u64..px_sz { out[do_ + b] = pixels[so + b] }
+        }
+    }
+    out
+}
+
+priv fn dw_encode_chunk(
+    tile_le: [u8],
+    tw: u32,
+    th: u32,
+    planes: u8,
+    bits: u8,
+    is_float: bool,
+    comp: DngCompression,
+    pred: u32,
+    deflate_level: u8,
+    lj_pred: u8,
+    order: tiff_ifd.ByteOrder,
+) -> Result<Vec<u8>, Error> {
+    let n = checked_mul3(tw.to_u64(), th.to_u64(), planes.to_u64())?
+    match comp {
+        .Uncompressed => {
+            if is_float {
+                let fs = std.Vec.with_capacity<f32>(n)
+                for i in 0u64..n { fs.push(std.f32.from_bits(std.bytes.load_u32_le(tile_le, i * 4u64))) }
+                pack_float_samples(fs.view_of(), bits, order)
+            } else if bits == 8u8 {
+                let out = std.Vec.with_capacity_u8(n)
+                for i in 0u64..n { out.push_byte(tile_le[i]) }
+                .Ok(move out)
+            } else if bits <= 16u8 {
+                let us = std.Vec.with_capacity<u16>(n)
+                for i in 0u64..n { us.push(std.bytes.load_u16_le(tile_le, i * 2u64)) }
+                pack_uint_u16(us.view_of(), tw, th, planes, bits, order, .MsbFirst)
+            } else if bits == 24u8 {
+                let out = std.Vec.with_capacity_u8(n * 3u64)
+                for i in 0u64..n {
+                    let v = std.bytes.load_u32_le(tile_le, i * 4u64) & 0x00FF_FFFFu32
+                    if order is .Little {
+                        out.push_byte((v & 0xFFu32).to_u8())
+                        out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+                        out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+                    } else {
+                        out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+                        out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+                        out.push_byte((v & 0xFFu32).to_u8())
+                    }
+                }
+                .Ok(move out)
+            } else {
+                let out = std.Vec.with_capacity_u8(n * 4u64)
+                for i in 0u64..n { dw_push_u32(mut out, order, std.bytes.load_u32_le(tile_le, i * 4u64)) }
+                .Ok(move out)
+            }
+        }
+        .Deflate => {
+            encode_deflate_tile(tile_le, tw, th, planes, bits, is_float, pred, order, deflate_level)
+        }
+        .LosslessJpeg => {
+            if is_float || bits < 8u8 || bits > 16u8 || planes > 4u8 {
+                return .Err(raw_err(.InvalidInput, 0u64, "LosslessJpeg requires 8..16-bit uint and 1..4 planes"))
+            }
+            let us = std.Vec.with_capacity<u16>(n)
+            if bits == 8u8 {
+                for i in 0u64..n { us.push(tile_le[i].to_u16()) }
+            } else {
+                let mask: u16 = if bits == 16u8 { 0xFFFFu16 } else { ((1u32 << bits.to_u32()) - 1u32).to_u16() }
+                for i in 0u64..n { us.push(std.bytes.load_u16_le(tile_le, i * 2u64) & mask) }
+            }
+            encode_ljpeg(us.view_of(), tw, th, planes, bits, lj_pred, 0u8, 0u16)
+        }
+    }
+}
+
+priv fn dw_has_warp2(ops: [OpcodeEntry]) -> bool {
+    for i in 0u64..ops.len() {
+        if ops[i].op is .WarpRectilinear2 { .. } { return true }
+    }
+    false
+}
+
+/// Writes a deterministic, valid DNG (TIFF 6.0 or BigTIFF) byte vector.
+/// Refuses `EmbedPolicy.EmbedNever` (`2`) and scene-referred gain-map IFDs.
+pub fn write_dng(spec: DngWriteSpec, pixels: [u8]) -> Result<Vec<u8>, Error> {
+    // 1. Enforce EmbedPolicy FIRST (2 = EmbedNever is strictly refused!).
+    if spec.profile is .Some(p) {
+        if !p.embed_policy.can_embed_when_used() {
+            return .Err(raw_err_code(
+                .EmbedForbidden,
+                0u64,
+                p.embed_policy.to_u32(),
+                "profile EmbedPolicy is EmbedNever (2); cannot embed in DNG",
+            ))
+        }
+    }
+    // 2. Enforce output-referred-only gain-map IFD (DNG 1.7 / C-M7).
+    let has_gm_ifd = false
+    let has_sem_ifd = false
+    let has_depth_ifd = false
+    for i in 0u64..spec.aux_ifds.len() {
+        let a = spec.aux_ifds[i]
+        if a.kind is .GainMap {
+            if !spec.colorimetric_ref.is_output_referred() {
+                return .Err(raw_err(.InvalidInput, i, "gain-map IFD is only allowed in output-referred DNGs"))
+            }
+            if a.planes != 1u8 && a.planes != 3u8 {
+                return .Err(raw_err(.InvalidInput, i, "gain-map IFD requires 1 or 3 planes"))
+            }
+            has_gm_ifd = true
+        } else if a.kind is .SemanticMask {
+            has_sem_ifd = true
+        } else if a.kind is .Depth {
+            has_depth_ifd = true
+        }
+    }
+
+    if spec.width == 0u32 || spec.height == 0u32 || spec.planes == 0u8 || spec.planes.to_u32() > MAX_COLOR_PLANES {
+        return .Err(raw_err(.InvalidInput, 0u64, "invalid DNG image dimensions or plane count"))
+    }
+    let elem = dw_input_elem_size(spec.bits, spec.is_float)?
+    let need_px = checked_mul4(spec.width.to_u64(), spec.height.to_u64(), spec.planes.to_u64(), elem)?
+    if pixels.len() != need_px {
+        return .Err(raw_err(.InvalidInput, 0u64, "DNG pixel buffer length mismatch"))
+    }
+    if (spec.masked_areas.len() & 3u64) != 0u64 {
+        return .Err(raw_err(.InvalidInput, 0u64, "masked_areas length must be a multiple of 4"))
+    }
+
+    // Encode main image tiles or single strip.
+    let is_tiled = spec.tile_w > 0u32 && spec.tile_h > 0u32
+    let tw = if is_tiled { spec.tile_w } else { spec.width }
+    let th = if is_tiled { spec.tile_h } else { spec.height }
+    let pred: u32 = if spec.compression is .Deflate {
+        if spec.deflate_predictor != 0u32 { spec.deflate_predictor }
+        else if spec.is_float { PRED_FLOAT } else { PRED_HORIZ }
+    } else {
+        PRED_NONE
+    }
+    let tiles_x: u32 = if is_tiled { (spec.width + tw - 1u32) / tw } else { 1u32 }
+    let tiles_y: u32 = if is_tiled { (spec.height + th - 1u32) / th } else { 1u32 }
+    let ntiles = checked_mul(tiles_x.to_u64(), tiles_y.to_u64())?
+    if ntiles > DEFAULT_MAX_TILES.to_u64() {
+        return .Err(raw_err(.LimitExceeded, 0u64, "DNG tile count exceeds limit"))
+    }
+    let chunks = std.Vec.with_capacity<Vec<u8>>(ntiles)
+    let chunk_total: u64 = 0u64
+    if !is_tiled {
+        let enc = dw_encode_chunk(pixels, tw, th, spec.planes, spec.bits, spec.is_float,
+            spec.compression, pred, spec.deflate_level, spec.ljpeg_predictor, spec.order)?
+        chunk_total = checked_add(chunk_total, dw_align2(enc.len()))?
+        chunks.push(move enc)
+    } else {
+        for ty in 0u32..tiles_y {
+            for tx in 0u32..tiles_x {
+                let raw_t = dw_extract_tile_le(pixels, spec.width, spec.height, spec.planes, elem, tx * tw, ty * th, tw, th)
+                let enc = dw_encode_chunk(raw_t.view_of(), tw, th, spec.planes, spec.bits, spec.is_float,
+                    spec.compression, pred, spec.deflate_level, spec.ljpeg_predictor, spec.order)?
+                chunk_total = checked_add(chunk_total, dw_align2(enc.len()))?
+                chunks.push(move enc)
+            }
+        }
+    }
+
+    // Encode auxiliary IFD payloads.
+    let aux_chunks = std.Vec.with_capacity<Vec<u8>>(spec.aux_ifds.len())
+    let aux_preds = std.Vec.with_capacity<u32>(spec.aux_ifds.len())
+    for i in 0u64..spec.aux_ifds.len() {
+        let a = spec.aux_ifds[i]
+        let aelem = dw_input_elem_size(a.bits, a.is_float)?
+        let aneed = checked_mul4(a.width.to_u64(), a.height.to_u64(), a.planes.to_u64(), aelem)?
+        if a.data.len() != aneed {
+            return .Err(raw_err(.InvalidInput, i, "auxiliary IFD data length mismatch"))
+        }
+        let acomp: DngCompression = if a.use_deflate { .Deflate } else { .Uncompressed }
+        let apred: u32 = if a.use_deflate { if a.is_float { PRED_FLOAT } else { PRED_HORIZ } } else { PRED_NONE }
+        let enc = dw_encode_chunk(a.data.view_of(), a.width, a.height, a.planes, a.bits, a.is_float,
+            acomp, apred, spec.deflate_level, 1u8, spec.order)?
+        chunk_total = checked_add(chunk_total, dw_align2(enc.len()))?
+        aux_chunks.push(move enc)
+        aux_preds.push(apred)
+    }
+
+    // Auto-bump DNGVersion if newer features are used.
+    let ver = spec.dng_version
+    let vp = pack_dng_version(ver)
+    let need_v: u32 = DNG_VERSION_1_4_0_0
+    if has_depth_ifd { need_v = DNG_VERSION_1_5_0_0 }
+    if has_sem_ifd || dw_has_warp2(spec.opcodes1.view_of()) || dw_has_warp2(spec.opcodes2.view_of()) || dw_has_warp2(spec.opcodes3.view_of()) {
+        if need_v < DNG_VERSION_1_6_0_0 { need_v = DNG_VERSION_1_6_0_0 }
+    }
+    if spec.gain_table is .Some(gt) {
+        let gv = if gt.version >= 2u8 { DNG_VERSION_1_7_0_0 } else { DNG_VERSION_1_6_0_0 }
+        if need_v < gv { need_v = gv }
+    }
+    if spec.profile is .Some(p) {
+        if p.illum_count >= 3u8 && need_v < DNG_VERSION_1_6_0_0 { need_v = DNG_VERSION_1_6_0_0 }
+        if (p.is_hdr || !(p.tone_method is .Unspecified) || std.text.len(p.group) > 0u64) && need_v < DNG_VERSION_1_7_0_0 {
+            need_v = DNG_VERSION_1_7_0_0
+        }
+    }
+    if has_gm_ifd || (spec.colorimetric_ref is .OutputReferredHdr) {
+        need_v = DNG_VERSION_1_7_0_0
+    }
+    if vp < need_v {
+        ver = [
+            ((need_v >> 24u32) & 0xFFu32).to_u8(),
+            ((need_v >> 16u32) & 0xFFu32).to_u8(),
+            ((need_v >> 8u32) & 0xFFu32).to_u8(),
+            (need_v & 0xFFu32).to_u8(),
+        ]
+    }
+
+    let has_prev = !spec.preview_jpeg.is_empty()
+    let n_sub = (if has_prev { 1u64 } else { 0u64 }) + spec.aux_ifds.len()
+    let est_total = std.u64.saturating_add(chunk_total, spec.preview_jpeg.len() + 1_048_576u64)
+    let big = spec.force_bigtiff || est_total > 0xFFFF_0000u64
+    let o = spec.order
+
+    let es: Vec<DwEntry> = []
+    dw_add_long(mut es, o, TAG_NEW_SUBFILE_TYPE, SF_MAIN_IMAGE)
+    dw_add_long(mut es, o, TAG_IMAGE_WIDTH, spec.width)
+    dw_add_long(mut es, o, TAG_IMAGE_LENGTH, spec.height)
+    let bps_vec = std.Vec.with_capacity<u16>(spec.planes.to_u64())
+    let sf_vec = std.Vec.with_capacity<u16>(spec.planes.to_u64())
+    let sf_code = if spec.is_float { SAMPLE_FORMAT_FLOAT } else { SAMPLE_FORMAT_UINT }
+    for _ in 0u8..spec.planes { bps_vec.push(spec.bits.to_u16()); sf_vec.push(sf_code) }
+    dw_add_shorts(mut es, o, TAG_BITS_PER_SAMPLE, bps_vec.view_of())
+    let comp_code: u16 = match spec.compression {
+        .Uncompressed => COMP_UNCOMPRESSED.to_u16(),
+        .Deflate => COMP_DEFLATE.to_u16(),
+        .LosslessJpeg => COMP_JPEG.to_u16(),
+    }
+    dw_add_short(mut es, o, TAG_COMPRESSION, comp_code)
+    let is_cfa = (spec.cfa.kind is .Bayer | .XTrans6) && spec.planes == 1u8
+    dw_add_short(mut es, o, TAG_PHOTOMETRIC, if is_cfa { PHOTO_CFA } else { PHOTO_LINEAR_RAW })
+    dw_add_str(mut es, TAG_MAKE, spec.make)
+    dw_add_str(mut es, TAG_MODEL, spec.model)
+    dw_add_short(mut es, o, TAG_ORIENTATION, sanitize_orientation(spec.orientation.to_u64()).to_u16())
+    dw_add_short(mut es, o, TAG_SAMPLES_PER_PIXEL, spec.planes.to_u16())
+    dw_add_short(mut es, o, TAG_PLANAR_CONFIG, 1u16)
+    dw_add_str(mut es, TAG_SOFTWARE, spec.software)
+    if spec.compression is .Deflate {
+        dw_add_short(mut es, o, TAG_PREDICTOR, pred.to_u16())
+    }
+    dw_add_shorts(mut es, o, TAG_SAMPLE_FORMAT, sf_vec.view_of())
+    dw_add_str(mut es, TAG_COPYRIGHT, spec.copyright)
+
+    let zeros_off = std.Vec.with_capacity<u64>(ntiles)
+    let counts_u64 = std.Vec.with_capacity<u64>(ntiles)
+    for i in 0u64..ntiles { zeros_off.push(0u64); counts_u64.push(chunks[i].len()) }
+    let off_tag = if is_tiled { TAG_TILE_OFFSETS } else { TAG_STRIP_OFFSETS }
+    if is_tiled {
+        dw_add_long(mut es, o, TAG_TILE_WIDTH, tw)
+        dw_add_long(mut es, o, TAG_TILE_LENGTH, th)
+        dw_add_offsets(mut es, o, big, TAG_TILE_OFFSETS, zeros_off.view_of(), false)
+        dw_add_offsets(mut es, o, big, TAG_TILE_BYTE_COUNTS, counts_u64.view_of(), false)
+    } else {
+        dw_add_long(mut es, o, TAG_ROWS_PER_STRIP, spec.height)
+        dw_add_offsets(mut es, o, big, TAG_STRIP_OFFSETS, zeros_off.view_of(), false)
+        dw_add_offsets(mut es, o, big, TAG_STRIP_BYTE_COUNTS, counts_u64.view_of(), false)
+    }
+    if n_sub > 0u64 {
+        let sub_zeros = std.Vec.with_capacity<u64>(n_sub)
+        for _ in 0u64..n_sub { sub_zeros.push(0u64) }
+        dw_add_offsets(mut es, o, big, TAG_SUB_IFDS, sub_zeros.view_of(), true)
+    }
+
+    if is_cfa {
+        dw_add_shorts(mut es, o, TAG_CFA_REPEAT_PATTERN_DIM, [spec.cfa.h.to_u16(), spec.cfa.w.to_u16()])
+        let cn = spec.cfa.h.to_u64() * spec.cfa.w.to_u64()
+        dw_add_bytes(mut es, TAG_CFA_PATTERN, DW_T_BYTE, spec.cfa.cells[0u64..cn])
+        dw_add_bytes(mut es, TAG_CFA_PLANE_COLOR, DW_T_BYTE, [0u8, 1u8, 2u8])
+        dw_add_short(mut es, o, TAG_CFA_LAYOUT, spec.cfa.layout.to_u16())
+    }
+
+    dw_add_bytes(mut es, TAG_DNG_VERSION, DW_T_BYTE, ver)
+    dw_add_bytes(mut es, TAG_DNG_BACKWARD_VERSION, DW_T_BYTE, [ver[0u64], ver[1u64], 0u8, 0u8])
+    let umodel = if std.text.len(spec.unique_model) > 0u64 {
+        spec.unique_model.clone()
+    } else if std.text.len(spec.model) > 0u64 {
+        spec.model.clone()
+    } else {
+        "Bleed"
+    }
+    dw_add_str(mut es, TAG_UNIQUE_CAMERA_MODEL, umodel)
+    if !(spec.colorimetric_ref is .SceneReferred) {
+        dw_add_short(mut es, o, TAG_COLORIMETRIC_REFERENCE, spec.colorimetric_ref.to_u16())
+    }
+    if !spec.lin_table.is_empty() {
+        dw_add_shorts(mut es, o, TAG_LINEARIZATION_TABLE, spec.lin_table.view_of())
+    }
+    if !spec.black_level.is_empty() {
+        let br = if spec.black_dim[0u64] == 0u8 { 1u16 } else { spec.black_dim[0u64].to_u16() }
+        let bc = if spec.black_dim[1u64] == 0u8 { 1u16 } else { spec.black_dim[1u64].to_u16() }
+        dw_add_shorts(mut es, o, TAG_BLACK_LEVEL_REPEAT_DIM, [br, bc])
+        let bl = std.Vec.with_capacity<f64>(spec.black_level.len())
+        for i in 0u64..spec.black_level.len() { bl.push(spec.black_level[i].to_f64()) }
+        dw_add_urats(mut es, o, TAG_BLACK_LEVEL, bl.view_of())
+    }
+    if !spec.black_delta_h.is_empty() {
+        let dh = std.Vec.with_capacity<f64>(spec.black_delta_h.len())
+        for i in 0u64..spec.black_delta_h.len() { dh.push(spec.black_delta_h[i].to_f64()) }
+        dw_add_srats(mut es, o, TAG_BLACK_LEVEL_DELTA_H, dh.view_of())
+    }
+    if !spec.black_delta_v.is_empty() {
+        let dv = std.Vec.with_capacity<f64>(spec.black_delta_v.len())
+        for i in 0u64..spec.black_delta_v.len() { dv.push(spec.black_delta_v[i].to_f64()) }
+        dw_add_srats(mut es, o, TAG_BLACK_LEVEL_DELTA_V, dv.view_of())
+    }
+    if !spec.white_level.is_empty() {
+        dw_add_longs(mut es, o, TAG_WHITE_LEVEL, spec.white_level.view_of())
+    }
+    if spec.default_scale[0u64] != 1.0 || spec.default_scale[1u64] != 1.0 {
+        dw_add_urats(mut es, o, TAG_DEFAULT_SCALE, spec.default_scale)
+    }
+    if spec.active_area is .Some(aa) {
+        dw_add_longs(mut es, o, TAG_ACTIVE_AREA, aa)
+    }
+    if !spec.masked_areas.is_empty() {
+        dw_add_longs(mut es, o, TAG_MASKED_AREAS, spec.masked_areas.view_of())
+    }
+    if spec.default_crop is .Some(dc) {
+        dw_add_urats(mut es, o, TAG_DEFAULT_CROP_ORIGIN, [dc[0u64], dc[1u64]])
+        dw_add_urats(mut es, o, TAG_DEFAULT_CROP_SIZE, [dc[2u64], dc[3u64]])
+    }
+    if spec.linear_limit != 1.0f32 {
+        dw_add_urats(mut es, o, TAG_LINEAR_RESPONSE_LIMIT, [clamp_f64(spec.linear_limit.to_f64(), 0.0001, 1.0)])
+    }
+    if spec.analog_balance[0u64] != 1.0 || spec.analog_balance[1u64] != 1.0 || spec.analog_balance[2u64] != 1.0 {
+        dw_add_urats(mut es, o, TAG_ANALOG_BALANCE, spec.analog_balance)
+    }
+    if spec.as_shot_neutral is .Some(asn) {
+        dw_add_urats(mut es, o, TAG_AS_SHOT_NEUTRAL, asn)
+    } else if spec.as_shot_xy is .Some(asxy) {
+        dw_add_urats(mut es, o, TAG_AS_SHOT_WHITE_XY, asxy)
+    }
+    if spec.baseline_ev != 0.0 {
+        dw_add_srats(mut es, o, TAG_BASELINE_EXPOSURE, [spec.baseline_ev])
+    }
+    if spec.profile is .Some(p) {
+        dw_add_profile_tags(mut es, o, p, false)
+    }
+    if spec.gain_table is .Some(gt) {
+        let gtb = encode_gain_table_map(gt, o)?
+        let gtt = if gt.version >= 2u8 { TAG_PROFILE_GAIN_TABLE_MAP_2 } else { TAG_PROFILE_GAIN_TABLE_MAP }
+        dw_add_bytes(mut es, gtt, DW_T_UNDEFINED, gtb.view_of())
+    }
+    if !spec.opcodes1.is_empty() {
+        let ob = encode_opcode_list(spec.opcodes1.view_of())?
+        dw_add_bytes(mut es, TAG_OPCODE_LIST_1, DW_T_UNDEFINED, ob.view_of())
+    }
+    if !spec.opcodes2.is_empty() {
+        let ob = encode_opcode_list(spec.opcodes2.view_of())?
+        dw_add_bytes(mut es, TAG_OPCODE_LIST_2, DW_T_UNDEFINED, ob.view_of())
+    }
+    if !spec.opcodes3.is_empty() {
+        let ob = encode_opcode_list(spec.opcodes3.view_of())?
+        dw_add_bytes(mut es, TAG_OPCODE_LIST_3, DW_T_UNDEFINED, ob.view_of())
+    }
+
+    // Emit TIFF / BigTIFF header + IFD0.
+    let out = std.Vec.with_capacity_u8(1024u64 + chunk_total + spec.preview_jpeg.len())
+    if o is .Little { out.push_byte('I'); out.push_byte('I') } else { out.push_byte('M'); out.push_byte('M') }
+    if big {
+        dw_push_u16(mut out, o, tiff_ifd.MAGIC_BIGTIFF)
+        dw_push_u16(mut out, o, 8u16)
+        dw_push_u16(mut out, o, 0u16)
+        dw_push_u64(mut out, o, 16u64)
+    } else {
+        dw_push_u16(mut out, o, tiff_ifd.MAGIC_TIFF)
+        dw_push_u32(mut out, o, 8u32)
+    }
+    let (_ifd0_off, main_offs_pos, sub_offs_pos) = dw_emit_ifd(mut out, move es, o, big, off_tag, TAG_SUB_IFDS)?
+
+    // Emit SubIFDs (optional preview + aux IFDs), patching SubIFDs pointer array.
+    let sub_idx: u64 = 0u64
+    let ptr_sz: u64 = if big { 8u64 } else { 4u64 }
+    let prev_data_slot: u64 = 0u64
+    if has_prev {
+        let pes: Vec<DwEntry> = []
+        dw_add_long(mut pes, o, TAG_NEW_SUBFILE_TYPE, SF_PREVIEW)
+        if spec.preview_w > 0u32 { dw_add_long(mut pes, o, TAG_IMAGE_WIDTH, spec.preview_w) }
+        if spec.preview_h > 0u32 { dw_add_long(mut pes, o, TAG_IMAGE_LENGTH, spec.preview_h) }
+        dw_add_short(mut pes, o, TAG_COMPRESSION, COMP_JPEG.to_u16())
+        dw_add_short(mut pes, o, TAG_PHOTOMETRIC, PHOTO_YCBCR)
+        dw_add_offsets(mut pes, o, big, TAG_STRIP_OFFSETS, [0u64], false)
+        dw_add_offsets(mut pes, o, big, TAG_STRIP_BYTE_COUNTS, [spec.preview_jpeg.len()], false)
+        let (poff, pslot, _) = dw_emit_ifd(mut out, move pes, o, big, TAG_STRIP_OFFSETS, 0u16)?
+        if big { dw_put_u64(mut out, o, sub_offs_pos + sub_idx * ptr_sz, poff) }
+        else { dw_put_u32(mut out, o, sub_offs_pos + sub_idx * ptr_sz, poff.to_u32()) }
+        prev_data_slot = pslot
+        sub_idx += 1u64
+    }
+    let aux_slots = std.Vec.with_capacity<u64>(spec.aux_ifds.len())
+    for i in 0u64..spec.aux_ifds.len() {
+        let a = spec.aux_ifds[i]
+        let aes: Vec<DwEntry> = []
+        let (sf_v, pi_v) = match a.kind {
+            .Transparency => (SF_TRANSPARENCY_MASK, PHOTO_TRANSPARENCY_MASK),
+            .Depth => (SF_DEPTH_MAP, PHOTO_DEPTH),
+            .SemanticMask => (SF_SEMANTIC_MASK, PHOTO_SEMANTIC_MASK),
+            .GainMap => (SF_GAIN_MAP, PHOTO_GAIN_MAP),
+            .Enhanced => (SF_ENHANCED_IMAGE, PHOTO_LINEAR_RAW),
+        }
+        dw_add_long(mut aes, o, TAG_NEW_SUBFILE_TYPE, sf_v)
+        dw_add_long(mut aes, o, TAG_IMAGE_WIDTH, a.width)
+        dw_add_long(mut aes, o, TAG_IMAGE_LENGTH, a.height)
+        let abps = std.Vec.with_capacity<u16>(a.planes.to_u64())
+        let asf = std.Vec.with_capacity<u16>(a.planes.to_u64())
+        let asfc = if a.is_float { SAMPLE_FORMAT_FLOAT } else { SAMPLE_FORMAT_UINT }
+        for _ in 0u8..a.planes { abps.push(a.bits.to_u16()); asf.push(asfc) }
+        dw_add_shorts(mut aes, o, TAG_BITS_PER_SAMPLE, abps.view_of())
+        dw_add_short(mut aes, o, TAG_COMPRESSION, if a.use_deflate { COMP_DEFLATE.to_u16() } else { COMP_UNCOMPRESSED.to_u16() })
+        dw_add_short(mut aes, o, TAG_PHOTOMETRIC, pi_v)
+        dw_add_short(mut aes, o, TAG_SAMPLES_PER_PIXEL, a.planes.to_u16())
+        dw_add_long(mut aes, o, TAG_ROWS_PER_STRIP, a.height)
+        dw_add_short(mut aes, o, TAG_PLANAR_CONFIG, 1u16)
+        if a.use_deflate { dw_add_short(mut aes, o, TAG_PREDICTOR, aux_preds[i].to_u16()) }
+        dw_add_shorts(mut aes, o, TAG_SAMPLE_FORMAT, asf.view_of())
+        dw_add_offsets(mut aes, o, big, TAG_STRIP_OFFSETS, [0u64], false)
+        dw_add_offsets(mut aes, o, big, TAG_STRIP_BYTE_COUNTS, [aux_chunks[i].len()], false)
+        if a.kind is .Depth { dw_add_short(mut aes, o, TAG_DEPTH_FORMAT, a.depth_format) }
+        if a.kind is .SemanticMask {
+            dw_add_str(mut aes, TAG_SEMANTIC_NAME, a.name)
+            dw_add_str(mut aes, TAG_SEMANTIC_INSTANCE_ID, a.instance_id)
+            if a.sub_area[2u64] > 0u32 || a.sub_area[3u64] > 0u32 {
+                dw_add_longs(mut aes, o, TAG_MASK_SUB_AREA, a.sub_area)
+            }
+        }
+        let (aoff, aslot, _) = dw_emit_ifd(mut out, move aes, o, big, TAG_STRIP_OFFSETS, 0u16)?
+        if big { dw_put_u64(mut out, o, sub_offs_pos + sub_idx * ptr_sz, aoff) }
+        else { dw_put_u32(mut out, o, sub_offs_pos + sub_idx * ptr_sz, aoff.to_u32()) }
+        aux_slots.push(aslot)
+        sub_idx += 1u64
+    }
+
+    // Append main pixel tiles/strips and patch offsets.
+    for i in 0u64..ntiles {
+        if (out.len() & 1u64) != 0u64 { out.push_byte(0u8) }
+        let off = out.len()
+        if !big && off > 0xFFFF_FFFFu64 {
+            return .Err(raw_err(.LimitExceeded, off, "classic TIFF 4 GiB offset overflow"))
+        }
+        if big { dw_put_u64(mut out, o, main_offs_pos + i * ptr_sz, off) }
+        else { dw_put_u32(mut out, o, main_offs_pos + i * ptr_sz, off.to_u32()) }
+        let ch = chunks[i]
+        for b in 0u64..ch.len() { out.push_byte(ch[b]) }
+    }
+    if has_prev {
+        if (out.len() & 1u64) != 0u64 { out.push_byte(0u8) }
+        let off = out.len()
+        if big { dw_put_u64(mut out, o, prev_data_slot, off) }
+        else { dw_put_u32(mut out, o, prev_data_slot, off.to_u32()) }
+        for b in 0u64..spec.preview_jpeg.len() { out.push_byte(spec.preview_jpeg[b]) }
+    }
+    for i in 0u64..spec.aux_ifds.len() {
+        if (out.len() & 1u64) != 0u64 { out.push_byte(0u8) }
+        let off = out.len()
+        if big { dw_put_u64(mut out, o, aux_slots[i], off) }
+        else { dw_put_u32(mut out, o, aux_slots[i], off.to_u32()) }
+        let ch = aux_chunks[i]
+        for b in 0u64..ch.len() { out.push_byte(ch[b]) }
+    }
+    .Ok(move out)
+}
+
+/// Writes a DNG to `dst_file_id` in `ByteStore`. Refuses to overwrite the
+/// source original when `src_file_id_guard == .Some(dst_file_id)` or when
+/// `dst_file_id` is read-only.
+pub fn write_dng_to_store(
+    spec: DngWriteSpec,
+    pixels: [u8],
+    dst_file_id: u32,
+    src_file_id_guard: Option<u32> = .None,
+) -> Result<u64, Error> needs { worker_proto.ByteStore } {
+    if src_file_id_guard == .Some(dst_file_id) {
+        return .Err(raw_err(.InvalidInput, 0u64, "refusing to overwrite original RAW file"))
+    }
+    let rw = match worker_proto.ByteStore.is_writable(dst_file_id) {
+        .Ok(v) => v,
+        .Err(ie) => return .Err(raw_from_io_err(ie, 0u64)),
+    }
+    if !rw {
+        return .Err(raw_err(.InvalidInput, 0u64, "destination file is not writable"))
+    }
+    let bytes = write_dng(spec, pixels)?
+    let len = bytes.len()
+    match worker_proto.ByteStore.truncate(dst_file_id, 0u64) {
+        .Ok(()) => {}
+        .Err(ie) => return .Err(raw_from_io_err(ie, 0u64)),
+    }
+    match worker_proto.write_all_at(dst_file_id, 0u64, bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(ie) => return .Err(raw_from_io_err(ie, 0u64)),
+    }
+    match worker_proto.ByteStore.flush(dst_file_id) {
+        .Ok(()) => {}
+        .Err(ie) => return .Err(raw_from_io_err(ie, 0u64)),
+    }
+    .Ok(len)
+}
+
+test "raw.dng_write EmbedPolicy 2 refused / 0,1,3 allowed, copyright, determinism, BigTIFF, and store guard" {
+    let px: Vec<u8> = []
+    for i in 0u64..16u64 { px.push_u16_le((i * 1000u64).to_u16()) }
+
+    let p = DcpProfile.empty()
+    p.name = "Bleed Standard"
+    p.copyright = "Copyright 2026 Bleed Contributors"
+    p.unique_model = "Bleed Cam 1"
+    p.illum_count = 1u8
+    p.illum_codes = [21u16, 0u16, 0u16]
+    p.color_matrix[0u64] = Mat3d.from_array([0.7, -0.2, -0.1, -0.4, 1.2, 0.2, -0.1, 0.2, 0.7])
+    p.tone_method = .Extended
+
+    // EmbedPolicy == 2 (EmbedNever) MUST be refused!
+    let p_never = p.clone_profile()
+    p_never.embed_policy = .EmbedNever
+    let s_never = DngWriteSpec {
+        width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+        cfa: CfaPattern.rggb(), profile: .Some(move p_never),
+    }
+    match write_dng(s_never, px.view_of()) {
+        .Err(e) => assert (e.kind is .EmbedForbidden) && e.code == 2u32,
+        .Ok(_) => assert false,
+    }
+
+    // EmbedPolicy 0, 1, 3 MUST be allowed and preserve copyright!
+    let allowed: [doc.EmbedPolicy; 3] = [.AllowCopying, .EmbedIfUsed, .NoRestrictions]
+    for i in 0u64..3u64 {
+        let pa = p.clone_profile()
+        pa.embed_policy = allowed[i]
+        let sa = DngWriteSpec {
+            width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+            cfa: CfaPattern.rggb(), copyright: "Photo (c) Author",
+            profile: .Some(move pa),
+        }
+        let .Ok(b1) = write_dng(sa, px.view_of()) else { assert false; return }
+        let .Ok(b2) = write_dng(sa, px.view_of()) else { assert false; return }
+        assert b1 == b2 // byte-identical determinism!
+        // Strict overlap check in tiff_ifd (reject_value_overlap = true).
+        let .Ok(td) = tiff_ifd.parse_slice(b1.view_of(), tiff_ifd.TiffLimits.default()) else {
+            assert false; return
+        }
+        // Strictly ascending tag IDs.
+        let es = td.ifds[0u64].entries
+        for k in 1u64..es.len() { assert es[k].tag > es[k - 1u64].tag }
+        let .Ok(dd) = open_dng_slice(b1.view_of()) else { assert false; return }
+        assert dd.profile.embed_policy == allowed[i]
+        assert dd.profile.copyright == "Copyright 2026 Bleed Contributors"
+        assert dd.meta.copyright == "Photo (c) Author"
+        assert dd.profile.tone_method == .Extended
+        assert dd.meta.dng_version == [1u8, 7u8, 0u8, 0u8] // auto-bumped for ProfileToneMethod=2
+    }
+
+    // BigTIFF + BE + tiled SOF3 (with SSSS=16 wrap) round-trip.
+    let wpx: Vec<u8> = []
+    let wvals: [u16; 16] = [
+        0u16, 32768u16, 50000u16, 17232u16, 65535u16, 32767u16, 1u16, 32769u16,
+        100u16, 200u16, 300u16, 400u16, 12345u16, 45113u16, 0u16, 65535u16,
+    ]
+    for i in 0u64..16u64 { wpx.push_u16_le(wvals[i]) }
+    let sb = DngWriteSpec {
+        width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+        compression: .LosslessJpeg, ljpeg_predictor: 4u8,
+        tile_w: 2u32, tile_h: 2u32, force_bigtiff: true, order: .Big,
+        cfa: CfaPattern.rggb(),
+    }
+    let .Ok(big_b) = write_dng(sb, wpx.view_of()) else { assert false; return }
+    assert tiff_ifd.parse_slice(big_b.view_of(), tiff_ifd.TiffLimits.default()) is .Ok(_)
+    let .Ok((bdoc, braw)) = decode_dng_slice(big_b.view_of()) else { assert false; return }
+    assert bdoc.is_bigtiff && bdoc.is_tiled && bdoc.meta.tile_count == 4u32
+    for i in 0u64..16u64 { assert braw.sample_u32(i) == wvals[i].to_u32() }
+
+    // Gain-map IFD refused in scene-referred DNG, allowed in output-referred DNG.
+    let s_gm_bad = DngWriteSpec {
+        width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+        colorimetric_ref: .SceneReferred,
+        aux_ifds: [DngAuxWrite { kind: .GainMap, width: 2u32, height: 2u32, planes: 1u8, bits: 8u8, data: [1u8, 2u8, 3u8, 4u8] }],
+    }
+    assert write_dng(s_gm_bad, px.view_of()) is .Err(_)
+
+    // write_dcp LE & BE round-trip.
+    let .Ok(dcp_le) = write_dcp(p, .Little) else { assert false; return }
+    let .Ok(dcp_be) = write_dcp(p, .Big) else { assert false; return }
+    let .Ok(dp1) = parse_dcp(dcp_le.view_of()) else { assert false; return }
+    let .Ok(dp2) = parse_dcp(dcp_be.view_of()) else { assert false; return }
+    assert dp1.copyright == p.copyright && dp2.copyright == p.copyright && dp1.name == p.name
+
+    // Custom illuminant (255 -> IlluminantData1) round-trips in both LE and BE.
+    let p_il = p.clone_profile()
+    p_il.illum_codes = [255u16, 0u16, 0u16]
+    p_il.illum_xy[0u64] = [0.3127, 0.3290]
+    let .Ok(il_le) = write_dcp(p_il, .Little) else { assert false; return }
+    let .Ok(il_be) = write_dcp(p_il, .Big) else { assert false; return }
+    let .Ok(il_p1) = parse_dcp(il_le.view_of()) else { assert false; return }
+    let .Ok(il_p2) = parse_dcp(il_be.view_of()) else { assert false; return }
+    assert (il_p1.illum_xy[0u64][0u64] - 0.3127).abs() < 1.0e-5 && (il_p1.illum_xy[0u64][1u64] - 0.3290).abs() < 1.0e-5
+    assert (il_p2.illum_xy[0u64][0u64] - 0.3127).abs() < 1.0e-5 && (il_p2.illum_xy[0u64][1u64] - 0.3290).abs() < 1.0e-5
+
+    // write_dng_to_store refuses dst == src and leaves original untouched.
+    let store = worker_proto.MemByteStore.new()
+    assert store.put_rw(1u32, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]) is .Ok(())
+    assert store.put_rw(2u32, []) is .Ok(())
+    let s_ok = DngWriteSpec { width: 4u32, height: 4u32, planes: 1u8, bits: 16u8, cfa: CfaPattern.rggb() }
+    let (r_same, r_ok) = provide { worker_proto.MemByteStoreLayer(store) } {
+        let a = write_dng_to_store(s_ok, px.view_of(), 1u32, .Some(1u32))
+        let b = write_dng_to_store(s_ok, px.view_of(), 2u32, .Some(1u32))
+        (a, b)
+    }
+    assert r_same is .Err(_)
+    assert r_ok is .Ok(_)
+    let .Some(orig) = store.get_bytes(1u32) else { assert false; return }
+    assert orig.len() == 4u64 && orig[0u64] == 0xDEu8 && orig[3u64] == 0xEFu8
+    let _ = store.close()
+}

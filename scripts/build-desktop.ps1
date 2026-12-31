@@ -114,6 +114,7 @@ foreach ($app in @('editor', 'server', 'site_build')) {
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
     Copy-Item -Path (Join-Path $Root "apps\$app\*.blood") -Destination $dst
 }
+Copy-Item -LiteralPath (Join-Path $Root 'apps\workers') -Destination (Join-Path $StageDir 'apps\workers') -Recurse
 Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\editor.package.blood') -Destination (Join-Path $StageDir 'apps\editor\package.blood') -Force
 Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\editor_desktop_api.blood') -Destination (Join-Path $StageDir 'apps\editor\editor_desktop_api.blood') -Force
 
@@ -154,7 +155,9 @@ $patches = @(
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-open-urls.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-dawn-cache.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-startup.patch'),
-    (Join-Path $Root 'apps\desktop\patches\pkg-ui-linux-trackpad.patch')
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-linux-trackpad.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-a11y-roles.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-pen.patch')
 )
 $stageAbs = [System.IO.Path]::GetFullPath($StageDir)
 $prevCeil = $env:GIT_CEILING_DIRECTORIES
@@ -195,6 +198,12 @@ if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\win\d3d12_w
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\wayland_linux.c') -SimpleMatch 'zwp_pointer_gesture_pinch_v1') -or
     !(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\shell_linux.c') -SimpleMatch 'key_up_sym')) {
     throw 'build-desktop: UI linux-trackpad patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\ui_host_abi.h') -SimpleMatch 'UI_A11Y_ROLE_RADIO_GROUP')) {
+    throw 'build-desktop: UI a11y-roles patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\ui_host_abi.h') -SimpleMatch 'UI_EV_PEN')) {
+    throw 'build-desktop: UI pen patch was skipped'
 }
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)

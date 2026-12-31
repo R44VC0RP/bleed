@@ -10,6 +10,12 @@ priv const MG_MAX_PAIRS_PER_IP: u64 = 32u64
 priv const MG_PAIR_TTL_MS: u64 = 600_000u64
 priv const MG_MAX_WAITS: u64 = 64u64
 priv const MG_MAX_WAITS_PER_IP: u64 = 4u64
+/// Separate concurrency budget for `job.wait` long-polls (distinct from `MG_MAX_WAITS`
+/// for `#pair=` waits so async job polling never starves pairing or vice versa, C-M17).
+priv const MG_JOB_MAX_WAITS: u64 = 64u64
+priv const MG_JOB_MAX_WAITS_PER_IP: u64 = 4u64
+/// `job.wait` clamps `timeout_ms` to `25_000`; keep a small grace window for sweep.
+priv const MG_JOB_WAIT_TTL_MS: u64 = 30_000u64
 priv const MG_LIST: u8 = 1u8
 priv const MG_CREATE: u8 = 2u8
 priv const MG_OPEN: u8 = 3u8
@@ -55,10 +61,16 @@ priv struct PairSlot {
     pub doc_id: str = ""
 }
 
+priv struct MgJobWait {
+    pub client_ip: str = ""
+    pub expires_ms: u64 = 0u64
+}
+
 priv struct McpGateway {
     pub sessions: Map<str, McpGatewaySession> = Map.new()
     pub pairs: Map<str, PairSlot> = Map.new()
     pub rates: Map<str, MgRate> = Map.new()
+    pub job_waits: Map<u64, MgJobWait> = Map.new()
 }
 
 /// Sliding one-minute windows, bounded both by key count and by the maximum
@@ -139,8 +151,19 @@ priv fn mg_refresh(gw: McpGateway, mut s: McpGatewaySession, now_ms: u64) {
     s.last_pair_state = "expired"
 }
 
+priv fn mg_prune_job_waits_by_time(mut gw: McpGateway, now_ms: u64) {
+    let stale: Vec<u64> = []
+    let keys = gw.job_waits.keys_view()
+    let vals = gw.job_waits.values_view()
+    for i in 0u64..keys.len() {
+        if vals[i].expires_ms <= now_ms { stale.push(keys[i]) }
+    }
+    for rid in stale { let _ = gw.job_waits.remove(rid) }
+}
+
 priv fn mg_prune(mut gw: McpGateway, now_ms: u64) {
     mg_prune_rates(mut gw.rates, now_ms)
+    mg_prune_job_waits_by_time(mut gw, now_ms)
     let stale: Vec<str> = []
     let sessions = gw.sessions.values_view()
     for i in 0u64..sessions.len() {
@@ -453,6 +476,45 @@ priv struct MgInput {
     pub session_arg_dup: bool = false
     pub pair_random: Vec<u8> = []
     pub modern: bool = false
+    pub is_job_wait: bool = false
+}
+
+priv fn mg_batch_has_job_wait(args: std.json.DocNode) -> bool {
+    let arr_opt: Option<std.json.DocNode> = if args.get("commands") is .Some(cv) && cv.is_array() {
+        .Some(cv)
+    } else if args.get("steps") is .Some(sv) && sv.is_array() {
+        .Some(sv)
+    } else {
+        .None
+    }
+    let .Some(arr) = arr_opt else { return false }
+    let n = if arr.len() > 500u64 { 500u64 } else { arr.len() }
+    for i in 0u64..n {
+        let .Some(el) = arr.at(i) else { continue }
+        if !el.is_object() { continue }
+        let c = (jdoc_str(el, "cmd") ?? (jdoc_str(el, "method") ?? "")).trim()
+        if c == "job.wait" { return true }
+    }
+    false
+}
+
+priv fn mg_detect_job_wait(tool: str, params: std.json.DocNode) -> bool {
+    if tool == "job_wait" || tool == "job.wait" { return true }
+    let .Some(args) = params.get("arguments") else { return false }
+    if !args.is_object() { return false }
+    if tool == "exec" {
+        let c = (jdoc_str(args, "cmd") ?? (jdoc_str(args, "method") ?? "")).trim()
+        if c == "job.wait" { return true }
+        if c == "batch.run" {
+            if args.get("params") is .Some(bp) && bp.is_object() { return mg_batch_has_job_wait(bp) }
+            if args.get("args") is .Some(ba) && ba.is_object() { return mg_batch_has_job_wait(ba) }
+        }
+        return false
+    }
+    if tool == "batch_run" || tool == "batch.run" {
+        return mg_batch_has_job_wait(args)
+    }
+    false
 }
 
 priv fn mg_input(raw: str) -> Option<MgInput> {
@@ -503,6 +565,7 @@ priv fn mg_input(raw: str) -> Option<MgInput> {
     }
     if msg.method == "tools/call" && root.get("params") is .Some(params) {
         msg.tool = jdoc_str(params, "name") ?? ""
+        msg.is_job_wait = mg_detect_job_wait(msg.tool, params)
         if agent.is_project_tool(msg.tool) && params.get("arguments") is .Some(args) {
             if msg.tool == "project_connect" { msg.code = mg_parse_code(jdoc_str(args, "code") ?? "") }
             msg.name = mg_clean_name(jdoc_str(args, "name") ?? "")
@@ -662,6 +725,47 @@ priv fn mg_wait_admit(mut st: HubState, req_id: u64, ip: str, id_bytes: u64) -> 
     res.wait_pair = true
     st.http_reserves.insert(req_id, move res)
     true
+}
+
+/// Drops `job.wait` slots whose HTTP reservation has already finished or whose TTL elapsed.
+priv fn mg_prune_job_waits(mut st: HubState, now_ms: u64) {
+    let stale: Vec<u64> = []
+    let keys = st.gateway.job_waits.keys_view()
+    let vals = st.gateway.job_waits.values_view()
+    for i in 0u64..keys.len() {
+        let rid = keys[i]
+        if vals[i].expires_ms <= now_ms || !st.http_reserves.contains(rid) {
+            stale.push(rid)
+        }
+    }
+    for rid in stale { let _ = st.gateway.job_waits.remove(rid) }
+}
+
+/// Admits a `job.wait` long-poll under its own `MG_JOB_MAX_WAITS` / `MG_JOB_MAX_WAITS_PER_IP`
+/// budget, completely separate from `#pair=` `MG_MAX_WAITS` (`res.wait_pair`).
+priv fn mg_job_wait_admit(mut st: HubState, req_id: u64, ip: str, now_ms: u64) -> bool {
+    mg_prune_job_waits(mut st, now_ms)
+    if !st.http_reserves.contains(req_id) { return false }
+    let total = 0u64
+    let caller = 0u64
+    let keys = st.gateway.job_waits.keys_view()
+    let vals = st.gateway.job_waits.values_view()
+    for i in 0u64..keys.len() {
+        if keys[i] == req_id { continue }
+        total += 1u64
+        if vals[i].client_ip == ip { caller += 1u64 }
+    }
+    if total >= MG_JOB_MAX_WAITS || caller >= MG_JOB_MAX_WAITS_PER_IP { return false }
+    st.gateway.job_waits.insert(req_id, MgJobWait {
+        client_ip: ip.clone(),
+        expires_ms: sat_add_u64(now_ms, MG_JOB_WAIT_TTL_MS),
+    })
+    true
+}
+
+/// Eagerly releases a `job.wait` slot when a request completes or is aborted.
+priv fn mg_job_wait_release(mut st: HubState, req_id: u64) {
+    let _ = st.gateway.job_waits.remove(req_id)
 }
 
 priv fn mg_dispatch(mut st: HubState, mut s: McpGatewaySession, msg: MgInput, auth: MgAuth,
@@ -854,6 +958,8 @@ priv fn mg_plan(mut st: HubState, msg: MgInput, auth: MgAuth, hash: str, ip: str
     }
     let plan = mg_dispatch(mut st, mut s, msg, auth, ip, req_id, now_ms, handle)
     if plan is .Agent(rec, _) && !mg_bind_reserve_agent(mut st, req_id, rec.sid, rec.client_ip) {
+        plan = .Reply(admission_error(.Rpc))
+    } else if plan is .Agent(_, _) && msg.is_job_wait && !mg_job_wait_admit(mut st, req_id, ip, now_ms) {
         plan = .Reply(admission_error(.Rpc))
     }
     let sid_hash = s.sid_hash.clone()
@@ -1397,4 +1503,86 @@ test "stateless MCP 2026-07-28 bds_ session handles persist across IPs, strip on
     let stale5_doc = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"doc_info\",\"arguments\":{\"session\":\"$h5\"}}}"
     let .Some(s5d) = mg_input(stale5_doc) else { assert false; return }
     assert mg_plan(mut st, s5d, mg_parse_code(code), "", "egress-i", 23u64, 14u64).0 is .Agent(r5, _) && r5.sid == sid
+}
+
+test "MCP gateway MG_JOB_MAX_WAITS is independent of MG_MAX_WAITS pairing budget" {
+    let st = hub_state_new()
+    let now = 10_000u64
+    let (sid, code, tok, digest, _key) = agent.mint_code_credentials(
+        "jobwaitsid12",
+        "0123456789abcdef0123456789abcdef",
+    )
+    assert hub_register_agent(mut st, AgentRecord {
+        sid: sid.clone(),
+        owner_sha256: agent.hash_token_hex("owner-jw"),
+        token_sha256: digest,
+        scope: "read",
+        name: "JobBot",
+        peer_token: 11u64,
+        client_ip: "pub-1",
+        expires_ms: now + 60_000u64,
+    }, now) is .Registered { .. }
+
+    // Detection covers job_wait, exec(job.wait), and batch_run containing job.wait.
+    let .Some(jw_direct) = mg_input(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"job_wait","arguments":{"job_id":"job_0123456789abcdef"}}}"#) else { assert false; return }
+    assert jw_direct.is_job_wait
+    let .Some(jw_exec) = mg_input(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"cmd":"job.wait","params":{"job_id":"job_0123456789abcdef"}}}}"#) else { assert false; return }
+    assert jw_exec.is_job_wait
+    let .Some(jw_batch) = mg_input(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"batch_run","arguments":{"commands":[{"cmd":"doc.info"},{"cmd":"job.wait","params":{"job_id":"job_0123456789abcdef"}}]}}}"#) else { assert false; return }
+    assert jw_batch.is_job_wait
+    let .Some(non_jw) = mg_input(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"exec","arguments":{"cmd":"job.status","params":{"job_id":"job_0123456789abcdef"}}}}"#) else { assert false; return }
+    assert !non_jw.is_job_wait
+
+    // Fill per-IP pairing waits (4/IP) on "ip-a".
+    for i in 0u64..MG_MAX_WAITS_PER_IP {
+        let rid = 1_000u64 + i
+        assert hub_try_reserve_http_body(mut st, rid, 1u32, false, 64u64, now, "ip-a", false, "", "") is .Allowed
+        assert mg_wait_admit(mut st, rid, "ip-a", 4u64)
+    }
+    assert hub_try_reserve_http_body(mut st, 1_099u64, 1u32, false, 64u64, now, "ip-a", false, "", "") is .Allowed
+    assert !mg_wait_admit(mut st, 1_099u64, "ip-a", 4u64)
+    hub_release_http_body(mut st, 1_099u64)
+
+    // Even with pairing waits full on "ip-a", all 4 job.wait slots on "ip-a" succeed via mg_plan.
+    for i in 0u64..MG_JOB_MAX_WAITS_PER_IP {
+        let rid = 2_000u64 + i
+        assert hub_try_reserve_http_body(mut st, rid, 1u32, false, 64u64, now, "ip-a", false, "", "") is .Allowed
+        assert mg_plan(mut st, jw_exec, mg_parse_code(code), "", "ip-a", rid, now).0 is .Agent(_, _)
+    }
+    // 5th job.wait from "ip-a" is refused with admission_error(.Rpc), while job.status still passes.
+    assert hub_try_reserve_http_body(mut st, 2_099u64, 1u32, false, 64u64, now, "ip-a", false, "", "") is .Allowed
+    assert mg_plan(mut st, jw_exec, mg_parse_code(code), "", "ip-a", 2_099u64, now).0 is .Reply(over_ip)
+        && over_ip.status == admission_error(.Rpc).status
+    assert mg_plan(mut st, non_jw, mg_parse_code(code), "", "ip-a", 2_099u64, now).0 is .Agent(_, _)
+    hub_release_http_body(mut st, 2_099u64)
+
+    // Releasing an HTTP reservation frees its job.wait slot automatically on the next admit.
+    hub_release_http_body(mut st, 2_000u64)
+    assert hub_try_reserve_http_body(mut st, 2_050u64, 1u32, false, 64u64, now, "ip-a", false, "", "") is .Allowed
+    assert mg_job_wait_admit(mut st, 2_050u64, "ip-a", now)
+
+    // Eager release frees the slot immediately too.
+    mg_job_wait_release(mut st, 2_050u64)
+    assert mg_job_wait_admit(mut st, 2_050u64, "ip-a", now)
+
+    // Fill global MG_JOB_MAX_WAITS (64) across distinct IPs and verify MG_MAX_WAITS (64) still admits all 64.
+    let st2 = hub_state_new()
+    for i in 0u64..MG_JOB_MAX_WAITS {
+        let rid = 3_000u64 + i
+        let ip = "jip-${i / MG_JOB_MAX_WAITS_PER_IP}"
+        assert hub_try_reserve_http_body(mut st2, rid, 1u32, false, 64u64, now, ip, false, "", "") is .Allowed
+        assert mg_job_wait_admit(mut st2, rid, ip, now)
+    }
+    assert hub_try_reserve_http_body(mut st2, 3_999u64, 1u32, false, 64u64, now, "jip-extra", false, "", "") is .Allowed
+    assert !mg_job_wait_admit(mut st2, 3_999u64, "jip-extra", now)
+    // Pairing wait budget is completely unaffected (all 64 slots still available).
+    for i in 0u64..MG_MAX_WAITS {
+        let rid = 4_000u64 + i
+        let ip = "pip-${i / MG_MAX_WAITS_PER_IP}"
+        assert hub_try_reserve_http_body(mut st2, rid, 1u32, false, 64u64, now, ip, false, "", "") is .Allowed
+        assert mg_wait_admit(mut st2, rid, ip, 4u64)
+    }
+    // Past TTL, expired job.wait entries are pruned and new waits succeed.
+    assert mg_job_wait_admit(mut st2, 3_999u64, "jip-extra", now + MG_JOB_WAIT_TTL_MS + 1u64)
+    let _ = tok
 }

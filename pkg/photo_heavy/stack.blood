@@ -1,0 +1,1269 @@
+/// Tiled, streaming image-stack statistical reductions (all 12 `doc.StackMode`
+/// modes plus `None` normal compositing) across aligned 8/16/32-bit surfaces.
+/// Uses `f64` Welford accumulators, two-pass standardized moments, Kahan summation,
+/// and iterative 3-way quickselect (zero recursion, zero `NaN`/`Inf`).
+namespace photo_heavy
+
+/// Slope estimator used by `doc.StackMode.Slope`.
+@derive(Copy, Eq, Show)
+pub enum SlopeMethod {
+    /// `(x_{N-1} - x_0) / (N - 1)` across non-transparent samples in stack order.
+    Endpoints
+    /// Ordinary least-squares slope over sample index `0..N-1`.
+    LeastSquares
+}
+
+/// Configuration for image-stack reductions.
+@derive(Copy, Eq, Show)
+pub struct StackOptions {
+    pub slope_method: SlopeMethod = .Endpoints
+    /// Optional linear scale applied to signed/unbounded modes (`Skewness`, `Kurtosis`, `Slope`)
+    /// when encoding into fixed-point (`u8`/`u16`) destination surfaces.
+    pub moment_scale: f64 = 1.0f64
+    /// Optional bias added after `moment_scale` for fixed-point destinations (e.g. `0.5`).
+    pub moment_bias: f64 = 0.0f64
+    /// When `true`, also clamps float (`f16`/`f32`) outputs to `[0, 1]`.
+    pub clamp_float: bool = false
+    /// Surface ID assigned to the newly allocated output surface.
+    pub dst_id: u64 = 0u64
+    /// Optional output format override for `stack_surfaces_typed` (defaults to `layers[0].fmt`).
+    pub dst_fmt: Option<doc.PixelFormat> = .None
+}
+
+/// Errors returned by image-stack operations.
+@derive(Copy, Eq, Show)
+pub enum StackError {
+    EmptyInput
+    DimensionMismatch
+    FormatMismatch
+    UnsupportedFormat
+    ReleasedSurface
+    Tile(photo.TileFault)
+    Cancelled
+    NotDone
+}
+
+pub fn StackError.message(e: StackError) -> str {
+    match e {
+        .EmptyInput => "stack requires at least one input surface",
+        .DimensionMismatch => "all stack surfaces must share identical dimensions",
+        .FormatMismatch => "stack surfaces must share a compatible color-channel family",
+        .UnsupportedFormat => "pixel format is not supported for image stacking",
+        .ReleasedSurface => "stack input surface has already been released",
+        .Tile(_) => "tile arena read or allocation failed during stack",
+        .Cancelled => "stack job was canceled",
+        .NotDone => "stack job has not finished yet",
+    }
+}
+
+/// Returns `true` for the 12 statistical `doc.StackMode` variants (`false` for `.None`).
+pub fn is_statistical_stack_mode(mode: doc.StackMode) -> bool {
+    !(mode is .None)
+}
+
+/// Returns `true` for stack modes that can emit negative values (`Skewness`, `Kurtosis`, `Slope`).
+pub fn stack_mode_is_signed(mode: doc.StackMode) -> bool {
+    mode is .Skewness || mode is .Kurtosis || mode is .Slope
+}
+
+/// Recommends a destination `PixelFormat` that preserves signed/unbounded stack outputs
+/// (promotes fixed-point RGB to `Rgba32F` and Gray to `Gray32F` for signed modes; keeps `src_fmt` otherwise).
+pub fn stack_recommended_dst_format(mode: doc.StackMode, src_fmt: doc.PixelFormat) -> doc.PixelFormat {
+    if !stack_mode_is_signed(mode) || src_fmt.is_float() { return src_fmt }
+    match src_fmt {
+        .Rgba8 | .Rgba16U => .Rgba32F,
+        .Gray8 | .Gray16U => .Gray32F,
+        _ => src_fmt,
+    }
+}
+
+/// Builds `StackOptions` for `(mode, dst_fmt)`. When `mode` is signed and `dst_fmt` is
+/// fixed-point (`u8`/`u16`), centers `0.0` at `moment_bias = 0.5` with a mode-appropriate
+/// `moment_scale` (`Slope`: `0.5` for `[-1, 1]`, `Skewness`: `0.25` for `[-2, 2]`,
+/// `Kurtosis`: `0.125` for `[-4, 4]`) so negative values do not clip to `0`.
+pub fn StackOptions.for_mode(mode: doc.StackMode, dst_fmt: doc.PixelFormat) -> StackOptions {
+    if stack_mode_is_signed(mode) && !dst_fmt.is_float() {
+        let sc = match mode {
+            .Slope => 0.5f64,
+            .Skewness => 0.25f64,
+            .Kurtosis => 0.125f64,
+            _ => 1.0f64,
+        }
+        return StackOptions { moment_scale: sc, moment_bias: 0.5f64, dst_fmt: .Some(dst_fmt) }
+    }
+    StackOptions { dst_fmt: .Some(dst_fmt) }
+}
+
+// ============================================================================
+// Shared `photo_heavy` helpers (iterative, no forced inlining)
+// ============================================================================
+
+@inline
+priv fn ph_clamp01_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || x <= 0.0f32 { 0.0f32 }
+    else if x >= 1.0f32 { 1.0f32 }
+    else { x }
+}
+
+@inline
+priv fn ph_clamp01_f64(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x <= 0.0f64 { 0.0f64 }
+    else if x >= 1.0f64 { 1.0f64 }
+    else { x }
+}
+
+@inline
+priv fn ph_finite_f64(x: f64) -> f64 {
+    if std.f64.is_finite(x) { x } else { 0.0f64 }
+}
+
+@inline
+priv fn ph_finite_f32(x: f64) -> f32 {
+    if !std.f64.is_finite(x) { return 0.0f32 }
+    if x > 3.4e38f64 { 3.4e38f32 }
+    else if x < -3.4e38f64 { -3.4e38f32 }
+    else { x.to_f32() }
+}
+
+@inline
+priv fn ph_f64_to_u8(x: f64) -> u8 {
+    let c = ph_clamp01_f64(x)
+    let v = std.f64.floor(c * 255.0f64 + 0.5f64).to_u32()
+    if v > 255u32 { 255u8 } else { v.to_u8() }
+}
+
+@inline
+priv fn ph_f64_to_u16(x: f64) -> u16 {
+    let c = ph_clamp01_f64(x)
+    let v = std.f64.floor(c * 65535.0f64 + 0.5f64).to_u32()
+    if v > 65535u32 { 65535u16 } else { v.to_u16() }
+}
+
+@inline
+priv fn ph_load_f32_le(buf: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(buf, off))
+}
+
+/// Iterative in-place heapsort for deterministic tile-key ordering (`O(n log n)`, 0 recursion).
+priv fn ph_sort_u64(mut v: Vec<u64>) {
+    let n = v.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    let end = n
+    while end > 1u64 {
+        if start > 0u64 {
+            start -= 1u64
+        } else {
+            end -= 1u64
+            let tmp = v[end]; v[end] = v[0]; v[0] = tmp
+        }
+        let root = start
+        while root * 2u64 + 1u64 < end {
+            let child = root * 2u64 + 1u64
+            if child + 1u64 < end && v[child] < v[child + 1u64] {
+                child += 1u64
+            }
+            if v[root] < v[child] {
+                let tmp = v[root]; v[root] = v[child]; v[child] = tmp
+                root = child
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// Color-channel family: `1=Rgb(3+A)`, `2=Gray(1)`, `3=Cmyk(4)`, `4=Lab(3+A)`, `0=unsupported`.
+priv fn st_fmt_family(fmt: doc.PixelFormat) -> (u8, u64) {
+    match fmt {
+        .Rgba8 | .Rgba16U | .Rgba16F | .Rgba32F => (1u8, 3u64),
+        .Gray8 | .Gray16U | .Gray16F | .Gray32F => (2u8, 1u64),
+        .Cmyk8 | .Cmyk16U => (3u8, 4u64),
+        .Lab8 | .Lab16U | .Lab32F => (4u8, 3u64),
+        _ => (0u8, 0u64),
+    }
+}
+
+/// Decodes one pixel into `([c0, c1, c2, c3], alpha)` in `f64` (straight color).
+/// `Lab*` is normalized to `[0, 1]` (`L/100`, `(a+128)/255`, `(b+128)/255`).
+priv fn st_decode_px(raw: [u8], off: u64, fmt: doc.PixelFormat, premul: bool) -> ([f64; 4], f64) {
+    let inv255 = 1.0f64 / 255.0f64
+    let inv65535 = 1.0f64 / 65535.0f64
+    match fmt {
+        .Rgba8 => {
+            let a = raw[off + 3u64].to_f64() * inv255
+            if a <= 0.0f64 { return ([0.0f64; 4], 0.0f64) }
+            let s = if premul { inv255 / a } else { inv255 }
+            ([raw[off].to_f64() * s, raw[off + 1u64].to_f64() * s, raw[off + 2u64].to_f64() * s, 0.0f64], a)
+        },
+        .Rgba16U => {
+            let a = std.bytes.load_u16_le(raw, off + 6u64).to_f64() * inv65535
+            if a <= 0.0f64 { return ([0.0f64; 4], 0.0f64) }
+            let s = if premul { inv65535 / a } else { inv65535 }
+            ([
+                std.bytes.load_u16_le(raw, off).to_f64() * s,
+                std.bytes.load_u16_le(raw, off + 2u64).to_f64() * s,
+                std.bytes.load_u16_le(raw, off + 4u64).to_f64() * s,
+                0.0f64,
+            ], a)
+        },
+        .Rgba16F => {
+            let af = photo.f16_to_f32(std.bytes.load_u16_le(raw, off + 6u64))
+            let a = ph_clamp01_f64(af.to_f64())
+            if a <= 1.0e-6f64 { return ([0.0f64; 4], 0.0f64) }
+            let inv = if premul { 1.0f64 / a } else { 1.0f64 }
+            ([
+                photo.f16_to_f32(std.bytes.load_u16_le(raw, off)).to_f64() * inv,
+                photo.f16_to_f32(std.bytes.load_u16_le(raw, off + 2u64)).to_f64() * inv,
+                photo.f16_to_f32(std.bytes.load_u16_le(raw, off + 4u64)).to_f64() * inv,
+                0.0f64,
+            ], a)
+        },
+        .Rgba32F => {
+            let a = ph_clamp01_f64(ph_load_f32_le(raw, off + 12u64).to_f64())
+            if a <= 1.0e-6f64 { return ([0.0f64; 4], 0.0f64) }
+            let inv = if premul { 1.0f64 / a } else { 1.0f64 }
+            ([
+                ph_load_f32_le(raw, off).to_f64() * inv,
+                ph_load_f32_le(raw, off + 4u64).to_f64() * inv,
+                ph_load_f32_le(raw, off + 8u64).to_f64() * inv,
+                0.0f64,
+            ], a)
+        },
+        .Gray8 => ([raw[off].to_f64() * inv255, 0.0f64, 0.0f64, 0.0f64], 1.0f64),
+        .Gray16U => ([std.bytes.load_u16_le(raw, off).to_f64() * inv65535, 0.0f64, 0.0f64, 0.0f64], 1.0f64),
+        .Gray16F => ([photo.f16_to_f32(std.bytes.load_u16_le(raw, off)).to_f64(), 0.0f64, 0.0f64, 0.0f64], 1.0f64),
+        .Gray32F => ([ph_load_f32_le(raw, off).to_f64(), 0.0f64, 0.0f64, 0.0f64], 1.0f64),
+        .Cmyk8 => ([
+            raw[off].to_f64() * inv255,
+            raw[off + 1u64].to_f64() * inv255,
+            raw[off + 2u64].to_f64() * inv255,
+            raw[off + 3u64].to_f64() * inv255,
+        ], 1.0f64),
+        .Cmyk16U => ([
+            std.bytes.load_u16_le(raw, off).to_f64() * inv65535,
+            std.bytes.load_u16_le(raw, off + 2u64).to_f64() * inv65535,
+            std.bytes.load_u16_le(raw, off + 4u64).to_f64() * inv65535,
+            std.bytes.load_u16_le(raw, off + 6u64).to_f64() * inv65535,
+        ], 1.0f64),
+        .Lab8 => {
+            let a = raw[off + 3u64].to_f64() * inv255
+            ([raw[off].to_f64() * inv255, raw[off + 1u64].to_f64() * inv255, raw[off + 2u64].to_f64() * inv255, 0.0f64], a)
+        },
+        .Lab16U => {
+            let a = std.bytes.load_u16_le(raw, off + 6u64).to_f64() * inv65535
+            ([
+                std.bytes.load_u16_le(raw, off).to_f64() * inv65535,
+                std.bytes.load_u16_le(raw, off + 2u64).to_f64() * inv65535,
+                std.bytes.load_u16_le(raw, off + 4u64).to_f64() * inv65535,
+                0.0f64,
+            ], a)
+        },
+        .Lab32F => {
+            let a = ph_clamp01_f64(ph_load_f32_le(raw, off + 12u64).to_f64())
+            ([
+                ph_load_f32_le(raw, off).to_f64() * 0.01f64,
+                (ph_load_f32_le(raw, off + 4u64).to_f64() + 128.0f64) * inv255,
+                (ph_load_f32_le(raw, off + 8u64).to_f64() + 128.0f64) * inv255,
+                0.0f64,
+            ], a)
+        },
+        _ => ([0.0f64; 4], 0.0f64),
+    }
+}
+
+priv fn st_encode_px(mut dst: [u8], off: u64, fmt: doc.PixelFormat, premul: bool, c: [f64; 4], alpha: f64, clamp_float: bool) {
+    let a = ph_clamp01_f64(alpha)
+    let f0 = if clamp_float { ph_clamp01_f64(c[0]) } else { ph_finite_f64(c[0]) }
+    let f1 = if clamp_float { ph_clamp01_f64(c[1]) } else { ph_finite_f64(c[1]) }
+    let f2 = if clamp_float { ph_clamp01_f64(c[2]) } else { ph_finite_f64(c[2]) }
+    match fmt {
+        .Rgba8 => {
+            let s = if premul { a } else { 1.0f64 }
+            dst[off] = ph_f64_to_u8(c[0] * s)
+            dst[off + 1u64] = ph_f64_to_u8(c[1] * s)
+            dst[off + 2u64] = ph_f64_to_u8(c[2] * s)
+            dst[off + 3u64] = ph_f64_to_u8(a)
+        },
+        .Rgba16U => {
+            let s = if premul { a } else { 1.0f64 }
+            std.bytes.store_u16_le_slice(mut dst, off, ph_f64_to_u16(c[0] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 2u64, ph_f64_to_u16(c[1] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 4u64, ph_f64_to_u16(c[2] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 6u64, ph_f64_to_u16(a))
+        },
+        .Rgba16F => {
+            let s = if premul { a } else { 1.0f64 }
+            std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_f16_finite(ph_finite_f32(f0 * s)))
+            std.bytes.store_u16_le_slice(mut dst, off + 2u64, photo.f32_to_f16_finite(ph_finite_f32(f1 * s)))
+            std.bytes.store_u16_le_slice(mut dst, off + 4u64, photo.f32_to_f16_finite(ph_finite_f32(f2 * s)))
+            std.bytes.store_u16_le_slice(mut dst, off + 6u64, photo.f32_to_f16_finite(a.to_f32()))
+        },
+        .Rgba32F => {
+            let s = if premul { a } else { 1.0f64 }
+            std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(ph_finite_f32(f0 * s)))
+            std.bytes.store_u32_le_slice(mut dst, off + 4u64, std.f32.to_bits(ph_finite_f32(f1 * s)))
+            std.bytes.store_u32_le_slice(mut dst, off + 8u64, std.f32.to_bits(ph_finite_f32(f2 * s)))
+            std.bytes.store_u32_le_slice(mut dst, off + 12u64, std.f32.to_bits(a.to_f32()))
+        },
+        .Gray8 => { dst[off] = ph_f64_to_u8(c[0]) },
+        .Gray16U => { std.bytes.store_u16_le_slice(mut dst, off, ph_f64_to_u16(c[0])) },
+        .Gray16F => { std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_f16_finite(ph_finite_f32(f0))) },
+        .Gray32F => { std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(ph_finite_f32(f0))) },
+        .Cmyk8 => {
+            dst[off] = ph_f64_to_u8(c[0]); dst[off + 1u64] = ph_f64_to_u8(c[1])
+            dst[off + 2u64] = ph_f64_to_u8(c[2]); dst[off + 3u64] = ph_f64_to_u8(c[3])
+        },
+        .Cmyk16U => {
+            std.bytes.store_u16_le_slice(mut dst, off, ph_f64_to_u16(c[0]))
+            std.bytes.store_u16_le_slice(mut dst, off + 2u64, ph_f64_to_u16(c[1]))
+            std.bytes.store_u16_le_slice(mut dst, off + 4u64, ph_f64_to_u16(c[2]))
+            std.bytes.store_u16_le_slice(mut dst, off + 6u64, ph_f64_to_u16(c[3]))
+        },
+        .Lab8 => {
+            dst[off] = ph_f64_to_u8(c[0]); dst[off + 1u64] = ph_f64_to_u8(c[1])
+            dst[off + 2u64] = ph_f64_to_u8(c[2]); dst[off + 3u64] = ph_f64_to_u8(a)
+        },
+        .Lab16U => {
+            std.bytes.store_u16_le_slice(mut dst, off, ph_f64_to_u16(c[0]))
+            std.bytes.store_u16_le_slice(mut dst, off + 2u64, ph_f64_to_u16(c[1]))
+            std.bytes.store_u16_le_slice(mut dst, off + 4u64, ph_f64_to_u16(c[2]))
+            std.bytes.store_u16_le_slice(mut dst, off + 6u64, ph_f64_to_u16(a))
+        },
+        .Lab32F => {
+            std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(ph_finite_f32(f0 * 100.0f64)))
+            std.bytes.store_u32_le_slice(mut dst, off + 4u64, std.f32.to_bits(ph_finite_f32(f1 * 255.0f64 - 128.0f64)))
+            std.bytes.store_u32_le_slice(mut dst, off + 8u64, std.f32.to_bits(ph_finite_f32(f2 * 255.0f64 - 128.0f64)))
+            std.bytes.store_u32_le_slice(mut dst, off + 12u64, std.f32.to_bits(a.to_f32()))
+        },
+        _ => {},
+    }
+}
+
+// ============================================================================
+// Core statistical reducers (f64, numerically stable, zero recursion)
+// ============================================================================
+
+/// Iterative 3-way quickselect (median-of-three pivot) returning the `k`-th smallest element.
+priv fn st_quickselect(mut arr: [f64], k: u64) -> f64 {
+    let lo: u64 = 0u64
+    let hi: u64 = arr.len() - 1u64
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let a = arr[lo]; let b = arr[mid]; let c = arr[hi]
+        let pv = if (a <= b && b <= c) || (c <= b && b <= a) { b }
+            else if (b <= a && a <= c) || (c <= a && a <= b) { a }
+            else { c }
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i <= gt {
+            let v = arr[i]
+            if v < pv {
+                let t = arr[lt]; arr[lt] = v; arr[i] = t
+                lt += 1u64; i += 1u64
+            } else if v > pv {
+                let t = arr[gt]; arr[gt] = v; arr[i] = t
+                if gt == 0u64 { break }
+                gt -= 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        if k < lt {
+            hi = lt - 1u64
+        } else if k > gt {
+            lo = gt + 1u64
+        } else {
+            return pv
+        }
+    }
+    arr[lo]
+}
+
+priv fn st_welford(vals: [f64]) -> (f64, f64) {
+    let mean = 0.0f64
+    let m2 = 0.0f64
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let x = vals[i]
+        let d = x - mean
+        mean += d / (i + 1u64).to_f64()
+        m2 += d * (x - mean)
+        i += 1u64
+    }
+    (mean, if m2 > 0.0f64 && std.f64.is_finite(m2) { m2 } else { 0.0f64 })
+}
+
+priv fn st_entropy(vals: [f64], mut bins: [u32; 256], mut touched: Vec<u8>) -> f64 {
+    let n = vals.len()
+    if n <= 1u64 { return 0.0f64 }
+    let mn = vals[0]; let mx = vals[0]
+    let i: u64 = 1u64
+    while i < n {
+        let x = vals[i]
+        if x < mn { mn = x }
+        if x > mx { mx = x }
+        i += 1u64
+    }
+    if mx <= mn { return 0.0f64 }
+    let rescale = mn < 0.0f64 || mx > 1.0f64
+    let inv_span = if rescale { 1.0f64 / (mx - mn) } else { 1.0f64 }
+    touched.clear()
+    i = 0u64
+    while i < n {
+        let u = if rescale { (vals[i] - mn) * inv_span } else { vals[i] }
+        let b = ph_f64_to_u8(u)
+        let bu = b.to_u64()
+        if bins[bu] == 0u32 { touched.push(b) }
+        bins[bu] += 1u32
+        i += 1u64
+    }
+    let nf = n.to_f64()
+    let sum_c_log_c = 0.0f64
+    let ti: u64 = 0u64
+    while ti < touched.len() {
+        let bu = touched[ti].to_u64()
+        let c = bins[bu]
+        bins[bu] = 0u32
+        if c > 1u32 {
+            let cf = c.to_f64()
+            sum_c_log_c += cf * std.f64.log2(cf)
+        }
+        ti += 1u64
+    }
+    touched.clear()
+    let denom = nf * std.f64.log2(nf)
+    if denom <= 0.0f64 || !std.f64.is_finite(denom) { return 0.0f64 }
+    ph_clamp01_f64(1.0f64 - sum_c_log_c / denom)
+}
+
+/// Reduces a slice of **already-finite** samples in `buf` (may reorder `buf` for `Median`).
+priv fn st_reduce_finite(
+    mode: doc.StackMode,
+    mut buf: [f64],
+    slope_method: SlopeMethod,
+    mut bins: [u32; 256],
+    mut touched: Vec<u8>,
+) -> f64 {
+    let n = buf.len()
+    if n == 0u64 { return 0.0f64 }
+    let res = match mode {
+        .None => buf[n - 1u64],
+        .Minimum => {
+            let mn = buf[0]; let i: u64 = 1u64
+            while i < n { if buf[i] < mn { mn = buf[i] }; i += 1u64 }
+            mn
+        },
+        .Maximum => {
+            let mx = buf[0]; let i: u64 = 1u64
+            while i < n { if buf[i] > mx { mx = buf[i] }; i += 1u64 }
+            mx
+        },
+        .Range => {
+            let mn = buf[0]; let mx = buf[0]; let i: u64 = 1u64
+            while i < n {
+                let x = buf[i]
+                if x < mn { mn = x }
+                if x > mx { mx = x }
+                i += 1u64
+            }
+            mx - mn
+        },
+        .Mean => st_welford(buf).0,
+        .Summation => {
+            // Kahan compensated summation.
+            let sum = 0.0f64; let comp = 0.0f64
+            let i: u64 = 0u64
+            while i < n {
+                let y = buf[i] - comp
+                let t = sum + y
+                comp = (t - sum) - y
+                sum = t
+                i += 1u64
+            }
+            sum
+        },
+        .Median => {
+            if n == 1u64 { buf[0] }
+            else if (n & 1u64) == 1u64 { st_quickselect(mut buf, n >> 1u64) }
+            else {
+                let k = (n >> 1u64) - 1u64
+                let lo_v = st_quickselect(mut buf, k)
+                let hi_v = buf[k + 1u64]
+                let i = k + 2u64
+                while i < n {
+                    if buf[i] < hi_v { hi_v = buf[i] }
+                    i += 1u64
+                }
+                lo_v + 0.5f64 * (hi_v - lo_v)
+            }
+        },
+        .Variance => {
+            if n < 2u64 { 0.0f64 }
+            else { st_welford(buf).1 / (n - 1u64).to_f64() }
+        },
+        .StdDev => {
+            if n < 2u64 { 0.0f64 }
+            else { std.f64.sqrt(st_welford(buf).1 / (n - 1u64).to_f64()) }
+        },
+        .Skewness => {
+            if n < 3u64 { 0.0f64 }
+            else {
+                let (mean, m2) = st_welford(buf)
+                let nf = n.to_f64()
+                let var = m2 / (nf - 1.0f64)
+                if var <= 1.0e-30f64 { 0.0f64 }
+                else {
+                    let inv_sd = 1.0f64 / std.f64.sqrt(var)
+                    let s3 = 0.0f64
+                    let i: u64 = 0u64
+                    while i < n {
+                        let z = (buf[i] - mean) * inv_sd
+                        s3 += z * z * z
+                        i += 1u64
+                    }
+                    (nf / ((nf - 1.0f64) * (nf - 2.0f64))) * s3
+                }
+            }
+        },
+        .Kurtosis => {
+            // Unbiased sample excess kurtosis (Fisher G2).
+            if n < 4u64 { 0.0f64 }
+            else {
+                let (mean, m2) = st_welford(buf)
+                let nf = n.to_f64()
+                let var = m2 / (nf - 1.0f64)
+                if var <= 1.0e-30f64 { 0.0f64 }
+                else {
+                    let inv_sd = 1.0f64 / std.f64.sqrt(var)
+                    let s4 = 0.0f64
+                    let i: u64 = 0u64
+                    while i < n {
+                        let z = (buf[i] - mean) * inv_sd
+                        let z2 = z * z
+                        s4 += z2 * z2
+                        i += 1u64
+                    }
+                    let nm1 = nf - 1.0f64; let nm2 = nf - 2.0f64; let nm3 = nf - 3.0f64
+                    (nf * (nf + 1.0f64) / (nm1 * nm2 * nm3)) * s4 - (3.0f64 * nm1 * nm1) / (nm2 * nm3)
+                }
+            }
+        },
+        .Entropy => st_entropy(buf, mut bins, mut touched),
+        .Slope => {
+            if n < 2u64 { 0.0f64 }
+            else {
+                match slope_method {
+                    .Endpoints => (buf[n - 1u64] - buf[0]) / (n - 1u64).to_f64(),
+                    .LeastSquares => {
+                        let mean_y = st_welford(buf).0
+                        let mean_x = (n - 1u64).to_f64() * 0.5f64
+                        let sxy = 0.0f64; let sxx = 0.0f64
+                        let i: u64 = 0u64
+                        while i < n {
+                            let dx = i.to_f64() - mean_x
+                            sxy += dx * (buf[i] - mean_y)
+                            sxx += dx * dx
+                            i += 1u64
+                        }
+                        if sxx <= 1.0e-30f64 { 0.0f64 } else { sxy / sxx }
+                    },
+                }
+            }
+        },
+    }
+    ph_finite_f64(res)
+}
+
+@inline
+priv fn st_map_for_fixed(mode: doc.StackMode, v: f64, options: StackOptions) -> f64 {
+    match mode {
+        .Skewness | .Kurtosis | .Slope => {
+            let sc = if std.f64.is_finite(options.moment_scale) { options.moment_scale } else { 1.0f64 }
+            let bi = if std.f64.is_finite(options.moment_bias) { options.moment_bias } else { 0.0f64 }
+            ph_clamp01_f64(v * sc + bi)
+        },
+        _ => ph_clamp01_f64(v),
+    }
+}
+
+/// Evaluates `mode` on a 1D slice of `f64` samples (non-finite samples are skipped).
+/// Returns the exact finite analytic statistic (`0.0` for empty or degenerate inputs).
+pub fn reduce_stack_samples(
+    mode: doc.StackMode,
+    samples: [f64],
+    options: StackOptions = StackOptions {},
+) -> f64 {
+    let clean: Vec<f64> = Vec.with_capacity(samples.len())
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let x = samples[i]
+        if std.f64.is_finite(x) { clean.push(x) }
+        i += 1u64
+    }
+    if clean.is_empty() { return 0.0f64 }
+    let bins: [u32; 256] = [0u32; 256]
+    let touched: Vec<u8> = Vec.new<u8>()
+    let sl = clean.view_of_mut()
+    st_reduce_finite(mode, mut sl, options.slope_method, mut bins, mut touched)
+}
+
+// ============================================================================
+// Cooperative tiled `StackJob` for `TileSurfaceV2` (8/16/32f)
+// ============================================================================
+
+@derive(Copy)
+priv struct StLayerTile {
+    kind: u8 // 0 = absent, 1 = solid, 2 = resident, 3 = decompressed in comp_bufs
+    handle: photo.TileHandle
+    solid: [u8; 16]
+    comp_idx: u64
+    fmt: doc.PixelFormat
+    bpp: u64
+    premul: bool
+}
+
+/// Cooperative, tile-chunked image-stack job for `apps/workers/photo`, desktop, and CLI.
+pub struct StackJob {
+    priv mode: doc.StackMode
+    priv options: StackOptions
+    priv layer_count: u64
+    priv n_ch: u64
+    priv dst_fmt: doc.PixelFormat
+    priv dst_premul: bool
+    priv keys: Vec<u64>
+    priv cursor: u64
+    priv dst: Option<photo.TileSurfaceV2>
+    priv cancelled: bool
+    priv last_err: Option<StackError>
+    priv out_buf: Vec<u8>
+    priv scratch: Vec<f64>
+    priv touched: Vec<u8>
+}
+
+/// Creates a new `StackJob` over `layers` (all must share width, height, and color family).
+pub fn StackJob.new(
+    mut arena: photo.TileArena,
+    layers: [photo.TileSurfaceV2],
+    mode: doc.StackMode,
+    options: StackOptions = StackOptions {},
+) -> Result<StackJob, StackError> {
+    if layers.is_empty() { return .Err(.EmptyInput) }
+    let w = layers[0].width
+    let h = layers[0].height
+    let (fam0, n_ch) = st_fmt_family(layers[0].fmt)
+    if fam0 == 0u8 { return .Err(.UnsupportedFormat) }
+    let dst_fmt = options.dst_fmt ?? layers[0].fmt
+    let (dfam, _dch) = st_fmt_family(dst_fmt)
+    if dfam == 0u8 { return .Err(.UnsupportedFormat) }
+    if dfam != fam0 { return .Err(.FormatMismatch) }
+
+    let seen = Set.new<u64>()
+    let keys = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < layers.len() {
+        let s = layers[i]
+        if s.released { return .Err(.ReleasedSurface) }
+        if s.width != w || s.height != h { return .Err(.DimensionMismatch) }
+        let (fi, _ci) = st_fmt_family(s.fmt)
+        if fi != fam0 { return .Err(.FormatMismatch) }
+        if !s.mips.is_empty() {
+            let ks = s.mips[0].keys_view()
+            let ki: u64 = 0u64
+            while ki < ks.len() {
+                let kv = ks[ki]
+                if !seen.contains(kv) { let _ = seen.insert(kv); keys.push(kv) }
+                ki += 1u64
+            }
+        }
+        i += 1u64
+    }
+    ph_sort_u64(mut keys)
+
+    let dst_alpha = if dst_fmt.has_inline_alpha() {
+        if layers[0].alpha_mode is .Premultiplied { doc.AlphaMode.Premultiplied } else { doc.AlphaMode.Straight }
+    } else {
+        doc.AlphaMode.Opaque
+    }
+    let dst = photo.TileSurfaceV2.new(mut arena, options.dst_id, w, h, dst_fmt, dst_alpha)
+    .Ok(StackJob {
+        mode,
+        options,
+        layer_count: layers.len(),
+        n_ch,
+        dst_fmt,
+        dst_premul: dst_alpha is .Premultiplied,
+        keys: move keys,
+        cursor: 0u64,
+        dst: .Some(move dst),
+        cancelled: false,
+        last_err: .None,
+        out_buf: Vec.new<u8>(),
+        scratch: Vec.with_capacity(layers.len()),
+        touched: Vec.with_capacity(if layers.len() < 256u64 { layers.len() } else { 256u64 }),
+    })
+}
+
+/// Returns `(completed_tiles, total_tiles)`.
+pub fn StackJob.progress(job: StackJob) -> (u64, u64) {
+    (job.cursor, job.keys.len())
+}
+
+/// Cancels the job and releases its partially constructed output surface.
+pub fn StackJob.cancel(mut job: StackJob, mut arena: photo.TileArena) {
+    job.cancelled = true
+    job.last_err = .Some(.Cancelled)
+    if std.mem.replace(mut job.dst, .None) is .Some(d) {
+        let ds = move d
+        ds.release_surface(mut arena)
+    }
+}
+
+/// Releases any unconsumed output surface held by `job` (idempotent).
+pub fn StackJob.release(mut job: StackJob, mut arena: photo.TileArena) {
+    if std.mem.replace(mut job.dst, .None) is .Some(d) {
+        let ds = move d
+        ds.release_surface(mut arena)
+    }
+}
+
+priv fn st_eval_pixel_over(
+    arena: photo.TileArena,
+    ltiles: [StLayerTile],
+    comp_bufs: [Vec<u8>],
+    pi: u64,
+    n_ch: u64,
+) -> ([f64; 4], f64) {
+    let out: [f64; 4] = [0.0f64; 4]
+    let oa = 0.0f64
+    let li: u64 = 0u64
+    while li < ltiles.len() {
+        let lt = ltiles[li]
+        if lt.kind != 0u8 {
+            let (cv, sa) = st_read_layer_px(arena, lt, comp_bufs, pi)
+            if sa > 0.0f64 {
+                let na = sa + oa * (1.0f64 - sa)
+                if na > 1.0e-12f64 {
+                    let c: u64 = 0u64
+                    while c < n_ch {
+                        let sv = if std.f64.is_finite(cv[c]) { cv[c] } else { 0.0f64 }
+                        out[c] = (sv * sa + out[c] * oa * (1.0f64 - sa)) / na
+                        c += 1u64
+                    }
+                    oa = na
+                }
+            }
+        }
+        li += 1u64
+    }
+    (out, oa)
+}
+
+@inline
+priv fn st_read_layer_px(
+    arena: photo.TileArena,
+    lt: StLayerTile,
+    comp_bufs: [Vec<u8>],
+    pi: u64,
+) -> ([f64; 4], f64) {
+    if lt.kind == 1u8 {
+        let sv: [u8] = lt.solid
+        st_decode_px(sv, 0u64, lt.fmt, lt.premul)
+    } else if lt.kind == 2u8 {
+        if arena.read_slice(lt.handle) is .Some(sl) {
+            st_decode_px(sl, pi * lt.bpp, lt.fmt, lt.premul)
+        } else {
+            ([0.0f64; 4], 0.0f64)
+        }
+    } else if lt.kind == 3u8 {
+        st_decode_px(comp_bufs[lt.comp_idx].view_of(), pi * lt.bpp, lt.fmt, lt.premul)
+    } else {
+        ([0.0f64; 4], 0.0f64)
+    }
+}
+
+priv fn st_reduce_one_pixel(
+    arena: photo.TileArena,
+    ltiles: [StLayerTile],
+    comp_bufs: [Vec<u8>],
+    pi: u64,
+    n_ch: u64,
+    mode: doc.StackMode,
+    options: StackOptions,
+    is_float_dst: bool,
+    mut scratch: Vec<f64>,
+    mut bins: [u32; 256],
+    mut touched: Vec<u8>,
+) -> ([f64; 4], f64) {
+    if mode is .None {
+        return st_eval_pixel_over(arena, ltiles, comp_bufs, pi, n_ch)
+    }
+    let out: [f64; 4] = [0.0f64; 4]
+    let max_a = 0.0f64
+    let c: u64 = 0u64
+    while c < n_ch {
+        scratch.clear()
+        let li: u64 = 0u64
+        while li < ltiles.len() {
+            let lt = ltiles[li]
+            if lt.kind != 0u8 {
+                let (cv, sa) = st_read_layer_px(arena, lt, comp_bufs, pi)
+                if sa > 0.0f64 {
+                    if c == 0u64 && sa > max_a { max_a = sa }
+                    let x = cv[c]
+                    if std.f64.is_finite(x) { scratch.push(x) }
+                }
+            }
+            li += 1u64
+        }
+        if !scratch.is_empty() {
+            let sl = scratch.view_of_mut()
+            let v = st_reduce_finite(mode, mut sl, options.slope_method, mut bins, mut touched)
+            out[c] = if is_float_dst { v } else { st_map_for_fixed(mode, v, options) }
+        }
+        c += 1u64
+    }
+    (out, max_a)
+}
+
+/// Processes up to `max_tiles` (`>= 1`) output tiles, returning a cooperative `StepState`.
+pub fn StackJob.step(
+    mut job: StackJob,
+    mut arena: photo.TileArena,
+    layers: [photo.TileSurfaceV2],
+    max_tiles: u64,
+) -> worker_proto.StepState {
+    if job.cancelled { return .Cancelled }
+    if job.last_err.is_some() { return .Err }
+    if layers.len() != job.layer_count { job.last_err = .Some(.DimensionMismatch); return .Err }
+    if job.cursor >= job.keys.len() { return .Done }
+    let budget = if max_tiles == 0u64 { 1u64 } else { max_tiles }
+    let is_float_dst = job.dst_fmt.is_float()
+    let has_alpha = job.dst_fmt.has_inline_alpha()
+    let dst_bpp = job.dst_fmt.bytes_per_pixel().to_u64()
+    let bins: [u32; 256] = [0u32; 256]
+    let .Some(dst_in) = std.mem.replace(mut job.dst, .None) else {
+        job.last_err = .Some(.ReleasedSurface)
+        return .Err
+    }
+    let dst = move dst_in
+    let done_now: u64 = 0u64
+    while done_now < budget && job.cursor < job.keys.len() {
+        let k = job.keys[job.cursor]
+        let (tx, ty) = photo.unpack_tile_key(k)
+        let ltiles: Vec<StLayerTile> = Vec.with_capacity(layers.len())
+        let comp_bufs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        let all_solid = true
+        let any_present = false
+        let li: u64 = 0u64
+        while li < layers.len() {
+            let s = layers[li]
+            let premul = s.alpha_mode is .Premultiplied && s.fmt.has_inline_alpha()
+            let bpp = s.fmt.bytes_per_pixel().to_u64()
+            if !s.mips.is_empty() {
+                if s.mips[0].lookup(k) is .Some(h) {
+                    any_present = true
+                    if arena.solid_px(h) is .Some(spx) {
+                        ltiles.push(StLayerTile { kind: 1u8, handle: h, solid: spx, comp_idx: 0u64, fmt: s.fmt, bpp, premul })
+                    } else if arena.read_slice(h).is_some() {
+                        all_solid = false
+                        ltiles.push(StLayerTile { kind: 2u8, handle: h, solid: [0u8; 16], comp_idx: 0u64, fmt: s.fmt, bpp, premul })
+                    } else {
+                        all_solid = false
+                        let cb = Vec.zeroed_u8(s.fmt.tile_bytes())
+                        let rr = { let d = cb.view_of_mut(); arena.read_into(h, mut d) }
+                        if rr is .Err(tf) {
+                            job.last_err = .Some(.Tile(tf))
+                            job.dst = .Some(move dst)
+                            return if tf is .Paged { .. } || tf is .Fetching { .. } { .NeedScratch } else { .Err }
+                        }
+                        let ci = comp_bufs.len()
+                        comp_bufs.push(move cb)
+                        ltiles.push(StLayerTile { kind: 3u8, handle: h, solid: [0u8; 16], comp_idx: ci, fmt: s.fmt, bpp, premul })
+                    }
+                } else {
+                    ltiles.push(StLayerTile { kind: 0u8, handle: photo.TileHandle.none(), solid: [0u8; 16], comp_idx: 0u64, fmt: s.fmt, bpp, premul })
+                }
+            }
+            li += 1u64
+        }
+        if any_present {
+            if all_solid {
+                let (ov, oa) = st_reduce_one_pixel(
+                    arena, ltiles.view_of(), comp_bufs.view_of(), 0u64, job.n_ch,
+                    job.mode, job.options, is_float_dst, mut job.scratch, mut bins, mut job.touched,
+                )
+                if !has_alpha || oa > 0.0f64 {
+                    let px = [0u8; 16]
+                    st_encode_px(mut px[0u64..16u64], 0u64, job.dst_fmt, job.dst_premul, ov, oa, job.options.clamp_float)
+                    let _ = dst.put_solid_tile(mut arena, tx, ty, px)
+                }
+            } else {
+                let tbytes = job.dst_fmt.tile_bytes()
+                if job.out_buf.len() != tbytes { job.out_buf = Vec.zeroed_u8(tbytes) }
+                let any_opaque = false
+                let pi: u64 = 0u64
+                while pi < photo.TILE_PIXELS {
+                    let (ov, oa) = st_reduce_one_pixel(
+                        arena, ltiles.view_of(), comp_bufs.view_of(), pi, job.n_ch,
+                        job.mode, job.options, is_float_dst, mut job.scratch, mut bins, mut job.touched,
+                    )
+                    if !has_alpha || oa > 0.0f64 { any_opaque = true }
+                    let om = job.out_buf.view_of_mut()
+                    st_encode_px(mut om, pi * dst_bpp, job.dst_fmt, job.dst_premul, ov, oa, job.options.clamp_float)
+                    pi += 1u64
+                }
+                if any_opaque {
+                    if dst.put_tile_bytes(mut arena, tx, ty, job.out_buf.view_of()) is .Err(tf) {
+                        job.last_err = .Some(.Tile(tf))
+                        job.dst = .Some(move dst)
+                        return .Err
+                    }
+                }
+            }
+        }
+        job.cursor += 1u64
+        done_now += 1u64
+    }
+    job.dst = .Some(move dst)
+    if job.cursor >= job.keys.len() { .Done } else { .More }
+}
+
+/// Takes ownership of the completed output surface (releases it on error).
+pub fn StackJob.take_result(mut job: StackJob, mut arena: photo.TileArena) -> Result<photo.TileSurfaceV2, StackError> {
+    if job.cancelled { return .Err(.Cancelled) }
+    if job.last_err is .Some(e) {
+        job.release(mut arena)
+        return .Err(e)
+    }
+    if job.cursor < job.keys.len() { return .Err(.NotDone) }
+    match std.mem.replace(mut job.dst, .None) {
+        .Some(d) => .Ok(move d),
+        .None => .Err(.ReleasedSurface),
+    }
+}
+
+/// One-shot tiled reduction across aligned 8/16/32f `TileSurfaceV2` layers.
+pub fn stack_surfaces_typed(
+    mut arena: photo.TileArena,
+    layers: [photo.TileSurfaceV2],
+    mode: doc.StackMode,
+    options: StackOptions = StackOptions {},
+) -> Result<photo.TileSurfaceV2, StackError> {
+    let job = StackJob.new(mut arena, layers, mode, options)?
+    loop {
+        match job.step(mut arena, layers, 8u64) {
+            .More => {},
+            .Done => break,
+            _ => { return job.take_result(mut arena) },
+        }
+    }
+    job.take_result(mut arena)
+}
+
+/// One-shot tiled reduction across aligned 8-bit `TileSurface` layers (zero full-frame copy).
+pub fn stack_surfaces(
+    mut arena: photo.TileArena,
+    layers: [photo.TileSurface],
+    mode: doc.StackMode,
+    options: StackOptions = StackOptions {},
+) -> Result<photo.TileSurface, StackError> {
+    if layers.is_empty() { return .Err(.EmptyInput) }
+    let w = layers[0].width; let h = layers[0].height
+    let seen = Set.new<u64>()
+    let keys = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < layers.len() {
+        let s = layers[i]
+        if s.released { return .Err(.ReleasedSurface) }
+        if s.width != w || s.height != h { return .Err(.DimensionMismatch) }
+        let ks = s.map.keys_view()
+        let ki: u64 = 0u64
+        while ki < ks.len() {
+            let kv = ks[ki]
+            if !seen.contains(kv) { let _ = seen.insert(kv); keys.push(kv) }
+            ki += 1u64
+        }
+        i += 1u64
+    }
+    ph_sort_u64(mut keys)
+    let dst = photo.TileSurface.new_in(mut arena, options.dst_id, w, h)
+    let scratch: Vec<f64> = Vec.with_capacity(layers.len())
+    let touched: Vec<u8> = Vec.with_capacity(if layers.len() < 256u64 { layers.len() } else { 256u64 })
+    let bins: [u32; 256] = [0u32; 256]
+    let out_buf = Vec.zeroed_u8(photo.TILE_RGBA_BYTES)
+    let inv255 = 1.0f64 / 255.0f64
+
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        let (tx, ty) = photo.unpack_tile_key(k)
+        let locs: Vec<photo.TileReadLoc> = Vec.with_capacity(layers.len())
+        let present: Vec<bool> = Vec.with_capacity(layers.len())
+        let all_solid = true
+        let li: u64 = 0u64
+        while li < layers.len() {
+            if layers[li].map.lookup(k) is .Some(idx) {
+                let th = layers[li].tile_handle(idx)
+                if arena.solid_px(th) is .None { all_solid = false }
+                locs.push(arena.read_loc(th))
+                present.push(true)
+            } else {
+                locs.push(photo.TileReadLoc.none())
+                present.push(false)
+            }
+            li += 1u64
+        }
+        let count_px = if all_solid { 1u64 } else { photo.TILE_PIXELS }
+        let any_opaque = false
+        let pi: u64 = 0u64
+        while pi < count_px {
+            let off = pi * 4u64
+            if mode is .None {
+                let or_ = 0.0f64; let og_ = 0.0f64; let ob_ = 0.0f64; let oa = 0.0f64
+                let j: u64 = 0u64
+                while j < layers.len() {
+                    if present[j] {
+                        let (r8, g8, b8, a8) = arena.get_rgba8(locs[j], off)
+                        if a8 != 0u8 {
+                            let sa = a8.to_f64() * inv255
+                            let na = sa + oa * (1.0f64 - sa)
+                            or_ = (r8.to_f64() * inv255 * sa + or_ * oa * (1.0f64 - sa)) / na
+                            og_ = (g8.to_f64() * inv255 * sa + og_ * oa * (1.0f64 - sa)) / na
+                            ob_ = (b8.to_f64() * inv255 * sa + ob_ * oa * (1.0f64 - sa)) / na
+                            oa = na
+                        }
+                    }
+                    j += 1u64
+                }
+                let a_out = ph_f64_to_u8(oa)
+                if a_out != 0u8 { any_opaque = true }
+                out_buf[off] = ph_f64_to_u8(or_); out_buf[off + 1u64] = ph_f64_to_u8(og_)
+                out_buf[off + 2u64] = ph_f64_to_u8(ob_); out_buf[off + 3u64] = a_out
+            } else {
+                let max_a: u8 = 0u8
+                let rgb_out: [u8; 3] = [0u8, 0u8, 0u8]
+                let c: u64 = 0u64
+                while c < 3u64 {
+                    scratch.clear()
+                    let j: u64 = 0u64
+                    while j < layers.len() {
+                        if present[j] {
+                            let (r8, g8, b8, a8) = arena.get_rgba8(locs[j], off)
+                            if a8 != 0u8 {
+                                if c == 0u64 && a8 > max_a { max_a = a8 }
+                                let v8 = if c == 0u64 { r8 } else if c == 1u64 { g8 } else { b8 }
+                                scratch.push(v8.to_f64() * inv255)
+                            }
+                        }
+                        j += 1u64
+                    }
+                    if !scratch.is_empty() {
+                        let sl = scratch.view_of_mut()
+                        let v = st_reduce_finite(mode, mut sl, options.slope_method, mut bins, mut touched)
+                        rgb_out[c] = ph_f64_to_u8(st_map_for_fixed(mode, v, options))
+                    }
+                    c += 1u64
+                }
+                if max_a != 0u8 { any_opaque = true }
+                out_buf[off] = rgb_out[0]; out_buf[off + 1u64] = rgb_out[1]
+                out_buf[off + 2u64] = rgb_out[2]; out_buf[off + 3u64] = max_a
+            }
+            pi += 1u64
+        }
+        if any_opaque {
+            if all_solid {
+                dst.put_solid_tile(mut arena, tx, ty, out_buf[0], out_buf[1], out_buf[2], out_buf[3])
+            } else if photo.is_solid_tile(out_buf.view_of(), .Rgba8) is .Some(spx) {
+                dst.put_solid_tile(mut arena, tx, ty, spx[0], spx[1], spx[2], spx[3])
+            } else {
+                dst.put_tile_bytes(mut arena, tx, ty, out_buf.view_of())
+            }
+        }
+        ki += 1u64
+    }
+    .Ok(move dst)
+}
+
+test "stack: all 12 statistical modes vs analytic values, Welford stability, 8/16/32f, cancel, 0 leaks" {
+    // 1. Analytic checks on [1, 2, 3, 4, 5].
+    let seq: [f64; 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert std.f64.abs(reduce_stack_samples(.Mean, seq) - 3.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Median, seq) - 3.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Minimum, seq) - 1.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Maximum, seq) - 5.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Range, seq) - 4.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Summation, seq) - 15.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Variance, seq) - 2.5) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.StdDev, seq) - std.f64.sqrt(2.5)) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Skewness, seq) - 0.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Kurtosis, seq) - (-1.2)) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Slope, seq) - 1.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Slope, seq, StackOptions { slope_method: .LeastSquares }) - 1.0) < 1.0e-12
+
+    // Even-N median + duplicates + skewed [1, 1, 1, 5] (G1 = 2.0, G2 = 4.0).
+    let even: [f64; 4] = [0.9, 0.1, 0.7, 0.3]
+    assert std.f64.abs(reduce_stack_samples(.Median, even) - 0.5) < 1.0e-12
+    let sk: [f64; 4] = [1.0, 1.0, 1.0, 5.0]
+    assert std.f64.abs(reduce_stack_samples(.Skewness, sk) - 2.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Kurtosis, sk) - 4.0) < 1.0e-12
+
+    // Entropy: all equal -> 0, two pairs of 4 -> 0.5, 4 distinct -> 1.0.
+    let eq4: [f64; 4] = [0.4, 0.4, 0.4, 0.4]
+    let pr4: [f64; 4] = [0.1, 0.1, 0.8, 0.8]
+    let ds4: [f64; 4] = [0.0, 0.3, 0.6, 1.0]
+    assert std.f64.abs(reduce_stack_samples(.Entropy, eq4) - 0.0) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Entropy, pr4) - 0.5) < 1.0e-12
+    assert std.f64.abs(reduce_stack_samples(.Entropy, ds4) - 1.0) < 1.0e-12
+
+    // Welford stability under huge constant offset + zero NaN/Inf on degenerate/NaN inputs.
+    let big: [f64; 3] = [1.0e9 + 0.1, 1.0e9 + 0.2, 1.0e9 + 0.3]
+    assert std.f64.abs(reduce_stack_samples(.Variance, big) - 0.01) < 1.0e-6
+    let nan = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let inf = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+    let dirty: [f64; 4] = [nan, 0.25, inf, 0.75]
+    assert std.f64.abs(reduce_stack_samples(.Mean, dirty) - 0.5) < 1.0e-12
+    assert reduce_stack_samples(.Skewness, eq4) == 0.0
+    assert reduce_stack_samples(.Kurtosis, eq4) == 0.0
+    assert !is_statistical_stack_mode(.None) && is_statistical_stack_mode(.Slope)
+
+    // 2. Tiled Rgba32F stack across 4 layers (unclamped Summation, transparent pixel skipped, solid stays solid).
+    let arena = photo.TileArena.new(67_108_864u64, 33_554_432u64)
+    let vals: [f32; 4] = [0.2f32, 0.4f32, 0.6f32, 0.8f32]
+    let layers: Vec<photo.TileSurfaceV2> = Vec.with_capacity(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let s = photo.TileSurfaceV2.new(mut arena, i + 1u64, 512u32, 256u32, .Rgba32F, .Straight)
+        let px = [0u8; 16]
+        std.bytes.store_u32_le_slice(mut px[0u64..16u64], 0u64, std.f32.to_bits(vals[i]))
+        std.bytes.store_u32_le_slice(mut px[0u64..16u64], 4u64, std.f32.to_bits(vals[i]))
+        std.bytes.store_u32_le_slice(mut px[0u64..16u64], 8u64, std.f32.to_bits(vals[i]))
+        std.bytes.store_u32_le_slice(mut px[0u64..16u64], 12u64, std.f32.to_bits(1.0f32))
+        let _ = s.put_solid_tile(mut arena, 0i32, 0i32, px)
+        // Tile (1, 0): layer 3 is transparent (must be excluded from Mean -> (0.2+0.4+0.6)/3 = 0.4).
+        if i < 3u64 {
+            let _ = s.put_solid_tile(mut arena, 1i32, 0i32, px)
+        }
+        layers.push(move s)
+        i += 1u64
+    }
+    let .Ok(sum_s) = stack_surfaces_typed(mut arena, layers.view_of(), .Summation, StackOptions { dst_id: 10u64 }) else {
+        assert false; return
+    }
+    let .Some(sh0) = sum_s.get_tile(0u8, 0i32, 0i32) else { assert false; return }
+    let .Some(spx0) = arena.solid_px(sh0) else { assert false; return }
+    let sv0: [u8] = spx0
+    assert std.f32.abs(ph_load_f32_le(sv0, 0u64) - 2.0f32) < 1.0e-5f32 // unclamped in 32f!
+    sum_s.release_surface(mut arena)
+
+    let .Ok(mean_s) = stack_surfaces_typed(mut arena, layers.view_of(), .Mean, StackOptions { dst_id: 11u64 }) else {
+        assert false; return
+    }
+    let .Some(mh1) = mean_s.get_tile(0u8, 1i32, 0i32) else { assert false; return }
+    let .Some(mpx1) = arena.solid_px(mh1) else { assert false; return }
+    let mv1: [u8] = mpx1
+    assert std.f32.abs(ph_load_f32_le(mv1, 0u64) - 0.4f32) < 1.0e-5f32
+    mean_s.release_surface(mut arena)
+
+    // Cooperative step + cancel releases partial output cleanly.
+    let .Ok(cj) = StackJob.new(mut arena, layers.view_of(), .Median, StackOptions { dst_id: 12u64 }) else {
+        assert false; return
+    }
+    assert cj.step(mut arena, layers.view_of(), 1u64) is .More
+    assert cj.progress() == (1u64, 2u64)
+    cj.cancel(mut arena)
+    assert cj.step(mut arena, layers.view_of(), 1u64) is .Cancelled
+    assert cj.take_result(mut arena) is .Err(.Cancelled)
+
+    // 16-bit output + resident non-solid tile + 8-bit TileSurface stack.
+    let .Ok(u16_s) = stack_surfaces_typed(mut arena, layers.view_of(), .Summation, StackOptions { dst_id: 13u64, dst_fmt: .Some(.Rgba16U) }) else {
+        assert false; return
+    }
+    let .Some(uh0) = u16_s.get_tile(0u8, 0i32, 0i32) else { assert false; return }
+    let .Some(upx0) = arena.solid_px(uh0) else { assert false; return }
+    assert upx0[0] == 255u8 && upx0[1] == 255u8 // clamped to 65535 in SDR u16
+    u16_s.release_surface(mut arena)
+
+    i = 0u64
+    while i < layers.len() { layers[i].release_surface(mut arena); i += 1u64 }
+
+    // 3. 8-bit TileSurface resident stack (Median ignores outlier + transparent pixel).
+    let a8 = photo.TileSurface.new_in(mut arena, 20u64, 16u32, 16u32)
+    let b8 = photo.TileSurface.new_in(mut arena, 21u64, 16u32, 16u32)
+    let c8 = photo.TileSurface.new_in(mut arena, 22u64, 16u32, 16u32)
+    a8.set_px(mut arena, 3i32, 4i32, 100u8, 50u8, 20u8, 255u8)
+    b8.set_px(mut arena, 3i32, 4i32, 104u8, 50u8, 20u8, 255u8)
+    c8.set_px(mut arena, 3i32, 4i32, 250u8, 250u8, 250u8, 255u8) // outlier
+    let l8: Vec<photo.TileSurface> = [move a8, move b8, move c8]
+    let .Ok(med8) = stack_surfaces(mut arena, l8.view_of(), .Median, StackOptions { dst_id: 23u64 }) else {
+        assert false; return
+    }
+    assert med8.get_px(arena, 3i32, 4i32) == (104u8, 50u8, 20u8, 255u8)
+    assert med8.get_px(arena, 0i32, 0i32).3 == 0u8
+    med8.release_surface(mut arena)
+    i = 0u64
+    while i < l8.len() { l8[i].release_surface(mut arena); i += 1u64 }
+
+    // 4. All 12 statistical modes + None on resident Rgba32F tiles (incl. NaN & transparent pixel).
+    let r_layers: Vec<photo.TileSurfaceV2> = Vec.with_capacity(4u64)
+    let r_vals: [f32; 4] = [0.1f32, 0.2f32, 0.2f32, 0.9f32]
+    let li: u64 = 0u64
+    while li < 4u64 {
+        let rs = photo.TileSurfaceV2.new(mut arena, 30u64 + li, 256u32, 256u32, .Rgba32F, .Straight)
+        let tb = Vec.zeroed_u8(doc.PixelFormat.Rgba32F.tile_bytes())
+        {
+            let dm = tb.view_of_mut()
+            // px 0: clean 4-sample vector; px 1: layer 2 is NaN (must be skipped cleanly).
+            std.bytes.store_u32_le_slice(mut dm, 0u64, std.f32.to_bits(r_vals[li]))
+            std.bytes.store_u32_le_slice(mut dm, 12u64, std.f32.to_bits(1.0f32))
+            let v1 = if li == 2u64 { std.f32.from_bits(0x7FC0_0000u32) } else { r_vals[li] }
+            std.bytes.store_u32_le_slice(mut dm, 16u64, std.f32.to_bits(v1))
+            std.bytes.store_u32_le_slice(mut dm, 28u64, std.f32.to_bits(1.0f32))
+        }
+        assert rs.put_tile_bytes(mut arena, 0i32, 0i32, tb.view_of()).is_ok()
+        r_layers.push(move rs)
+        li += 1u64
+    }
+    let all_modes: [doc.StackMode; 13] = [
+        .None, .Entropy, .Kurtosis, .Maximum, .Mean, .Median, .Minimum,
+        .Range, .Skewness, .Slope, .StdDev, .Summation, .Variance,
+    ]
+    let r_f64: [f64; 4] = [r_vals[0].to_f64(), r_vals[1].to_f64(), r_vals[2].to_f64(), r_vals[3].to_f64()]
+    let mi: u64 = 0u64
+    while mi < 13u64 {
+        let md = all_modes[mi]
+        let .Ok(os) = stack_surfaces_typed(mut arena, r_layers.view_of(), md, StackOptions { dst_id: 50u64 + mi }) else {
+            assert false; return
+        }
+        let .Some(oh) = os.get_tile(0u8, 0i32, 0i32) else { assert false; return }
+        let ob = Vec.zeroed_u8(doc.PixelFormat.Rgba32F.tile_bytes())
+        { let d = ob.view_of_mut(); assert arena.read_into(oh, mut d).is_ok() }
+        let g0 = ph_load_f32_le(ob.view_of(), 0u64)
+        let g1 = ph_load_f32_le(ob.view_of(), 16u64)
+        let a2 = ph_load_f32_le(ob.view_of(), 32u64 + 12u64)
+        assert std.f32.is_finite(g0) && std.f32.is_finite(g1) && a2 == 0.0f32
+        let exp0 = reduce_stack_samples(md, r_f64).to_f32()
+        assert std.f32.abs(g0 - exp0) < 1.0e-5f32
+        os.release_surface(mut arena)
+        mi += 1u64
+    }
+    li = 0u64
+    while li < r_layers.len() { r_layers[li].release_surface(mut arena); li += 1u64 }
+
+    // Signed stack mode helpers: bias 0.5 for unsigned fixed-point, float promotion when supported.
+    assert stack_mode_is_signed(.Skewness) && stack_mode_is_signed(.Kurtosis) && stack_mode_is_signed(.Slope)
+    assert !stack_mode_is_signed(.Mean) && !stack_mode_is_signed(.None)
+    assert stack_recommended_dst_format(.Slope, .Rgba8) == .Rgba32F
+    assert stack_recommended_dst_format(.Skewness, .Gray16U) == .Gray32F
+    assert stack_recommended_dst_format(.Mean, .Rgba8) == .Rgba8
+    let so_sl = StackOptions.for_mode(.Slope, .Rgba8)
+    assert so_sl.moment_bias == 0.5f64 && so_sl.moment_scale == 0.5f64
+    assert std.f64.abs(st_map_for_fixed(.Slope, -1.0f64, so_sl) - 0.0f64) < 1.0e-12
+    assert std.f64.abs(st_map_for_fixed(.Slope, 0.0f64, so_sl) - 0.5f64) < 1.0e-12
+    assert std.f64.abs(st_map_for_fixed(.Slope, 1.0f64, so_sl) - 1.0f64) < 1.0e-12
+    let so_f = StackOptions.for_mode(.Kurtosis, .Rgba32F)
+    assert so_f.moment_bias == 0.0f64 && so_f.moment_scale == 1.0f64
+
+    assert !arena.has_leaks() && arena.check_invariants()
+}

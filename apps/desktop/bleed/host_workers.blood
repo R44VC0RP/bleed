@@ -1,0 +1,1564 @@
+/// Native desktop worker & streaming-file lane (`HI_OB_*` 16, 17, 19, 20, 21, 24).
+/// Worker modules (`photo`, `raw`, `codecs`, `vector`, `ml`) run inside a
+/// reusable `bleed --worker-child --mod <name>` subprocess over pipe-framed `BDWK` v1 so a trap
+/// (exit 101) or hang kills only the child. When no sibling `bleed` binary is present
+/// (e.g. a standalone `--dev` build without `--with-cli`), only common shell ops run
+/// in-process; untrusted domain ops fail closed with `WORKER_STATUS_INIT_FAILED`.
+namespace bleed_desktop
+
+priv const HW_READ_SLICE_NS: u64 = 25_000_000u64
+priv const HW_HANG_TIMEOUT_NS: u64 = 15_000_000_000u64
+priv const HW_CLOSE_GRACE_NS: u64 = 500_000_000u64
+priv const HW_MAX_PIPE_FRAME: u64 = 67_108_880u64
+priv const HW_MAX_FILE_PATH_BYTES: u64 = 8_192u64
+priv const HW_MAX_FILE_BYTES: u64 = 17_179_869_184u64 // 16 GiB native streaming cap
+priv const HW_MAX_INLINE_TEMP_BYTES: u64 = 33_554_432u64 // 32 MiB inline dataBase64 cap
+priv const HW_MAX_INLINE_TEMP_B64_BYTES: u64 = 44_739_244u64 // ceil(32 MiB / 3) * 4
+priv const HW_MAX_TEMP_FILES: u64 = 32u64
+priv const HW_STREAM_COPY_CHUNK: u64 = 1_048_576u64 // 1 MiB
+priv const HW_MAX_CANCELLED_IDS: u64 = 256u64
+
+/// Matches `WC_EVENT_FILE_OPEN` / `WC_EVENT_FILE_OPENED` in `apps/server/cli.blood`
+/// (reuses `BDWK_KIND_EVENT` so `BDWK` v1's 28-kind wire table stays unchanged).
+priv const HW_EVENT_FILE_OPEN: u32 = 0x464F_504Eu32
+priv const HW_EVENT_FILE_OPENED: u32 = 0x464F_4B31u32
+
+priv struct HwEmitted {
+    kind: u32
+    job_id: u32
+    payload: Vec<u8>
+}
+
+priv struct HwSinkBox {
+    items: Vec<HwEmitted> = []
+}
+
+priv struct HwFileEntry {
+    file_id: u32
+    path: str
+    writable: bool
+    raw_fd: i32
+    size: u64
+    is_temp: bool = false
+    temp_dir: str = ""
+    temp_leaf: str = ""
+}
+
+priv layer HwRecordSink(box_h: u64): worker_proto.JobSink needs { std.sys.Clock, std.sys.Random } {
+    fn now_ms() -> f64 { (std.sys.Clock.now() / 1_000_000u64).to_f64() }
+    fn rand_u64() -> u64 {
+        match try std.sys.Random.bytes(8u64) {
+            .Ok(bs) => if bs.len() >= 8u64 { std.bytes.load_u64_le(bs.view_of(), 0u64) } else { 1u64 },
+            .Err(_) => 1u64,
+        }
+    }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        let .Some(bx) = std.hot.try_box_take<HwSinkBox>(box_h) else { return .Err }
+        bx.items.push(HwEmitted { kind, job_id, payload: hs_copy(payload) })
+        let _ = std.hot.try_box_put<HwSinkBox>(box_h, move bx)
+        .Ok
+    }
+}
+
+priv fn hw_post_wm(w: HsWorker, job_id: u32, kind: u8, status: u32, payload: [u8]) {
+    let st16 = (status & 0xffffu32).to_u16()
+    if worker_proto.encode_hi_worker_msg(job_id, kind, st16, payload, true) is .Ok(frame) {
+        hs_post(w, HsPacket { op: "bin", data: move frame })
+    }
+}
+
+priv fn hw_scratch_to_worker_status(st: u8) -> u32 {
+    if st == worker_proto.SCRATCH_STATUS_OK { worker_proto.WORKER_STATUS_OK }
+    else if st == worker_proto.SCRATCH_STATUS_QUOTA { worker_proto.WORKER_STATUS_QUOTA }
+    else if st == worker_proto.SCRATCH_STATUS_NOT_FOUND { worker_proto.WORKER_STATUS_NOT_FOUND }
+    else if st == worker_proto.SCRATCH_STATUS_BAD_ARG { worker_proto.WORKER_STATUS_BAD_ARG }
+    else if st == worker_proto.SCRATCH_STATUS_TOO_LARGE { worker_proto.WORKER_STATUS_TOO_LARGE }
+    else if st == worker_proto.SCRATCH_STATUS_CLOSED { worker_proto.WORKER_STATUS_CLOSED }
+    else { worker_proto.WORKER_STATUS_IO }
+}
+
+/// Sends one serialized `HI_OB_SCRATCH_OP` item to the shared `hsc_scratch` task and waits
+/// for its single `HI_IB_SCRATCH_RES` reply.
+priv fn hw_scratch_call(
+    sc_gate: std.sync.Shared<std.sync.Mutex<u64>>,
+    sc_in: std.sync.Channel<HsPacket>,
+    sc_out: std.sync.Channel<HsPacket>,
+    op: u8,
+    payload: [u8],
+) -> (u8, Vec<u8>) {
+    let item = worker_proto.HiScratchOpItem { req_id: 1u32, op, payload: hs_copy(payload) }
+    let .Ok(frame) = worker_proto.encode_hi_scratch_ops([move item], true) else {
+        return (worker_proto.SCRATCH_STATUS_TOO_LARGE, [])
+    }
+    let reply = std.sync.Shared.with_mutex<u64, Option<HsPacket>>(sc_gate) { _ =>
+        if sc_in.try_send(HsPacket { op: "scratch.op", data: frame.clone() }) is .Err(_) {
+            return .None
+        }
+        match sc_out.recv_timeout(HW_HANG_TIMEOUT_NS) {
+            .Ok(rp) => .Some(move rp),
+            .Err(_) => .None,
+        }
+    }
+    let .Some(rp) = reply else { return (worker_proto.SCRATCH_STATUS_CLOSED, []) }
+    if rp.data.len() < 7u64 { return (worker_proto.SCRATCH_STATUS_IO, []) }
+    let .Ok(res) = worker_proto.decode_hi_scratch_res(rp.data.view_of()[1u64..rp.data.len()]) else {
+        return (worker_proto.SCRATCH_STATUS_IO, [])
+    }
+    (res.status, move res.payload)
+}
+
+/// Stores a `ScratchPut` in `hsc_scratch` and returns the encoded 28 B `TileRef` payload, or
+/// a mapped `WORKER_STATUS_*` error code on failure.
+priv fn hw_scratch_put_tile_ref(
+    sc_gate: std.sync.Shared<std.sync.Mutex<u64>>,
+    sc_in: std.sync.Channel<HsPacket>,
+    sc_out: std.sync.Channel<HsPacket>,
+    sp: worker_proto.ScratchPut,
+) -> Result<Vec<u8>, u32> {
+    let (st, pl) = hw_scratch_call(sc_gate, sc_in, sc_out, worker_proto.SCRATCH_OP_PUT, sp.bdt2.view_of())
+    if st != worker_proto.SCRATCH_STATUS_OK {
+        return .Err(hw_scratch_to_worker_status(st))
+    }
+    if pl.len() != 12u64 { return .Err(worker_proto.WORKER_STATUS_IO) }
+    let sid = std.bytes.load_u64_le(pl.view_of(), 0u64)
+    let comp = std.bytes.load_u32_le(pl.view_of(), 8u64)
+    let tr = worker_proto.TileRef {
+        surface_tag: sp.header.surface_tag,
+        mip: sp.header.mip,
+        fmt: sp.header.fmt,
+        flags: sp.header.flags,
+        tx: sp.header.tx,
+        ty: sp.header.ty,
+        scratch_id: sid,
+        comp_bytes: comp,
+    }
+    match worker_proto.encode_tile_ref(tr) {
+        .Ok(trb) => .Ok(move trb),
+        .Err(_) => {
+            if worker_proto.encode_scratch_ids([sid]) is .Ok(db) {
+                let _ = hw_scratch_call(sc_gate, sc_in, sc_out, worker_proto.SCRATCH_OP_DEL, db.view_of())
+            }
+            .Err(worker_proto.WORKER_STATUS_BAD_ARG)
+        }
+    }
+}
+
+/// Builds a `(feed_kind, payload)` pair for one `scratch_id` requested via `NEED_SCRATCH_REQ`.
+priv fn hw_build_scratch_feed(
+    sc_gate: std.sync.Shared<std.sync.Mutex<u64>>,
+    sc_in: std.sync.Channel<HsPacket>,
+    sc_out: std.sync.Channel<HsPacket>,
+    sid: u64,
+) -> (u32, Vec<u8>) {
+    let key = std.bytes.Bytes.with_capacity(8u64)
+    key.push_u64_le(sid)
+    let (st, data) = hw_scratch_call(sc_gate, sc_in, sc_out, worker_proto.SCRATCH_OP_GET, key.view_of())
+    if st == worker_proto.SCRATCH_STATUS_OK {
+        if worker_proto.encode_feed_scratch_data(sid, data.view_of()) is .Ok(pl) {
+            return (worker_proto.BDW_FEED_SCRATCH_DATA, move pl)
+        }
+        return (worker_proto.BDW_FEED_SCRATCH_FAIL, worker_proto.encode_feed_scratch_fail(sid, worker_proto.SCRATCH_STATUS_TOO_LARGE.to_u32()))
+    }
+    (worker_proto.BDW_FEED_SCRATCH_FAIL, worker_proto.encode_feed_scratch_fail(sid, st.to_u32()))
+}
+
+/// Enqueues newly requested scratch IDs without duplicating ones already queued or fed.
+/// If every requested ID was already fed and the queue is empty, re-enqueues them so a
+/// worker that evicted and re-requested a record cannot stall.
+priv fn hw_enqueue_scratch_ids(mut queue: Vec<u64>, fed: Set<u64>, ids: [u64]) {
+    if ids.is_empty() { return }
+    let added = false
+    for i in 0u64..ids.len() {
+        let sid = ids[i]
+        if !fed.contains(sid) && !queue.contains(sid) {
+            queue.push(sid)
+            added = true
+        }
+    }
+    if !added && queue.is_empty() {
+        for i in 0u64..ids.len() {
+            let sid = ids[i]
+            if !queue.contains(sid) { queue.push(sid) }
+        }
+    }
+}
+
+priv fn hw_encode_file_open(file_id: u32, writable: bool, path: str) -> Option<Vec<u8>> {
+    if file_id == 0u32 || path.is_empty() || path.len() > HW_MAX_FILE_PATH_BYTES { return .None }
+    for i in 0u64..path.len() { if path.byte(i) == 0u8 { return .None } }
+    let b = std.bytes.Bytes.with_capacity(5u64 + path.len())
+    b.push_u32_le(file_id)
+    b.push_byte(if writable { 1u8 } else { 0u8 })
+    b.push_str(path)
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn hw_decode_file_opened(payload: [u8]) -> Option<(u32, u32, u64)> {
+    if payload.len() != 16u64 { return .None }
+    .Some((
+        std.bytes.load_u32_le(payload, 0u64),
+        std.bytes.load_u32_le(payload, 4u64),
+        std.bytes.load_u64_le(payload, 8u64),
+    ))
+}
+
+priv fn hw_find_file(files: [HwFileEntry], file_id: u32) -> Option<u64> {
+    for i in 0u64..files.len() {
+        if files[i].file_id == file_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn hw_unlink_temp(is_temp: bool, temp_dir: str, temp_leaf: str) needs { std.os.Libc, std.sys.Fs } {
+    if !is_temp || temp_dir.is_empty() || temp_leaf.is_empty() { return }
+    if hst_dir(temp_dir, "", false) is .Some(dir) {
+        let _ = try dir.unlink_at(temp_leaf, 0i32)
+        std.os.DirFd.close_quiet(move dir)
+    }
+}
+
+priv fn hw_close_file_entry(mut files: Vec<HwFileEntry>, file_id: u32) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Some(i) = hw_find_file(files.view_of(), file_id) else { return false }
+    let raw = files[i].raw_fd
+    let is_temp = files[i].is_temp
+    let tdir = files[i].temp_dir.clone()
+    let tleaf = files[i].temp_leaf.clone()
+    let _ = try files.swap_remove(i)
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.os.close_quiet(move fd)
+    }
+    hw_unlink_temp(is_temp, tdir, tleaf)
+    true
+}
+
+priv fn hw_close_all_files(mut files: Vec<HwFileEntry>) needs { std.os.Libc, std.sys.Fs } {
+    for i in 0u64..files.len() {
+        if files[i].raw_fd >= 0i32 {
+            let fd = std.os.from_raw(files[i].raw_fd)
+            std.os.close_quiet(move fd)
+        }
+        hw_unlink_temp(files[i].is_temp, files[i].temp_dir, files[i].temp_leaf)
+    }
+    files.clear()
+}
+
+/// Strictly validates and decodes a standard RFC 4648 base64 payload bounded to 32 MiB
+/// (no whitespace, no URL-safe alphabet, required `=` padding, canonical trailing bits).
+priv fn hw_decode_temp_base64(raw: str) -> Result<Vec<u8>, str> {
+    if raw.is_empty() { return .Ok([]) }
+    let n = raw.len()
+    if n > HW_MAX_INLINE_TEMP_B64_BYTES {
+        return .Err("Inline file exceeds 32 MiB limit")
+    }
+    if (n & 3u64) != 0u64 {
+        return .Err("Invalid dataBase64 payload")
+    }
+    let pad: u64 = 0u64
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b == '=' {
+            if i + 2u64 < n { return .Err("Invalid dataBase64 payload") }
+            pad += 1u64
+        } else {
+            if pad > 0u64 { return .Err("Invalid dataBase64 payload") }
+            let ok = (b >= 'A' && b <= 'Z')
+                || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9')
+                || b == '+'
+                || b == '/'
+            if !ok { return .Err("Invalid dataBase64 payload") }
+        }
+    }
+    let out_len = (n / 4u64) * 3u64 - pad
+    if out_len > HW_MAX_INLINE_TEMP_BYTES {
+        return .Err("Inline file exceeds 32 MiB limit")
+    }
+    let .Ok(decoded) = (try std.enc.base64_decode_vec(raw, .Standard)) else {
+        return .Err("Invalid dataBase64 payload")
+    }
+    if decoded.len() > HW_MAX_INLINE_TEMP_BYTES {
+        return .Err("Inline file exceeds 32 MiB limit")
+    }
+    .Ok(move decoded)
+}
+
+/// Extracts `dataBase64` from an `HsPacket.text` carrying either the raw base64 string
+/// or the serialized `file.create_temp` JSON object.
+priv fn hw_extract_temp_b64(text: str) -> Result<str, str> {
+    if text.is_empty() { return .Ok("") }
+    if text.byte(0u64) != '{' {
+        if text.len() > HW_MAX_INLINE_TEMP_B64_BYTES {
+            return .Err("Inline file exceeds 32 MiB limit")
+        }
+        return .Ok(text.clone())
+    }
+    if text.len() > HW_MAX_INLINE_TEMP_B64_BYTES + 8_192u64 {
+        return .Err("Inline file exceeds 32 MiB limit")
+    }
+    let .Ok(jd) = (try std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 16u64 })) else {
+        return .Err("Invalid file.create_temp payload")
+    }
+    let .Some(v) = jd.root().get("dataBase64") else { return .Ok("") }
+    if v.is_null() { return .Ok("") }
+    let .Some(s) = v.as_str() else { return .Err("Invalid dataBase64 payload") }
+    .Ok(s.clone())
+}
+
+/// Creates a private (`0600`, `O_CREAT|O_EXCL|O_NOFOLLOW`) temporary file inside
+/// `<data_dir>/scratch` and registers it under `file_id`. When `data_b64` is non-empty,
+/// strictly decodes (bounded to 32 MiB), writes, and syncs the bytes before registering
+/// the handle as read-only (matching `web/host/bd-boot.js`). Unlinked on `file.close` and
+/// when `hw_workers` exits.
+priv fn hw_create_temp_file(
+    mut files: Vec<HwFileEntry>,
+    data_dir: str,
+    file_id: u32,
+    expected_bytes: u64,
+    data_b64: str = "",
+) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    if file_id == 0u32 { return .Err("Invalid temporary file handle") }
+    if expected_bytes > HW_MAX_FILE_BYTES { return .Err("Export exceeds maximum file size") }
+    if data_dir.is_empty() { return .Err("No writable scratch directory") }
+    let init_bytes = hw_decode_temp_base64(data_b64)?
+    let has_init = !init_bytes.is_empty()
+    let temp_count: u64 = 0u64
+    for i in 0u64..files.len() {
+        if files[i].is_temp { temp_count += 1u64 }
+    }
+    if temp_count >= HW_MAX_TEMP_FILES { return .Err("Too many open temporary export files") }
+    let flavor = std.path.host_flavor()
+    let sdir = std.path.join_in(flavor, data_dir, "scratch")
+    let .Some(dir) = hst_dir(data_dir, "scratch", true) else {
+        return .Err("Could not open scratch directory")
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for _ in 0u64..8u64 {
+        let .Ok(rand) = (try std.sys.Random.bytes(8u64)) else {
+            return .Err("Could not generate temporary filename")
+        }
+        let leaf = "export-${std.enc.hex_str(rand.view_of())}.tmp"
+        let full = std.path.join_in(flavor, sdir, leaf)
+        if full.len() > HW_MAX_FILE_PATH_BYTES {
+            return .Err("Scratch path is too long")
+        }
+        match try dir.open_at_bytes(leaf, flags, fs_guard.MODE_FILE_PRIVATE) {
+            .Ok(fd) => {
+                let init_len = init_bytes.len()
+                if has_init {
+                    let wr = try {
+                        std.os.write_all(fd, init_bytes.view_of())?
+                        std.os.sync_ordered(fd)?
+                    }
+                    if wr is .Err(_) {
+                        std.os.close_quiet(move fd)
+                        if (try dir.unlink_at(leaf, 0i32)) is .Err(ue) { let _ = ue.code }
+                        return .Err("Could not write temporary file")
+                    }
+                }
+                let _ = hw_close_file_entry(mut files, file_id)
+                let raw = std.os.into_raw(move fd)
+                files.push(HwFileEntry {
+                    file_id,
+                    path: full.clone(),
+                    writable: !has_init,
+                    raw_fd: raw,
+                    size: init_len,
+                    is_temp: true,
+                    temp_dir: sdir.clone(),
+                    temp_leaf: move leaf,
+                })
+                return .Ok(move full)
+            }
+            .Err(e) => {
+                if e.code != std.os.EEXIST {
+                    return .Err("Could not create temporary export file")
+                }
+            }
+        }
+    }
+    .Err("Could not allocate unique temporary export file")
+}
+
+/// Reads the eager 4 KiB magic-sniff head from an already-registered `O_NOFOLLOW` file
+/// and encodes an `HI_IB_FILE_HANDLE` frame matching `web/host/bd-boot.js`.
+priv fn hw_probe_file_handle(files: [HwFileEntry], file_id: u32, leaf: str) -> Result<Vec<u8>, str>
+    needs { std.os.Libc }
+{
+    let .Some(idx) = hw_find_file(files, file_id) else {
+        return .Err("Could not open file")
+    }
+    let ent = files[idx]
+    if ent.raw_fd < 0i32 { return .Err("Could not open file") }
+    let want = if ent.size > worker_proto.MAX_FILE_HEAD_BYTES { worker_proto.MAX_FILE_HEAD_BYTES } else { ent.size }
+    let head = Vec.zeroed_u8(want)
+    let got: u64 = 0u64
+    let probed = false
+    if want > 0u64 {
+        let fd = std.os.from_raw(ent.raw_fd)
+        let ok = true
+        while got < want {
+            match try fd.pread(mut head[got..want], got) {
+                .Ok(n) => {
+                    if n == 0u64 { break }
+                    got += n
+                }
+                .Err(_) => { ok = false; break }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if ok { probed = true } else { got = 0u64 }
+    }
+    let flags = worker_proto.FILE_HANDLE_FLAG_HAS_FS_HANDLE
+        | (if ent.size > worker_proto.INLINE_READ_LIMIT_BYTES { worker_proto.FILE_HANDLE_FLAG_STREAMING } else { 0u8 })
+        | (if probed { worker_proto.FILE_HANDLE_FLAG_PROBED } else { 0u8 })
+    let safe_name = if leaf.is_empty() { "file" } else { leaf.clone() }
+    match worker_proto.encode_hi_file_handle(
+        file_id, 0.0f32, 0.0f32, ent.size, flags,
+        safe_name, ho_mime(safe_name), head.view_of()[0u64..got], true,
+    ) {
+        .Ok(frame) => .Ok(move frame),
+        .Err(_) => .Err("Could not encode file handle"),
+    }
+}
+
+/// Streams a registered file handle to a user-chosen save-panel destination via an atomic
+/// sibling temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`), returning `(FILE_STATUS_*, sha256)`.
+priv fn hw_stream_save_to(files: [HwFileEntry], file_id: u32, dst_path: str) -> (u8, [u8; 32])
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, HstRename }
+{
+    let zero: [u8; 32] = [0u8; 32]
+    let .Some(idx) = hw_find_file(files, file_id) else { return (worker_proto.FILE_STATUS_BAD_FD, zero) }
+    let raw_src = files[idx].raw_fd
+    if raw_src < 0i32 { return (worker_proto.FILE_STATUS_BAD_FD, zero) }
+    let src_fd = std.os.from_raw(raw_src)
+    defer { let _ = std.os.into_raw(move src_fd) }
+    let src_len = match try std.sys.Fs.stat_fd(src_fd) {
+        .Ok(st) => {
+            if !(st.kind is .File) { return (worker_proto.FILE_STATUS_BAD_FD, zero) }
+            if st.len > HW_MAX_FILE_BYTES { return (worker_proto.FILE_STATUS_TOO_LARGE, zero) }
+            st.len
+        }
+        .Err(_) => return (worker_proto.FILE_STATUS_IO, zero),
+    }
+    let .Ok((parent, leaf)) = fs_guard.open_file_parent(dst_path, true) else {
+        return (worker_proto.FILE_STATUS_IO, zero)
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    if !hst_regular(parent, leaf) { return (worker_proto.FILE_STATUS_IO, zero) }
+    let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else { return (worker_proto.FILE_STATUS_IO, zero) }
+    let tmp = ".bleed-${std.enc.hex_str(rand.view_of())}.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(dst_fd) = (try parent.open_at_bytes(tmp, flags, fs_guard.MODE_FILE_PRIVATE)) else {
+        return (worker_proto.FILE_STATUS_IO, zero)
+    }
+    let published = false
+    defer { if !published { let _ = try parent.unlink_at(tmp, 0i32) } }
+    let hasher = std.crypto.Sha256.new()
+    let cap = if src_len < HW_STREAM_COPY_CHUNK { src_len } else { HW_STREAM_COPY_CHUNK }
+    let buf = Vec.zeroed_u8(cap)
+    let off: u64 = 0u64
+    let ok = true
+    let err_st = worker_proto.FILE_STATUS_IO
+    while off < src_len {
+        let rem = src_len - off
+        let want = if rem < cap { rem } else { cap }
+        let n = match try src_fd.pread(mut buf[0u64..want], off) {
+            .Ok(got) => got,
+            .Err(_) => { ok = false; break }
+        }
+        if n == 0u64 { ok = false; break }
+        let chunk = buf.view_of()[0u64..n]
+        hasher.update(chunk)
+        if (try std.os.write_all(dst_fd, chunk)) is .Err(e) {
+            if e.code == std.os.ENOSPC { err_st = worker_proto.FILE_STATUS_QUOTA }
+            ok = false
+            break
+        }
+        off += n
+    }
+    if ok && (try std.os.sync_ordered(dst_fd)) is .Err(_) { ok = false }
+    if std.os.target() is .Windows {
+        defer std.os.close_quiet(move dst_fd)
+        if !ok { return (err_st, zero) }
+        published = std.os.with_win32_handle<bool>(parent.borrow(), |dir: u64| -> bool {
+            std.os.with_win32_handle<bool>(dst_fd.borrow(), |file: u64| -> bool {
+                HstRename.replace(dir, file, leaf) != 0u32
+            }) ?? false
+        }) ?? false
+        return if published { (worker_proto.FILE_STATUS_OK, hasher.finish()) } else { (worker_proto.FILE_STATUS_IO, zero) }
+    }
+    let closed = try std.os.close(move dst_fd)
+    if !ok || closed is .Err(_) || !hst_regular(parent, leaf) { return (err_st, zero) }
+    published = (try parent.rename_at_bytes(tmp, parent, leaf)) is .Ok(_)
+    if !published { return (worker_proto.FILE_STATUS_IO, zero) }
+    let _ = try parent.sync()
+    (worker_proto.FILE_STATUS_OK, hasher.finish())
+}
+
+priv fn hw_register_file(mut files: Vec<HwFileEntry>, file_id: u32, path: str, writable: bool)
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if file_id == 0u32 || path.is_empty() || path.len() > HW_MAX_FILE_PATH_BYTES { return }
+    let _ = hw_close_file_entry(mut files, file_id)
+    let .Ok((parent, leaf)) = fs_guard.open_file_parent(path, false) else { return }
+    defer std.os.DirFd.close_quiet(move parent)
+    if !writable {
+        let ropts = fs_guard.ReadOpts { max_bytes: HW_MAX_FILE_BYTES, allow_hardlinks: true }
+        if fs_guard.open_read_host_at(parent, leaf, ropts) is .Ok((fd, st)) {
+            let raw = std.os.into_raw(move fd)
+            files.push(HwFileEntry { file_id, path: path.clone(), writable: false, raw_fd: raw, size: st.len })
+        }
+    } else {
+        let flags = std.os.O_RDWR | std.os.o_nofollow() | std.os.O_CLOEXEC
+        if (try parent.open_at_bytes(leaf, flags, fs_guard.MODE_FILE_PRIVATE)) is .Ok(fd) {
+            match try std.sys.Fs.stat_fd(fd) {
+                .Ok(st) if st.kind is .File && st.len <= HW_MAX_FILE_BYTES => {
+                    let raw = std.os.into_raw(move fd)
+                    files.push(HwFileEntry { file_id, path: path.clone(), writable: true, raw_fd: raw, size: st.len })
+                }
+                _ => std.os.close_quiet(move fd),
+            }
+        }
+    }
+}
+
+priv fn hw_handle_file_read(w: HsWorker, files: [HwFileEntry], raw: [u8]) needs { std.os.Libc, std.sys.Fs } {
+    if raw.len() < 2u64 { return }
+    let .Ok(fr) = worker_proto.decode_hi_file_read(raw[1u64..raw.len()]) else { return }
+    let .Some(idx) = hw_find_file(files, fr.file_id) else {
+        if worker_proto.encode_hi_file_chunk(fr.req_id, worker_proto.FILE_STATUS_BAD_FD, [], true) is .Ok(out) {
+            hs_post(w, HsPacket { op: "bin", data: move out })
+        }
+        return
+    }
+    let ent = files[idx]
+    if ent.raw_fd < 0i32 {
+        if worker_proto.encode_hi_file_chunk(fr.req_id, worker_proto.FILE_STATUS_BAD_FD, [], true) is .Ok(out) {
+            hs_post(w, HsPacket { op: "bin", data: move out })
+        }
+        return
+    }
+    let want = fr.len.to_u64()
+    if want > worker_proto.MAX_FILE_READ_BYTES {
+        if worker_proto.encode_hi_file_chunk(fr.req_id, worker_proto.FILE_STATUS_TOO_LARGE, [], true) is .Ok(out) {
+            hs_post(w, HsPacket { op: "bin", data: move out })
+        }
+        return
+    }
+    let fd = std.os.from_raw(ent.raw_fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    // Refresh size for writable handles because a worker child may have appended to the file.
+    let cur_size = if ent.writable {
+        match try std.sys.Fs.stat_fd(fd) {
+            .Ok(st) if st.kind is .File && st.len <= HW_MAX_FILE_BYTES => st.len,
+            _ => {
+                if worker_proto.encode_hi_file_chunk(fr.req_id, worker_proto.FILE_STATUS_IO, [], true) is .Ok(out) {
+                    hs_post(w, HsPacket { op: "bin", data: move out })
+                }
+                return
+            }
+        }
+    } else {
+        ent.size
+    }
+    if fr.offset > cur_size {
+        if worker_proto.encode_hi_file_chunk(fr.req_id, worker_proto.FILE_STATUS_RANGE, [], true) is .Ok(out) {
+            hs_post(w, HsPacket { op: "bin", data: move out })
+        }
+        return
+    }
+    let avail = cur_size - fr.offset
+    let need = if want < avail { want } else { avail }
+    let buf = Vec.zeroed_u8(need)
+    let got: u64 = 0u64
+    let ok = true
+    while got < need {
+        match try fd.pread(mut buf[got..need], fr.offset + got) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                got += n
+            }
+            .Err(_) => { ok = false; break }
+        }
+    }
+    let res = if ok {
+        worker_proto.encode_hi_file_chunk(fr.req_id, worker_proto.FILE_STATUS_OK, buf.view_of()[0u64..got], true)
+    } else {
+        worker_proto.encode_hi_file_chunk(fr.req_id, worker_proto.FILE_STATUS_IO, [], true)
+    }
+    if res is .Ok(out) { hs_post(w, HsPacket { op: "bin", data: move out }) }
+}
+
+priv fn hw_worker_bin_candidates(exe: str, is_mac: bool, is_win: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if exe.is_empty() { return out }
+    // Reuse lm_cli_candidate so packaged macOS builds resolve Contents/Helpers/bleed
+    // (never Contents/MacOS/bleed, which aliases the GUI binary on case-insensitive APFS)
+    // and Windows builds resolve cli\bleed.exe (never Bleed.exe).
+    let bundled = lm_cli_candidate(exe, is_mac, is_win)
+    if !bundled.is_empty() {
+        out.push(bundled)
+    } else if is_mac {
+        // R2-10: lm_cli_candidate refuses /AppTranslocation/ so local_mcp never
+        // advertises an ephemeral path, but the isolated --worker-child still
+        // needs this bundle's own sibling Contents/Helpers/bleed.
+        let suf = "/Contents/MacOS/Bleed"
+        if exe.ends_with(suf) {
+            let bundle = exe[0u64..(exe.len() - suf.len())]
+            out.push("$bundle/Contents/Helpers/bleed")
+        }
+    }
+    let dir = dirname_of(exe)
+    let flavor = if is_win { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    if is_win {
+        out.push(std.path.join_in(flavor, dir, "blood-design.exe"))
+    } else {
+        out.push(std.path.join_in(flavor, dir, "blood-design"))
+        out.push(std.path.join_in(flavor, dir, "../blood-design"))
+    }
+    out
+}
+
+priv fn hw_find_worker_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLEED_WORKER_BIN") is .Some(p) {
+        if (try std.sys.Fs.stat(p)) is .Ok(st) && (st.kind is .File) { return p }
+    }
+    let exe = upd_resolve_exe("")
+    let cands = hw_worker_bin_candidates(exe, std.os.macos(), std.os.windows())
+    for c in cands {
+        if (try std.sys.Fs.stat(c)) is .Ok(st) && (st.kind is .File) { return c.clone() }
+    }
+    ""
+}
+
+priv fn hw_write_bdwk(mut ch: std.sys.IoChild, kind: u8, job_id: u32, op: u32, payload: [u8], flags: u16 = 0u16) -> bool {
+    let .Ok(fr) = worker_proto.encode_bdwk(kind, job_id, op, payload, flags) else { return false }
+    let .Ok(pkt) = worker_proto.encode_bdwk_pipe(fr.view_of()) else { return false }
+    (try ch.write_all(pkt.view_of())) is .Ok(())
+}
+
+priv fn hw_close_child(move ch: std.sys.IoChild) needs { std.sys.Process } {
+    if worker_proto.encode_bdwk(worker_proto.BDWK_KIND_CLOSE, 0u32, 0u32, []) is .Ok(fr) {
+        if worker_proto.encode_bdwk_pipe(fr.view_of()) is .Ok(pkt) {
+            let _ = try ch.write_some(pkt.view_of())
+        }
+    }
+    ch.close_stdin()
+    let _ = try ch.wait_within(HW_CLOSE_GRACE_NS)
+    std.sys.IoChild.abort(move ch)
+}
+
+priv fn hw_pop_pipe_frame(mut buf: std.bytes.Bytes) -> Result<Option<Vec<u8>>, str> {
+    let v = buf.view_of()
+    if v.len() < 4u64 { return .Ok(.None) }
+    let .Ok(flen) = worker_proto.decode_bdwk_pipe_len(v[0u64..4u64], HW_MAX_PIPE_FRAME) else {
+        return .Err("invalid BDWK pipe frame length")
+    }
+    if v.len() < 4u64 + flen { return .Ok(.None) }
+    let frame = hs_copy(v[4u64..(4u64 + flen)])
+    let rem = v.len() - (4u64 + flen)
+    let next = std.bytes.Bytes.with_capacity(rem)
+    if rem > 0u64 { next.push_bytes(v[(4u64 + flen)..v.len()]) }
+    buf = move next
+    .Ok(.Some(move frame))
+}
+
+/// Removes any queued `worker.submit` for `job_id` from `deferred`. Returns true if found.
+priv fn hw_drop_deferred_submit(mut deferred: Vec<HsPacket>, job_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < deferred.len() {
+        if deferred[i].op == "worker.submit" && deferred[i].data.len() >= 6u64 {
+            let jid = std.bytes.load_u32_le(deferred[i].data.view_of(), 2u64)
+            if jid == job_id {
+                let _ = try deferred.remove(i)
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn hw_record_cancelled(mut cancelled: Vec<u32>, job_id: u32) {
+    if job_id == 0u32 || cancelled.contains(job_id) { return }
+    if cancelled.len() >= HW_MAX_CANCELLED_IDS { let _ = try cancelled.remove(0u64) }
+    cancelled.push(job_id)
+}
+
+priv fn hw_take_cancelled(mut cancelled: Vec<u32>, job_id: u32) -> bool {
+    for i in 0u64..cancelled.len() {
+        if cancelled[i] == job_id {
+            let _ = try cancelled.swap_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Drains `w.jobs` without blocking while `active_job_id` is running so `worker.cancel`
+/// takes effect immediately instead of queuing behind `DONE`. Other packets stay in FIFO
+/// order inside `deferred`. Returns `true` when the active job requested a hard abort.
+priv fn hw_poll_cancels(
+    w: HsWorker,
+    mut ch: std.sys.IoChild,
+    active_job_id: u32,
+    mut cancel_sent: bool,
+    mut deferred: Vec<HsPacket>,
+    mut cancelled: Vec<u32>,
+) -> bool {
+    for _ in 0u64..64u64 {
+        let .Ok(p) = w.jobs.try_recv() else { break }
+        if p.op == "worker.cancel" {
+            if p.data.len() < 2u64 { continue }
+            let .Ok(c) = worker_proto.decode_hi_worker_cancel(p.data.view_of()[1u64..p.data.len()]) else { continue }
+            if c.job_id == active_job_id {
+                if c.hard { return true }
+                if !cancel_sent {
+                    cancel_sent = true
+                    let _ = hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_CANCEL, active_job_id, 0u32, [])
+                }
+            } else if hw_drop_deferred_submit(mut deferred, c.job_id) {
+                hw_post_wm(w, c.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_CANCELLED, b"cancelled")
+            } else {
+                hw_record_cancelled(mut cancelled, c.job_id)
+                if !c.hard && c.job_id != 0u32 {
+                    let _ = hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_CANCEL, c.job_id, 0u32, [])
+                }
+            }
+        } else {
+            deferred.push(move p)
+        }
+    }
+    false
+}
+
+priv fn hw_read_pipe_frame(
+    mut ch: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    timeout_ns: u64,
+) -> Result<Vec<u8>, u32> needs { std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    loop {
+        match hw_pop_pipe_frame(mut buf) {
+            .Ok(.Some(fr)) => return .Ok(move fr),
+            .Ok(.None) => (),
+            .Err(_) => return .Err(worker_proto.WORKER_STATUS_TRAPPED),
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Err(worker_proto.WORKER_STATUS_TIMEOUT) }
+        let rem = deadline - now
+        let slice = if rem < HW_READ_SLICE_NS { rem } else { HW_READ_SLICE_NS }
+        match try ch.read_stdout_within(mut buf, slice) {
+            .Ok(n) => {
+                if n == 0u64 { return .Err(worker_proto.WORKER_STATUS_TRAPPED) }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    if (try ch.try_wait()) is .Ok(.Some(_)) {
+                        return .Err(worker_proto.WORKER_STATUS_TRAPPED)
+                    }
+                } else if !(e.kind is .WouldBlock) {
+                    return .Err(worker_proto.WORKER_STATUS_IO)
+                }
+            }
+        }
+    }
+}
+
+priv fn hw_read_pipe_frame_live(
+    w: HsWorker,
+    mut ch: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    timeout_ns: u64,
+    active_job_id: u32,
+    mut cancel_sent: bool,
+    mut deferred: Vec<HsPacket>,
+    mut cancelled: Vec<u32>,
+) -> Result<Vec<u8>, u32> needs { std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    loop {
+        if hw_poll_cancels(w, mut ch, active_job_id, mut cancel_sent, mut deferred, mut cancelled) {
+            return .Err(worker_proto.WORKER_STATUS_CANCELLED)
+        }
+        match hw_pop_pipe_frame(mut buf) {
+            .Ok(.Some(fr)) => return .Ok(move fr),
+            .Ok(.None) => (),
+            .Err(_) => return .Err(worker_proto.WORKER_STATUS_TRAPPED),
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Err(worker_proto.WORKER_STATUS_TIMEOUT) }
+        let rem = deadline - now
+        let slice = if rem < HW_READ_SLICE_NS { rem } else { HW_READ_SLICE_NS }
+        match try ch.read_stdout_within(mut buf, slice) {
+            .Ok(n) => {
+                if n == 0u64 { return .Err(worker_proto.WORKER_STATUS_TRAPPED) }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    if (try ch.try_wait()) is .Ok(.Some(_)) {
+                        return .Err(worker_proto.WORKER_STATUS_TRAPPED)
+                    }
+                } else if !(e.kind is .WouldBlock) {
+                    return .Err(worker_proto.WORKER_STATUS_IO)
+                }
+            }
+        }
+    }
+}
+
+priv fn hw_mod_arg(mod_id: u8) -> str {
+    match worker_proto.WorkerMod.from_u8(mod_id) {
+        .Some(.Photo) => "photo",
+        .Some(.Raw) => "raw",
+        .Some(.Codecs) => "codecs",
+        .Some(.Vector) => "vector",
+        .Some(.Ml) => "ml",
+        _ => "",
+    }
+}
+
+priv fn hw_spawn_child(bin: str, mod_id: u8) -> Option<std.sys.IoChild>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--worker-child")
+    let ma = hw_mod_arg(mod_id)
+    if !ma.is_empty() {
+        std.sys.arg(mut cmd, "--mod")
+        std.sys.arg(mut cmd, ma)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let .Ok(ch) = (try std.sys.spawn_io(cmd, opts)) else { return .None }
+    let seed: [u8; 16] = [0u8; 16]
+    if (try std.sys.Random.bytes(16u64)) is .Ok(rb) && rb.len() >= 16u64 {
+        for i in 0u64..16u64 { seed[i] = rb[i] }
+    }
+    let cfg = worker_proto.BdwInitCfg { max_heap_bytes: 0u64, sip_seed: seed, flags: 0u32 }
+    let cfg_b = worker_proto.encode_init_cfg(cfg)
+    if !hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_INIT, 0u32, mod_id.to_u32(), cfg_b.view_of()) {
+        std.sys.IoChild.abort(move ch)
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    match hw_read_pipe_frame(mut ch, mut buf, HW_HANG_TIMEOUT_NS) {
+        .Ok(rdy) => {
+            if worker_proto.decode_bdwk_msg(rdy.view_of()) is .Ok(m) && (m.body is .Ready { .. }) {
+                return .Some(move ch)
+            }
+            std.sys.IoChild.abort(move ch)
+            .None
+        }
+        .Err(_) => {
+            std.sys.IoChild.abort(move ch)
+            .None
+        }
+    }
+}
+
+priv fn hw_run_in_proc(
+    w: HsWorker,
+    mut sh: worker_proto.WorkerShell,
+    req: worker_proto.HiWorkerSubmit,
+    mem_store: worker_proto.MemByteStore,
+    sc_gate: std.sync.Shared<std.sync.Mutex<u64>>,
+    sc_in: std.sync.Channel<HsPacket>,
+    sc_out: std.sync.Channel<HsPacket>,
+) needs { std.sys.Clock, std.sys.Random } {
+    let box_h = std.hot.box_new<HwSinkBox>(HwSinkBox {})
+    defer { let _ = std.hot.try_box_drop<HwSinkBox>(box_h) }
+    let src = provide { HwRecordSink(box_h) } {
+        sh.submit(req.job_id, req.op, req.flags.to_u32(), req.payload.view_of())
+    }
+    if src != worker_proto.WORKER_STATUS_OK {
+        hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, src, b"submit rejected")
+        return
+    }
+    let done_pl: Vec<u8> = []
+    let err_pl: Vec<u8> = []
+    let scratch_err: u32 = 0u32
+    let step_rc = worker_proto.BDW_STEP_MORE
+    while step_rc == worker_proto.BDW_STEP_MORE || step_rc == worker_proto.BDW_STEP_NEED_SCRATCH {
+        step_rc = provide { worker_proto.MemByteStoreLayer(mem_store), HwRecordSink(box_h) } {
+            sh.step(req.job_id, worker_proto.DEFAULT_STEP_BUDGET_MS)
+        }
+        let need_ids: Vec<u64> = []
+        if std.hot.try_box_take<HwSinkBox>(box_h) is .Some(bx) {
+            let items = std.mem.replace(mut bx.items, [])
+            let _ = std.hot.try_box_put<HwSinkBox>(box_h, move bx)
+            for i in 0u64..items.len() {
+                let it = items[i]
+                if it.kind == worker_proto.BDW_EMIT_DONE {
+                    done_pl = it.payload.clone()
+                } else if it.kind == worker_proto.BDW_EMIT_ERR {
+                    err_pl = it.payload.clone()
+                } else if it.kind == worker_proto.BDW_EMIT_PROGRESS {
+                    hw_post_wm(w, req.job_id, worker_proto.HI_WM_PROGRESS, 0u32, it.payload.view_of())
+                } else if it.kind == worker_proto.BDW_EMIT_SCRATCH_PUT {
+                    if worker_proto.decode_scratch_put(it.payload.view_of()) is .Ok(sp) {
+                        let put_res = hw_scratch_put_tile_ref(sc_gate, sc_in, sc_out, sp)
+                        match put_res {
+                            .Ok(trb) => hw_post_wm(w, req.job_id, worker_proto.HI_WM_TILE_REF, 0u32, trb.view_of()),
+                            .Err(st) => { if scratch_err == 0u32 { scratch_err = st } },
+                        }
+                    } else if scratch_err == 0u32 {
+                        scratch_err = worker_proto.WORKER_STATUS_BAD_ARG
+                    }
+                } else if it.kind == worker_proto.BDW_EMIT_NEED_SCRATCH_REQ {
+                    if worker_proto.decode_scratch_ids(it.payload.view_of()) is .Ok(ids) {
+                        for k in 0u64..ids.len() { need_ids.push(ids[k]) }
+                    }
+                } else if it.kind == worker_proto.BDW_EMIT_TILE_DATA {
+                    hw_post_wm(w, req.job_id, worker_proto.HI_WM_TILE_DATA, 0u32, it.payload.view_of())
+                } else if it.kind == worker_proto.BDW_EMIT_CHUNK {
+                    hw_post_wm(w, req.job_id, worker_proto.HI_WM_CHUNK, 0u32, it.payload.view_of())
+                } else if it.kind == worker_proto.BDW_EMIT_HOST_BUF_PUT {
+                    hs_post(w, HsPacket { op: "host_buf.put", id: req.job_id, data: it.payload.clone() })
+                }
+            }
+        }
+        if scratch_err != 0u32 {
+            let _ = sh.cancel(req.job_id)
+            break
+        }
+        if step_rc == worker_proto.BDW_STEP_NEED_SCRATCH {
+            if need_ids.is_empty() { break }
+            let fed_ok = true
+            for k in 0u64..need_ids.len() {
+                let sid = need_ids[k]
+                let (fk, fpl) = hw_build_scratch_feed(sc_gate, sc_in, sc_out, sid)
+                let frc = provide { HwRecordSink(box_h) } { sh.feed(req.job_id, fk, fpl.view_of()) }
+                if frc != worker_proto.WORKER_STATUS_OK { fed_ok = false; break }
+            }
+            if !fed_ok { break }
+        }
+    }
+    if scratch_err != 0u32 {
+        hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, scratch_err, b"scratch write failed")
+    } else if step_rc == worker_proto.BDW_STEP_DONE {
+        hw_post_wm(w, req.job_id, worker_proto.HI_WM_DONE, worker_proto.WORKER_STATUS_OK, done_pl.view_of())
+    } else if step_rc == worker_proto.BDW_STEP_CANCELLED {
+        hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_CANCELLED, b"cancelled")
+    } else {
+        let em: [u8] = if !err_pl.is_empty() { err_pl.view_of() } else { b"worker error" }
+        let st = worker_proto.parse_worker_err_or_plain(worker_proto.WORKER_STATUS_ERR, em).status
+        hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, st, em)
+    }
+}
+
+/// Ensures every `file_id` in `req_files` is opened inside `ch` (via `HW_EVENT_FILE_OPEN`).
+/// Returns `Ok(())` when all are registered, `Err((status, child_alive))` otherwise.
+priv fn hw_ensure_child_files(
+    mut ch: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    job_id: u32,
+    req_files: [u32],
+    files: [HwFileEntry],
+    mut child_files: Set<u32>,
+) -> Result<(), (u32, bool)> needs { std.sys.Clock } {
+    for i in 0u64..req_files.len() {
+        let fid = req_files[i]
+        let .Some(fi) = hw_find_file(files, fid) else {
+            return .Err((worker_proto.WORKER_STATUS_BAD_ARG, true))
+        }
+        if child_files.contains(fid) { continue }
+        let .Some(pl) = hw_encode_file_open(fid, files[fi].writable, files[fi].path) else {
+            return .Err((worker_proto.WORKER_STATUS_BAD_ARG, true))
+        }
+        if !hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_EVENT, job_id, HW_EVENT_FILE_OPEN, pl.view_of()) {
+            return .Err((worker_proto.WORKER_STATUS_TRAPPED, false))
+        }
+        loop {
+            let raw = match hw_read_pipe_frame(mut ch, mut buf, HW_HANG_TIMEOUT_NS) {
+                .Ok(r) => move r,
+                .Err(st) => return .Err((st, false)),
+            }
+            let .Ok(m) = worker_proto.decode_bdwk_msg(raw.view_of()) else {
+                return .Err((worker_proto.WORKER_STATUS_TRAPPED, false))
+            }
+            match m.body {
+                .Event { code, payload } if code == HW_EVENT_FILE_OPENED => {
+                    let .Some((rfid, st, _)) = hw_decode_file_opened(payload.view_of()) else {
+                        return .Err((worker_proto.WORKER_STATUS_TRAPPED, false))
+                    }
+                    if rfid != fid { continue }
+                    if st != worker_proto.WORKER_STATUS_OK { return .Err((st, true)) }
+                    let _ = child_files.insert(fid)
+                    break
+                }
+                .FileClosed { file_id } => { let _ = child_files.remove(file_id) }
+                .Heartbeat { .. } | .MemReport { .. } | .Log { .. } => (),
+                .Trapped { .. } => return .Err((worker_proto.WORKER_STATUS_TRAPPED, false)),
+                _ => (),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn hw_run_in_child(
+    w: HsWorker,
+    move ch: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    req: worker_proto.HiWorkerSubmit,
+    files: [HwFileEntry],
+    mut child_files: Set<u32>,
+    sc_gate: std.sync.Shared<std.sync.Mutex<u64>>,
+    sc_in: std.sync.Channel<HsPacket>,
+    sc_out: std.sync.Channel<HsPacket>,
+    mut deferred: Vec<HsPacket>,
+    mut cancelled: Vec<u32>,
+) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Clock } {
+    if !req.file_ids.is_empty() {
+        if hw_ensure_child_files(mut ch, mut buf, req.job_id, req.file_ids.view_of(), files, mut child_files) is .Err((st, alive)) {
+            if !alive {
+                std.sys.IoChild.abort(move ch)
+                hw_post_wm(w, req.job_id, worker_proto.HI_WM_TRAPPED, st, b"worker child failed opening file")
+                return .None
+            }
+            let msg: [u8] = if st == worker_proto.WORKER_STATUS_BAD_ARG { b"unknown file_id" } else { b"worker file open failed" }
+            hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, st, msg)
+            return .Some(move ch)
+        }
+    }
+    let sub_flags = (req.flags & worker_proto.BDWK_FLAG_MASK)
+        | (if !req.file_ids.is_empty() { worker_proto.BDWK_FLAG_HAS_FILES } else { 0u16 })
+    let .Ok(sub_fr) = worker_proto.encode_bdwk(worker_proto.BDWK_KIND_SUBMIT, req.job_id, req.op, req.payload.view_of(), sub_flags) else {
+        hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_BAD_ARG, b"invalid submit")
+        return .Some(move ch)
+    }
+    let .Ok(pkt) = worker_proto.encode_bdwk_pipe(sub_fr.view_of()) else {
+        hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_TOO_LARGE, b"submit too large")
+        return .Some(move ch)
+    }
+    if (try ch.write_all(pkt.view_of())) is .Err(_) {
+        std.sys.IoChild.abort(move ch)
+        hw_post_wm(w, req.job_id, worker_proto.HI_WM_TRAPPED, worker_proto.WORKER_STATUS_TRAPPED, b"worker child pipe write failed")
+        return .None
+    }
+    let cancel_sent = false
+    let scratch_err: u32 = 0u32
+    let feed_queue: Vec<u64> = []
+    let fed_sids: Set<u64> = Set.new<u64>()
+    loop {
+        match hw_read_pipe_frame_live(w, mut ch, mut buf, HW_HANG_TIMEOUT_NS, req.job_id, mut cancel_sent, mut deferred, mut cancelled) {
+            .Err(st) => {
+                std.sys.IoChild.abort(move ch)
+                if st == worker_proto.WORKER_STATUS_CANCELLED {
+                    hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_CANCELLED, b"cancelled")
+                } else {
+                    let msg: [u8] = if st == worker_proto.WORKER_STATUS_TIMEOUT { b"worker child timed out" } else { b"worker child trapped" }
+                    hw_post_wm(w, req.job_id, worker_proto.HI_WM_TRAPPED, st, msg)
+                }
+                return .None
+            }
+            .Ok(raw) => {
+                let .Ok(m) = worker_proto.decode_bdwk_msg(raw.view_of()) else {
+                    std.sys.IoChild.abort(move ch)
+                    hw_post_wm(w, req.job_id, worker_proto.HI_WM_TRAPPED, worker_proto.WORKER_STATUS_TRAPPED, b"malformed worker child frame")
+                    return .None
+                }
+                match move m.body {
+                    .Heartbeat { .. } | .MemReport { .. } | .Log { .. } => (),
+                    .FileClosed { file_id } => { let _ = child_files.remove(file_id) }
+                    .Progress { payload } => hw_post_wm(w, m.job_id, worker_proto.HI_WM_PROGRESS, 0u32, payload.view_of()),
+                    .ScratchPut { seq: _, put } => {
+                        let put_res = hw_scratch_put_tile_ref(sc_gate, sc_in, sc_out, put)
+                        match put_res {
+                            .Ok(trb) => hw_post_wm(w, m.job_id, worker_proto.HI_WM_TILE_REF, 0u32, trb.view_of()),
+                            .Err(st) => {
+                                if scratch_err == 0u32 { scratch_err = st }
+                                if !cancel_sent && m.job_id == req.job_id {
+                                    cancel_sent = true
+                                    let _ = hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_CANCEL, req.job_id, 0u32, [])
+                                }
+                            }
+                        }
+                    }
+                    .TileRefs { refs } => {
+                        if !refs.is_empty() {
+                            if worker_proto.encode_tile_refs(refs.view_of()) is .Ok(trb) {
+                                hw_post_wm(w, m.job_id, worker_proto.HI_WM_TILE_REF, 0u32, trb.view_of())
+                            }
+                        }
+                    }
+                    .ScratchGet { seq: _, ids } => {
+                        if m.job_id == req.job_id {
+                            hw_enqueue_scratch_ids(mut feed_queue, fed_sids, ids.view_of())
+                        }
+                    }
+                    .ScratchDel { ids } => {
+                        if !ids.is_empty() {
+                            if worker_proto.encode_scratch_ids(ids.view_of()) is .Ok(db) {
+                                let _ = hw_scratch_call(sc_gate, sc_in, sc_out, worker_proto.SCRATCH_OP_DEL, db.view_of())
+                            }
+                        }
+                    }
+                    .ScratchTrim => {
+                        let _ = hw_scratch_call(sc_gate, sc_in, sc_out, worker_proto.SCRATCH_OP_TRIM, [])
+                    }
+                    .Paused { info } => {
+                        // Feed one queued scratch record per pause so the child is guaranteed
+                        // to be reading stdin (no pipe deadlock) and re-emitted batches dedupe.
+                        if m.job_id == req.job_id && info.reason == worker_proto.PAUSE_REASON_NEED_SCRATCH {
+                            if (try feed_queue.remove(0u64)) is .Ok(sid) {
+                                let _ = fed_sids.insert(sid)
+                                let (fk, fpl) = hw_build_scratch_feed(sc_gate, sc_in, sc_out, sid)
+                                if !hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_FEED, req.job_id, fk, fpl.view_of()) {
+                                    std.sys.IoChild.abort(move ch)
+                                    hw_post_wm(w, req.job_id, worker_proto.HI_WM_TRAPPED, worker_proto.WORKER_STATUS_TRAPPED, b"worker child feed write failed")
+                                    return .None
+                                }
+                            } else {
+                                let _ = hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_CANCEL, req.job_id, 0u32, [])
+                                cancel_sent = true
+                            }
+                        }
+                    }
+                    .TileData { payload } => hw_post_wm(w, m.job_id, worker_proto.HI_WM_TILE_DATA, 0u32, payload.view_of()),
+                    .Chunk { payload } => hw_post_wm(w, m.job_id, worker_proto.HI_WM_CHUNK, 0u32, payload.view_of()),
+                    .HostBufPut { payload } => hs_post(w, HsPacket { op: "host_buf.put", id: m.job_id, data: move payload }),
+                    .Event { code, payload } => {
+                        if code != HW_EVENT_FILE_OPENED {
+                            hw_post_wm(w, m.job_id, worker_proto.HI_WM_EVENT, code, payload.view_of())
+                        }
+                    }
+                    .Done { tile_count: _, payload } => {
+                        if m.job_id == req.job_id && scratch_err != 0u32 {
+                            hw_post_wm(w, m.job_id, worker_proto.HI_WM_ERR, scratch_err, b"scratch write failed")
+                        } else {
+                            hw_post_wm(w, m.job_id, worker_proto.HI_WM_DONE, worker_proto.WORKER_STATUS_OK, payload.view_of())
+                        }
+                        if m.job_id == req.job_id { return .Some(move ch) }
+                    }
+                    .Err { status, payload } => {
+                        let out_st = if m.job_id == req.job_id && scratch_err != 0u32 { scratch_err } else { status }
+                        hw_post_wm(w, m.job_id, worker_proto.HI_WM_ERR, out_st, payload.view_of())
+                        if m.job_id == req.job_id { return .Some(move ch) }
+                    }
+                    .Trapped { trap_kind: _, payload } => {
+                        std.sys.IoChild.abort(move ch)
+                        hw_post_wm(w, m.job_id, worker_proto.HI_WM_TRAPPED, worker_proto.WORKER_STATUS_TRAPPED, payload.view_of())
+                        return .None
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+priv fn hw_workers(
+    w: HsWorker,
+    worker_bin: str,
+    sc_gate: std.sync.Shared<std.sync.Mutex<u64>>,
+    sc_in: std.sync.Channel<HsPacket>,
+    sc_out: std.sync.Channel<HsPacket>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, HstRename } {
+    let mem_store = worker_proto.MemByteStore.new(0u64)
+    let child_opt: Option<std.sys.IoChild> = .None
+    let child_mod: u8 = 0u8
+    let child_buf = std.bytes.Bytes.new()
+    let child_files: Set<u32> = Set.new<u32>()
+    let files: Vec<HwFileEntry> = []
+    let pending_batch: u32 = 0u32
+    let deferred: Vec<HsPacket> = []
+    let cancelled: Vec<u32> = []
+    loop {
+        let p = if !deferred.is_empty() {
+            let .Ok(first) = (try deferred.remove(0u64)) else { continue }
+            move first
+        } else {
+            let .Ok(next) = (try w.jobs.recv()) else { break }
+            move next
+        }
+        if p.op == "worker.submit" {
+            if p.data.len() < 2u64 { continue }
+            let .Ok(req) = worker_proto.decode_hi_worker_submit(p.data.view_of()[1u64..p.data.len()]) else { continue }
+            if hw_take_cancelled(mut cancelled, req.job_id) {
+                hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_CANCELLED, b"cancelled")
+                continue
+            }
+            let .Some(mk) = worker_proto.WorkerMod.from_u8(req.mod_id) else {
+                hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_BAD_ARG, b"unknown worker module")
+                continue
+            }
+            if !(mk is .Photo | .Raw | .Codecs | .Vector | .Ml) {
+                hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_INIT_FAILED, b"module unavailable on worker lane")
+                continue
+            }
+            if !worker_bin.is_empty() {
+                let cur = std.mem.replace<Option<std.sys.IoChild>>(mut child_opt, .None)
+                let use_ch: Option<std.sys.IoChild> = match move cur {
+                    .Some(c) => {
+                        if child_mod == req.mod_id { .Some(move c) }
+                        else {
+                            hw_close_child(move c)
+                            child_buf.clear()
+                            child_files.clear()
+                            hw_spawn_child(worker_bin, req.mod_id)
+                        }
+                    }
+                    .None => {
+                        child_buf.clear()
+                        child_files.clear()
+                        hw_spawn_child(worker_bin, req.mod_id)
+                    }
+                }
+                match move use_ch {
+                    .Some(c) => {
+                        child_mod = req.mod_id
+                        let next_ch = hw_run_in_child(w, move c, mut child_buf, req, files.view_of(), mut child_files, sc_gate, sc_in, sc_out, mut deferred, mut cancelled)
+                        let prev_ch = std.mem.replace<Option<std.sys.IoChild>>(mut child_opt, move next_ch)
+                        match move prev_ch { .Some(pc) => std.sys.IoChild.abort(move pc), .None => () }
+                        if child_opt is .None { child_mod = 0u8; child_buf.clear(); child_files.clear() }
+                    }
+                    .None => {
+                        child_mod = 0u8
+                        child_files.clear()
+                        hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_INIT_FAILED, b"failed to start worker child")
+                    }
+                }
+            } else if worker_proto.op_is_common(req.op) && req.op != worker_proto.OP_TRAP_TEST {
+                let tmp_sh = worker_proto.WorkerShell.new(mk, worker_proto.BdwInitCfg {})
+                hw_run_in_proc(w, mut tmp_sh, req, mem_store, sc_gate, sc_in, sc_out)
+            } else {
+                hw_post_wm(w, req.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_INIT_FAILED, b"isolated worker binary not found")
+            }
+        } else if p.op == "worker.cancel" {
+            if p.data.len() < 2u64 { continue }
+            let .Ok(c) = worker_proto.decode_hi_worker_cancel(p.data.view_of()[1u64..p.data.len()]) else { continue }
+            if hw_drop_deferred_submit(mut deferred, c.job_id) {
+                hw_post_wm(w, c.job_id, worker_proto.HI_WM_ERR, worker_proto.WORKER_STATUS_CANCELLED, b"cancelled")
+                continue
+            }
+            if c.hard {
+                let cur = std.mem.replace<Option<std.sys.IoChild>>(mut child_opt, .None)
+                match move cur {
+                    .Some(ch) => {
+                        std.sys.IoChild.abort(move ch)
+                        child_mod = 0u8
+                        child_buf.clear()
+                        child_files.clear()
+                    }
+                    .None => (),
+                }
+            }
+        } else if p.op == "file.register" {
+            hw_register_file(mut files, p.id, p.text, p.ok)
+            if child_files.contains(p.id) {
+                let _ = child_files.remove(p.id)
+                let cur = std.mem.replace<Option<std.sys.IoChild>>(mut child_opt, .None)
+                match move cur {
+                    .Some(ch) => {
+                        let _ = hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_FILE_CLOSE, 0u32, p.id, [])
+                        let prev_ch = std.mem.replace<Option<std.sys.IoChild>>(mut child_opt, .Some(move ch))
+                        match move prev_ch { .Some(pc) => std.sys.IoChild.abort(move pc), .None => () }
+                    }
+                    .None => (),
+                }
+            }
+        } else if p.op == "file.create_temp" {
+            let ct_res: Result<str, str> = match hw_extract_temp_b64(p.text) {
+                .Ok(b64) => hw_create_temp_file(mut files, w.root, p.w, p.offset, b64),
+                .Err(msg) => .Err(msg),
+            }
+            match ct_res {
+                .Ok(_) => hs_ext(w, "{\"op\":\"file.temp_ready\",\"reqId\":${p.id},\"ok\":true,\"fileId\":${p.w}}"),
+                .Err(msg) => hs_ext(w, "{\"op\":\"file.temp_ready\",\"reqId\":${p.id},\"ok\":false,\"fileId\":0,\"msg\":${doc.json_escape(msg)}}"),
+            }
+        } else if p.op == "file.probe_handle" {
+            match hw_probe_file_handle(files.view_of(), p.id, p.name) {
+                .Ok(frame) => {
+                    hs_post(w, HsPacket { op: "bin", data: move frame })
+                    pending_batch += 1u32
+                    if p.fmt != 0u8 {
+                        let cnt = pending_batch
+                        pending_batch = 0u32
+                        hs_ext(w, "{\"op\":\"drop.batch\",\"sx\":0,\"sy\":0,\"mods\":0,\"count\":$cnt}")
+                    }
+                }
+                .Err(msg) => {
+                    let _ = hw_close_file_entry(mut files, p.id)
+                    let label = if p.name.is_empty() { msg } else { "$msg: ${p.name}" }
+                    hs_ext(w, "{\"op\":\"file.err\",\"msg\":${doc.json_escape(label)}}")
+                    if p.ok { hs_post(w, HsPacket { op: "open.err" }) }
+                }
+            }
+            if p.ok { hs_post(w, HsPacket { op: "done" }) }
+        } else if p.op == "file.drop_batch" {
+            if pending_batch > 0u32 {
+                let cnt = pending_batch
+                pending_batch = 0u32
+                hs_ext(w, "{\"op\":\"drop.batch\",\"sx\":0,\"sy\":0,\"mods\":0,\"count\":$cnt}")
+            }
+        } else if p.op == "file.read" {
+            hw_handle_file_read(w, files.view_of(), p.data.view_of())
+        } else if p.op == "file.close" {
+            if p.data.len() < 2u64 { continue }
+            let .Ok(fid) = worker_proto.decode_hi_file_close(p.data.view_of()[1u64..p.data.len()]) else { continue }
+            let _ = hw_close_file_entry(mut files, fid)
+            if child_files.contains(fid) {
+                let _ = child_files.remove(fid)
+                let cur = std.mem.replace<Option<std.sys.IoChild>>(mut child_opt, .None)
+                match move cur {
+                    .Some(ch) => {
+                        if hw_write_bdwk(mut ch, worker_proto.BDWK_KIND_FILE_CLOSE, 0u32, fid, []) {
+                            let prev_ch = std.mem.replace<Option<std.sys.IoChild>>(mut child_opt, .Some(move ch))
+                            match move prev_ch { .Some(pc) => std.sys.IoChild.abort(move pc), .None => () }
+                        } else {
+                            std.sys.IoChild.abort(move ch)
+                            child_mod = 0u8
+                            child_buf.clear()
+                            child_files.clear()
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        } else if p.op == "stream.save" {
+            if p.data.len() < 2u64 { continue }
+            if worker_proto.decode_hi_stream_save(p.data.view_of()[1u64..p.data.len()]) is .Ok(ss) {
+                if ss.op == worker_proto.STREAM_SAVE_OP_SAVE {
+                    let has_fd = match hw_find_file(files.view_of(), ss.file_id) {
+                        .Some(fi) => files[fi].raw_fd >= 0i32,
+                        .None => false,
+                    }
+                    if has_fd {
+                        hs_post(w, HsPacket { op: "stream.save_pick", id: ss.req_id, w: ss.file_id, name: ss.name })
+                    } else {
+                        let res = worker_proto.HiStreamSaveRes { req_id: ss.req_id, status: worker_proto.FILE_STATUS_BAD_FD, sha256: [0u8; 32] }
+                        if worker_proto.encode_hi_stream_save_res(res, true) is .Ok(out) {
+                            hs_post(w, HsPacket { op: "bin", data: move out })
+                        }
+                    }
+                } else {
+                    let st = if ss.op == worker_proto.STREAM_SAVE_OP_DISMISS { worker_proto.FILE_STATUS_CANCELLED } else { worker_proto.FILE_STATUS_UNSUPPORTED }
+                    let res = worker_proto.HiStreamSaveRes { req_id: ss.req_id, status: st, sha256: [0u8; 32] }
+                    if worker_proto.encode_hi_stream_save_res(res, true) is .Ok(out) {
+                        hs_post(w, HsPacket { op: "bin", data: move out })
+                    }
+                }
+            }
+        } else if p.op == "stream.save_to" {
+            let (st, digest) = hw_stream_save_to(files.view_of(), p.w, p.text)
+            let res = worker_proto.HiStreamSaveRes { req_id: p.id, status: st, sha256: digest }
+            if worker_proto.encode_hi_stream_save_res(res, true) is .Ok(out) {
+                hs_post(w, HsPacket { op: "bin", data: move out })
+            }
+        } else if p.op == "secret.prompt" {
+            if p.data.len() < 2u64 { continue }
+            if worker_proto.decode_hi_secret_prompt(p.data.view_of()[1u64..p.data.len()]) is .Ok(sp) {
+                let out = worker_proto.encode_hi_secret_ready(worker_proto.HiSecretReady {
+                    req_id: sp.req_id,
+                    status: worker_proto.FILE_STATUS_UNSUPPORTED,
+                    secret_id: 0u32,
+                }, true)
+                hs_post(w, HsPacket { op: "bin", data: move out })
+            }
+        }
+    }
+    match move child_opt {
+        .Some(ch) => hw_close_child(move ch),
+        .None => (),
+    }
+    hw_close_all_files(mut files)
+    let _ = mem_store.close()
+}
+
+test "host_workers: file-open framing, scratch tile-ref/feed, and deferred cancel" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        assert hw_encode_file_open(0u32, false, "/tmp/a.psd") is .None
+        assert hw_encode_file_open(1u32, false, "") is .None
+        assert hw_encode_file_open(1u32, false, "/tmp/a\0b.psd") is .None
+        let .Some(fop) = hw_encode_file_open(7u32, true, "/tmp/a.psd") else { assert false; return }
+        assert std.bytes.load_u32_le(fop.view_of(), 0u64) == 7u32 && fop[4u64] == 1u8
+        assert hw_decode_file_opened([1u8, 2u8]) is .None
+        let ack = std.bytes.Bytes.with_capacity(16u64)
+        ack.push_u32_le(7u32); ack.push_u32_le(0u32); ack.push_u64_le(1234u64)
+        assert hw_decode_file_opened(ack.view_of()) == .Some((7u32, 0u32, 1234u64))
+
+        // R2-10: translocated macOS bundle still resolves sibling Contents/Helpers/bleed
+        // for --worker-child while leaving lm_cli_candidate empty.
+        let tx_exe = "/private/var/folders/xx/T/AppTranslocation/0000-1111/d/Bleed.app/Contents/MacOS/Bleed"
+        assert lm_cli_candidate(tx_exe, true, false).is_empty()
+        let tx_cands = hw_worker_bin_candidates(tx_exe, true, false)
+        assert !tx_cands.is_empty()
+        assert tx_cands[0u64] == "/private/var/folders/xx/T/AppTranslocation/0000-1111/d/Bleed.app/Contents/Helpers/bleed"
+        assert hw_mod_arg(worker_proto.MOD_ID_PHOTO) == "photo"
+        assert hw_mod_arg(worker_proto.MOD_ID_CODECS) == "codecs"
+        assert hw_mod_arg(worker_proto.MOD_ID_RAW) == "raw"
+
+        // ScratchPut -> 28 B TileRef -> Feed round-trip through live hsc_scratch task.
+        let sc_in = std.sync.Channel.unbounded<HsPacket>()
+        let sc_out = std.sync.Channel.unbounded<HsPacket>()
+        let sc_in_rx = std.sync.Channel.with_receiver(sc_in) { r => r.share() }
+        let sc_out_tx = sc_out.sink()
+        let sc_gate = std.sync.Shared.new_mutex<u64>(0u64)
+        scope {
+            let t_sc = fork {
+                let sw = hs_worker(sc_in_rx, sc_out_tx, "", "")
+                hsc_scratch(sw)
+                hs_release(move sw)
+            }
+            let sp = worker_proto.ScratchPut {
+                header: worker_proto.ScratchPutHdr { surface_tag: 3u32, mip: 0u8, fmt: 0u8, flags: 0u16, tx: 1i32, ty: 2i32 },
+                bdt2: hs_copy(b"bdt2-payload"),
+            }
+            let put_r = hw_scratch_put_tile_ref(sc_gate, sc_in, sc_out, sp)
+            assert put_r is .Ok(_)
+            if put_r is .Ok(trb) {
+                let refs_r = worker_proto.decode_tile_refs(trb.view_of())
+                assert refs_r is .Ok(_)
+                if refs_r is .Ok(refs) {
+                    assert refs.len() == 1u64 && refs[0u64].surface_tag == 3u32 && refs[0u64].comp_bytes == 12u32
+                    let (fk, fpl) = hw_build_scratch_feed(sc_gate, sc_in, sc_out, refs[0u64].scratch_id)
+                    assert fk == worker_proto.BDW_FEED_SCRATCH_DATA
+                    if worker_proto.decode_feed_scratch_data(fpl.view_of()) is .Ok(fd) {
+                        assert std.bytes.eq(fd.bdt2.view_of(), b"bdt2-payload")
+                    } else { assert false }
+                }
+            }
+            let (mk, mpl) = hw_build_scratch_feed(sc_gate, sc_in, sc_out, 9999u64)
+            assert mk == worker_proto.BDW_FEED_SCRATCH_FAIL
+            assert worker_proto.decode_feed_scratch_fail(mpl.view_of()) is .Ok(_)
+            sc_in.close()
+            sc_out.close()
+            std.tasks.Task.join_ok<()>(move t_sc)
+        }
+        std.sync.Shared.release_mutex_with(move sc_gate) { move _g => () }
+        std.sync.Receiver.release(move sc_in_rx)
+        std.sync.Sink.release(move sc_out_tx)
+        std.sync.Channel.release(move sc_in)
+        std.sync.Channel.release(move sc_out)
+
+        // ScratchGet queue deduplication + re-request after eviction.
+        let q: Vec<u64> = []
+        let fed: Set<u64> = Set.new<u64>()
+        hw_enqueue_scratch_ids(mut q, fed, [10u64, 20u64, 10u64])
+        assert q == [10u64, 20u64]
+        let _ = try q.remove(0u64)
+        let _ = fed.insert(10u64)
+        hw_enqueue_scratch_ids(mut q, fed, [20u64])
+        assert q == [20u64]
+        let _ = try q.remove(0u64)
+        let _ = fed.insert(20u64)
+        hw_enqueue_scratch_ids(mut q, fed, [10u64])
+        assert q == [10u64]
+
+        // Deferred submit cancellation removes only the matching job_id.
+        let .Ok(s1) = worker_proto.encode_hi_worker_submit(worker_proto.MOD_ID_CODECS, 41u32, worker_proto.OP_NOOP, 0u16, [], [], true) else { assert false; return }
+        let .Ok(s2) = worker_proto.encode_hi_worker_submit(worker_proto.MOD_ID_CODECS, 42u32, worker_proto.OP_NOOP, 0u16, [], [], true) else { assert false; return }
+        let def: Vec<HsPacket> = [
+            HsPacket { op: "worker.submit", data: move s1 },
+            HsPacket { op: "worker.submit", data: move s2 },
+        ]
+        assert !hw_drop_deferred_submit(mut def, 99u32)
+        assert hw_drop_deferred_submit(mut def, 41u32)
+        assert def.len() == 1u64
+        assert hw_drop_deferred_submit(mut def, 42u32)
+        assert def.is_empty()
+    }
+}
+
+test "host_workers: file.create_temp, probe_handle, stream_save_to, and cleanup on close/exit" {
+    provide { std.sys.Host, std.os.Libc, HstRename } {
+        let tmp_base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let r = std.sys.Random.bytes(6u64) catch { _ => return }
+        let dir = "$tmp_base/bleed-hwt-${std.enc.hex_str(r.view_of())}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let files: Vec<HwFileEntry> = []
+
+        // Extension routing matches web/host/bd-boot.js WORKER_ROUTED_EXT_RE.
+        for nm in ["a.psd", "B.PSB", "shot.dng", "img.CR3", "p.heic", "shot.xmp", "r.NEF"] {
+            assert ho_is_worker_routed_ext(nm)
+        }
+        for nm in ["a.png", "b.bleed", "c.svg", "d.ttf", "noext"] {
+            assert !ho_is_worker_routed_ext(nm)
+        }
+
+        // create_temp rejects empty root, zero id, and oversized expectedBytes.
+        assert hw_create_temp_file(mut files, "", 1u32, 0u64) is .Err(_)
+        assert hw_create_temp_file(mut files, dir, 0u32, 0u64) is .Err(_)
+        assert hw_create_temp_file(mut files, dir, 1u32, HW_MAX_FILE_BYTES + 1u64) is .Err(_)
+
+        // create_temp creates a 0600 writable file, stream_save_to copies & hashes it, close unlinks it.
+        let .Ok(tp1) = hw_create_temp_file(mut files, dir, 10u32, 64u64) else { assert false; return }
+        let .Ok(tp2) = hw_create_temp_file(mut files, dir, 11u32, 0u64) else { assert false; return }
+        assert tp1 != tp2
+        let payload = b"8BPS-temp-export-payload"
+        let .Some(i1) = hw_find_file(files.view_of(), 10u32) else { assert false; return }
+        assert files[i1].writable && files[i1].is_temp
+        let wfd = std.os.from_raw(files[i1].raw_fd)
+        assert (try std.os.write_all(wfd, payload)) is .Ok(_)
+        let _ = std.os.into_raw(move wfd)
+
+        let dst = "$dir/saved.psb"
+        let (st, dig) = hw_stream_save_to(files.view_of(), 10u32, dst)
+        assert st == worker_proto.FILE_STATUS_OK
+        assert dig == std.crypto.sha256(payload)
+        assert fs_guard.read_file_nofollow(dst, 1024u64) == .Ok(hs_copy(payload))
+
+        // Register saved.psb read-only and verify HI_IB_FILE_HANDLE frame + symlink rejection.
+        hw_register_file(mut files, 12u32, dst, false)
+        let .Ok(fh_frame) = hw_probe_file_handle(files.view_of(), 12u32, "saved.psb") else { assert false; return }
+        assert fh_frame[0u64] == worker_proto.HI_IB_FILE_HANDLE
+        let .Ok(fh) = worker_proto.decode_hi_file_handle(fh_frame.view_of()[1u64..fh_frame.len()]) else { assert false; return }
+        assert fh.file_id == 12u32 && fh.size == payload.len() && fh.name == "saved.psb"
+        assert (fh.flags & worker_proto.FILE_HANDLE_FLAG_PROBED) != 0u8
+        assert (fh.flags & worker_proto.FILE_HANDLE_FLAG_HAS_FS_HANDLE) != 0u8
+        assert std.bytes.eq(fh.head.view_of(), payload)
+        if !(std.os.target() is .Windows) {
+            if hst_dir(dir, "", false) is .Some(df) {
+                assert (try std.os.symlinkat(dst, df, "link.psb")) is .Ok(_)
+                std.os.DirFd.close_quiet(move df)
+                hw_register_file(mut files, 13u32, "$dir/link.psb", false)
+                assert hw_probe_file_handle(files.view_of(), 13u32, "link.psb") is .Err(_)
+                let (lst, _) = hw_stream_save_to(files.view_of(), 10u32, "$dir/link.psb")
+                assert lst == worker_proto.FILE_STATUS_IO
+                let _ = try std.sys.Fs.remove("$dir/link.psb")
+            } else { assert false }
+        }
+
+        // R1B-M12: file.create_temp supports strict, bounded dataBase64 (raw & JSON).
+        let inline_raw = b"8BSL-inline-preset"
+        let inline_b64 = std.enc.base64_str(inline_raw, .Standard)
+        let .Ok(tp3) = hw_create_temp_file(mut files, dir, 14u32, 0u64, inline_b64) else { assert false; return }
+        let .Some(i3) = hw_find_file(files.view_of(), 14u32) else { assert false; return }
+        assert !files[i3].writable && files[i3].is_temp && files[i3].size == inline_raw.len()
+        assert fs_guard.read_file_nofollow(tp3, 1024u64) == .Ok(hs_copy(inline_raw))
+        let .Ok(f3) = hw_probe_file_handle(files.view_of(), 14u32, "p.asl") else { assert false; return }
+        let .Ok(fh3) = worker_proto.decode_hi_file_handle(f3.view_of()[1u64..f3.len()]) else { assert false; return }
+        assert fh3.size == inline_raw.len() && std.bytes.eq(fh3.head.view_of(), inline_raw)
+        assert hw_extract_temp_b64("{\"op\":\"file.create_temp\",\"dataBase64\":\"$inline_b64\"}") == .Ok(inline_b64.clone())
+        assert hw_extract_temp_b64("{\"op\":\"file.create_temp\",\"dataBase64\":42}") is .Err(_)
+        assert hw_create_temp_file(mut files, dir, 15u32, 0u64, "not!valid") is .Err(_)
+        assert hw_create_temp_file(mut files, dir, 15u32, 0u64, "YWJj\n") is .Err(_)
+        assert hw_create_temp_file(mut files, dir, 15u32, 0u64, "YWJjZA") is .Err(_)
+        assert hw_create_temp_file(mut files, dir, 15u32, 0u64, "YW=j") is .Err(_)
+        assert hw_create_temp_file(mut files, dir, 15u32, 0u64, "ab-_") is .Err(_)
+        assert hw_find_file(files.view_of(), 15u32) is .None
+        assert hw_close_file_entry(mut files, 14u32)
+        assert fs_guard.read_file_nofollow(tp3, 64u64) is .Err(_)
+
+        // Closing tp1 unlinks tp1; close_all unlinks tp2 while leaving non-temp dst intact.
+        assert hw_close_file_entry(mut files, 10u32)
+        assert fs_guard.read_file_nofollow(tp1, 64u64) is .Err(_)
+        assert fs_guard.read_file_nofollow(tp2, 64u64) is .Ok(_)
+        hw_close_all_files(mut files)
+        assert fs_guard.read_file_nofollow(tp2, 64u64) is .Err(_)
+        assert fs_guard.read_file_nofollow(dst, 1024u64) is .Ok(_)
+
+        let _ = try std.sys.Fs.remove(dst)
+        let _ = try std.sys.Fs.remove("$dir/scratch")
+        let _ = try std.sys.Fs.remove(dir)
+    }
+}

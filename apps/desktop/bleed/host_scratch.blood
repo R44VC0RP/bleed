@@ -1,0 +1,349 @@
+/// Native desktop scratch tile pager (`HI_OB_SCRATCH_OP` = 18 / `HI_IB_SCRATCH_RES` = 17).
+/// Sole minter of `scratch_id: u64` on native desktop. Stores records in a single
+/// private per-session file (`<data_dir>/scratch/session-<hex>.bds1`) using
+/// `std.os.Fd.pread`/`pwrite` with 4 KiB-aligned allocation and tail trimming,
+/// falling back to a bounded in-memory map when no writable data directory exists.
+namespace bleed_desktop
+
+priv const HSC_BLOCK_BYTES: u64 = 4_096u64
+priv const HSC_RAM_MAX_BYTES: u64 = 67_108_864u64
+priv const HSC_MAX_RECORDS: u64 = 4_194_304u64
+
+@derive(Copy, Eq, Show)
+priv struct HscDiskSlot {
+    offset: u64
+    len: u32
+    alloc_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct HscFreeSpan {
+    offset: u64
+    len: u64
+}
+
+priv struct HostScratch {
+    next_id: u64 = 1u64
+    raw_fd: i32 = -1i32
+    dir_path: str = ""
+    file_leaf: str = ""
+    file_bytes: u64 = 0u64
+    used_bytes: u64 = 0u64
+    disk_slots: Map<u64, HscDiskSlot> = Map.new<u64, HscDiskSlot>()
+    free_spans: Vec<HscFreeSpan> = []
+    ram_slots: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+    ram_max: u64 = HSC_RAM_MAX_BYTES
+}
+
+priv fn hsc_align_up(n: u64) -> u64 {
+    let rem = n % HSC_BLOCK_BYTES
+    if rem == 0u64 { if n == 0u64 { HSC_BLOCK_BYTES } else { n } }
+    else { std.u64.saturating_add(n, HSC_BLOCK_BYTES - rem) }
+}
+
+priv fn HostScratch.open(data_dir: str) -> HostScratch needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let sc = HostScratch {}
+    if data_dir.is_empty() { return sc }
+    let flavor = std.path.host_flavor()
+    let sdir = std.path.join_in(flavor, data_dir, "scratch")
+    let .Some(dir) = hst_dir(data_dir, "scratch", true) else { return sc }
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for _ in 0u64..8u64 {
+        let .Ok(rand) = (try std.sys.Random.bytes(8u64)) else { break }
+        let leaf = "session-${std.enc.hex_str(rand.view_of())}.bds1"
+        if (try dir.open_at_bytes(leaf, flags, 384u32)) is .Ok(fd) {
+            sc.raw_fd = std.os.into_raw(move fd)
+            sc.dir_path = sdir
+            sc.file_leaf = leaf
+            break
+        }
+    }
+    sc
+}
+
+priv fn HostScratch.close(mut sc: HostScratch) needs { std.os.Libc, std.sys.Fs } {
+    if sc.raw_fd >= 0i32 {
+        let fd = std.os.from_raw(sc.raw_fd)
+        sc.raw_fd = -1i32
+        std.os.close_quiet(move fd)
+        if !sc.dir_path.is_empty() && !sc.file_leaf.is_empty() {
+            if hst_dir(sc.dir_path, "", false) is .Some(dir) {
+                let _ = try dir.unlink_at(sc.file_leaf, 0i32)
+                std.os.DirFd.close_quiet(move dir)
+            }
+        }
+    }
+    sc.disk_slots.clear()
+    sc.free_spans.clear()
+    sc.ram_slots.clear()
+    sc.used_bytes = 0u64
+    sc.file_bytes = 0u64
+}
+
+priv fn HostScratch.kind(sc: HostScratch) -> u8 {
+    if sc.raw_fd >= 0i32 { worker_proto.SCRATCH_KIND_NATIVE_DISK } else { worker_proto.SCRATCH_KIND_RAM_ONLY }
+}
+
+priv fn HostScratch.mint_id(mut sc: HostScratch) -> u64 {
+    let id = sc.next_id
+    sc.next_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    id
+}
+
+priv fn HostScratch.alloc_span(mut sc: HostScratch, need: u64) -> (u64, bool) {
+    for i in 0u64..sc.free_spans.len() {
+        let sp = sc.free_spans[i]
+        if sp.len >= need {
+            if sp.len == need {
+                let _ = try sc.free_spans.swap_remove(i)
+            } else {
+                sc.free_spans[i] = HscFreeSpan { offset: sp.offset + need, len: sp.len - need }
+            }
+            return (sp.offset, false)
+        }
+    }
+    (sc.file_bytes, true)
+}
+
+priv fn HostScratch.put(mut sc: HostScratch, data: [u8]) -> (u8, u64, u32) needs { std.os.Libc } {
+    let n = data.len()
+    if n == 0u64 { return (worker_proto.SCRATCH_STATUS_BAD_ARG, 0u64, 0u32) }
+    if n > worker_proto.MAX_BDT2_BYTES { return (worker_proto.SCRATCH_STATUS_TOO_LARGE, 0u64, 0u32) }
+    if sc.raw_fd >= 0i32 {
+        if sc.disk_slots.len() >= HSC_MAX_RECORDS { return (worker_proto.SCRATCH_STATUS_QUOTA, 0u64, 0u32) }
+        let alloc_b = hsc_align_up(n)
+        let (off, grew) = sc.alloc_span(alloc_b)
+        let fd = std.os.from_raw(sc.raw_fd)
+        let written: u64 = 0u64
+        let err_st: u8 = worker_proto.SCRATCH_STATUS_OK
+        while written < n {
+            match try fd.pwrite(data[written..n], off + written) {
+                .Ok(w) => {
+                    if w == 0u64 { err_st = worker_proto.SCRATCH_STATUS_IO; break }
+                    written += w
+                }
+                .Err(e) => {
+                    let is_edquot = if std.os.target() is .Linux { e.code == 122i32 } else if std.os.target() is .MacOs { e.code == 69i32 } else { false }
+                    err_st = if e.code == std.os.ENOSPC || e.code == std.os.EFBIG || is_edquot {
+                        worker_proto.SCRATCH_STATUS_QUOTA
+                    } else {
+                        worker_proto.SCRATCH_STATUS_IO
+                    }
+                    break
+                }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if err_st != worker_proto.SCRATCH_STATUS_OK {
+            if !grew { sc.free_spans.push(HscFreeSpan { offset: off, len: alloc_b }) }
+            return (err_st, 0u64, 0u32)
+        }
+        if grew { sc.file_bytes = off + alloc_b }
+        let sid = sc.mint_id()
+        sc.disk_slots.insert(sid, HscDiskSlot { offset: off, len: n.to_u32(), alloc_bytes: alloc_b })
+        sc.used_bytes = std.u64.saturating_add(sc.used_bytes, n)
+        return (worker_proto.SCRATCH_STATUS_OK, sid, n.to_u32())
+    }
+    if n > sc.ram_max || sc.used_bytes > sc.ram_max - n {
+        return (worker_proto.SCRATCH_STATUS_QUOTA, 0u64, 0u32)
+    }
+    let sid = sc.mint_id()
+    sc.ram_slots.insert(sid, hs_copy(data))
+    sc.used_bytes += n
+    (worker_proto.SCRATCH_STATUS_OK, sid, n.to_u32())
+}
+
+priv fn HostScratch.get(sc: HostScratch, sid: u64) -> (u8, Vec<u8>) needs { std.os.Libc } {
+    if sid == 0u64 { return (worker_proto.SCRATCH_STATUS_BAD_ARG, []) }
+    if sc.raw_fd >= 0i32 {
+        let .Some(sl) = sc.disk_slots.lookup(sid) else { return (worker_proto.SCRATCH_STATUS_NOT_FOUND, []) }
+        let need = sl.len.to_u64()
+        let buf = Vec.zeroed_u8(need)
+        let fd = std.os.from_raw(sc.raw_fd)
+        let got: u64 = 0u64
+        let ok = true
+        while got < need {
+            match try fd.pread(mut buf[got..need], sl.offset + got) {
+                .Ok(r) => {
+                    if r == 0u64 { ok = false; break }
+                    got += r
+                }
+                .Err(_) => { ok = false; break }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if !ok { return (worker_proto.SCRATCH_STATUS_IO, []) }
+        return (worker_proto.SCRATCH_STATUS_OK, move buf)
+    }
+    match sc.ram_slots.lookup(sid) {
+        .Some(v) => (worker_proto.SCRATCH_STATUS_OK, v.clone()),
+        .None => (worker_proto.SCRATCH_STATUS_NOT_FOUND, []),
+    }
+}
+
+priv fn HostScratch.del(mut sc: HostScratch, ids: [u64]) -> u32 {
+    let removed: u32 = 0u32
+    for i in 0u64..ids.len() {
+        let sid = ids[i]
+        if sc.raw_fd >= 0i32 {
+            if sc.disk_slots.remove(sid) is .Some(sl) {
+                sc.used_bytes = std.u64.saturating_sub(sc.used_bytes, sl.len.to_u64())
+                if sc.free_spans.len() < 65_536u64 {
+                    sc.free_spans.push(HscFreeSpan { offset: sl.offset, len: sl.alloc_bytes })
+                }
+                removed += 1u32
+            }
+        } else if sc.ram_slots.remove(sid) is .Some(v) {
+            sc.used_bytes = std.u64.saturating_sub(sc.used_bytes, v.len())
+            removed += 1u32
+        }
+    }
+    removed
+}
+
+priv fn HostScratch.trim(mut sc: HostScratch) -> u64 needs { std.os.Libc } {
+    if sc.raw_fd < 0i32 { return 0u64 }
+    let high: u64 = 0u64
+    let vs = sc.disk_slots.values_view()
+    for i in 0u64..vs.len() {
+        let end = vs[i].offset + vs[i].alloc_bytes
+        if end > high { high = end }
+    }
+    if high >= sc.file_bytes { return 0u64 }
+    let freed = sc.file_bytes - high
+    let fd = std.os.from_raw(sc.raw_fd)
+    let ok = (try std.os.ftruncate(mut fd, high)) is .Ok(())
+    let _ = std.os.into_raw(move fd)
+    if !ok { return 0u64 }
+    sc.file_bytes = high
+    sc.free_spans.retain({ sp => sp.offset + sp.len <= high })
+    freed
+}
+
+priv fn hsc_post_res(w: HsWorker, req_id: u32, op: u8, status: u8, payload: [u8]) {
+    if worker_proto.encode_hi_scratch_res(req_id, op, status, payload, true) is .Ok(frame) {
+        hs_post(w, HsPacket { op: "bin", data: move frame })
+    }
+}
+
+priv fn hsc_handle_batch(w: HsWorker, mut sc: HostScratch, raw: [u8]) needs { std.os.Libc } {
+    if raw.len() < 3u64 { return }
+    let .Ok(items) = worker_proto.decode_hi_scratch_ops(raw[1u64..raw.len()]) else { return }
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if it.op == worker_proto.SCRATCH_OP_PUT {
+            let (st, sid, comp) = sc.put(it.payload.view_of())
+            if st == worker_proto.SCRATCH_STATUS_OK {
+                let b = std.bytes.Bytes.with_capacity(12u64)
+                b.push_u64_le(sid)
+                b.push_u32_le(comp)
+                hsc_post_res(w, it.req_id, it.op, st, b.view_of())
+            } else {
+                hsc_post_res(w, it.req_id, it.op, st, [])
+            }
+        } else if it.op == worker_proto.SCRATCH_OP_GET {
+            if it.payload.len() != 8u64 {
+                hsc_post_res(w, it.req_id, it.op, worker_proto.SCRATCH_STATUS_BAD_ARG, [])
+            } else {
+                let sid = std.bytes.load_u64_le(it.payload.view_of(), 0u64)
+                let (st, data) = sc.get(sid)
+                hsc_post_res(w, it.req_id, it.op, st, data.view_of())
+            }
+        } else if it.op == worker_proto.SCRATCH_OP_DEL {
+            match worker_proto.decode_scratch_ids(it.payload.view_of()) {
+                .Ok(ids) => {
+                    let rem = sc.del(ids.view_of())
+                    let b = std.bytes.Bytes.with_capacity(4u64)
+                    b.push_u32_le(rem)
+                    hsc_post_res(w, it.req_id, it.op, worker_proto.SCRATCH_STATUS_OK, b.view_of())
+                }
+                .Err(_) => hsc_post_res(w, it.req_id, it.op, worker_proto.SCRATCH_STATUS_BAD_ARG, []),
+            }
+        } else if it.op == worker_proto.SCRATCH_OP_TRIM {
+            let freed = sc.trim()
+            let b = std.bytes.Bytes.with_capacity(8u64)
+            b.push_u64_le(freed)
+            hsc_post_res(w, it.req_id, it.op, worker_proto.SCRATCH_STATUS_OK, b.view_of())
+        } else if it.op == worker_proto.SCRATCH_OP_STAT {
+            let recs = if sc.raw_fd >= 0i32 { sc.disk_slots.len() } else { sc.ram_slots.len() }
+            let cap = if sc.raw_fd >= 0i32 { sc.file_bytes } else { sc.ram_max }
+            let b = std.bytes.Bytes.with_capacity(24u64)
+            b.push_byte(sc.kind())
+            b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+            b.push_u32_le(if recs > std.u32.MAX.to_u64() { std.u32.MAX } else { recs.to_u32() })
+            b.push_u64_le(sc.used_bytes)
+            b.push_u64_le(cap)
+            hsc_post_res(w, it.req_id, it.op, worker_proto.SCRATCH_STATUS_OK, b.view_of())
+        }
+    }
+}
+
+priv fn hsc_scratch(w: HsWorker) needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let sc = HostScratch.open(w.root)
+    defer sc.close()
+    loop {
+        match try w.jobs.recv() {
+            .Ok(p) => {
+                if p.op == "scratch.op" {
+                    hsc_handle_batch(w, mut sc, p.data.view_of())
+                } else if p.op == "scratch.worker_put" {
+                    // Direct worker ScratchPut -> mint scratch_id and forward 28 B TileRef.
+                    if worker_proto.decode_scratch_put(p.data.view_of()) is .Ok(sp) {
+                        let (st, sid, comp) = sc.put(sp.bdt2.view_of())
+                        if st == worker_proto.SCRATCH_STATUS_OK {
+                            let tr = worker_proto.TileRef {
+                                surface_tag: sp.header.surface_tag,
+                                mip: sp.header.mip,
+                                fmt: sp.header.fmt,
+                                flags: sp.header.flags,
+                                tx: sp.header.tx,
+                                ty: sp.header.ty,
+                                scratch_id: sid,
+                                comp_bytes: comp,
+                            }
+                            if worker_proto.encode_tile_ref(tr) is .Ok(trb) {
+                                if worker_proto.encode_hi_worker_msg(p.id, worker_proto.HI_WM_TILE_REF, 0u16, trb.view_of(), true) is .Ok(wm) {
+                                    hs_post(w, HsPacket { op: "bin", data: move wm })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+test "host_scratch: put, get, del, and trim round-trip (RAM and disk)" {
+    provide { std.sys.Host, std.os.Libc } {
+        let ram = HostScratch.open("")
+        assert ram.kind() == worker_proto.SCRATCH_KIND_RAM_ONLY
+        let (st1, id1, c1) = ram.put(b"hello-tile")
+        assert st1 == worker_proto.SCRATCH_STATUS_OK && id1 == 1u64 && c1 == 10u32
+        let (gst, gdata) = ram.get(id1)
+        assert gst == worker_proto.SCRATCH_STATUS_OK && std.bytes.eq(gdata.view_of(), b"hello-tile")
+        assert ram.del([id1]) == 1u32
+        assert ram.get(id1).0 == worker_proto.SCRATCH_STATUS_NOT_FOUND
+        ram.close()
+
+        let tmp_base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let r = std.sys.Random.bytes(6u64) catch { _ => return }
+        let dir = "$tmp_base/bleed-hsc-test-${std.enc.hex_str(r.view_of())}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let dsk = HostScratch.open(dir)
+        assert dsk.kind() == worker_proto.SCRATCH_KIND_NATIVE_DISK
+        let (ds1, did1, _) = dsk.put(b"disk-tile-1")
+        let (ds2, did2, _) = dsk.put(b"disk-tile-2")
+        assert ds1 == worker_proto.SCRATCH_STATUS_OK && ds2 == worker_proto.SCRATCH_STATUS_OK && did2 > did1
+        let (dg, dbytes) = dsk.get(did2)
+        assert dg == worker_proto.SCRATCH_STATUS_OK && std.bytes.eq(dbytes.view_of(), b"disk-tile-2")
+        assert dsk.del([did2]) == 1u32
+        assert dsk.trim() == HSC_BLOCK_BYTES
+        assert dsk.get(did1).0 == worker_proto.SCRATCH_STATUS_OK
+        dsk.close()
+        let _ = try std.sys.Fs.remove("$dir/scratch")
+        let _ = try std.sys.Fs.remove(dir)
+    }
+}

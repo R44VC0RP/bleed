@@ -1,0 +1,1145 @@
+/// Uniform 4 MiB `TileSlabPool` with O(1) bitmask/free-list allocation,
+/// generational slot handles (double-free & UAF safe), cross-class chunk reuse,
+/// and an 8 KiB x 64 `Bitmap1` sub-pool (512 KiB; 8 sub-pools per 4 MiB chunk).
+///
+/// Alignment note: each `SlabChunk.data` is 4,194,304 B and 16-byte aligned
+/// from the allocator; slot *offsets* within a chunk are exact multiples of the
+/// slot size (64 KiB..1 MiB, or 8 KiB inside a `Bitmap1` sub-pool).
+namespace photo
+
+pub const SLAB_CHUNK_BYTES: u64 = 4_194_304u64       // 4 MiB uniform backing chunk
+pub const SLAB_DIRECT_CLASSES: u64 = 5u64            // classes 0..=4 (64 KiB..1 MiB)
+pub const SLAB_CLASS_COUNT: u64 = 6u64               // classes 0..=5 (5 = Bitmap1 8 KiB)
+pub const SLAB_CLASS_BITMAP1: u8 = 5u8
+pub const SLAB_BITMAP1_SLOT_BYTES: u64 = 8_192u64    // 8 KiB
+pub const SLAB_BITMAP1_SLOTS: u8 = 64u8              // 64 * 8 KiB = 512 KiB (1 class-3 slot)
+pub const SLAB_BITMAP1_BACKING_CLASS: u8 = 3u8       // 512 KiB (8 sub-pools per 4 MiB chunk)
+pub const SLAB_BITMAP1_SUBPOOL_BYTES: u64 = 524_288u64
+
+priv const SLAB_CLASS_FREE: u8 = 254u8               // empty chunk with 4 MiB buffer retained
+priv const SLAB_CLASS_RELEASED: u8 = 255u8           // empty chunk whose 4 MiB buffer was dropped
+priv const SLAB_NONE: u32 = 0xffff_ffffu32
+
+/// Returns the byte size of one slot in `class` (`0..=5`), or `0` if invalid.
+@inline(always)
+pub fn slab_class_bytes(class: u8) -> u64 {
+    match class {
+        0u8 => 65_536u64,
+        1u8 => 131_072u64,
+        2u8 => 262_144u64,
+        3u8 => 524_288u64,
+        4u8 => 1_048_576u64,
+        5u8 => 8_192u64,
+        _ => 0u64,
+    }
+}
+
+/// Returns the number of slots per 4 MiB chunk (classes `0..=4`) or per 512 KiB
+/// sub-pool (class `5`), or `0` if invalid.
+@inline(always)
+pub fn slab_class_slots(class: u8) -> u8 {
+    match class {
+        0u8 => 64u8,
+        1u8 => 32u8,
+        2u8 => 16u8,
+        3u8 => 8u8,
+        4u8 => 4u8,
+        5u8 => 64u8,
+        _ => 0u8,
+    }
+}
+
+@inline(always)
+priv fn sb_full_mask(class: u8) -> u64 {
+    match class {
+        0u8 | 5u8 => 0xffff_ffff_ffff_ffffu64,
+        1u8 => 0x0000_0000_ffff_ffffu64,
+        2u8 => 0x0000_0000_0000_ffffu64,
+        3u8 => 0x0000_0000_0000_00ffu64,
+        4u8 => 0x0000_0000_0000_000fu64,
+        _ => 0u64,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sb_next_gen(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+/// Default retained empty 4 MiB chunk cache cap: `2` on native (8 MiB),
+/// `min(8, max(1, budget / 16 MiB))` on WASM (since `memory.grow` cannot shrink).
+pub fn default_slab_free_cap(ram_budget_bytes: u64) -> u64 {
+    if std.os.target() is .Wasm {
+        let q = ram_budget_bytes / 16_777_216u64
+        if q == 0u64 { 1u64 } else if q > 8u64 { 8u64 } else { q }
+    } else {
+        2u64
+    }
+}
+
+/// Generational, bounds-checked handle to one allocated slab slot.
+/// For classes `0..=4`, `chunk` indexes `TileSlabPool.chunks`.
+/// For class `5` (`Bitmap1`), `chunk` indexes `TileSlabPool.subpools`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SlabSlot {
+    pub chunk: u32
+    pub slot: u8
+    pub class: u8
+    pub gen: u32
+}
+
+pub fn SlabSlot.invalid() -> SlabSlot {
+    SlabSlot { chunk: SLAB_NONE, slot: 255u8, class: 255u8, gen: 0u32 }
+}
+
+@inline(always)
+pub fn SlabSlot.is_invalid(h: SlabSlot) -> bool {
+    h.gen == 0u32 || h.class >= 6u8 || h.chunk == SLAB_NONE
+}
+
+/// Reason a `TileSlabPool` handle validation or `free` was rejected.
+@derive(Copy, Eq, Show)
+pub enum SlabError {
+    InvalidHandle
+    OutOfBounds
+    ClassMismatch
+    DoubleFree
+    StaleGeneration
+    InternalSlot
+    CapacityExceeded
+}
+
+/// One uniform 4 MiB slab chunk. `gens` persists across chunk reuse and trim
+/// so stale `SlabSlot` handles can never alias a newly allocated slot.
+pub struct SlabChunk {
+    pub class: u8
+    pub used: u8
+    pub free_mask: u64
+    priv internal_mask: u64
+    priv partial_pos: u32
+    priv gens: [u32; 64]
+    pub data: Vec<u8>
+}
+
+/// One 512 KiB `Bitmap1` sub-pool (64 x 8 KiB slots) backed by a single
+/// internal class-3 slot inside a uniform 4 MiB `SlabChunk`.
+pub struct BitmapSubPool {
+    priv backing: SlabSlot
+    priv active: bool
+    pub used: u8
+    pub free_mask: u64
+    priv partial_pos: u32
+    priv gens: [u32; 64]
+}
+
+/// Snapshot of `TileSlabPool` memory and leak-tracking counters.
+@derive(Copy, Eq, Show)
+pub struct SlabStats {
+    pub live_slots: u64
+    pub live_bytes: u64
+    pub peak_live_bytes: u64
+    pub committed_bytes: u64
+    pub cached_free_bytes: u64
+    pub subpool_backing_bytes: u64
+    pub active_chunks: u64
+    pub free_chunks: u64
+    pub released_chunks: u64
+    pub active_subpools: u64
+    pub total_allocs: u64
+    pub total_frees: u64
+    pub rejected_frees: u64
+}
+
+/// Zero-fragmentation 4 MiB slab allocator for all 19 `doc.PixelFormat`s.
+pub struct TileSlabPool {
+    pub chunks: Vec<SlabChunk>
+    priv partial: Vec<Vec<u32>>       // length 5 (classes 0..=4)
+    priv free_chunks: Vec<u32>        // empty chunks retaining 4 MiB buffer
+    priv released_chunks: Vec<u32>    // empty chunk slots with dropped buffer
+    priv subpools: Vec<BitmapSubPool> // class 5 (8 KiB x 64)
+    priv sub_partial: Vec<u32>
+    priv sub_free: Vec<u32>
+    pub max_free_chunks: u64
+    pub max_committed_bytes: u64      // 0 = uncapped
+    pub live_slots: u64
+    pub live_bytes: u64
+    pub live_slots_by_class: [u64; 6]
+    pub peak_live_bytes: u64
+    pub committed_bytes: u64
+    pub subpool_backing_bytes: u64
+    pub active_subpools: u64
+    pub total_allocs: u64
+    pub total_frees: u64
+    pub rejected_frees: u64
+}
+
+pub fn TileSlabPool.new() -> TileSlabPool {
+    TileSlabPool.with_free_cap(default_slab_free_cap(268_435_456u64))
+}
+
+pub fn TileSlabPool.with_budget(ram_budget_bytes: u64) -> TileSlabPool {
+    TileSlabPool.with_free_cap(default_slab_free_cap(ram_budget_bytes))
+}
+
+pub fn TileSlabPool.with_free_cap(max_free_chunks: u64) -> TileSlabPool {
+    let partial: Vec<Vec<u32>> = Vec.with_capacity(SLAB_DIRECT_CLASSES)
+    for _i in 0u64..SLAB_DIRECT_CLASSES {
+        partial.push(Vec.new<u32>())
+    }
+    TileSlabPool {
+        chunks: [],
+        partial: move partial,
+        free_chunks: [],
+        released_chunks: [],
+        subpools: [],
+        sub_partial: [],
+        sub_free: [],
+        max_free_chunks,
+        max_committed_bytes: 0u64,
+        live_slots: 0u64,
+        live_bytes: 0u64,
+        live_slots_by_class: [0u64; 6],
+        peak_live_bytes: 0u64,
+        committed_bytes: 0u64,
+        subpool_backing_bytes: 0u64,
+        active_subpools: 0u64,
+        total_allocs: 0u64,
+        total_frees: 0u64,
+        rejected_frees: 0u64,
+    }
+}
+
+/// Sets the hard cap on `committed_bytes` (`0` disables the cap).
+pub fn TileSlabPool.set_max_committed_bytes(mut p: TileSlabPool, cap_bytes: u64) {
+    p.max_committed_bytes = cap_bytes
+}
+
+/// Updates the retained empty-chunk cap and trims any excess immediately.
+pub fn TileSlabPool.set_max_free_chunks(mut p: TileSlabPool, keep: u64) -> u64 {
+    p.max_free_chunks = keep
+    p.trim(keep)
+}
+
+@inline(always)
+priv fn sb_pop_u32(mut v: Vec<u32>) -> Option<u32> {
+    let n = v.len()
+    if n == 0u64 { return .None }
+    let x = v[n - 1u64]
+    v.truncate(n - 1u64)
+    .Some(x)
+}
+
+priv fn sb_partial_remove(mut p: TileSlabPool, class: u8, ci: u32) {
+    let pos = p.chunks[ci.to_u64()].partial_pos
+    if pos == SLAB_NONE { return }
+    let cu = class.to_u64()
+    let last_idx = p.partial[cu].len() - 1u64
+    let pu = pos.to_u64()
+    if pu != last_idx {
+        let moved = p.partial[cu][last_idx]
+        p.partial[cu][pu] = moved
+        p.chunks[moved.to_u64()].partial_pos = pos
+    }
+    p.partial[cu].truncate(last_idx)
+    p.chunks[ci.to_u64()].partial_pos = SLAB_NONE
+}
+
+priv fn sb_sub_partial_remove(mut p: TileSlabPool, si: u32) {
+    let pos = p.subpools[si.to_u64()].partial_pos
+    if pos == SLAB_NONE { return }
+    let last_idx = p.sub_partial.len() - 1u64
+    let pu = pos.to_u64()
+    if pu != last_idx {
+        let moved = p.sub_partial[last_idx]
+        p.sub_partial[pu] = moved
+        p.subpools[moved.to_u64()].partial_pos = pos
+    }
+    p.sub_partial.truncate(last_idx)
+    p.subpools[si.to_u64()].partial_pos = SLAB_NONE
+}
+
+/// Acquires a chunk index with at least one free slot for direct class `0..=4`.
+priv fn sb_acquire_chunk(mut p: TileSlabPool, class: u8) -> Result<(u32, bool), SlabError> {
+    let cu = class.to_u64()
+    let plen = p.partial[cu].len()
+    if plen > 0u64 {
+        // Fullest-first (lowest chunk index on ties) drains sparse chunks back to
+        // `free_chunks` for cross-class reuse instead of pinning slack across LIFO chunks.
+        let cap = slab_class_slots(class)
+        let target = if cap > 0u8 { cap - 1u8 } else { 0u8 }
+        let best_ci = p.partial[cu][0u64]
+        let best_used = p.chunks[best_ci.to_u64()].used
+        if best_used < target {
+            for i in 1u64..plen {
+                let ci = p.partial[cu][i]
+                let u = p.chunks[ci.to_u64()].used
+                if u > best_used || (u == best_used && ci < best_ci) {
+                    best_ci = ci
+                    best_used = u
+                    if best_used >= target { break }
+                }
+            }
+        }
+        return .Ok((best_ci, false))
+    }
+    // Reuse a cached empty 4 MiB chunk (cross-class, zero heap alloc).
+    if sb_pop_u32(mut p.free_chunks) is .Some(ci) {
+        let idx = ci.to_u64()
+        p.chunks[idx].class = class
+        p.chunks[idx].used = 0u8
+        p.chunks[idx].free_mask = sb_full_mask(class)
+        p.chunks[idx].internal_mask = 0u64
+        let pos = p.partial[cu].len().to_u32()
+        p.partial[cu].push(ci)
+        p.chunks[idx].partial_pos = pos
+        return .Ok((ci, false))
+    }
+    // Need a fresh 4 MiB allocation: check committed-bytes cap first.
+    let .Some(next_committed) = doc.checked_add_u64(p.committed_bytes, SLAB_CHUNK_BYTES) else {
+        return .Err(.CapacityExceeded)
+    }
+    if p.max_committed_bytes > 0u64 && next_committed > p.max_committed_bytes {
+        return .Err(.CapacityExceeded)
+    }
+    if sb_pop_u32(mut p.released_chunks) is .Some(ci) {
+        let idx = ci.to_u64()
+        let _ = std.mem.replace(mut p.chunks[idx].data, Vec.zeroed_u8(SLAB_CHUNK_BYTES))
+        p.chunks[idx].class = class
+        p.chunks[idx].used = 0u8
+        p.chunks[idx].free_mask = sb_full_mask(class)
+        p.chunks[idx].internal_mask = 0u64
+        let pos = p.partial[cu].len().to_u32()
+        p.partial[cu].push(ci)
+        p.chunks[idx].partial_pos = pos
+        p.committed_bytes = next_committed
+        return .Ok((ci, true))
+    }
+    if p.chunks.len() >= SLAB_NONE.to_u64() {
+        return .Err(.CapacityExceeded)
+    }
+    let ci = p.chunks.len().to_u32()
+    let pos = p.partial[cu].len().to_u32()
+    p.chunks.push(SlabChunk {
+        class,
+        used: 0u8,
+        free_mask: sb_full_mask(class),
+        internal_mask: 0u64,
+        partial_pos: pos,
+        gens: [0u32; 64],
+        data: Vec.zeroed_u8(SLAB_CHUNK_BYTES),
+    })
+    p.partial[cu].push(ci)
+    p.committed_bytes = next_committed
+    .Ok((ci, true))
+}
+
+priv fn sb_alloc_direct(mut p: TileSlabPool, class: u8, zero: bool, internal: bool) -> Result<SlabSlot, SlabError> {
+    let (ci, freshly_zeroed) = sb_acquire_chunk(mut p, class)?
+    let idx = ci.to_u64()
+    let mask = p.chunks[idx].free_mask
+    let slot_u64 = std.u64.trailing_zeros(mask)
+    let bit = 1u64 << slot_u64
+    p.chunks[idx].free_mask = mask & (bit ^ 0xffff_ffff_ffff_ffffu64)
+    if internal {
+        p.chunks[idx].internal_mask = p.chunks[idx].internal_mask | bit
+    }
+    p.chunks[idx].used += 1u8
+    let gen = sb_next_gen(p.chunks[idx].gens[slot_u64])
+    p.chunks[idx].gens[slot_u64] = gen
+    if p.chunks[idx].free_mask == 0u64 {
+        sb_partial_remove(mut p, class, ci)
+    }
+    if zero && !freshly_zeroed {
+        let sz = slab_class_bytes(class)
+        let off = slot_u64 * sz
+        let sl = p.chunks[idx].data.slice_mut(off, off + sz)
+        std.slice.fill(mut sl, 0u8)
+    }
+    .Ok(SlabSlot { chunk: ci, slot: slot_u64.to_u8(), class, gen })
+}
+
+priv fn sb_validate_direct(p: TileSlabPool, h: SlabSlot, allow_internal: bool) -> Result<(u64, u64, u64), SlabError> {
+    if h.gen == 0u32 || h.class >= 5u8 || h.chunk == SLAB_NONE {
+        return .Err(.InvalidHandle)
+    }
+    let idx = h.chunk.to_u64()
+    if idx >= p.chunks.len() {
+        return .Err(.OutOfBounds)
+    }
+    let max_slots = slab_class_slots(h.class)
+    if h.slot >= max_slots {
+        return .Err(.OutOfBounds)
+    }
+    let cc = p.chunks[idx].class
+    if cc == SLAB_CLASS_FREE || cc == SLAB_CLASS_RELEASED {
+        return .Err(.DoubleFree)
+    }
+    if cc != h.class {
+        return .Err(.ClassMismatch)
+    }
+    let su = h.slot.to_u64()
+    let bit = 1u64 << su
+    if (p.chunks[idx].free_mask & bit) != 0u64 {
+        return .Err(.DoubleFree)
+    }
+    let is_int = (p.chunks[idx].internal_mask & bit) != 0u64
+    if is_int != allow_internal {
+        return .Err(.InternalSlot)
+    }
+    if p.chunks[idx].gens[su] != h.gen {
+        return .Err(.StaleGeneration)
+    }
+    let sz = slab_class_bytes(h.class)
+    let off = su * sz
+    if p.chunks[idx].data.len() < off + sz {
+        return .Err(.OutOfBounds)
+    }
+    .Ok((idx, off, sz))
+}
+
+priv fn sb_free_direct(mut p: TileSlabPool, h: SlabSlot, internal: bool) -> Result<(), SlabError> {
+    let (idx, _off, _sz) = sb_validate_direct(p, h, internal)?
+    let su = h.slot.to_u64()
+    let bit = 1u64 << su
+    let was_full = p.chunks[idx].free_mask == 0u64
+    p.chunks[idx].free_mask = p.chunks[idx].free_mask | bit
+    if internal {
+        p.chunks[idx].internal_mask = p.chunks[idx].internal_mask & (bit ^ 0xffff_ffff_ffff_ffffu64)
+    }
+    p.chunks[idx].used -= 1u8
+    p.chunks[idx].gens[su] = sb_next_gen(p.chunks[idx].gens[su])
+    if p.chunks[idx].used == 0u8 {
+        sb_partial_remove(mut p, h.class, h.chunk)
+        p.chunks[idx].free_mask = 0u64
+        p.chunks[idx].internal_mask = 0u64
+        if p.free_chunks.len() < p.max_free_chunks {
+            p.chunks[idx].class = SLAB_CLASS_FREE
+            p.free_chunks.push(h.chunk)
+        } else {
+            p.chunks[idx].class = SLAB_CLASS_RELEASED
+            let _ = std.mem.replace(mut p.chunks[idx].data, Vec.new<u8>())
+            p.committed_bytes -= SLAB_CHUNK_BYTES
+            p.released_chunks.push(h.chunk)
+        }
+    } else if was_full {
+        let cu = h.class.to_u64()
+        let pos = p.partial[cu].len().to_u32()
+        p.partial[cu].push(h.chunk)
+        p.chunks[idx].partial_pos = pos
+    }
+    .Ok(())
+}
+
+priv fn sb_alloc_bitmap1(mut p: TileSlabPool, zero: bool) -> Result<SlabSlot, SlabError> {
+    let si: u32 = if p.sub_partial.len() > 0u64 {
+        let best_si = p.sub_partial[0u64]
+        let best_used = p.subpools[best_si.to_u64()].used
+        if best_used < 63u8 {
+            for i in 1u64..p.sub_partial.len() {
+                let cand = p.sub_partial[i]
+                let u = p.subpools[cand.to_u64()].used
+                if u > best_used || (u == best_used && cand < best_si) {
+                    best_si = cand
+                    best_used = u
+                    if best_used >= 63u8 { break }
+                }
+            }
+        }
+        best_si
+    } else {
+        if p.sub_free.is_empty() && p.subpools.len() >= SLAB_NONE.to_u64() {
+            return .Err(.CapacityExceeded)
+        }
+        let backing = sb_alloc_direct(mut p, SLAB_BITMAP1_BACKING_CLASS, false, true)?
+        p.subpool_backing_bytes += SLAB_BITMAP1_SUBPOOL_BYTES
+        p.active_subpools += 1u64
+        let id = if sb_pop_u32(mut p.sub_free) is .Some(recycled) {
+            let ru = recycled.to_u64()
+            p.subpools[ru].backing = backing
+            p.subpools[ru].active = true
+            p.subpools[ru].used = 0u8
+            p.subpools[ru].free_mask = 0xffff_ffff_ffff_ffffu64
+            recycled
+        } else {
+            let nid = p.subpools.len().to_u32()
+            p.subpools.push(BitmapSubPool {
+                backing,
+                active: true,
+                used: 0u8,
+                free_mask: 0xffff_ffff_ffff_ffffu64,
+                partial_pos: SLAB_NONE,
+                gens: [0u32; 64],
+            })
+            nid
+        }
+        let pos = p.sub_partial.len().to_u32()
+        p.sub_partial.push(id)
+        p.subpools[id.to_u64()].partial_pos = pos
+        id
+    }
+    let su_idx = si.to_u64()
+    let mask = p.subpools[su_idx].free_mask
+    let slot_u64 = std.u64.trailing_zeros(mask)
+    let bit = 1u64 << slot_u64
+    p.subpools[su_idx].free_mask = mask & (bit ^ 0xffff_ffff_ffff_ffffu64)
+    p.subpools[su_idx].used += 1u8
+    let gen = sb_next_gen(p.subpools[su_idx].gens[slot_u64])
+    p.subpools[su_idx].gens[slot_u64] = gen
+    let backing = p.subpools[su_idx].backing
+    if p.subpools[su_idx].free_mask == 0u64 {
+        sb_sub_partial_remove(mut p, si)
+    }
+    if zero {
+        let cidx = backing.chunk.to_u64()
+        let off = backing.slot.to_u64() * SLAB_BITMAP1_SUBPOOL_BYTES + slot_u64 * SLAB_BITMAP1_SLOT_BYTES
+        let sl = p.chunks[cidx].data.slice_mut(off, off + SLAB_BITMAP1_SLOT_BYTES)
+        std.slice.fill(mut sl, 0u8)
+    }
+    .Ok(SlabSlot { chunk: si, slot: slot_u64.to_u8(), class: SLAB_CLASS_BITMAP1, gen })
+}
+
+priv fn sb_validate_bitmap1(p: TileSlabPool, h: SlabSlot) -> Result<(u64, u64, u64), SlabError> {
+    if h.gen == 0u32 || h.class != SLAB_CLASS_BITMAP1 || h.chunk == SLAB_NONE {
+        return .Err(.InvalidHandle)
+    }
+    let si = h.chunk.to_u64()
+    if si >= p.subpools.len() || h.slot >= SLAB_BITMAP1_SLOTS {
+        return .Err(.OutOfBounds)
+    }
+    if !p.subpools[si].active {
+        return .Err(.DoubleFree)
+    }
+    let su = h.slot.to_u64()
+    let bit = 1u64 << su
+    if (p.subpools[si].free_mask & bit) != 0u64 {
+        return .Err(.DoubleFree)
+    }
+    if p.subpools[si].gens[su] != h.gen {
+        return .Err(.StaleGeneration)
+    }
+    let backing = p.subpools[si].backing
+    let (cidx, base_off, _bsz) = sb_validate_direct(p, backing, true)?
+    let off = base_off + su * SLAB_BITMAP1_SLOT_BYTES
+    .Ok((cidx, off, SLAB_BITMAP1_SLOT_BYTES))
+}
+
+priv fn sb_resolve(p: TileSlabPool, h: SlabSlot) -> Result<(u64, u64, u64), SlabError> {
+    if h.class == SLAB_CLASS_BITMAP1 {
+        sb_validate_bitmap1(p, h)
+    } else {
+        sb_validate_direct(p, h, false)
+    }
+}
+
+priv fn sb_record_alloc(mut p: TileSlabPool, class: u8) {
+    let sz = slab_class_bytes(class)
+    p.live_slots += 1u64
+    p.live_bytes += sz
+    p.live_slots_by_class[class.to_u64()] += 1u64
+    p.total_allocs += 1u64
+    if p.live_bytes > p.peak_live_bytes {
+        p.peak_live_bytes = p.live_bytes
+    }
+}
+
+/// Allocates a zero-initialized slot for `class` (`0..=5`) in O(1) amortized time.
+pub fn TileSlabPool.alloc(mut p: TileSlabPool, class: u8) -> Result<SlabSlot, SlabError> {
+    p.alloc_with_zero(class, true)
+}
+
+/// Allocates a slot for `class` (`0..=5`) without clearing previously written
+/// bytes when reusing a slot. Use only when immediately overwriting the full slot.
+pub fn TileSlabPool.alloc_raw(mut p: TileSlabPool, class: u8) -> Result<SlabSlot, SlabError> {
+    p.alloc_with_zero(class, false)
+}
+
+/// Allocates a zero-initialized slot sized for `fmt`.
+pub fn TileSlabPool.alloc_for_format(mut p: TileSlabPool, fmt: doc.PixelFormat) -> Result<SlabSlot, SlabError> {
+    p.alloc_with_zero(fmt.slab_class(), true)
+}
+
+/// Allocates an un-cleared slot sized for `fmt` (caller overwrites full slot).
+pub fn TileSlabPool.alloc_raw_for_format(mut p: TileSlabPool, fmt: doc.PixelFormat) -> Result<SlabSlot, SlabError> {
+    p.alloc_with_zero(fmt.slab_class(), false)
+}
+
+pub fn TileSlabPool.alloc_with_zero(mut p: TileSlabPool, class: u8, zero: bool) -> Result<SlabSlot, SlabError> {
+    let res: Result<SlabSlot, SlabError> = if class < 5u8 {
+        sb_alloc_direct(mut p, class, zero, false)
+    } else if class == SLAB_CLASS_BITMAP1 {
+        sb_alloc_bitmap1(mut p, zero)
+    } else {
+        .Err(.InvalidHandle)
+    }
+    let h = res?
+    sb_record_alloc(mut p, class)
+    .Ok(h)
+}
+
+/// Frees a previously allocated slot in O(1). Rejects invalid, out-of-bounds,
+/// class-mismatched, stale-generation, internal, and double-freed handles
+/// without mutating pool state (except incrementing `rejected_frees`).
+pub fn TileSlabPool.free(mut p: TileSlabPool, h: SlabSlot) -> Result<(), SlabError> {
+    let res: Result<(), SlabError> = if h.class == SLAB_CLASS_BITMAP1 {
+        match sb_validate_bitmap1(p, h) {
+            .Err(e) => .Err(e),
+            .Ok(_) => {
+                let si = h.chunk.to_u64()
+                let su = h.slot.to_u64()
+                let bit = 1u64 << su
+                let was_full = p.subpools[si].free_mask == 0u64
+                p.subpools[si].free_mask = p.subpools[si].free_mask | bit
+                p.subpools[si].used -= 1u8
+                p.subpools[si].gens[su] = sb_next_gen(p.subpools[si].gens[su])
+                if p.subpools[si].used == 0u8 {
+                    let backing = p.subpools[si].backing
+                    sb_sub_partial_remove(mut p, h.chunk)
+                    p.subpools[si].active = false
+                    p.subpools[si].free_mask = 0u64
+                    p.subpools[si].backing = SlabSlot.invalid()
+                    p.sub_free.push(h.chunk)
+                    p.subpool_backing_bytes -= SLAB_BITMAP1_SUBPOOL_BYTES
+                    p.active_subpools -= 1u64
+                    let _ = sb_free_direct(mut p, backing, true)
+                } else if was_full {
+                    let pos = p.sub_partial.len().to_u32()
+                    p.sub_partial.push(h.chunk)
+                    p.subpools[si].partial_pos = pos
+                }
+                .Ok(())
+            }
+        }
+    } else {
+        sb_free_direct(mut p, h, false)
+    }
+    if res is .Err(e) {
+        p.rejected_frees += 1u64
+        return .Err(e)
+    }
+    let sz = slab_class_bytes(h.class)
+    p.live_slots -= 1u64
+    p.live_bytes -= sz
+    p.live_slots_by_class[h.class.to_u64()] -= 1u64
+    p.total_frees += 1u64
+    .Ok(())
+}
+
+/// Validates `h` and returns `.Ok(())` if it currently refers to a live user slot.
+pub fn TileSlabPool.validate(p: TileSlabPool, h: SlabSlot) -> Result<(), SlabError> {
+    let _ = sb_resolve(p, h)?
+    .Ok(())
+}
+
+@inline(always)
+pub fn TileSlabPool.is_live(p: TileSlabPool, h: SlabSlot) -> bool {
+    sb_resolve(p, h).is_ok()
+}
+
+/// Returns `(chunk_idx, byte_offset, byte_len)` inside `p.chunks` for a live slot.
+pub fn TileSlabPool.locate(p: TileSlabPool, h: SlabSlot) -> Option<(u64, u64, u64)> {
+    match sb_resolve(p, h) {
+        .Ok(loc) => .Some(loc),
+        .Err(_) => .None,
+    }
+}
+
+/// Borrows the exact byte slice of a live slot (read-only).
+pub fn TileSlabPool.read_slice(p: TileSlabPool, h: SlabSlot) -> Option<[u8]> from { p } {
+    let .Ok((cidx, off, sz)) = sb_resolve(p, h) else { return .None }
+    let v = p.chunks[cidx].data.view_of()
+    .Some(v[off..(off + sz)])
+}
+
+/// Borrows the exact byte slice of a live slot for in-place mutation.
+pub fn TileSlabPool.write_slice(mut p: TileSlabPool, h: SlabSlot) -> Option<[u8]> from { p } {
+    let .Ok((cidx, off, sz)) = sb_resolve(p, h) else { return .None }
+    .Some(p.chunks[cidx].data.slice_mut(off, off + sz))
+}
+
+/// Runs `f` with a mutable view of a live slot's bytes. Returns `false` if `h` is invalid.
+pub fn TileSlabPool.with_slot_mut(mut p: TileSlabPool, h: SlabSlot, f: |mut [u8]| -> ()) -> bool {
+    let .Ok((cidx, off, sz)) = sb_resolve(p, h) else { return false }
+    let sl = p.chunks[cidx].data.slice_mut(off, off + sz)
+    f(mut sl)
+    true
+}
+
+/// Copies `src` into `h` starting at byte offset `dst_off` (bounds-checked).
+pub fn TileSlabPool.write_bytes(mut p: TileSlabPool, h: SlabSlot, dst_off: u64, src: [u8]) -> bool {
+    let .Ok((cidx, off, sz)) = sb_resolve(p, h) else { return false }
+    if dst_off > sz || src.len() > sz - dst_off { return false }
+    if src.len() > 0u64 {
+        p.chunks[cidx].data.copy_from_slice(off + dst_off, src, 0u64, src.len())
+    }
+    true
+}
+
+/// Copies `dst.len()` bytes from `h` starting at `src_off` into `dst` (bounds-checked).
+pub fn TileSlabPool.read_bytes(p: TileSlabPool, h: SlabSlot, src_off: u64, mut dst: [u8]) -> bool {
+    let .Ok((cidx, off, sz)) = sb_resolve(p, h) else { return false }
+    if src_off > sz || dst.len() > sz - src_off { return false }
+    if dst.len() > 0u64 {
+        let src = p.chunks[cidx].data.view_of()
+        let _ = std.slice.copy_bytes(mut dst, src[(off + src_off)..(off + src_off + dst.len())])
+    }
+    true
+}
+
+/// Fills an entire live slot with a single byte `val`.
+pub fn TileSlabPool.fill_slot(mut p: TileSlabPool, h: SlabSlot, val: u8) -> bool {
+    let .Ok((cidx, off, sz)) = sb_resolve(p, h) else { return false }
+    let sl = p.chunks[cidx].data.slice_mut(off, off + sz)
+    std.slice.fill(mut sl, val)
+    true
+}
+
+/// Fills an entire live slot by repeating `pat` (`pat.len()` in `{1, 2, 4, 8, 16}`).
+pub fn TileSlabPool.fill_slot_pattern(mut p: TileSlabPool, h: SlabSlot, pat: [u8]) -> bool {
+    let .Ok((cidx, off, sz)) = sb_resolve(p, h) else { return false }
+    let plen = pat.len()
+    if plen != 1u64 && plen != 2u64 && plen != 4u64 && plen != 8u64 && plen != 16u64 {
+        return false
+    }
+    let sl = p.chunks[cidx].data.slice_mut(off, off + sz)
+    sb_fill_pattern(mut sl, pat)
+    true
+}
+
+/// Fast `u64`-wide repeating fill for `pat.len()` in `{1, 2, 4, 8, 16}` and
+/// `dst.len()` a multiple of 16.
+priv fn sb_fill_pattern(mut dst: [u8], pat: [u8]) {
+    let n = dst.len()
+    let plen = pat.len()
+    if plen == 1u64 {
+        std.slice.fill(mut dst, pat[0])
+        return
+    }
+    if plen == 2u64 {
+        let w16 = std.bytes.load_u16_le(pat, 0u64).to_u64()
+        let w32 = w16 | (w16 << 16u64)
+        let w64 = w32 | (w32 << 32u64)
+        let i: u64 = 0u64
+        while i + 8u64 <= n {
+            std.bytes.store_u64_le_slice(mut dst, i, w64)
+            i += 8u64
+        }
+        return
+    }
+    if plen == 4u64 {
+        let w32 = std.bytes.load_u32_le(pat, 0u64).to_u64()
+        let w64 = w32 | (w32 << 32u64)
+        let i: u64 = 0u64
+        while i + 8u64 <= n {
+            std.bytes.store_u64_le_slice(mut dst, i, w64)
+            i += 8u64
+        }
+        return
+    }
+    if plen == 8u64 {
+        let w64 = std.bytes.load_u64_le(pat, 0u64)
+        let i: u64 = 0u64
+        while i + 8u64 <= n {
+            std.bytes.store_u64_le_slice(mut dst, i, w64)
+            i += 8u64
+        }
+        return
+    }
+    if plen == 16u64 {
+        let lo = std.bytes.load_u64_le(pat, 0u64)
+        let hi = std.bytes.load_u64_le(pat, 8u64)
+        let i: u64 = 0u64
+        while i + 16u64 <= n {
+            std.bytes.store_u64_le_slice(mut dst, i, lo)
+            std.bytes.store_u64_le_slice(mut dst, i + 8u64, hi)
+            i += 16u64
+        }
+    }
+}
+
+/// Copies the full contents of `src` into `dst` (same slab class) with zero
+/// temporary heap allocation, whether in the same or distinct 4 MiB chunks.
+pub fn TileSlabPool.copy_slot(mut p: TileSlabPool, src: SlabSlot, dst: SlabSlot) -> bool {
+    if src.class != dst.class { return false }
+    let .Ok((sc, soff, ssz)) = sb_resolve(p, src) else { return false }
+    let .Ok((dc, doff, dsz)) = sb_resolve(p, dst) else { return false }
+    if ssz != dsz { return false }
+    if sc == dc {
+        if soff != doff {
+            p.chunks[sc].data.copy_within(doff, soff, ssz)
+        }
+        return true
+    }
+    // Temporarily swap out dst chunk's Vec header (O(1), 0 allocs) to avoid aliasing.
+    let dst_buf = std.mem.replace(mut p.chunks[dc].data, Vec.new<u8>())
+    dst_buf.copy_from_slice(doff, p.chunks[sc].data.view_of(), soff, ssz)
+    let _ = std.mem.replace(mut p.chunks[dc].data, move dst_buf)
+    true
+}
+
+/// Releases cached empty 4 MiB chunks until at most `keep_free` remain.
+/// Returns the number of bytes returned to the allocator.
+pub fn TileSlabPool.trim(mut p: TileSlabPool, keep_free: u64) -> u64 {
+    let freed: u64 = 0u64
+    while p.free_chunks.len() > keep_free {
+        let .Some(ci) = sb_pop_u32(mut p.free_chunks) else { break }
+        let idx = ci.to_u64()
+        p.chunks[idx].class = SLAB_CLASS_RELEASED
+        let _ = std.mem.replace(mut p.chunks[idx].data, Vec.new<u8>())
+        p.committed_bytes -= SLAB_CHUNK_BYTES
+        p.released_chunks.push(ci)
+        freed += SLAB_CHUNK_BYTES
+    }
+    freed
+}
+
+/// Releases all cached empty 4 MiB chunks; returns bytes released.
+pub fn TileSlabPool.release_empty(mut p: TileSlabPool) -> u64 {
+    p.trim(0u64)
+}
+
+@inline(always)
+pub fn TileSlabPool.cached_free_bytes(p: TileSlabPool) -> u64 {
+    p.free_chunks.len() * SLAB_CHUNK_BYTES
+}
+
+/// Debug leak counter: number of currently live (unfreed) user slots.
+@inline(always)
+pub fn TileSlabPool.leak_count(p: TileSlabPool) -> u64 {
+    p.live_slots
+}
+
+/// Returns `true` if any user slot, byte, or `Bitmap1` sub-pool backing remains live.
+@inline(always)
+pub fn TileSlabPool.has_leaks(p: TileSlabPool) -> bool {
+    p.live_slots != 0u64
+        || p.live_bytes != 0u64
+        || p.subpool_backing_bytes != 0u64
+        || p.active_subpools != 0u64
+        || p.total_allocs != p.total_frees
+}
+
+pub fn TileSlabPool.stats(p: TileSlabPool) -> SlabStats {
+    let fc = p.free_chunks.len()
+    let rc = p.released_chunks.len()
+    let active = p.chunks.len() - fc - rc
+    SlabStats {
+        live_slots: p.live_slots,
+        live_bytes: p.live_bytes,
+        peak_live_bytes: p.peak_live_bytes,
+        committed_bytes: p.committed_bytes,
+        cached_free_bytes: fc * SLAB_CHUNK_BYTES,
+        subpool_backing_bytes: p.subpool_backing_bytes,
+        active_chunks: active,
+        free_chunks: fc,
+        released_chunks: rc,
+        active_subpools: p.active_subpools,
+        total_allocs: p.total_allocs,
+        total_frees: p.total_frees,
+        rejected_frees: p.rejected_frees,
+    }
+}
+
+/// Verifies internal free-mask, partial-list, sub-pool, and byte-accounting invariants.
+pub fn TileSlabPool.check_invariants(p: TileSlabPool) -> bool {
+    let user_slots: u64 = 0u64
+    let user_bytes: u64 = 0u64
+    let int_slots: u64 = 0u64
+    let committed: u64 = 0u64
+    let n_free: u64 = 0u64
+    let n_rel: u64 = 0u64
+    for i in 0u64..p.chunks.len() {
+        let cc = p.chunks[i].class
+        if cc == SLAB_CLASS_RELEASED {
+            if p.chunks[i].data.len() != 0u64 || p.chunks[i].used != 0u8 { return false }
+            if p.chunks[i].partial_pos != SLAB_NONE { return false }
+            n_rel += 1u64
+        } else if cc == SLAB_CLASS_FREE {
+            if p.chunks[i].data.len() != SLAB_CHUNK_BYTES || p.chunks[i].used != 0u8 { return false }
+            if p.chunks[i].partial_pos != SLAB_NONE { return false }
+            committed += SLAB_CHUNK_BYTES
+            n_free += 1u64
+        } else if cc < 5u8 {
+            if p.chunks[i].data.len() != SLAB_CHUNK_BYTES { return false }
+            committed += SLAB_CHUNK_BYTES
+            let cap = slab_class_slots(cc).to_u64()
+            let fm = p.chunks[i].free_mask
+            if (fm & (sb_full_mask(cc) ^ 0xffff_ffff_ffff_ffffu64)) != 0u64 { return false }
+            let free_cnt = std.u64.popcount(fm)
+            let used_cnt = cap - free_cnt
+            if used_cnt != p.chunks[i].used.to_u64() || used_cnt == 0u64 { return false }
+            let im = p.chunks[i].internal_mask
+            if (im & fm) != 0u64 { return false }
+            let ic = std.u64.popcount(im)
+            if cc != SLAB_BITMAP1_BACKING_CLASS && ic != 0u64 { return false }
+            int_slots += ic
+            let uc = used_cnt - ic
+            user_slots += uc
+            user_bytes += uc * slab_class_bytes(cc)
+            let pp = p.chunks[i].partial_pos
+            if fm == 0u64 {
+                if pp != SLAB_NONE { return false }
+            } else {
+                if pp == SLAB_NONE || pp.to_u64() >= p.partial[cc.to_u64()].len() { return false }
+                if p.partial[cc.to_u64()][pp.to_u64()].to_u64() != i { return false }
+            }
+        } else {
+            return false
+        }
+    }
+    let act_sub: u64 = 0u64
+    for si in 0u64..p.subpools.len() {
+        if p.subpools[si].active {
+            act_sub += 1u64
+            let fm = p.subpools[si].free_mask
+            let used_cnt = 64u64 - std.u64.popcount(fm)
+            if used_cnt != p.subpools[si].used.to_u64() || used_cnt == 0u64 { return false }
+            user_slots += used_cnt
+            user_bytes += used_cnt * SLAB_BITMAP1_SLOT_BYTES
+            let pp = p.subpools[si].partial_pos
+            if fm == 0u64 {
+                if pp != SLAB_NONE { return false }
+            } else {
+                if pp == SLAB_NONE || pp.to_u64() >= p.sub_partial.len() { return false }
+                if p.sub_partial[pp.to_u64()].to_u64() != si { return false }
+            }
+        } else {
+            if p.subpools[si].used != 0u8 || p.subpools[si].partial_pos != SLAB_NONE { return false }
+        }
+    }
+    user_slots == p.live_slots
+        && user_bytes == p.live_bytes
+        && committed == p.committed_bytes
+        && n_free == p.free_chunks.len()
+        && n_rel == p.released_chunks.len()
+        && act_sub == p.active_subpools
+        && int_slots == act_sub
+        && act_sub * SLAB_BITMAP1_SUBPOOL_BYTES == p.subpool_backing_bytes
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "slab classes match all 19 PixelFormats, double-free/UAF rejected, trim & cross-class reuse" {
+    let pool = TileSlabPool.with_free_cap(2u64)
+    for fi in 0u64..19u64 {
+        let .Some(fmt) = doc.PixelFormat.from_u8(fi.to_u8()) else { assert false; return }
+        let cls = fmt.slab_class()
+        assert slab_class_bytes(cls) == fmt.tile_bytes()
+        let .Ok(h) = pool.alloc_for_format(fmt) else { assert false; return }
+        assert pool.is_live(h)
+        assert pool.live_bytes == fmt.tile_bytes()
+        let .Some(rs) = pool.read_slice(h) else { assert false; return }
+        assert rs.len() == fmt.tile_bytes()
+        assert rs[0] == 0u8 && rs[rs.len() - 1u64] == 0u8
+        assert pool.free(h).is_ok()
+        // Double-free rejected; stale read/write rejected.
+        assert pool.free(h).is_err()
+        assert !pool.is_live(h)
+        assert pool.read_slice(h).is_none()
+        assert !pool.write_bytes(h, 0u64, [1u8])
+    }
+    // Cross-class reuse kept only 1 cached 4 MiB chunk across all 19 formats!
+    assert pool.committed_bytes == SLAB_CHUNK_BYTES
+    assert pool.cached_free_bytes() == SLAB_CHUNK_BYTES
+    assert !pool.has_leaks()
+
+    // Stale generation after reallocation (same chunk & slot) is rejected.
+    let .Ok(h1) = pool.alloc(2u8) else { assert false; return }
+    assert pool.write_bytes(h1, 0u64, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+    assert pool.free(h1).is_ok()
+    let .Ok(h2) = pool.alloc(2u8) else { assert false; return }
+    assert h2.chunk == h1.chunk && h2.slot == h1.slot && h2.gen != h1.gen
+    assert pool.free(h1) is .Err(.StaleGeneration)
+    // Zero-initialized on reuse.
+    let .Some(r2) = pool.read_slice(h2) else { assert false; return }
+    assert r2[0] == 0u8 && r2[3] == 0u8
+    // Invalid / OOB / class-mismatch handles rejected.
+    assert pool.free(SlabSlot.invalid()) is .Err(.InvalidHandle)
+    assert pool.alloc(6u8) is .Err(.InvalidHandle)
+    assert pool.free(SlabSlot { chunk: 999u32, slot: 0u8, class: 2u8, gen: 1u32 }) is .Err(.OutOfBounds)
+    assert pool.free(SlabSlot { chunk: h2.chunk, slot: 16u8, class: 2u8, gen: h2.gen }) is .Err(.OutOfBounds)
+    assert pool.free(SlabSlot { chunk: h2.chunk, slot: h2.slot, class: 0u8, gen: h2.gen }) is .Err(.ClassMismatch)
+    assert pool.free(h2).is_ok()
+
+    // Bitmap1 8 KiB sub-pool: 65 slots span 2 sub-pools inside ONE 4 MiB chunk;
+    // freeing the internal backing slot directly is rejected.
+    let bms: Vec<SlabSlot> = Vec.with_capacity(65u64)
+    for i in 0u64..65u64 {
+        let .Ok(bh) = pool.alloc(SLAB_CLASS_BITMAP1) else { assert false; return }
+        let tag = (i & 255u64).to_u8()
+        assert pool.write_bytes(bh, 0u64, [tag])
+        assert pool.write_bytes(bh, 8_191u64, [tag ^ 0xffu8])
+        bms.push(bh)
+    }
+    assert pool.active_subpools == 2u64
+    assert pool.subpool_backing_bytes == 2u64 * SLAB_BITMAP1_SUBPOOL_BYTES
+    assert pool.committed_bytes == SLAB_CHUNK_BYTES
+    assert pool.live_bytes == 65u64 * 8_192u64
+    // Attempt to forge/free the internal backing class-3 slot.
+    let forged = pool.subpools[bms[0].chunk.to_u64()].backing
+    assert pool.free(forged) is .Err(.InternalSlot)
+    // Verify no overlap across all 65 Bitmap1 slots.
+    for i in 0u64..65u64 {
+        let tag = (i & 255u64).to_u8()
+        let .Some(s) = pool.read_slice(bms[i]) else { assert false; return }
+        assert s[0] == tag && s[8_191u64] == (tag ^ 0xffu8)
+    }
+    let old_bm = bms[0]
+    for i in 0u64..65u64 {
+        assert pool.free(bms[i]).is_ok()
+    }
+    assert pool.free(old_bm).is_err()
+    assert pool.active_subpools == 0u64
+    assert pool.subpool_backing_bytes == 0u64
+
+    // Trim & release empty chunks, then reallocate and confirm stale handle still fails.
+    let released = pool.release_empty()
+    assert released == SLAB_CHUNK_BYTES
+    assert pool.committed_bytes == 0u64
+    let .Ok(h3) = pool.alloc(2u8) else { assert false; return }
+    assert pool.free(h2) is .Err(.StaleGeneration)
+    assert pool.free(h3).is_ok()
+    let _ = pool.release_empty()
+    assert !pool.has_leaks() && pool.check_invariants()
+}
+
+test "slab 10k mixed alloc/free stress with copy_slot, cap, and zero leaks" {
+    let pool = TileSlabPool.with_free_cap(2u64)
+    let live: Vec<(SlabSlot, u8)> = []
+    let state: u32 = 0x1234_5678u32
+    let expected_bytes: u64 = 0u64
+
+    for step in 0u64..10_000u64 {
+        let h = pcg3d(state, step.to_u32(), 7u32)
+        state = h.0
+        // Keep working set bounded (~<= 160 slots, ~24 MiB) while churning all 6 classes.
+        let do_alloc = live.is_empty() || (live.len() < 160u64 && (h.1 & 1u32) == 0u32)
+        if do_alloc {
+            let cls = (h.2 % 6u32).to_u8()
+            let .Ok(slot) = pool.alloc_raw(cls) else { assert false; return }
+            let tag = ((h.1 >> 8u32) & 255u32).to_u8()
+            let sz = slab_class_bytes(cls)
+            assert pool.write_bytes(slot, 0u64, [tag])
+            assert pool.write_bytes(slot, sz - 1u64, [tag ^ 0x5au8])
+            live.push((slot, tag))
+            expected_bytes += sz
+        } else {
+            let pick = h.2.to_u64() % live.len()
+            let (slot, tag) = live[pick]
+            let last = live.len() - 1u64
+            if pick != last { live[pick] = live[last] }
+            live.truncate(last)
+            let sz = slab_class_bytes(slot.class)
+            let .Some(rs) = pool.read_slice(slot) else { assert false; return }
+            assert rs[0] == tag && rs[sz - 1u64] == (tag ^ 0x5au8)
+            assert pool.free(slot).is_ok()
+            expected_bytes -= sz
+            if (step & 63u64) == 0u64 {
+                assert pool.free(slot).is_err()
+            }
+        }
+        assert pool.live_bytes == expected_bytes
+        if (step % 1000u64) == 999u64 {
+            assert pool.check_invariants()
+        }
+    }
+
+    // Exercise copy_slot (same-chunk and cross-chunk) for class 4 (1 MiB, 4/chunk).
+    let c4: Vec<SlabSlot> = []
+    for i in 0u64..5u64 {
+        let .Ok(s) = pool.alloc_raw(4u8) else { assert false; return }
+        assert pool.fill_slot(s, (i + 10u64).to_u8())
+        c4.push(s)
+    }
+    assert pool.copy_slot(c4[0], c4[1])
+    assert pool.copy_slot(c4[0], c4[4])
+    let .Some(r1) = pool.read_slice(c4[1]) else { assert false; return }
+    assert r1[0] == 10u8 && r1[1_048_575u64] == 10u8
+    let .Some(r4) = pool.read_slice(c4[4]) else { assert false; return }
+    assert r4[0] == 10u8 && r4[1_048_575u64] == 10u8
+    for i in 0u64..5u64 {
+        assert pool.free(c4[i]).is_ok()
+    }
+
+    // Drain remaining live slots.
+    for i in 0u64..live.len() {
+        let (slot, tag) = live[i]
+        let sz = slab_class_bytes(slot.class)
+        let .Some(rs) = pool.read_slice(slot) else { assert false; return }
+        assert rs[0] == tag && rs[sz - 1u64] == (tag ^ 0x5au8)
+        assert pool.free(slot).is_ok()
+    }
+    assert pool.leak_count() == 0u64
+    assert !pool.has_leaks()
+    assert pool.check_invariants()
+    let _ = pool.release_empty()
+    assert pool.committed_bytes == 0u64
+    assert pool.check_invariants()
+
+    // Hard committed-bytes cap enforced cleanly without trapping.
+    pool.set_max_committed_bytes(SLAB_CHUNK_BYTES)
+    let capped: Vec<SlabSlot> = []
+    for _i in 0u64..4u64 {
+        let .Ok(s) = pool.alloc_raw(4u8) else { assert false; return }
+        capped.push(s)
+    }
+    assert pool.alloc_raw(4u8) is .Err(.CapacityExceeded)
+    for i in 0u64..4u64 { assert pool.free(capped[i]).is_ok() }
+    assert !pool.has_leaks()
+}
+
+test "slab fullest-first partial chunk selection drains sparse chunks" {
+    let pool = TileSlabPool.with_free_cap(2u64)
+    // Fill two class-4 chunks (4 slots of 1 MiB each).
+    let a: Vec<SlabSlot> = []
+    let b: Vec<SlabSlot> = []
+    for _i in 0u64..4u64 {
+        let .Ok(s) = pool.alloc_raw(4u8) else { assert false; return }
+        a.push(s)
+    }
+    for _i in 0u64..4u64 {
+        let .Ok(s) = pool.alloc_raw(4u8) else { assert false; return }
+        b.push(s)
+    }
+    let ca = a[0u64].chunk
+    let cb = b[0u64].chunk
+    assert ca != cb
+    // Free 1 slot in `a` (used=3) first, then 3 slots in `b` (used=1) so LIFO would pick `b`.
+    assert pool.free(a[0u64]).is_ok()
+    assert pool.free(b[0u64]).is_ok()
+    assert pool.free(b[1u64]).is_ok()
+    assert pool.free(b[2u64]).is_ok()
+    // Fullest-first must pick `a` (used=3) and refill it to full, leaving `b` free to drain.
+    let .Ok(re) = pool.alloc_raw(4u8) else { assert false; return }
+    assert re.chunk == ca
+    assert pool.chunks[ca.to_u64()].used == 4u8
+    // Freeing the sole remaining slot of `b` returns `b` to `free_chunks` for cross-class reuse.
+    assert pool.free(b[3u64]).is_ok()
+    let .Ok(c2) = pool.alloc_raw(2u8) else { assert false; return }
+    assert c2.chunk == cb
+    assert pool.free(c2).is_ok()
+    assert pool.free(re).is_ok()
+    for i in 1u64..4u64 { assert pool.free(a[i]).is_ok() }
+
+    // Same check for Bitmap1 sub-pools (class 5, 64 slots each).
+    let bm0: Vec<SlabSlot> = []
+    let bm1: Vec<SlabSlot> = []
+    for _i in 0u64..64u64 {
+        let .Ok(s) = pool.alloc_raw(5u8) else { assert false; return }
+        bm0.push(s)
+    }
+    for _i in 0u64..64u64 {
+        let .Ok(s) = pool.alloc_raw(5u8) else { assert false; return }
+        bm1.push(s)
+    }
+    assert pool.free(bm0[0u64]).is_ok()
+    for i in 0u64..10u64 { assert pool.free(bm1[i]).is_ok() }
+    let .Ok(bm_re) = pool.alloc_raw(5u8) else { assert false; return }
+    assert bm_re.chunk == bm0[1u64].chunk
+    assert pool.free(bm_re).is_ok()
+    for i in 1u64..64u64 { assert pool.free(bm0[i]).is_ok() }
+    for i in 10u64..64u64 { assert pool.free(bm1[i]).is_ok() }
+    assert !pool.has_leaks() && pool.check_invariants()
+}

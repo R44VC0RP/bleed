@@ -1,0 +1,989 @@
+/// Pure-Blood worker runtime services (`ByteStore`, `JobSink`), in-memory
+/// `MemByteStore` (for sans-I/O callers and tests), per-job `JobBudget`, and
+/// the shared stateful `WorkerShell` driving the 5 lazy WASM worker `cdylib`
+/// shells (`photo`, `raw`, `codecs`, `vector`, `ml`).
+///
+/// Zero capabilities (`caps: []`), zero recursion, and zero OS/libc imports
+/// on `wasm32-unknown-unknown`.
+namespace worker_proto
+
+// ---------------------------------------------------------------------------
+// Core I/O & stepping enums
+// ---------------------------------------------------------------------------
+
+/// Random-access `ByteStore` error (1:1 with `FILE_ERR_*` `-1..-5`).
+@derive(Copy, Eq, Show)
+pub enum IoErr {
+    BadFd
+    Io
+    Range
+    Quota
+    ReadOnly
+}
+
+pub fn IoErr.from_file_err(code: i32) -> IoErr {
+    match code {
+        -1i32 => .BadFd,
+        -2i32 => .Io,
+        -3i32 => .Range,
+        -4i32 => .Quota,
+        -5i32 => .ReadOnly,
+        _ => .Io,
+    }
+}
+
+pub fn IoErr.from_file_ctl(code: i64) -> IoErr {
+    match code {
+        -1i64 => .BadFd,
+        -2i64 => .Io,
+        -3i64 => .Range,
+        -4i64 => .Quota,
+        -5i64 => .ReadOnly,
+        _ => .Io,
+    }
+}
+
+pub fn IoErr.to_file_err(e: IoErr) -> i32 {
+    match e {
+        .BadFd => FILE_ERR_BAD_FD,
+        .Io => FILE_ERR_IO,
+        .Range => FILE_ERR_RANGE,
+        .Quota => FILE_ERR_QUOTA,
+        .ReadOnly => FILE_ERR_RO_FS,
+    }
+}
+
+pub fn IoErr.to_worker_status(e: IoErr) -> u32 {
+    match e {
+        .BadFd => WORKER_STATUS_NOT_FOUND,
+        .Io => WORKER_STATUS_IO,
+        .Range => WORKER_STATUS_BAD_ARG,
+        .Quota => WORKER_STATUS_QUOTA,
+        .ReadOnly => WORKER_STATUS_IO,
+    }
+}
+
+/// Cooperative `bdw_step` outcome (1:1 with `BDW_STEP_*` `0..=5`).
+@derive(Copy, Eq, Show)
+pub enum StepState {
+    Done
+    More
+    Err
+    Cancelled
+    NeedScratch
+    NeedHostBuf
+}
+
+pub fn StepState.to_u32(s: StepState) -> u32 {
+    match s {
+        .Done => BDW_STEP_DONE,
+        .More => BDW_STEP_MORE,
+        .Err => BDW_STEP_ERR,
+        .Cancelled => BDW_STEP_CANCELLED,
+        .NeedScratch => BDW_STEP_NEED_SCRATCH,
+        .NeedHostBuf => BDW_STEP_NEED_HOST_BUF,
+    }
+}
+
+pub fn StepState.from_u32(v: u32) -> Option<StepState> {
+    match v {
+        BDW_STEP_DONE => .Some(.Done),
+        BDW_STEP_MORE => .Some(.More),
+        BDW_STEP_ERR => .Some(.Err),
+        BDW_STEP_CANCELLED => .Some(.Cancelled),
+        BDW_STEP_NEED_SCRATCH => .Some(.NeedScratch),
+        BDW_STEP_NEED_HOST_BUF => .Some(.NeedHostBuf),
+        _ => .None,
+    }
+}
+
+/// `JobSink.emit` / `bdw_emit` return status (1:1 with `BDW_EMIT_RES_*` `0..=3`).
+@derive(Copy, Eq, Show)
+pub enum EmitStatus {
+    Ok
+    Backpressure
+    Err
+    TooLarge
+}
+
+pub fn EmitStatus.to_u32(s: EmitStatus) -> u32 {
+    match s {
+        .Ok => BDW_EMIT_RES_OK,
+        .Backpressure => BDW_EMIT_RES_BACKPRESSURE,
+        .Err => BDW_EMIT_RES_ERR,
+        .TooLarge => BDW_EMIT_RES_TOO_LARGE,
+    }
+}
+
+pub fn EmitStatus.from_u32(v: u32) -> EmitStatus {
+    match v {
+        BDW_EMIT_RES_OK => .Ok,
+        BDW_EMIT_RES_BACKPRESSURE => .Backpressure,
+        BDW_EMIT_RES_TOO_LARGE => .TooLarge,
+        _ => .Err,
+    }
+}
+
+@inline
+pub fn EmitStatus.is_ok_or_bp(s: EmitStatus) -> bool {
+    s is .Ok | .Backpressure
+}
+
+/// Per-job memory and fuel budget (checked `u64` accounting; `0` = unlimited).
+@derive(Copy, Eq, Show)
+pub struct JobBudget {
+    pub max_bytes: u64 = 0u64
+    pub used_bytes: u64 = 0u64
+    pub fuel_limit: u64 = 0u64
+    pub fuel_used: u64 = 0u64
+}
+
+pub fn JobBudget.new(max_bytes: u64, fuel_limit: u64 = 0u64) -> JobBudget {
+    JobBudget { max_bytes, used_bytes: 0u64, fuel_limit, fuel_used: 0u64 }
+}
+
+pub fn JobBudget.try_charge_bytes(mut b: JobBudget, bytes: u64) -> bool {
+    let next = std.u64.checked_add(b.used_bytes, bytes) catch { _ => return false }
+    if b.max_bytes > 0u64 && next > b.max_bytes { return false }
+    b.used_bytes = next
+    true
+}
+
+pub fn JobBudget.release_bytes(mut b: JobBudget, bytes: u64) {
+    b.used_bytes = std.u64.saturating_sub(b.used_bytes, bytes)
+}
+
+pub fn JobBudget.try_consume_fuel(mut b: JobBudget, cost: u64) -> bool {
+    let next = std.u64.checked_add(b.fuel_used, cost) catch { _ => return false }
+    if b.fuel_limit > 0u64 && next > b.fuel_limit { return false }
+    b.fuel_used = next
+    true
+}
+
+// ---------------------------------------------------------------------------
+// `ByteStore` and `JobSink` services
+// ---------------------------------------------------------------------------
+
+/// Capability-isolated random-access byte store keyed by opaque host `file_id`.
+///
+/// Backed by `BdWorkerHost` (`FileReaderSync` / OPFS `SyncAccessHandle`) on web,
+/// `std.os.Fd.pread`/`pwrite` on native desktop/CLI, and `MemByteStore` for
+/// sans-I/O execution and tests.
+pub service ByteStore {
+    fn size(file_id: u32) -> Result<u64, IoErr>
+    fn read_at(file_id: u32, offset: u64, mut dst: [u8]) -> Result<u64, IoErr>
+    fn write_at(file_id: u32, offset: u64, src: [u8]) -> Result<u64, IoErr>
+    fn truncate(file_id: u32, len: u64) -> Result<(), IoErr>
+    fn flush(file_id: u32) -> Result<(), IoErr>
+    fn is_writable(file_id: u32) -> Result<bool, IoErr>
+}
+
+/// Host callback sink for cooperative worker jobs.
+/// `emit` returns `EmitStatus` so engines can pause on scratch backpressure
+/// (`> 32 MiB` in flight) or abort cleanly on quota/size errors.
+pub service JobSink {
+    fn now_ms() -> f64
+    fn rand_u64() -> u64
+    fn is_cancelled(job_id: u32) -> bool
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> EmitStatus
+}
+
+/// Reads exactly `dst.len()` bytes starting at `offset`, looping across short
+/// reads and clamping every `ByteStore.read_at` call to `MAX_IO_CHUNK_BYTES` (4 MiB).
+/// Returns `.Err(.Range)` on overflow, `> MAX_SAFE_JS_U64`, or unexpected EOF.
+pub fn read_exact_at(file_id: u32, offset: u64, mut dst: [u8]) -> Result<(), IoErr> needs { ByteStore } {
+    if offset > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let end = std.u64.checked_add(offset, dst.len()) catch { _ => return .Err(.Range) }
+    if end > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let done = 0u64
+    let total = dst.len()
+    while done < total {
+        let rem = total - done
+        let take = if rem > MAX_IO_CHUNK_BYTES { MAX_IO_CHUNK_BYTES } else { rem }
+        let got = ByteStore.read_at(file_id, offset + done, mut dst[done..done + take])?
+        if got == 0u64 { return .Err(.Range) }
+        if got > take { return .Err(.Io) }
+        done += got
+    }
+    .Ok(())
+}
+
+/// Writes all of `src` starting at `offset`, looping across short writes and
+/// clamping every `ByteStore.write_at` call to `MAX_IO_CHUNK_BYTES` (4 MiB).
+pub fn write_all_at(file_id: u32, offset: u64, src: [u8]) -> Result<(), IoErr> needs { ByteStore } {
+    if offset > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let end = std.u64.checked_add(offset, src.len()) catch { _ => return .Err(.Range) }
+    if end > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let done = 0u64
+    let total = src.len()
+    while done < total {
+        let rem = total - done
+        let take = if rem > MAX_IO_CHUNK_BYTES { MAX_IO_CHUNK_BYTES } else { rem }
+        let wrote = ByteStore.write_at(file_id, offset + done, src[done..done + take])?
+        if wrote == 0u64 || wrote > take { return .Err(.Io) }
+        done += wrote
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `MemByteStore` (pure in-memory `ByteStore` for sans-I/O & tests)
+// ---------------------------------------------------------------------------
+
+pub struct MemFile {
+    pub file_id: u32
+    pub data: std.bytes.Bytes
+    pub writable: bool
+    pub flushes: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemStoreStats {
+    pub file_count: u64 = 0u64
+    pub used_bytes: u64 = 0u64
+    pub read_calls: u64 = 0u64
+    pub write_calls: u64 = 0u64
+    pub bytes_read: u64 = 0u64
+    pub bytes_written: u64 = 0u64
+}
+
+/// Owned in-memory file table backing `MemByteStore`.
+/// `quota_bytes == 0` disables the quota check (offsets still cap at `MAX_SAFE_JS_U64`).
+pub struct MemStoreState {
+    pub files: Vec<MemFile> = []
+    pub quota_bytes: u64 = 0u64
+    pub used_bytes: u64 = 0u64
+    pub read_calls: u64 = 0u64
+    pub write_calls: u64 = 0u64
+    pub bytes_read: u64 = 0u64
+    pub bytes_written: u64 = 0u64
+    /// When `> 0`, clamps each `read_at` return length to exercise short-read loops.
+    pub max_read_chunk: u64 = 0u64
+    /// When set, the next `read_at` consumes and returns this error.
+    pub fail_next_read: Option<IoErr> = .None
+}
+
+priv fn rt_find_file(st: MemStoreState, file_id: u32) -> Option<u64> {
+    for i in 0u64..st.files.len() {
+        if st.files[i].file_id == file_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn MemStoreState.put_vec(mut st: MemStoreState, file_id: u32, move data: Vec<u8>, writable: bool) -> Result<(), IoErr> {
+    let new_len = data.len()
+    if new_len > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let existing = rt_find_file(st, file_id)
+    let old_len = match existing {
+        .Some(idx) => st.files[idx].data.len(),
+        .None => 0u64,
+    }
+    let base = std.u64.saturating_sub(st.used_bytes, old_len)
+    let next_used = std.u64.checked_add(base, new_len) catch { _ => return .Err(.Quota) }
+    if st.quota_bytes > 0u64 && next_used > st.quota_bytes { return .Err(.Quota) }
+    let entry = MemFile { file_id, data: std.bytes.Bytes.from_vec(move data), writable }
+    match existing {
+        .Some(idx) => { st.files[idx] = move entry }
+        .None => { st.files.push(move entry) }
+    }
+    st.used_bytes = next_used
+    .Ok(())
+}
+
+pub fn MemStoreState.remove(mut st: MemStoreState, file_id: u32) -> bool {
+    let .Some(idx) = rt_find_file(st, file_id) else { return false }
+    let removed = st.files.swap_remove(idx) catch { _ => return false }
+    st.used_bytes = std.u64.saturating_sub(st.used_bytes, removed.data.len())
+    true
+}
+
+pub fn MemStoreState.size(st: MemStoreState, file_id: u32) -> Result<u64, IoErr> {
+    let .Some(idx) = rt_find_file(st, file_id) else { return .Err(.BadFd) }
+    .Ok(st.files[idx].data.len())
+}
+
+pub fn MemStoreState.is_writable(st: MemStoreState, file_id: u32) -> Result<bool, IoErr> {
+    let .Some(idx) = rt_find_file(st, file_id) else { return .Err(.BadFd) }
+    .Ok(st.files[idx].writable)
+}
+
+pub fn MemStoreState.read_at(mut st: MemStoreState, file_id: u32, offset: u64, mut dst: [u8]) -> Result<u64, IoErr> {
+    if st.fail_next_read is .Some(err) {
+        st.fail_next_read = .None
+        return .Err(err)
+    }
+    let .Some(idx) = rt_find_file(st, file_id) else { return .Err(.BadFd) }
+    if offset > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    if dst.len() == 0u64 { return .Ok(0u64) }
+    let end = std.u64.checked_add(offset, dst.len()) catch { _ => return .Err(.Range) }
+    if end > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    st.read_calls = std.u64.saturating_add(st.read_calls, 1u64)
+    let flen = st.files[idx].data.len()
+    if offset >= flen { return .Ok(0u64) }
+    let avail = flen - offset
+    let take = if dst.len() < avail { dst.len() } else { avail }
+    if st.max_read_chunk > 0u64 && take > st.max_read_chunk { take = st.max_read_chunk }
+    let _ = std.slice.copy_bytes(mut dst[0u64..take], st.files[idx].data.view_range(offset, offset + take))
+    st.bytes_read = std.u64.saturating_add(st.bytes_read, take)
+    .Ok(take)
+}
+
+pub fn MemStoreState.write_at(mut st: MemStoreState, file_id: u32, offset: u64, src: [u8]) -> Result<u64, IoErr> {
+    let .Some(idx) = rt_find_file(st, file_id) else { return .Err(.BadFd) }
+    if !st.files[idx].writable { return .Err(.ReadOnly) }
+    if offset > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    if src.len() == 0u64 { return .Ok(0u64) }
+    let end = std.u64.checked_add(offset, src.len()) catch { _ => return .Err(.Range) }
+    if end > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let cur_len = st.files[idx].data.len()
+    if end > cur_len {
+        let grow = end - cur_len
+        let next_used = std.u64.checked_add(st.used_bytes, grow) catch { _ => return .Err(.Quota) }
+        if st.quota_bytes > 0u64 && next_used > st.quota_bytes { return .Err(.Quota) }
+        st.files[idx].data.resize(end, 0u8)
+        st.used_bytes = next_used
+    }
+    let sl = st.files[idx].data.slice_mut(offset, end)
+    let _ = std.slice.copy_bytes(mut sl, src)
+    st.write_calls = std.u64.saturating_add(st.write_calls, 1u64)
+    st.bytes_written = std.u64.saturating_add(st.bytes_written, src.len())
+    .Ok(src.len())
+}
+
+pub fn MemStoreState.truncate(mut st: MemStoreState, file_id: u32, len: u64) -> Result<(), IoErr> {
+    let .Some(idx) = rt_find_file(st, file_id) else { return .Err(.BadFd) }
+    if !st.files[idx].writable { return .Err(.ReadOnly) }
+    if len > MAX_SAFE_JS_U64 { return .Err(.Range) }
+    let cur_len = st.files[idx].data.len()
+    if len > cur_len {
+        let grow = len - cur_len
+        let next_used = std.u64.checked_add(st.used_bytes, grow) catch { _ => return .Err(.Quota) }
+        if st.quota_bytes > 0u64 && next_used > st.quota_bytes { return .Err(.Quota) }
+        st.files[idx].data.resize(len, 0u8)
+        st.used_bytes = next_used
+    } else if len < cur_len {
+        st.files[idx].data.truncate(len)
+        st.used_bytes = std.u64.saturating_sub(st.used_bytes, cur_len - len)
+    }
+    .Ok(())
+}
+
+pub fn MemStoreState.flush(mut st: MemStoreState, file_id: u32) -> Result<(), IoErr> {
+    let .Some(idx) = rt_find_file(st, file_id) else { return .Err(.BadFd) }
+    if st.files[idx].writable {
+        st.files[idx].flushes = std.u64.saturating_add(st.files[idx].flushes, 1u64)
+    }
+    .Ok(())
+}
+
+pub fn MemStoreState.stats(st: MemStoreState) -> MemStoreStats {
+    MemStoreStats {
+        file_count: st.files.len(),
+        used_bytes: st.used_bytes,
+        read_calls: st.read_calls,
+        write_calls: st.write_calls,
+        bytes_read: st.bytes_read,
+        bytes_written: st.bytes_written,
+    }
+}
+
+/// Handle to a thread-pinned `std.hot`-backed `MemStoreState`.
+/// Provide it via `provide { MemByteStoreLayer(store) } { ... }` and call
+/// `store.close()` (or `store.into_state()`) when finished to release the slot.
+@derive(Copy, Eq, Show)
+pub struct MemByteStore {
+    priv handle: u64
+}
+
+pub fn MemByteStore.new(quota_bytes: u64 = 0u64) -> MemByteStore {
+    MemByteStore.from_state(MemStoreState { quota_bytes })
+}
+
+pub fn MemByteStore.from_state(move st: MemStoreState) -> MemByteStore {
+    MemByteStore { handle: std.hot.box_new<MemStoreState>(move st) }
+}
+
+pub fn MemByteStore.close(s: MemByteStore) -> bool {
+    std.hot.try_box_drop<MemStoreState>(s.handle)
+}
+
+pub fn MemByteStore.into_state(s: MemByteStore) -> Option<MemStoreState> {
+    std.hot.try_box_into_inner<MemStoreState>(s.handle)
+}
+
+pub fn MemByteStore.put_vec(s: MemByteStore, file_id: u32, move data: Vec<u8>, writable: bool) -> Result<(), IoErr> {
+    let .Some(st) = std.hot.try_box_take<MemStoreState>(s.handle) else { return .Err(.BadFd) }
+    let r = st.put_vec(file_id, move data, writable)
+    let _ = std.hot.try_box_put<MemStoreState>(s.handle, move st)
+    r
+}
+
+pub fn MemByteStore.put_ro(s: MemByteStore, file_id: u32, data: [u8]) -> Result<(), IoErr> {
+    s.put_vec(file_id, wp_copy_vec(data), false)
+}
+
+pub fn MemByteStore.put_rw(s: MemByteStore, file_id: u32, data: [u8]) -> Result<(), IoErr> {
+    s.put_vec(file_id, wp_copy_vec(data), true)
+}
+
+pub fn MemByteStore.remove(s: MemByteStore, file_id: u32) -> bool {
+    let .Some(st) = std.hot.try_box_take<MemStoreState>(s.handle) else { return false }
+    let r = st.remove(file_id)
+    let _ = std.hot.try_box_put<MemStoreState>(s.handle, move st)
+    r
+}
+
+pub fn MemByteStore.get_bytes(s: MemByteStore, file_id: u32) -> Option<Vec<u8>> {
+    let .Some(st) = std.hot.try_box_take<MemStoreState>(s.handle) else { return .None }
+    let r: Option<Vec<u8>> = match rt_find_file(st, file_id) {
+        .Some(idx) => .Some(wp_copy_vec(st.files[idx].data.view_of())),
+        .None => .None,
+    }
+    let _ = std.hot.try_box_put<MemStoreState>(s.handle, move st)
+    r
+}
+
+pub fn MemByteStore.set_quota(s: MemByteStore, quota_bytes: u64) {
+    let .Some(st) = std.hot.try_box_take<MemStoreState>(s.handle) else { return }
+    st.quota_bytes = quota_bytes
+    let _ = std.hot.try_box_put<MemStoreState>(s.handle, move st)
+}
+
+pub fn MemByteStore.set_max_read_chunk(s: MemByteStore, max_chunk: u64) {
+    let .Some(st) = std.hot.try_box_take<MemStoreState>(s.handle) else { return }
+    st.max_read_chunk = max_chunk
+    let _ = std.hot.try_box_put<MemStoreState>(s.handle, move st)
+}
+
+pub fn MemByteStore.set_fail_next_read(s: MemByteStore, err: Option<IoErr>) {
+    let .Some(st) = std.hot.try_box_take<MemStoreState>(s.handle) else { return }
+    st.fail_next_read = err
+    let _ = std.hot.try_box_put<MemStoreState>(s.handle, move st)
+}
+
+pub fn MemByteStore.stats(s: MemByteStore) -> MemStoreStats {
+    let .Some(st) = std.hot.try_box_take<MemStoreState>(s.handle) else { return MemStoreStats {} }
+    let r = st.stats()
+    let _ = std.hot.try_box_put<MemStoreState>(s.handle, move st)
+    r
+}
+
+/// `ByteStore` layer backed by a `MemByteStore` handle.
+pub layer MemByteStoreLayer(store: MemByteStore): ByteStore {
+    fn size(file_id: u32) -> Result<u64, IoErr> {
+        let .Some(st) = std.hot.try_box_take<MemStoreState>(store.handle) else { return .Err(.BadFd) }
+        let r = st.size(file_id)
+        let _ = std.hot.try_box_put<MemStoreState>(store.handle, move st)
+        r
+    }
+    fn read_at(file_id: u32, offset: u64, mut dst: [u8]) -> Result<u64, IoErr> {
+        let .Some(st) = std.hot.try_box_take<MemStoreState>(store.handle) else { return .Err(.BadFd) }
+        let r = st.read_at(file_id, offset, mut dst)
+        let _ = std.hot.try_box_put<MemStoreState>(store.handle, move st)
+        r
+    }
+    fn write_at(file_id: u32, offset: u64, src: [u8]) -> Result<u64, IoErr> {
+        let .Some(st) = std.hot.try_box_take<MemStoreState>(store.handle) else { return .Err(.BadFd) }
+        let r = st.write_at(file_id, offset, src)
+        let _ = std.hot.try_box_put<MemStoreState>(store.handle, move st)
+        r
+    }
+    fn truncate(file_id: u32, len: u64) -> Result<(), IoErr> {
+        let .Some(st) = std.hot.try_box_take<MemStoreState>(store.handle) else { return .Err(.BadFd) }
+        let r = st.truncate(file_id, len)
+        let _ = std.hot.try_box_put<MemStoreState>(store.handle, move st)
+        r
+    }
+    fn flush(file_id: u32) -> Result<(), IoErr> {
+        let .Some(st) = std.hot.try_box_take<MemStoreState>(store.handle) else { return .Err(.BadFd) }
+        let r = st.flush(file_id)
+        let _ = std.hot.try_box_put<MemStoreState>(store.handle, move st)
+        r
+    }
+    fn is_writable(file_id: u32) -> Result<bool, IoErr> {
+        let .Some(st) = std.hot.try_box_take<MemStoreState>(store.handle) else { return .Err(.BadFd) }
+        let r = st.is_writable(file_id)
+        let _ = std.hot.try_box_put<MemStoreState>(store.handle, move st)
+        r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared `WorkerShell` for the 5 lazy WASM worker `cdylib` shells
+// ---------------------------------------------------------------------------
+
+pub const MAX_SHELL_JOBS: u64 = 64u64
+pub const MAX_SHELL_YIELD_STEPS: u32 = 1_000_000u32
+priv const RT_CANCEL_RING: u64 = 16u64
+
+priv struct RtShellJob {
+    job_id: u32
+    op: u32
+    flags: u32
+    payload: Vec<u8>
+    done_steps: u32 = 0u32
+    total_steps: u32 = 0u32
+    scratch_failed: bool = false
+    budget: JobBudget
+}
+
+/// Stateful, `std.Storable` shell engine implementing the common worker ops
+/// (`OP_NOOP`, `OP_ECHO`, `OP_YIELD`, `OP_CANCEL`, `OP_TRAP_TEST`, `OP_MEM_REPORT`),
+/// bounded job-byte accounting against `cfg.max_heap_bytes`, `bdw_feed` validation,
+/// and leak-free `bdw_cancel` (whether or not the host calls `bdw_step` afterward).
+pub struct WorkerShell {
+    pub mod_kind: WorkerMod
+    pub cfg: BdwInitCfg
+    pub reader_budget: ReaderBudget
+    priv jobs: Vec<RtShellJob> = []
+    priv payload_bytes: u64 = 0u64
+    priv recent_cancelled: [u32; 16] = [0u32; 16]
+    priv cancel_cursor: u64 = 0u64
+}
+
+pub fn WorkerShell.new(mod_kind: WorkerMod, cfg: BdwInitCfg) -> WorkerShell {
+    WorkerShell {
+        mod_kind,
+        cfg,
+        reader_budget: ReaderBudget.from_worker_heap(cfg.max_heap_bytes),
+    }
+}
+
+@inline
+pub fn WorkerShell.live_bytes(sh: WorkerShell) -> u64 {
+    std.u64.saturating_add(sh.payload_bytes, sh.reader_budget.used_bytes)
+}
+
+@inline
+pub fn WorkerShell.active_jobs(sh: WorkerShell) -> u64 {
+    sh.jobs.len()
+}
+
+priv fn rt_find_job(sh: WorkerShell, job_id: u32) -> Option<u64> {
+    for i in 0u64..sh.jobs.len() {
+        if sh.jobs[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rt_clear_cancelled(mut sh: WorkerShell, job_id: u32) -> bool {
+    let found = false
+    for i in 0u64..RT_CANCEL_RING {
+        if sh.recent_cancelled[i] == job_id {
+            sh.recent_cancelled[i] = 0u32
+            found = true
+        }
+    }
+    found
+}
+
+priv fn rt_record_cancelled(mut sh: WorkerShell, job_id: u32) {
+    sh.recent_cancelled[sh.cancel_cursor] = job_id
+    sh.cancel_cursor = (sh.cancel_cursor + 1u64) % RT_CANCEL_RING
+}
+
+priv fn rt_remove_job(mut sh: WorkerShell, idx: u64) -> Option<RtShellJob> {
+    let job = sh.jobs.swap_remove(idx) catch { _ => return .None }
+    sh.payload_bytes = std.u64.saturating_sub(sh.payload_bytes, job.payload.len())
+    .Some(move job)
+}
+
+priv fn rt_emit_err(job_id: u32, msg: str) needs { JobSink } {
+    let _ = JobSink.emit(BDW_EMIT_ERR, job_id, msg)
+}
+
+priv fn rt_parse_step_count(payload: [u8], default_steps: u32) -> Option<u32> {
+    if payload.len() == 0u64 { return .Some(default_steps) }
+    if payload.len() != 4u64 { return .None }
+    let n = std.bytes.load_u32_le(payload, 0u64)
+    if n > MAX_SHELL_YIELD_STEPS { return .None }
+    .Some(n)
+}
+
+/// Submits a job to the shell; returns `WORKER_STATUS_OK` (0) or a `WORKER_STATUS_*` error.
+pub fn WorkerShell.submit(
+    mut sh: WorkerShell,
+    job_id: u32,
+    op: u32,
+    flags: u32,
+    payload: [u8],
+) -> u32 needs { JobSink } {
+    if job_id == 0u32 {
+        rt_emit_err(job_id, "invalid job_id 0")
+        return WORKER_STATUS_BAD_ARG
+    }
+    if (flags & (0xffff_ffffu32 ^ BDWK_FLAG_MASK.to_u32())) != 0u32 {
+        rt_emit_err(job_id, "unknown submit flags")
+        return WORKER_STATUS_BAD_ARG
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+        rt_emit_err(job_id, "submit payload exceeds frame limit")
+        return WORKER_STATUS_TOO_LARGE
+    }
+    if rt_find_job(sh, job_id) is .Some(_) {
+        rt_emit_err(job_id, "duplicate job_id")
+        return WORKER_STATUS_BAD_ARG
+    }
+    if sh.jobs.len() >= MAX_SHELL_JOBS {
+        rt_emit_err(job_id, "worker job queue full")
+        return WORKER_STATUS_OOM
+    }
+    if !op_belongs_to(op, sh.mod_kind) {
+        rt_emit_err(job_id, "opcode does not belong to this worker module")
+        return WORKER_STATUS_BAD_ARG
+    }
+    if !op_is_common(op) {
+        rt_emit_err(job_id, "unsupported worker opcode")
+        return WORKER_STATUS_BAD_ARG
+    }
+
+    let total_steps = 0u32
+    if op == OP_YIELD {
+        let .Some(n) = rt_parse_step_count(payload, 4u32) else {
+            rt_emit_err(job_id, "invalid yield step count")
+            return WORKER_STATUS_BAD_ARG
+        }
+        total_steps = n
+    } else if op == OP_CANCEL {
+        let .Some(n) = rt_parse_step_count(payload, 0u32) else {
+            rt_emit_err(job_id, "invalid cancel step count")
+            return WORKER_STATUS_BAD_ARG
+        }
+        total_steps = n
+    }
+
+    let keep_len = if op == OP_ECHO { payload.len() } else { 0u64 }
+    let next_payload = std.u64.checked_add(sh.payload_bytes, keep_len) catch {
+        _ => {
+            rt_emit_err(job_id, "worker memory budget overflow")
+            return WORKER_STATUS_OOM
+        }
+    }
+    let next_live = std.u64.saturating_add(next_payload, sh.reader_budget.used_bytes)
+    if sh.cfg.max_heap_bytes > 0u64 && next_live > sh.cfg.max_heap_bytes {
+        rt_emit_err(job_id, "worker memory budget exceeded")
+        return WORKER_STATUS_OOM
+    }
+
+    let _ = rt_clear_cancelled(mut sh, job_id)
+    let kept = if keep_len > 0u64 { wp_copy_vec(payload) } else { [] }
+    let budget = JobBudget.new(sh.cfg.max_heap_bytes)
+    let _ = budget.try_charge_bytes(keep_len)
+    sh.jobs.push(RtShellJob {
+        job_id,
+        op,
+        flags,
+        payload: move kept,
+        total_steps,
+        budget,
+    })
+    sh.payload_bytes = next_payload
+    WORKER_STATUS_OK
+}
+
+@inline(never)
+priv fn rt_trigger_trap_test(job_id: u32) -> u32 {
+    // Deliberate trap so the host exercises `__blood_last_trap_ptr()` and
+    // discards the poisoned WASM instance (both --dev and --release).
+    assert job_id == 0u32
+    let one: [u8; 1] = [0u8]
+    one[job_id.to_u64() + 1u64].to_u32()
+}
+
+/// Runs one cooperative slice of `job_id`; returns a `BDW_STEP_*` code (`0..=5`).
+pub fn WorkerShell.step(
+    mut sh: WorkerShell,
+    job_id: u32,
+    _budget_ms: u32,
+) -> u32 needs { ByteStore, JobSink } {
+    if rt_clear_cancelled(mut sh, job_id) {
+        return BDW_STEP_CANCELLED
+    }
+    let .Some(idx) = rt_find_job(sh, job_id) else {
+        rt_emit_err(job_id, "unknown job_id")
+        return BDW_STEP_ERR
+    }
+    if JobSink.is_cancelled(job_id) {
+        let _ = rt_remove_job(mut sh, idx)
+        return BDW_STEP_CANCELLED
+    }
+    if sh.jobs[idx].scratch_failed {
+        let _ = rt_remove_job(mut sh, idx)
+        rt_emit_err(job_id, "scratch operation failed")
+        return BDW_STEP_ERR
+    }
+
+    let _t0 = JobSink.now_ms()
+    let op = sh.jobs[idx].op
+    match op {
+        OP_NOOP => {
+            let _ = rt_remove_job(mut sh, idx)
+            let st = JobSink.emit(BDW_EMIT_DONE, job_id, [])
+            if st.is_ok_or_bp() { BDW_STEP_DONE } else { BDW_STEP_ERR }
+        }
+        OP_ECHO => {
+            let .Some(job) = rt_remove_job(mut sh, idx) else { return BDW_STEP_ERR }
+            let st = JobSink.emit(BDW_EMIT_DONE, job_id, job.payload.view_of())
+            if st.is_ok_or_bp() { BDW_STEP_DONE } else { BDW_STEP_ERR }
+        }
+        OP_YIELD => {
+            let total = sh.jobs[idx].total_steps
+            if total == 0u32 {
+                let _ = rt_remove_job(mut sh, idx)
+                let out = std.bytes.Bytes.with_capacity(4u64)
+                out.push_u32_le(0u32)
+                let st = JobSink.emit(BDW_EMIT_DONE, job_id, out.view_of())
+                return if st.is_ok_or_bp() { BDW_STEP_DONE } else { BDW_STEP_ERR }
+            }
+            let done = sh.jobs[idx].done_steps + 1u32
+            sh.jobs[idx].done_steps = done
+            let prog = encode_progress(done, total)
+            let pst = JobSink.emit(BDW_EMIT_PROGRESS, job_id, prog.view_of())
+            if !pst.is_ok_or_bp() {
+                let _ = rt_remove_job(mut sh, idx)
+                return BDW_STEP_ERR
+            }
+            if done < total { return BDW_STEP_MORE }
+            let _ = rt_remove_job(mut sh, idx)
+            let out = std.bytes.Bytes.with_capacity(4u64)
+            out.push_u32_le(done)
+            let st = JobSink.emit(BDW_EMIT_DONE, job_id, out.view_of())
+            if st.is_ok_or_bp() { BDW_STEP_DONE } else { BDW_STEP_ERR }
+        }
+        OP_CANCEL => {
+            let total = sh.jobs[idx].total_steps
+            let done = sh.jobs[idx].done_steps
+            if done < total {
+                let next = done + 1u32
+                sh.jobs[idx].done_steps = next
+                let prog = encode_progress(next, total)
+                let _ = JobSink.emit(BDW_EMIT_PROGRESS, job_id, prog.view_of())
+                return BDW_STEP_MORE
+            }
+            let _ = rt_remove_job(mut sh, idx)
+            BDW_STEP_CANCELLED
+        }
+        OP_TRAP_TEST => {
+            let _ = rt_remove_job(mut sh, idx)
+            let _ = rt_trigger_trap_test(job_id)
+            BDW_STEP_ERR
+        }
+        OP_MEM_REPORT => {
+            let live = sh.live_bytes()
+            let _ = rt_remove_job(mut sh, idx)
+            let rep = encode_mem_report_emit(live)
+            let mst = JobSink.emit(BDW_EMIT_MEM_REPORT, job_id, rep.view_of())
+            if !mst.is_ok_or_bp() { return BDW_STEP_ERR }
+            let dst = JobSink.emit(BDW_EMIT_DONE, job_id, rep.view_of())
+            if dst.is_ok_or_bp() { BDW_STEP_DONE } else { BDW_STEP_ERR }
+        }
+        _ => {
+            let _ = rt_remove_job(mut sh, idx)
+            rt_emit_err(job_id, "unsupported worker opcode")
+            BDW_STEP_ERR
+        }
+    }
+}
+
+/// Validates and delivers a `bdw_feed` message to `job_id`.
+/// Returns `WORKER_STATUS_OK` (0) on acceptance or a `WORKER_STATUS_*` code.
+pub fn WorkerShell.feed(
+    mut sh: WorkerShell,
+    job_id: u32,
+    kind: u32,
+    payload: [u8],
+) -> u32 needs { JobSink } {
+    if validate_bdw_feed(kind, payload) is .Err(_) {
+        rt_emit_err(job_id, "malformed bdw_feed payload")
+        return WORKER_STATUS_BAD_ARG
+    }
+    if kind == BDW_FEED_SCRATCH_FAIL {
+        // The host may deliver SCRATCH_FAIL while draining acks after `step`
+        // already returned DONE, so a missing job is accepted cleanly.
+        if rt_find_job(sh, job_id) is .Some(idx) {
+            let old = std.mem.replace(mut sh.jobs[idx].payload, [])
+            sh.payload_bytes = std.u64.saturating_sub(sh.payload_bytes, old.len())
+            sh.jobs[idx].scratch_failed = true
+        }
+        return WORKER_STATUS_OK
+    }
+    if rt_find_job(sh, job_id) is .None {
+        return WORKER_STATUS_NOT_FOUND
+    }
+    WORKER_STATUS_OK
+}
+
+/// Cancels `job_id`, immediately releasing its owned payload bytes.
+/// Records `job_id` in a bounded ring so a subsequent `bdw_step` returns
+/// `BDW_STEP_CANCELLED` without leaking if the host skips calling `bdw_step`.
+pub fn WorkerShell.cancel(mut sh: WorkerShell, job_id: u32) -> u32 {
+    let .Some(idx) = rt_find_job(sh, job_id) else {
+        return WORKER_STATUS_NOT_FOUND
+    }
+    let _ = rt_remove_job(mut sh, idx)
+    rt_record_cancelled(mut sh, job_id)
+    WORKER_STATUS_OK
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests (private recording sink used only below)
+// ---------------------------------------------------------------------------
+
+priv struct RtEmitted {
+    kind: u32
+    job_id: u32
+    payload: Vec<u8>
+}
+
+priv struct RtSinkState {
+    now: f64 = 100.0
+    events: Vec<RtEmitted> = []
+    cancelled_job: u32 = 0u32
+}
+
+priv layer RtSinkLayer(h: u64): JobSink {
+    fn now_ms() -> f64 {
+        let .Some(st) = std.hot.try_box_take<RtSinkState>(h) else { return 0.0 }
+        let t = st.now
+        st.now = t + 1.0
+        let _ = std.hot.try_box_put<RtSinkState>(h, move st)
+        t
+    }
+    fn rand_u64() -> u64 { 0x0123_4567_89AB_CDEFu64 }
+    fn is_cancelled(job_id: u32) -> bool {
+        let .Some(st) = std.hot.try_box_take<RtSinkState>(h) else { return false }
+        let c = st.cancelled_job != 0u32 && st.cancelled_job == job_id
+        let _ = std.hot.try_box_put<RtSinkState>(h, move st)
+        c
+    }
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> EmitStatus {
+        let .Some(st) = std.hot.try_box_take<RtSinkState>(h) else { return .Err }
+        st.events.push(RtEmitted { kind, job_id, payload: wp_copy_vec(payload) })
+        let _ = std.hot.try_box_put<RtSinkState>(h, move st)
+        .Ok
+    }
+}
+
+test "worker_proto.runtime: MemByteStore read/write/sparse/truncate/quota/overflow/short-read" {
+    let store = MemByteStore.new(32u64)
+    assert store.put_ro(1u32, [10u8, 20u8, 30u8, 40u8]) is .Ok(())
+    assert store.put_rw(2u32, [1u8, 2u8]) is .Ok(())
+    provide { MemByteStoreLayer(store) } {
+        assert ByteStore.size(1u32) == .Ok(4u64)
+        assert ByteStore.size(99u32) == .Err(.BadFd)
+        assert ByteStore.is_writable(1u32) == .Ok(false)
+        assert ByteStore.is_writable(2u32) == .Ok(true)
+        assert ByteStore.write_at(1u32, 0u64, [9u8]) == .Err(.ReadOnly)
+        assert ByteStore.truncate(1u32, 1u64) == .Err(.ReadOnly)
+
+        // Sparse write zero-fills the gap [2..6).
+        assert write_all_at(2u32, 6u64, [7u8, 8u8]) == .Ok(())
+        assert ByteStore.size(2u32) == .Ok(8u64)
+        let out: [u8; 8] = [0xffu8; 8]
+        store.set_max_read_chunk(3u64)
+        assert read_exact_at(2u32, 0u64, mut out) == .Ok(())
+        assert out[0u64] == 1u8 && out[1u64] == 2u8 && out[2u64] == 0u8 && out[5u64] == 0u8 && out[6u64] == 7u8 && out[7u64] == 8u8
+        store.set_max_read_chunk(0u64)
+
+        // EOF read returns 0; read_exact_at past EOF returns Range.
+        let tmp: [u8; 4] = [0u8; 4]
+        assert ByteStore.read_at(1u32, 4u64, mut tmp) == .Ok(0u64)
+        assert read_exact_at(1u32, 2u64, mut tmp) == .Err(.Range)
+        assert ByteStore.read_at(1u32, std.u64.MAX, mut tmp) == .Err(.Range)
+        assert ByteStore.read_at(1u32, MAX_SAFE_JS_U64, mut tmp) == .Err(.Range)
+        assert ByteStore.write_at(2u32, std.u64.MAX, [1u8]) == .Err(.Range)
+
+        // Quota: 4 + 8 = 12 used of 32; growing file 2 to 29 needs 4 + 29 = 33 > 32.
+        assert ByteStore.truncate(2u32, 29u64) == .Err(.Quota)
+        assert ByteStore.truncate(2u32, 28u64) == .Ok(())
+        assert ByteStore.truncate(2u32, 3u64) == .Ok(())
+        assert ByteStore.flush(2u32) == .Ok(())
+    }
+    assert store.stats().used_bytes == 7u64
+    assert store.remove(1u32)
+    assert store.stats().used_bytes == 3u64
+    assert store.close()
+    assert !store.close()
+}
+
+test "worker_proto.runtime: WorkerShell noop, echo, yield, cancel, mem_report, feed, and budget" {
+    let store = MemByteStore.new()
+    let sh_h = std.hot.box_new<RtSinkState>(RtSinkState {})
+    let shell = WorkerShell.new(.Photo, BdwInitCfg { max_heap_bytes: 16u64 })
+    provide { MemByteStoreLayer(store), RtSinkLayer(sh_h) } {
+        // Reject invalid job_id, flags, cross-module op, and over-budget echo.
+        assert shell.submit(0u32, OP_NOOP, 0u32, []) == WORKER_STATUS_BAD_ARG
+        assert shell.submit(1u32, OP_NOOP, 0x100u32, []) == WORKER_STATUS_BAD_ARG
+        assert shell.submit(1u32, make_op(.Raw, 1u16), 0u32, []) == WORKER_STATUS_BAD_ARG
+        assert shell.submit(1u32, make_op(.Photo, 1u16), 0u32, []) == WORKER_STATUS_BAD_ARG
+        assert shell.submit(1u32, OP_ECHO, 0u32, [0u8; 17]) == WORKER_STATUS_OOM
+
+        // Noop
+        assert shell.submit(1u32, OP_NOOP, 0u32, []) == WORKER_STATUS_OK
+        assert shell.submit(1u32, OP_NOOP, 0u32, []) == WORKER_STATUS_BAD_ARG
+        assert shell.step(1u32, 40u32) == BDW_STEP_DONE
+        assert shell.active_jobs() == 0u64
+
+        // Echo + live_bytes accounting
+        assert shell.submit(2u32, OP_ECHO, 0u32, [0x42u8, 0x4Cu8, 0x44u8]) == WORKER_STATUS_OK
+        assert shell.live_bytes() == 3u64
+        assert shell.submit(3u32, OP_MEM_REPORT, 0u32, []) == WORKER_STATUS_OK
+        assert shell.step(3u32, 40u32) == BDW_STEP_DONE
+        assert shell.step(2u32, 40u32) == BDW_STEP_DONE
+        assert shell.live_bytes() == 0u64
+
+        // Multi-step yield (3 steps)
+        assert shell.submit(4u32, OP_YIELD, 0u32, [3u8, 0u8, 0u8, 0u8]) == WORKER_STATUS_OK
+        assert shell.step(4u32, 40u32) == BDW_STEP_MORE
+        assert shell.step(4u32, 40u32) == BDW_STEP_MORE
+        assert shell.step(4u32, 40u32) == BDW_STEP_DONE
+
+        // Cancel mid-flight via bdw_cancel (frees payload immediately; next step returns CANCELLED).
+        assert shell.submit(5u32, OP_ECHO, 0u32, [1u8, 2u8, 3u8, 4u8]) == WORKER_STATUS_OK
+        assert shell.cancel(5u32) == WORKER_STATUS_OK
+        assert shell.live_bytes() == 0u64 && shell.active_jobs() == 0u64
+        assert shell.cancel(5u32) == WORKER_STATUS_NOT_FOUND
+        assert shell.step(5u32, 40u32) == BDW_STEP_CANCELLED
+        assert shell.step(5u32, 40u32) == BDW_STEP_ERR
+
+        // Self-cancel op after 1 yield.
+        assert shell.submit(6u32, OP_CANCEL, 0u32, [1u8, 0u8, 0u8, 0u8]) == WORKER_STATUS_OK
+        assert shell.step(6u32, 40u32) == BDW_STEP_MORE
+        assert shell.step(6u32, 40u32) == BDW_STEP_CANCELLED
+
+        // Feed validation & SCRATCH_FAIL cleanup (both active and already-drained).
+        assert shell.submit(7u32, OP_ECHO, 0u32, [9u8, 9u8]) == WORKER_STATUS_OK
+        assert shell.feed(7u32, BDW_FEED_SCRATCH_FAIL, [0u8; 4]) == WORKER_STATUS_BAD_ARG
+        let sf = encode_feed_scratch_fail(12u64, SCRATCH_STATUS_QUOTA.to_u32())
+        assert shell.feed(7u32, BDW_FEED_SCRATCH_FAIL, sf.view_of()) == WORKER_STATUS_OK
+        assert shell.live_bytes() == 0u64
+        assert shell.step(7u32, 40u32) == BDW_STEP_ERR
+        assert shell.feed(999u32, BDW_FEED_SCRATCH_FAIL, sf.view_of()) == WORKER_STATUS_OK
+        assert shell.feed(999u32, BDW_FEED_SCRATCH_DATA, [0u8; 8]) == WORKER_STATUS_NOT_FOUND
+    }
+    let .Some(sink) = std.hot.try_box_into_inner<RtSinkState>(sh_h) else { assert false; return }
+    let saw_echo = false
+    let saw_mem = false
+    for i in 0u64..sink.events.len() {
+        let ev = sink.events[i]
+        if ev.job_id == 2u32 && ev.kind == BDW_EMIT_DONE {
+            assert ev.payload.len() == 3u64 && ev.payload[0u64] == 0x42u8 && ev.payload[2u64] == 0x44u8
+            saw_echo = true
+        }
+        if ev.job_id == 3u32 && ev.kind == BDW_EMIT_MEM_REPORT {
+            assert decode_mem_report_emit(ev.payload.view_of()) == .Ok(3u64)
+            saw_mem = true
+        }
+    }
+    assert saw_echo && saw_mem
+    let _ = store.close()
+
+    // JobBudget overflow safety.
+    let jb = JobBudget.new(10u64, 5u64)
+    assert jb.try_charge_bytes(6u64)
+    assert !jb.try_charge_bytes(5u64)
+    assert !jb.try_charge_bytes(std.u64.MAX)
+    jb.release_bytes(4u64)
+    assert jb.try_charge_bytes(8u64)
+    assert jb.try_consume_fuel(5u64) && !jb.try_consume_fuel(1u64)
+}

@@ -1,0 +1,2995 @@
+/// Streaming `.psd` (8BPS v1) and `.psb` (8BPS v2) reader over
+/// `worker_proto.ByteStore` + `PagedReader`, plus standalone Section 3 image
+/// resource and embedded tagged-block readers for TIFF `0x8649` / `0x935C`.
+///
+/// Two-pass, bounded-RAM architecture:
+/// - Pass 1 (`inspect_psd`): parses header, Section 2, Section 3, Section 4
+///   (including `Lr16`/`Lr32`/`Layr` and `Mtrn`/`Mt16`/`Mt32`), validates
+///   `lsct`/`lsdk` group depth (`<= 120`, strictly iterative), indexes every
+///   channel's `(file_offset, data_len)` without loading pixel planes, streams
+///   unrecognized `8BIM`/`8B64` blocks and resources to `ForeignBlock`/`BlobSink`,
+///   and checks `CodecLimits` / `doc.DecodeLimits`.
+/// - Pass 2 (`decode_psd_layer`, `decode_psd_composite`, or `read_psd`): streams
+///   planar channels in 256-row tile bands to `TileSink` as `BDT2` tiles
+///   (with `Solid` fast path, scratch staging for ultra-wide PSBs, and
+///   plane-by-plane Section 5 ZIP + white-unmatting per B-M22).
+namespace codec_psd
+
+// ---------------------------------------------------------------------------
+// Small `PagedReader` helpers
+// ---------------------------------------------------------------------------
+
+priv fn rd_read_exact(
+    mut pr: worker_proto.PagedReader,
+    off: u64,
+    mut dst: [u8],
+    what: str,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    match pr.read_exact_at(off, mut dst) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(PsdError.io(e, what))
+    }
+}
+
+priv fn rd_read_vec(
+    mut pr: worker_proto.PagedReader,
+    off: u64,
+    len: u64,
+    max_len: u64,
+    what: str,
+) -> Result<Vec<u8>, PsdError> needs { worker_proto.ByteStore } {
+    if len > max_len {
+        return .Err(PsdError.limit("psd.meta_limit", what))
+    }
+    match pr.read_vec_at(off, len, max_len) {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err(PsdError.io(e, what))
+    }
+}
+
+priv fn rd_u16(
+    mut pr: worker_proto.PagedReader,
+    off: u64,
+    order: codec_io.ByteOrder,
+    what: str,
+) -> Result<u16, PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 2] = [0u8; 2]
+    rd_read_exact(mut pr, off, mut b, what)?
+    .Ok(order.load_u16(b, 0u64))
+}
+
+priv fn rd_u32(
+    mut pr: worker_proto.PagedReader,
+    off: u64,
+    order: codec_io.ByteOrder,
+    what: str,
+) -> Result<u32, PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 4] = [0u8; 4]
+    rd_read_exact(mut pr, off, mut b, what)?
+    .Ok(order.load_u32(b, 0u64))
+}
+
+priv fn rd_u64(
+    mut pr: worker_proto.PagedReader,
+    off: u64,
+    order: codec_io.ByteOrder,
+    what: str,
+) -> Result<u64, PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 8] = [0u8; 8]
+    rd_read_exact(mut pr, off, mut b, what)?
+    .Ok(order.load_u64(b, 0u64))
+}
+
+priv fn rd_var_len(
+    mut pr: worker_proto.PagedReader,
+    off: u64,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    what: str,
+) -> Result<u64, PsdError> needs { worker_proto.ByteStore } {
+    if version is .V2 {
+        rd_u64(mut pr, off, order, what)
+    } else {
+        .Ok(rd_u32(mut pr, off, order, what)?.to_u64())
+    }
+}
+
+priv fn rd_is_all_zero_span(
+    mut pr: worker_proto.PagedReader,
+    off: u64,
+    end: u64,
+) -> Result<bool, PsdError> needs { worker_proto.ByteStore } {
+    if off >= end { return .Ok(true) }
+    let n = end - off
+    if n > 16u64 { return .Ok(false) }
+    let b: [u8; 16] = [0u8; 16]
+    rd_read_exact(mut pr, off, mut b[0u64..n], "checking trailing padding")?
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] != 0u8 { return .Ok(false) }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn rd_has_ali_sig_at(
+    mut pr: worker_proto.PagedReader,
+    off: u64,
+    end: u64,
+    expected: codec_io.ByteOrder,
+    mode: BlockOrderMode,
+) -> Result<bool, PsdError> needs { worker_proto.ByteStore } {
+    if end < off || end - off < 4u64 { return .Ok(false) }
+    let raw: [u8; 4] = [0u8; 4]
+    rd_read_exact(mut pr, off, mut raw, "peeking ALI signature")?
+    .Ok(match_ali_sig(raw, expected, mode) is .Some(_))
+}
+
+priv fn rd_lands_on_ali_or_end(
+    mut pr: worker_proto.PagedReader,
+    bstart: u64,
+    blen: u64,
+    end: u64,
+    expected: codec_io.ByteOrder,
+    mode: BlockOrderMode,
+) -> Result<bool, PsdError> needs { worker_proto.ByteStore } {
+    let .Some(bend) = codec_io.checked_add_u64(bstart, blen) else { return .Ok(false) }
+    if bend > end { return .Ok(false) }
+    if bend == end { return .Ok(true) }
+    if end - bend < 12u64 && rd_is_all_zero_span(mut pr, bend, end)? {
+        return .Ok(true)
+    }
+    if codec_io.align_up_u64(blen, 4u64) is .Some(a4) {
+        if codec_io.checked_add_u64(bstart, a4) is .Some(n4) {
+            if n4 == end { return .Ok(true) }
+            if n4 < end && rd_has_ali_sig_at(mut pr, n4, end, expected, mode)? { return .Ok(true) }
+        }
+    }
+    if codec_io.align_up_u64(blen, 2u64) is .Some(a2) {
+        if codec_io.checked_add_u64(bstart, a2) is .Some(n2) {
+            if n2 == end { return .Ok(true) }
+            if n2 < end && rd_has_ali_sig_at(mut pr, n2, end, expected, mode)? { return .Ok(true) }
+        }
+    }
+    .Ok(false)
+}
+
+priv fn rd_charge_meta(mut used: u64, add: u64, cap: u64, what: str) -> Result<(), PsdError> {
+    let next = psd_add_u64(used, add, what)?
+    if next > cap {
+        return .Err(PsdError.limit("psd.meta_ram_limit", what))
+    }
+    used = next
+    .Ok(())
+}
+
+priv fn rd_add_stats(mut dst: PsdDecodeStats, src: PsdDecodeStats) {
+    dst.emitted_tiles = std.u64.saturating_add(dst.emitted_tiles, src.emitted_tiles)
+    dst.solid_tiles = std.u64.saturating_add(dst.solid_tiles, src.solid_tiles)
+    dst.omitted_default_tiles = std.u64.saturating_add(dst.omitted_default_tiles, src.omitted_default_tiles)
+    dst.non_finite_floats = std.u64.saturating_add(dst.non_finite_floats, src.non_finite_floats)
+    if src.saw_backpressure { dst.saw_backpressure = true }
+    if src.used_scratch { dst.used_scratch = true }
+}
+
+// ---------------------------------------------------------------------------
+// Tagged-block (ALI) header parser with PSB 8B64 & 2B/4B alignment resync
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RdAliHdr {
+    order: codec_io.ByteOrder
+    is_8b64: bool
+    is_u64_len: bool
+    key: [u8; 4]
+    data_off: u64
+    data_len: u64
+    next_off: u64
+}
+
+priv fn rd_parse_ali_header(
+    mut pr: worker_proto.PagedReader,
+    cur: u64,
+    end: u64,
+    version: PsdVersion,
+    expected_order: codec_io.ByteOrder,
+    mode: BlockOrderMode,
+    is_global: bool,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<RdAliHdr, PsdError> needs { worker_proto.ByteStore } {
+    if end < cur || end - cur < 12u64 {
+        return .Err(PsdError.truncated("ALI block header shorter than 12 bytes"))
+    }
+    let hdr8: [u8; 8] = [0u8; 8]
+    rd_read_exact(mut pr, cur, mut hdr8, "reading ALI signature and key")?
+    let raw_sig: [u8; 4] = [hdr8[0], hdr8[1], hdr8[2], hdr8[3]]
+    let .Some((bord, is_8b64)) = match_ali_sig(raw_sig, expected_order, mode) else {
+        return .Err(PsdError.bad_sig("expected 8BIM or 8B64 tagged block signature"))
+    }
+    let key = bord.load_fourcc(hdr8, 4u64)
+
+    let use_u64 = false
+    let data_off: u64 = cur + 12u64
+    let data_len: u64 = 0u64
+
+    if version is .V2 {
+        if is_8b64 || is_psb_official_u64_key(key) {
+            if end - cur < 16u64 {
+                return .Err(PsdError.truncated("PSB 64-bit ALI header truncated"))
+            }
+            use_u64 = true
+            data_off = cur + 16u64
+            data_len = rd_u64(mut pr, cur + 8u64, bord, "reading PSB ALI u64 length")?
+        } else if is_psb_extended_u64_key(key) && end - cur >= 16u64 {
+            let len64 = rd_u64(mut pr, cur + 8u64, bord, "peeking extended PSB ALI u64 length")?
+            if rd_lands_on_ali_or_end(mut pr, cur + 16u64, len64, end, expected_order, mode)? {
+                use_u64 = true
+                data_off = cur + 16u64
+                data_len = len64
+            } else {
+                data_len = rd_u32(mut pr, cur + 8u64, bord, "reading ALI u32 length")?.to_u64()
+            }
+        } else {
+            data_len = rd_u32(mut pr, cur + 8u64, bord, "reading ALI u32 length")?.to_u64()
+        }
+    } else {
+        let len32 = rd_u32(mut pr, cur + 8u64, bord, "reading ALI u32 length")?.to_u64()
+        if is_8b64 && end - cur >= 16u64
+            && !rd_lands_on_ali_or_end(mut pr, cur + 12u64, len32, end, expected_order, mode)?
+        {
+            let len64 = rd_u64(mut pr, cur + 8u64, bord, "peeking v1 8B64 u64 length")?
+            if rd_lands_on_ali_or_end(mut pr, cur + 16u64, len64, end, expected_order, mode)? {
+                use_u64 = true
+                data_off = cur + 16u64
+                data_len = len64
+                push_psd_issue(mut issues, .Warning, "psd.v1_8b64_block", codec_io.fourcc_to_str_lossy(key))
+            } else {
+                data_len = len32
+            }
+        } else {
+            data_len = len32
+        }
+    }
+
+    let bend = psd_add_u64(data_off, data_len, "ALI block end")?
+    if bend > end {
+        return .Err(PsdError.truncated("ALI block length exceeds enclosing section"))
+    }
+
+    let next_off = end
+    if bend < end {
+        let pad2 = codec_io.pad_len_u64(data_len, 2u64)
+        let pad4 = codec_io.pad_len_u64(data_len, 4u64)
+        let n2 = std.u64.saturating_add(bend, pad2)
+        let n4 = std.u64.saturating_add(bend, pad4)
+        if is_global {
+            if n4 == end && rd_is_all_zero_span(mut pr, bend, end)? {
+                next_off = end
+            } else if n4 < end && rd_has_ali_sig_at(mut pr, n4, end, expected_order, mode)? {
+                next_off = n4
+            } else if n2 == end {
+                next_off = end
+                if pad4 != pad2 {
+                    push_psd_issue(mut issues, .Info, "psd.global_ali_2b_align", codec_io.fourcc_to_str_lossy(key))
+                }
+            } else if n2 < end && rd_has_ali_sig_at(mut pr, n2, end, expected_order, mode)? {
+                next_off = n2
+                push_psd_issue(mut issues, .Info, "psd.global_ali_2b_align", codec_io.fourcc_to_str_lossy(key))
+            } else if end - bend < 12u64 && rd_is_all_zero_span(mut pr, bend, end)? {
+                next_off = end
+            } else if n4 > end && rd_is_all_zero_span(mut pr, bend, end)? {
+                next_off = end
+            } else {
+                return .Err(PsdError.malformed("psd.ali_align", "global ALI block does not align to next 8BIM/8B64"))
+            }
+        } else {
+            if n2 >= end {
+                if rd_is_all_zero_span(mut pr, bend, end)? {
+                    next_off = end
+                } else {
+                    return .Err(PsdError.malformed("psd.ali_align", "non-zero trailing byte after layer ALI block"))
+                }
+            } else if rd_has_ali_sig_at(mut pr, n2, end, expected_order, mode)? {
+                next_off = n2
+            } else if n2 + 2u64 <= end
+                && rd_is_all_zero_span(mut pr, n2, n2 + 2u64)?
+                && (n2 + 2u64 == end || rd_has_ali_sig_at(mut pr, n2 + 2u64, end, expected_order, mode)?)
+            {
+                next_off = n2 + 2u64
+            } else if end - bend < 12u64 && rd_is_all_zero_span(mut pr, bend, end)? {
+                next_off = end
+            } else {
+                return .Err(PsdError.malformed("psd.ali_align", "layer ALI block does not align to next 8BIM/8B64"))
+            }
+        }
+    }
+
+    .Ok(RdAliHdr {
+        order: bord,
+        is_8b64: is_8b64 || use_u64,
+        is_u64_len: use_u64,
+        key,
+        data_off,
+        data_len,
+        next_off,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: Image Resources (also used for TIFF tag `0x8649` / 34377)
+// ---------------------------------------------------------------------------
+
+priv fn rd_parse_resources_inner(
+    mut pr: worker_proto.PagedReader,
+    offset: u64,
+    len: u64,
+    order: codec_io.ByteOrder,
+    options: PsdReadOptions,
+    mut budget: ForeignBudget,
+    mut meta_used: u64,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<PsdResourcesSummary, PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    let end = psd_add_u64(offset, len, "image resources end")?
+    if end > pr.file_len {
+        return .Err(PsdError.truncated("image resources section exceeds file length"))
+    }
+    let out = PsdResourcesSummary {}
+    let cur = offset
+    let count: u32 = 0u32
+    while cur < end {
+        if end - cur < 4u64 {
+            if rd_is_all_zero_span(mut pr, cur, end)? { break }
+            return .Err(PsdError.truncated("truncated trailing image resource"))
+        }
+        if count >= PSD_MAX_RESOURCES {
+            return .Err(PsdError.limit("psd.resource_limit", "image resource count exceeds limit"))
+        }
+        let raw_sig: [u8; 4] = [0u8; 4]
+        rd_read_exact(mut pr, cur, mut raw_sig, "reading image resource signature")?
+        let is_legacy_mesa = false
+        let bord = order
+        match match_ali_sig(raw_sig, order, options.block_order_mode) {
+            .Some((bo, is64)) => {
+                if is64 {
+                    return .Err(PsdError.malformed("psd.bad_resource_sig", "image resource cannot use 8B64 signature"))
+                }
+                bord = bo
+            }
+            .None => {
+                if codec_io.fourcc_eq(order.load_fourcc(raw_sig, 0u64), "MeSa") {
+                    is_legacy_mesa = true
+                } else if !(options.block_order_mode is .Strict)
+                    && codec_io.fourcc_eq(codec_io.ByteOrder.Big.load_fourcc(raw_sig, 0u64), "MeSa")
+                {
+                    bord = .Big
+                    is_legacy_mesa = true
+                } else if !(options.block_order_mode is .Strict)
+                    && codec_io.fourcc_eq(codec_io.ByteOrder.Little.load_fourcc(raw_sig, 0u64), "MeSa")
+                {
+                    bord = .Little
+                    is_legacy_mesa = true
+                } else if end - cur < 12u64 && rd_is_all_zero_span(mut pr, cur, end)? {
+                    break
+                } else {
+                    return .Err(PsdError.bad_sig("expected 8BIM image resource signature"))
+                }
+            }
+        }
+        if end - cur < 8u64 {
+            return .Err(PsdError.truncated("truncated image resource header"))
+        }
+        let id = rd_u16(mut pr, cur + 4u64, bord, "reading image resource ID")?
+        let nb: [u8; 1] = [0u8; 1]
+        rd_read_exact(mut pr, cur + 6u64, mut nb, "reading image resource name length")?
+        let nlen = nb[0].to_u64()
+        let name_padded = (1u64 + nlen) + ((1u64 + nlen) & 1u64)
+        let after_name = psd_add_u64(cur + 6u64, name_padded, "image resource name end")?
+        if after_name > end || end - after_name < 4u64 {
+            return .Err(PsdError.truncated("truncated image resource name or size"))
+        }
+        let name_str = if nlen > 0u64 {
+            let nv = rd_read_vec(mut pr, cur + 7u64, nlen, 255u64, "reading image resource name")?
+            codec_io.decode_latin1(nv.view_of())
+        } else {
+            ""
+        }
+        let dlen = rd_u32(mut pr, after_name, bord, "reading image resource size")?.to_u64()
+        let dstart = after_name + 4u64
+        let dend = psd_add_u64(dstart, dlen, "image resource data end")?
+        if dend > end {
+            return .Err(PsdError.truncated("image resource data exceeds section length"))
+        }
+        if is_legacy_mesa {
+            // Skip legacy MeSa resources after bounds validation rather than
+            // re-tagging them as 8BIM (passthrough only accepts 8BIM/8B64).
+            push_psd_issue(mut issues, .Warning, "psd.legacy_resource_skipped", "MeSa")
+            let next = std.u64.saturating_add(dend, dlen & 1u64)
+            cur = if next > end { end } else { next }
+            count += 1u32
+            continue
+        }
+
+        // Peek tiny core resources needed by W3.3b (W4.7 handles the full catalog).
+        if id == RES_INDEXED_COUNT && dlen >= 2u64 {
+            let v = rd_u16(mut pr, dstart, bord, "reading indexed count")?
+            if v <= 256u16 { out.indexed_count = .Some(v) }
+        } else if id == RES_INDEXED_TRANS && dlen >= 2u64 {
+            let v = rd_u16(mut pr, dstart, bord, "reading indexed transparent")?
+            if v < 256u16 { out.indexed_transparent = v.to_i16() }
+        } else if id == RES_VERSION_INFO && dlen >= 5u64 {
+            let vb: [u8; 1] = [0u8; 1]
+            rd_read_exact(mut pr, dstart + 4u64, mut vb, "reading VersionInfo flag")?
+            out.has_version_info = true
+            out.has_real_merged_data = vb[0] != 0u8
+        }
+
+        let clean_name = sanitize_resource_name(name_str)
+        let red18 = is_red18_forbidden_name(name_str) || is_red18_forbidden_name(clean_name)
+        let skip_capture = false
+        if id == RES_ICC_PROFILE && dlen > options.limits.max_icc_bytes {
+            push_psd_issue(mut issues, .Skipped, "psd.icc_too_large", "040F")
+            skip_capture = true
+        } else if id == RES_XMP && dlen > options.limits.max_xmp_bytes {
+            push_psd_issue(mut issues, .Skipped, "psd.xmp_too_large", "0424")
+            skip_capture = true
+        }
+
+        if !red18 {
+            rd_charge_meta(mut meta_used, 64u64 + clean_name.len(), options.limits.max_meta_ram_bytes, "resource span index")?
+            if id == RES_ICC_PROFILE && !skip_capture {
+                out.icc_span = .Some(PsdRawBlockSpan {
+                    scope: .DocResource,
+                    order: bord,
+                    resource_id: id,
+                    name: clean_name.clone(),
+                    data_offset: dstart,
+                    data_len: dlen,
+                })
+            }
+            out.spans.push(PsdRawBlockSpan {
+                scope: .DocResource,
+                order: bord,
+                resource_id: id,
+                name: clean_name.clone(),
+                data_offset: dstart,
+                data_len: dlen,
+            })
+        }
+
+        if options.retain_foreign && !skip_capture {
+            let bkind = if id == RES_ICC_PROFILE { codec_io.BLOB_ICC } else { codec_io.BLOB_FOREIGN }
+            let cm = ForeignCaptureMeta {
+                scope: .DocResource,
+                resource_id: id,
+                name: name_str,
+                blob_kind: bkind,
+            }
+            if capture_foreign_from_store(mut budget, pr.file_id, dstart, dlen, cm, mut issues)? is .Some(fb) {
+                out.foreign_blocks.push(move fb)
+            }
+        } else if red18 {
+            push_psd_issue(mut issues, .Warning, "psd.red18_blocked", "rules.json")
+        }
+
+        let next = std.u64.saturating_add(dend, dlen & 1u64)
+        cur = if next > end { end } else { next }
+        count += 1u32
+    }
+    .Ok(move out)
+}
+
+/// Reads a standalone Section 3 image-resource byte span (e.g. TIFF tag `0x8649`).
+pub fn read_image_resources_span(
+    file_id: u32,
+    offset: u64,
+    len: u64,
+    order: codec_io.ByteOrder,
+    options: PsdReadOptions,
+    mut budget: ForeignBudget,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<PsdResourcesSummary, PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    let pr = match worker_proto.PagedReader.open(file_id) {
+        .Ok(r) => r
+        .Err(e) => return .Err(PsdError.io(e, "opening PagedReader for image resources"))
+    }
+    let meta_used: u64 = 0u64
+    rd_parse_resources_inner(mut pr, offset, len, order, options, mut budget, mut meta_used, mut issues)
+}
+
+// ---------------------------------------------------------------------------
+// Per-layer ALI & Layer Info body parser
+// ---------------------------------------------------------------------------
+
+priv fn rd_parse_layer_ali(
+    mut pr: worker_proto.PagedReader,
+    start: u64,
+    end: u64,
+    version: PsdVersion,
+    expected_order: codec_io.ByteOrder,
+    options: PsdReadOptions,
+    mut layer: PsdLayerMeta,
+    mut budget: ForeignBudget,
+    mut meta_used: u64,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    let cur = start
+    let count: u32 = 0u32
+    while cur < end {
+        if end - cur < 12u64 {
+            if rd_is_all_zero_span(mut pr, cur, end)? { break }
+            return .Err(PsdError.truncated("truncated trailing layer ALI block"))
+        }
+        if count >= PSD_MAX_ALI_PER_LAYER {
+            return .Err(PsdError.limit("psd.ali_limit", "per-layer ALI block count exceeds limit"))
+        }
+        let ah = rd_parse_ali_header(mut pr, cur, end, version, expected_order, options.block_order_mode, false, mut issues)?
+        let k = ah.key
+        let bo = ah.order
+        let dlen = ah.data_len
+        let doff = ah.data_off
+
+        if codec_io.fourcc_eq(k, "luni") {
+            let max_b = 4u64 + PSD_MAX_LAYER_NAME_UNITS.to_u64() * 2u64 + 4u64
+            if dlen < 4u64 {
+                return .Err(PsdError.truncated("luni block shorter than 4 bytes"))
+            }
+            if dlen > max_b {
+                return .Err(PsdError.limit("psd.luni_limit", "luni layer name exceeds maximum length"))
+            }
+            let buf = rd_read_vec(mut pr, doff, dlen, max_b, "reading luni")?
+            let bc = codec_io.BinCursor.new(buf.view_of(), bo)
+            let us = match bc.read_ustring_in(bo, PSD_MAX_LAYER_NAME_UNITS, false) {
+                .Ok(u) => u
+                .Err(m) => return .Err(PsdError.malformed("psd.bad_luni", m))
+            }
+            let disp = us.display_name()
+            rd_charge_meta(mut meta_used, disp.len(), options.limits.max_meta_ram_bytes, "luni name")?
+            layer.name = disp
+            layer.has_unicode_name = true
+        } else if codec_io.fourcc_eq(k, "lnsr") {
+            if dlen < 4u64 { return .Err(PsdError.truncated("lnsr block shorter than 4 bytes")) }
+            let b: [u8; 4] = [0u8; 4]
+            rd_read_exact(mut pr, doff, mut b, "reading lnsr")?
+            layer.name_source = .Some(bo.load_fourcc(b, 0u64))
+        } else if codec_io.fourcc_eq(k, "lyid") {
+            if dlen < 4u64 { return .Err(PsdError.truncated("lyid block shorter than 4 bytes")) }
+            layer.layer_id = .Some(rd_u32(mut pr, doff, bo, "reading lyid")?)
+        } else if codec_io.fourcc_eq(k, "iOpa") {
+            if dlen < 1u64 { return .Err(PsdError.truncated("iOpa block empty")) }
+            let b: [u8; 1] = [0u8; 1]
+            rd_read_exact(mut pr, doff, mut b, "reading iOpa")?
+            layer.fill_opacity = b[0]
+            layer.has_fill_opacity = true
+        } else if codec_io.fourcc_eq(k, "tsly") {
+            if dlen < 1u64 { return .Err(PsdError.truncated("tsly block empty")) }
+            let b: [u8; 1] = [0u8; 1]
+            rd_read_exact(mut pr, doff, mut b, "reading tsly")?
+            layer.transparency_shapes_layer = b[0] != 0u8
+            layer.has_tsly = true
+        } else if codec_io.fourcc_eq(k, "knko") {
+            if dlen < 1u64 { return .Err(PsdError.truncated("knko block empty")) }
+            let b: [u8; 1] = [0u8; 1]
+            rd_read_exact(mut pr, doff, mut b, "reading knko")?
+            layer.knockout = match b[0] {
+                0u8 => .None
+                1u8 => .Shallow
+                2u8 => .Deep
+                _ => {
+                    push_psd_issue(mut issues, .Warning, "psd.unknown_knockout", "knko")
+                    .None
+                }
+            }
+            layer.has_knko = true
+        } else if codec_io.fourcc_eq(k, "clbl") {
+            if dlen < 1u64 { return .Err(PsdError.truncated("clbl block empty")) }
+            let b: [u8; 1] = [0u8; 1]
+            rd_read_exact(mut pr, doff, mut b, "reading clbl")?
+            layer.blend_clipped = b[0] != 0u8
+            layer.has_clbl = true
+        } else if codec_io.fourcc_eq(k, "infx") {
+            if dlen < 1u64 { return .Err(PsdError.truncated("infx block empty")) }
+            let b: [u8; 1] = [0u8; 1]
+            rd_read_exact(mut pr, doff, mut b, "reading infx")?
+            layer.blend_interior_fx = b[0] != 0u8
+            layer.has_infx = true
+        } else if codec_io.fourcc_eq(k, "lmgm") {
+            if dlen < 1u64 { return .Err(PsdError.truncated("lmgm block empty")) }
+            let b: [u8; 1] = [0u8; 1]
+            rd_read_exact(mut pr, doff, mut b, "reading lmgm")?
+            layer.layer_mask_hides_fx = b[0] != 0u8
+            layer.has_lmgm = true
+        } else if codec_io.fourcc_eq(k, "vmgm") {
+            if dlen < 1u64 { return .Err(PsdError.truncated("vmgm block empty")) }
+            let b: [u8; 1] = [0u8; 1]
+            rd_read_exact(mut pr, doff, mut b, "reading vmgm")?
+            layer.vector_mask_hides_fx = b[0] != 0u8
+            layer.has_vmgm = true
+        } else if codec_io.fourcc_eq(k, "lclr") {
+            if dlen < 2u64 { return .Err(PsdError.truncated("lclr block shorter than 2 bytes")) }
+            let raw = rd_u16(mut pr, doff, bo, "reading lclr")?
+            layer.color_label_raw = raw
+            layer.has_lclr = true
+            match doc.ColorLabel.from_u16(raw) {
+                .Some(cl) => { layer.color_label = cl }
+                .None => {
+                    layer.color_label = .None
+                    push_psd_issue(mut issues, .Warning, "psd.unknown_color_label", "lclr")
+                }
+            }
+        } else if codec_io.fourcc_eq(k, "lspf") {
+            if dlen < 4u64 { return .Err(PsdError.truncated("lspf block shorter than 4 bytes")) }
+            let bits = rd_u32(mut pr, doff, bo, "reading lspf")?
+            layer.protection_flags = bits
+            layer.locks = lspf_to_layer_locks(bits)
+            layer.has_lspf = true
+        } else if codec_io.fourcc_eq(k, "lsct") || codec_io.fourcc_eq(k, "lsdk") {
+            let take = if dlen < 16u64 { dlen } else { 16u64 }
+            let buf = rd_read_vec(mut pr, doff, take, 16u64, "reading section divider")?
+            let is_lsdk = codec_io.fourcc_eq(k, "lsdk")
+            let div = parse_section_divider(buf.view_of(), is_lsdk, bo, mut issues)?
+            layer.divider = .Some(div)
+        } else if codec_io.fourcc_eq(k, "shmd") && dlen <= PSD_MAX_SHMD_INLINE_BYTES
+            && std.u64.saturating_add(meta_used, dlen) <= options.limits.max_meta_ram_bytes
+        {
+            let buf = rd_read_vec(mut pr, doff, dlen, PSD_MAX_SHMD_INLINE_BYTES, "reading shmd")?
+            let items = parse_shmd(buf.view_of(), bo)?
+            rd_charge_meta(mut meta_used, dlen + items.len() * 32u64, options.limits.max_meta_ram_bytes, "shmd items")?
+            layer.metadata_items = move items
+        } else {
+            // W4.7 seam: index raw span and capture bounded ForeignBlock.
+            rd_charge_meta(mut meta_used, 64u64, options.limits.max_meta_ram_bytes, "layer raw block span")?
+            layer.raw_blocks.push(PsdRawBlockSpan {
+                scope: .LayerAli,
+                is_8b64: ah.is_8b64,
+                is_u64_len: ah.is_u64_len,
+                order: bo,
+                key: k,
+                data_offset: doff,
+                data_len: dlen,
+            })
+            if options.retain_foreign {
+                let cm = ForeignCaptureMeta {
+                    scope: .LayerAli,
+                    owner: layer.node_id,
+                    is_8b64: ah.is_8b64,
+                    key: k,
+                    captured_rev: layer.node_rev,
+                    blob_kind: codec_io.BLOB_FOREIGN,
+                }
+                if capture_foreign_from_store(mut budget, pr.file_id, doff, dlen, cm, mut issues)? is .Some(fb) {
+                    layer.foreign_blocks.push(move fb)
+                }
+            }
+        }
+
+        cur = ah.next_off
+        count += 1u32
+    }
+    .Ok(())
+}
+
+priv struct RdLayerInfoOut {
+    layers: Vec<PsdLayerMeta>
+    negative_count: bool
+}
+
+priv fn rd_parse_layer_info_body(
+    mut pr: worker_proto.PagedReader,
+    start: u64,
+    end: u64,
+    header: PsdHeader,
+    order: codec_io.ByteOrder,
+    options: PsdReadOptions,
+    mut budget: ForeignBudget,
+    mut meta_used: u64,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<RdLayerInfoOut, PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    if end < start || end - start < 2u64 {
+        return .Err(PsdError.truncated("layer info shorter than 2-byte layer count"))
+    }
+    let cb2: [u8; 2] = [0u8; 2]
+    rd_read_exact(mut pr, start, mut cb2, "reading layer count")?
+    let raw_count = order.load_i16(cb2, 0u64)
+    let neg = raw_count < 0i16
+    // Widen to i32 so i16.MIN (-32768) never overflows.
+    let count = codec_io.abs_i16_to_u32(raw_count)
+    if count == 0u32 {
+        return .Ok(RdLayerInfoOut { layers: [], negative_count: neg })
+    }
+    if header.color_mode is .Bitmap {
+        return .Err(PsdError.unsupported("psd.bitmap_layers", "Bitmap color mode does not support layers"))
+    }
+    if count > options.limits.max_layers || count.to_u64() > options.decode_limits.max_nodes {
+        return .Err(PsdError.limit("psd.layer_limit", "layer count exceeds configured limit"))
+    }
+    let cur = start + 2u64
+    let min_records = psd_mul_u64(count.to_u64(), PSD_MIN_LAYER_RECORD_BYTES, "min layer records")?
+    if min_records > end - cur {
+        return .Err(PsdError.truncated("layer count exceeds remaining layer info bytes"))
+    }
+    let max_dim = if header.version.max_dim() < options.limits.max_dim {
+        header.version.max_dim()
+    } else {
+        options.limits.max_dim
+    }
+    let max_lch = if options.limits.max_channels_with_masks < PSD_MAX_LAYER_CHANNELS {
+        options.limits.max_channels_with_masks
+    } else {
+        PSD_MAX_LAYER_CHANNELS
+    }
+    let ch_entry_bytes = header.version.channel_info_bytes()
+
+    let layers: Vec<PsdLayerMeta> = []
+    let total_ch_bytes: u64 = 0u64
+    let li: u32 = 0u32
+    while li < count {
+        if end - cur < 18u64 {
+            return .Err(PsdError.truncated("truncated layer record header"))
+        }
+        let rh: [u8; 18] = [0u8; 18]
+        rd_read_exact(mut pr, cur, mut rh, "reading layer rect and channel count")?
+        let rect = PsdRect {
+            top: order.load_i32(rh, 0u64),
+            left: order.load_i32(rh, 4u64),
+            bottom: order.load_i32(rh, 8u64),
+            right: order.load_i32(rh, 12u64),
+        }
+        let r_dh = rect.bottom.to_i64() - rect.top.to_i64()
+        let r_dw = rect.right.to_i64() - rect.left.to_i64()
+        let is_degen_empty = (r_dh == -1i64 && r_dw == 0i64)
+            || (r_dw == -1i64 && r_dh == 0i64)
+            || (r_dh == -1i64 && r_dw == -1i64)
+        let layer_empty = if is_degen_empty {
+            true
+        } else {
+            let (lw0, lh0) = rect.dims_checked(max_dim)?
+            lw0 == 0u32 || lh0 == 0u32
+        }
+        let nch = order.load_u16(rh, 16u64)
+        cur += 18u64
+        if nch > max_lch {
+            return .Err(PsdError.limit("psd.layer_channel_limit", "layer channel count exceeds limit"))
+        }
+        let ch_table_bytes = psd_mul_u64(nch.to_u64(), ch_entry_bytes, "channel info table")?
+        if ch_table_bytes > end - cur {
+            return .Err(PsdError.truncated("truncated layer channel info table"))
+        }
+        let ch_raw = if ch_table_bytes > 0u64 {
+            rd_read_vec(mut pr, cur, ch_table_bytes, PSD_MAX_LAYER_CHANNELS.to_u64() * 10u64, "reading channel info")?
+        } else {
+            []
+        }
+        cur += ch_table_bytes
+
+        let channels: Vec<PsdChannelSpan> = []
+        let seen_mask: u64 = 0u64
+        let has_trans = false
+        let has_m2 = false
+        let has_m3 = false
+        let m2_len: u64 = 0u64
+        let m3_len: u64 = 0u64
+        let all_layer_ch_hdr_only = true
+        let ci: u64 = 0u64
+        let crv = ch_raw.view_of()
+        while ci < nch.to_u64() {
+            let eo = ci * ch_entry_bytes
+            let id = order.load_i16(crv, eo)
+            if id < CH_REAL_MASK || id >= PSD_MAX_CHANNELS.to_i16() {
+                return .Err(PsdError.malformed("psd.bad_channel_id", "layer channel ID out of valid range -3..55"))
+            }
+            let bit = 1u64 << (id.to_i32() + 3i32).to_u32()
+            if (seen_mask & bit) != 0u64 {
+                return .Err(PsdError.malformed("psd.dup_channel_id", "duplicate channel ID in layer record"))
+            }
+            seen_mask = seen_mask | bit
+            let dlen = if header.version is .V2 {
+                order.load_u64(crv, eo + 2u64)
+            } else {
+                order.load_u32(crv, eo + 2u64).to_u64()
+            }
+            if dlen == 1u64 || (dlen == 0u64 && id >= CH_TRANSPARENCY && !layer_empty) {
+                return .Err(PsdError.truncated("layer channel data_len must include 2-byte compression code"))
+            }
+            if id >= CH_TRANSPARENCY && dlen != 2u64 {
+                all_layer_ch_hdr_only = false
+            }
+            total_ch_bytes = psd_add_u64(total_ch_bytes, dlen, "total layer channel bytes")?
+            if id == CH_TRANSPARENCY { has_trans = true }
+            if id == CH_USER_MASK { has_m2 = true; m2_len = dlen }
+            if id == CH_REAL_MASK { has_m3 = true; m3_len = dlen }
+            channels.push(PsdChannelSpan { id, data_len: dlen })
+            ci += 1u64
+        }
+        if is_degen_empty {
+            if nch > 0u16 && all_layer_ch_hdr_only {
+                rect = PsdRect { top: rect.top, left: rect.left, bottom: rect.top, right: rect.left }
+                push_psd_issue(mut issues, .Warning, "psd.degenerate_empty_rect", "")
+            } else {
+                let _ = rect.dims_checked(max_dim)?
+            }
+        }
+
+        // Blend sig (4) + blend key (4) + opacity/clip/flags/filler (4) + extra_len (4) = 16 B.
+        if end - cur < 16u64 {
+            return .Err(PsdError.truncated("truncated layer blend/extra header"))
+        }
+        let bh: [u8; 16] = [0u8; 16]
+        rd_read_exact(mut pr, cur, mut bh, "reading layer blend header")?
+        cur += 16u64
+        let bsig = order.load_fourcc(bh, 0u64)
+        if !codec_io.fourcc_eq(bsig, "8BIM") {
+            return .Err(PsdError.bad_sig("layer blend mode signature is not 8BIM"))
+        }
+        let bkey = order.load_fourcc(bh, 4u64)
+        let bmode: doc.BlendMode = match blend_mode_from_fourcc(bkey) {
+            .Some(m) => m
+            .None => {
+                push_psd_issue(mut issues, .Warning, "psd.unknown_blend_mode", codec_io.fourcc_to_str_lossy(bkey))
+                doc.BlendMode.Normal
+            }
+        }
+        let opacity = bh[8u64]
+        let clip_raw = bh[9u64]
+        if clip_raw > 1u8 {
+            push_psd_issue(mut issues, .Warning, "psd.bad_clipping", "")
+        }
+        let flags = bh[10u64]
+        let extra_len = order.load_u32(bh, 12u64).to_u64()
+        let extra_end = psd_add_u64(cur, extra_len, "layer extra data end")?
+        if extra_end > end {
+            return .Err(PsdError.truncated("layer extra data exceeds layer info section"))
+        }
+
+        // Layer mask data (u32 len, always 4 B even in PSB).
+        if extra_end - cur < 4u64 {
+            return .Err(PsdError.truncated("missing layer mask length"))
+        }
+        let mask_len = rd_u32(mut pr, cur, order, "reading layer mask length")?.to_u64()
+        cur += 4u64
+        if mask_len > PSD_MAX_MASK_BLOCK_BYTES {
+            return .Err(PsdError.limit("psd.mask_block_limit", "layer mask block exceeds 1024 bytes"))
+        }
+        if mask_len > extra_end - cur {
+            return .Err(PsdError.truncated("layer mask block exceeds extra data"))
+        }
+        let mask_buf = if mask_len > 0u64 {
+            rd_read_vec(mut pr, cur, mask_len, PSD_MAX_MASK_BLOCK_BYTES, "reading layer mask block")?
+        } else {
+            []
+        }
+        cur += mask_len
+        // B-M21: real mask parsed ONLY when channel -3 exists.
+        let mask = parse_mask_data(mask_buf.view_of(), has_m3, order, max_dim)?
+        if has_m2 && mask.primary is .None && m2_len > 2u64 {
+            return .Err(PsdError.malformed("psd.missing_mask_header", "non-empty channel -2 without mask header"))
+        }
+        if has_m2 && m2_len == 0u64 {
+            if mask.primary is .Some(pm) && !pm.rect.is_empty() {
+                return .Err(PsdError.truncated("layer channel data_len must include 2-byte compression code"))
+            }
+        }
+        if has_m3 && m3_len == 0u64 {
+            if mask.real is .Some(rm) && !rm.rect.is_empty() {
+                return .Err(PsdError.truncated("layer channel data_len must include 2-byte compression code"))
+            }
+        }
+
+        // Layer blending ranges (u32 len).
+        if extra_end - cur < 4u64 {
+            return .Err(PsdError.truncated("missing blending ranges length"))
+        }
+        let br_len = rd_u32(mut pr, cur, order, "reading blending ranges length")?.to_u64()
+        cur += 4u64
+        let max_br = PSD_MAX_BLEND_RANGE_PAIRS.to_u64() * 8u64
+        if br_len > max_br {
+            return .Err(PsdError.limit("psd.blend_ranges_limit", "blending ranges block exceeds limit"))
+        }
+        if br_len > extra_end - cur {
+            return .Err(PsdError.truncated("blending ranges exceed extra data"))
+        }
+        let blend_ranges: Vec<PsdBlendRange> = []
+        if br_len > 0u64 {
+            let br_buf = rd_read_vec(mut pr, cur, br_len, max_br, "reading blending ranges")?
+            let brv = br_buf.view_of()
+            let pairs = br_len / 8u64
+            if (br_len % 8u64) != 0u64 {
+                push_psd_issue(mut issues, .Warning, "psd.blend_ranges_trailing", "")
+            }
+            let pi: u64 = 0u64
+            while pi < pairs {
+                let o = pi * 8u64
+                blend_ranges.push(PsdBlendRange {
+                    src: [brv[o], brv[o + 1u64], brv[o + 2u64], brv[o + 3u64]],
+                    dst: [brv[o + 4u64], brv[o + 5u64], brv[o + 6u64], brv[o + 7u64]],
+                })
+                pi += 1u64
+            }
+        }
+        cur += br_len
+
+        // Layer Pascal name (4-byte padded including length byte).
+        if extra_end - cur < 1u64 {
+            return .Err(PsdError.truncated("missing layer Pascal name"))
+        }
+        let nb: [u8; 1] = [0u8; 1]
+        rd_read_exact(mut pr, cur, mut nb, "reading layer Pascal name length")?
+        let nlen = nb[0].to_u64()
+        let npad = (1u64 + nlen + 3u64) & (codec_io.U64_MAX ^ 3u64)
+        if npad > extra_end - cur {
+            return .Err(PsdError.truncated("layer Pascal name exceeds extra data"))
+        }
+        let pname = if nlen > 0u64 {
+            let nv = rd_read_vec(mut pr, cur + 1u64, nlen, 255u64, "reading layer Pascal name")?
+            codec_io.sanitize_display_name(codec_io.decode_macroman(nv.view_of()))
+        } else {
+            ""
+        }
+        cur += npad
+
+        rd_charge_meta(mut meta_used, 256u64 + pname.len() + br_len + nch.to_u64() * 32u64, options.limits.max_meta_ram_bytes, "layer metadata")?
+        let layer = PsdLayerMeta {
+            node_id: geom.NodeId.new(0u64, li.to_u64() + 1u64),
+            rect,
+            name: pname.clone(),
+            pascal_name: pname,
+            blend_mode: bmode,
+            blend_key: bkey,
+            opacity,
+            clipped: clip_raw != 0u8,
+            flags,
+            visible: (flags & LF_HIDDEN) == 0u8,
+            transparency_protected: (flags & LF_TRANSPARENCY_PROTECTED) != 0u8,
+            pixel_data_irrelevant: (flags & LF_BIT4_USEFUL) != 0u8 && (flags & LF_PIXEL_DATA_IRRELEVANT) != 0u8,
+            mask: move mask,
+            blend_ranges: move blend_ranges,
+            channels: move channels,
+            has_transparency: has_trans,
+            has_mask_channel: has_m2,
+            has_real_mask_channel: has_m3,
+            struct_order: order,
+        }
+
+        // Per-layer ALI blocks.
+        rd_parse_layer_ali(mut pr, cur, extra_end, header.version, order, options, mut layer, mut budget, mut meta_used, mut issues)?
+        cur = extra_end
+        layers.push(move layer)
+        li += 1u32
+    }
+
+    // Assign non-overlapping channel image data offsets immediately after records.
+    if total_ch_bytes > end - cur {
+        return .Err(PsdError.truncated("layer channel image data exceeds layer info section"))
+    }
+    let ch_cur = cur
+    let i: u64 = 0u64
+    while i < layers.len() {
+        let j: u64 = 0u64
+        while j < layers[i].channels.len() {
+            layers[i].channels[j].file_offset = ch_cur
+            ch_cur = psd_add_u64(ch_cur, layers[i].channels[j].data_len, "channel image offset")?
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(RdLayerInfoOut { layers: move layers, negative_count: neg })
+}
+
+// ---------------------------------------------------------------------------
+// Global trailing ALI parser (also drives TIFF tag `0x935C` / 37724)
+// ---------------------------------------------------------------------------
+
+priv fn rd_parse_global_ali(
+    mut pr: worker_proto.PagedReader,
+    start: u64,
+    end: u64,
+    expected_order: codec_io.ByteOrder,
+    options: PsdReadOptions,
+    mut d: PsdDocument,
+    mut budget: ForeignBudget,
+    mut meta_used: u64,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    let cur = start
+    let count: u32 = 0u32
+    while cur < end {
+        if end - cur < 12u64 {
+            if rd_is_all_zero_span(mut pr, cur, end)? { break }
+            return .Err(PsdError.truncated("truncated trailing global ALI block"))
+        }
+        if count >= PSD_MAX_GLOBAL_ALI {
+            return .Err(PsdError.limit("psd.global_ali_limit", "global ALI block count exceeds limit"))
+        }
+        let ah = rd_parse_ali_header(mut pr, cur, end, d.header.version, expected_order, options.block_order_mode, true, mut d.issues)?
+        let k = ah.key
+        let is_layr = codec_io.fourcc_eq(k, "Layr")
+        let is_lr16 = codec_io.fourcc_eq(k, "Lr16")
+        let is_lr32 = codec_io.fourcc_eq(k, "Lr32")
+        if is_layr || is_lr16 || is_lr32 {
+            let src_kind: LayerInfoSource = if is_lr16 { .Lr16 } else if is_lr32 { .Lr32 } else { .Layr }
+            let prefer = d.layer_info_source is .None
+                || (is_lr16 && d.header.depth == 16u16 && !(d.layer_info_source is .Lr16))
+                || (is_lr32 && d.header.depth == 32u16 && !(d.layer_info_source is .Lr32))
+            if !(d.layer_info_source is .None) {
+                push_psd_issue(mut d.issues, .Warning, "psd.duplicate_layer_info", codec_io.fourcc_to_str_lossy(k))
+            }
+            if prefer && ah.data_len > 0u64 {
+                let lio = rd_parse_layer_info_body(
+                    mut pr, ah.data_off, ah.data_off + ah.data_len,
+                    d.header, ah.order, options, mut budget, mut meta_used, mut d.issues,
+                )?
+                d.layers = move lio.layers
+                d.negative_layer_count = lio.negative_count
+                if lio.negative_count { d.has_merged_transparency = true }
+                d.layer_info_source = src_kind
+            }
+        } else if codec_io.fourcc_eq(k, "Mtrn") || codec_io.fourcc_eq(k, "Mt16") || codec_io.fourcc_eq(k, "Mt32") {
+            d.has_mtrn_marker = true
+            d.has_merged_transparency = true
+        } else {
+            rd_charge_meta(mut meta_used, 64u64, options.limits.max_meta_ram_bytes, "global ALI span")?
+            d.global_ali_spans.push(PsdRawBlockSpan {
+                scope: .GlobalAli,
+                is_8b64: ah.is_8b64,
+                is_u64_len: ah.is_u64_len,
+                order: ah.order,
+                key: k,
+                data_offset: ah.data_off,
+                data_len: ah.data_len,
+            })
+            if options.retain_foreign {
+                let bkind = if codec_io.fourcc_eq(k, "Patt") || codec_io.fourcc_eq(k, "Pat2") || codec_io.fourcc_eq(k, "Pat3") {
+                    codec_io.BLOB_PATTERN
+                } else if codec_io.fourcc_eq(k, "lnk2") || codec_io.fourcc_eq(k, "lnkD") || codec_io.fourcc_eq(k, "lnk3") || codec_io.fourcc_eq(k, "lnkE") {
+                    codec_io.BLOB_PLACED
+                } else {
+                    codec_io.BLOB_FOREIGN
+                }
+                let cm = ForeignCaptureMeta {
+                    scope: .GlobalAli,
+                    is_8b64: ah.is_8b64,
+                    key: k,
+                    blob_kind: bkind,
+                }
+                if capture_foreign_from_store(mut budget, pr.file_id, ah.data_off, ah.data_len, cm, mut d.issues)? is .Some(fb) {
+                    d.foreign_blocks.push(move fb)
+                }
+            }
+        }
+        cur = ah.next_off
+        count += 1u32
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Surface registration & working-set accounting
+// ---------------------------------------------------------------------------
+
+priv fn rd_surface_uncomp_bytes(w: u32, h: u32, fmt: doc.PixelFormat) -> u64 {
+    if w == 0u32 || h == 0u32 { return 0u64 }
+    let tx = (w.to_u64() - 1u64) / 256u64 + 1u64
+    let ty = (h.to_u64() - 1u64) / 256u64 + 1u64
+    std.u64.saturating_mul(std.u64.saturating_mul(tx, ty), fmt.tile_bytes())
+}
+
+priv fn rd_finalize_surfaces_and_limits(
+    mut d: PsdDocument,
+    options: PsdReadOptions,
+    budget: ForeignBudget,
+) -> Result<(), PsdError> {
+    d.foreign_dropped_blocks = budget.dropped_blocks
+    d.foreign_dropped_bytes = budget.dropped_bytes
+
+    // Validate iterative group hierarchy (strictly <= 120).
+    let tree = validate_group_hierarchy(d.layers.view_of(), options.limits.max_group_depth)?
+    if tree.unbalanced {
+        if options.strict_groups {
+            return .Err(PsdError.malformed("psd.unbalanced_group", "unbalanced lsct/lsdk group dividers"))
+        }
+        push_psd_issue(mut d.issues, .Warning, "psd.unbalanced_group", "lsct")
+    }
+    d.groups = move tree
+
+    let h = d.header
+    let fmt = surface_pixel_format(h.color_mode, h.depth)?
+    let mfmt = mask_pixel_format(h.depth)?
+    let def_c = default_pixel_for(fmt, 0u8)
+    let def_a = default_pixel_for(mfmt, 0u8)
+    let est: u64 = 0u64
+
+    let li: u64 = 0u64
+    while li < d.layers.len() {
+        let (lw, lh) = d.layers[li].rect.dims_checked(h.version.max_dim())?
+        let has_t = d.layers[li].has_transparency
+        if lw > 0u32 && lh > 0u32 {
+            if h.color_mode is .Multichannel {
+                let p: u16 = 0u16
+                while p < h.channels {
+                    let tag = d.alloc_surface(.LayerPlate, li.to_i32(), p, lw, lh, mfmt, .Opaque, def_a)?
+                    d.layers[li].plate_surface_tags.push(tag)
+                    est = std.u64.saturating_add(est, rd_surface_uncomp_bytes(lw, lh, mfmt))
+                    p += 1u16
+                }
+            } else {
+                let am: doc.AlphaMode = if has_t && fmt.has_inline_alpha() { .Straight } else { .Opaque }
+                let tag = d.alloc_surface(.LayerColor, li.to_i32(), 0u16, lw, lh, fmt, am, def_c)?
+                d.layers[li].surface_tag = tag
+                est = std.u64.saturating_add(est, rd_surface_uncomp_bytes(lw, lh, fmt))
+                if has_t && !fmt.has_inline_alpha() {
+                    let af = match fmt.alpha_plane_format() { .Some(f) => f, .None => mfmt }
+                    let atag = d.alloc_surface(.LayerAlpha, li.to_i32(), 0u16, lw, lh, af, .Opaque, def_a)?
+                    d.layers[li].alpha_surface_tag = atag
+                    est = std.u64.saturating_add(est, rd_surface_uncomp_bytes(lw, lh, af))
+                }
+            }
+        }
+        if d.layers[li].has_mask_channel {
+            if d.layers[li].mask.primary is .Some(pm) {
+                let (mw, mh) = pm.rect.dims_checked(h.version.max_dim())?
+                if mw > 0u32 && mh > 0u32 {
+                    let mdef = default_pixel_for(mfmt, pm.default_color)
+                    let mtag = d.alloc_surface(.LayerMask, li.to_i32(), 0u16, mw, mh, mfmt, .Opaque, mdef)?
+                    d.layers[li].mask_surface_tag = mtag
+                    est = std.u64.saturating_add(est, rd_surface_uncomp_bytes(mw, mh, mfmt))
+                }
+            }
+        }
+        if d.layers[li].has_real_mask_channel {
+            if d.layers[li].mask.real is .Some(rm) {
+                let (rw, rh) = rm.rect.dims_checked(h.version.max_dim())?
+                if rw > 0u32 && rh > 0u32 {
+                    let rdef = default_pixel_for(mfmt, rm.default_color)
+                    let rtag = d.alloc_surface(.LayerRealMask, li.to_i32(), 0u16, rw, rh, mfmt, .Opaque, rdef)?
+                    d.layers[li].real_mask_surface_tag = rtag
+                    est = std.u64.saturating_add(est, rd_surface_uncomp_bytes(rw, rh, mfmt))
+                }
+            }
+        }
+        li += 1u64
+    }
+
+    if d.has_composite_section {
+        let base_ch = h.color_mode.base_color_channels(h.channels)
+        let has_ma = d.has_merged_transparency
+            && h.color_mode.supports_merged_alpha()
+            && h.channels > base_ch
+        d.composite_has_merged_alpha = has_ma
+        if h.color_mode is .Multichannel {
+            let p: u16 = 0u16
+            while p < h.channels {
+                let tag = d.alloc_surface(.CompositePlate, -1i32, p, h.width, h.height, mfmt, .Opaque, def_a)?
+                d.composite_plate_tags.push(tag)
+                p += 1u16
+            }
+        } else {
+            let am: doc.AlphaMode = if has_ma && fmt.has_inline_alpha() { .Straight } else { .Opaque }
+            d.composite_surface_tag = d.alloc_surface(.CompositeColor, -1i32, 0u16, h.width, h.height, fmt, am, def_c)?
+            if has_ma && !fmt.has_inline_alpha() {
+                let af = match fmt.alpha_plane_format() { .Some(f) => f, .None => mfmt }
+                d.composite_alpha_surface_tag = d.alloc_surface(.CompositeAlpha, -1i32, 0u16, h.width, h.height, af, .Opaque, def_a)?
+            }
+            let extra_start = base_ch + (if has_ma { 1u16 } else { 0u16 })
+            let ec = extra_start
+            while ec < h.channels {
+                let etag = d.alloc_surface(.ExtraChannel, -1i32, ec, h.width, h.height, mfmt, .Opaque, def_a)?
+                d.extra_channel_tags.push(etag)
+                ec += 1u16
+            }
+        }
+        let will_decode_comp = match options.composite_mode {
+            .Always => true
+            .Never => false
+            .Auto => d.layers.is_empty() || h.color_mode is .Multichannel || !d.extra_channel_tags.is_empty()
+        }
+        if will_decode_comp {
+            if h.color_mode is .Multichannel {
+                let one = rd_surface_uncomp_bytes(h.width, h.height, mfmt)
+                est = std.u64.saturating_add(est, std.u64.saturating_mul(one, h.channels.to_u64()))
+            } else {
+                est = std.u64.saturating_add(est, rd_surface_uncomp_bytes(h.width, h.height, fmt))
+                if d.composite_alpha_surface_tag != 0u32 {
+                    est = std.u64.saturating_add(est, rd_surface_uncomp_bytes(h.width, h.height, mfmt))
+                }
+                let one_e = rd_surface_uncomp_bytes(h.width, h.height, mfmt)
+                est = std.u64.saturating_add(est, std.u64.saturating_mul(one_e, d.extra_channel_tags.len()))
+            }
+        }
+    }
+
+    if h.color_mode is .Cmyk && d.icc_span is .None {
+        push_psd_issue(mut d.issues, .Info, "psd.cmyk_untagged", "")
+    }
+    if h.color_mode is .Duotone {
+        push_psd_issue(mut d.issues, .Approx, "psd.duotone_preview_gray", "")
+    }
+
+    d.estimated_uncompressed_bytes = est
+    if options.limits.check_dimensions(h.width.to_u64(), h.height.to_u64(), false) is .Some(dh) {
+        if dh.blocking { return .Err(PsdError.limit("psd.dim_limit", dh.detail)) }
+        d.limit_hints.push(move dh)
+    }
+    if options.limits.check_file_size(d.file_bytes) is .Some(fh) {
+        if fh.blocking { return .Err(PsdError.limit("psd.file_size_limit", fh.detail)) }
+        d.limit_hints.push(move fh)
+    }
+    if options.limits.check_working_set(est, options.storage_free_bytes) is .Some(wh) {
+        if wh.blocking { return .Err(PsdError.limit("psd.working_set_limit", wh.detail)) }
+        d.limit_hints.push(move wh)
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Public Pass 1 & embedded TIFF entry points
+// ---------------------------------------------------------------------------
+
+/// Reads and validates only the 26-byte 8BPS header (zero page-cache allocation).
+pub fn probe_psd_header(
+    file_id: u32,
+    options: PsdReadOptions,
+) -> Result<PsdHeader, PsdError> needs { worker_proto.ByteStore } {
+    let fsize = match worker_proto.ByteStore.size(file_id) {
+        .Ok(n) => n
+        .Err(e) => return .Err(PsdError.io(e, "querying file size"))
+    }
+    if fsize < PSD_HEADER_BYTES {
+        return .Err(PsdError.truncated("file shorter than 26-byte 8BPS header"))
+    }
+    let buf: [u8; 26] = [0u8; 26]
+    match worker_proto.read_exact_at(file_id, 0u64, mut buf) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(PsdError.io(e, "reading 8BPS header"))
+    }
+    parse_header(buf, options.order, options.limits)
+}
+
+/// Pass 1: parses and validates all metadata and builds the channel-offset and
+/// surface index without decoding pixel planes (`O(layers)` RAM).
+pub fn inspect_psd(
+    file_id: u32,
+    options: PsdReadOptions,
+) -> Result<PsdDocument, PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    let file_len = match worker_proto.ByteStore.size(file_id) {
+        .Ok(n) => n
+        .Err(e) => return .Err(PsdError.io(e, "querying file size"))
+    }
+    if file_len < PSD_HEADER_BYTES {
+        return .Err(PsdError.truncated("file shorter than 26-byte 8BPS header"))
+    }
+    if options.limits.check_file_size(file_len) is .Some(fh) {
+        if fh.blocking { return .Err(PsdError.limit("psd.file_size_limit", fh.detail)) }
+    }
+    let pr = match worker_proto.PagedReader.open(file_id) {
+        .Ok(r) => r
+        .Err(e) => return .Err(PsdError.io(e, "opening PagedReader"))
+    }
+    let order = options.order
+    let hbuf: [u8; 26] = [0u8; 26]
+    rd_read_exact(mut pr, 0u64, mut hbuf, "reading 8BPS header")?
+    let header = parse_header(hbuf, order, options.limits)?
+
+    let d = PsdDocument { header, file_bytes: file_len, order }
+    let budget = ForeignBudget.new(options.limits.max_foreign_bytes, options.max_foreign_blocks)
+    let meta_used: u64 = 0u64
+    let cur: u64 = PSD_HEADER_BYTES
+
+    // Section 2: Color Mode Data (u32 length in both v1 and v2).
+    if file_len - cur < 4u64 {
+        return .Err(PsdError.truncated("missing Section 2 color mode data length"))
+    }
+    let cm_len = rd_u32(mut pr, cur, order, "reading Section 2 length")?.to_u64()
+    cur += 4u64
+    let cm_end = psd_add_u64(cur, cm_len, "Section 2 end")?
+    if cm_end > file_len {
+        return .Err(PsdError.truncated("Section 2 exceeds file length"))
+    }
+    match header.color_mode {
+        .Indexed => {
+            if cm_len != PSD_INDEXED_PALETTE_BYTES {
+                return .Err(PsdError.malformed("psd.bad_palette_len", "Indexed color mode data must be 768 bytes"))
+            }
+            let pal = rd_read_vec(mut pr, cur, 768u64, 768u64, "reading Indexed palette")?
+            let pv = pal.view_of()
+            let i: u64 = 0u64
+            while i < 256u64 {
+                d.indexed_palette.push(geom.Color.new(
+                    pv[i].to_f32() / 255.0f32,
+                    pv[256u64 + i].to_f32() / 255.0f32,
+                    pv[512u64 + i].to_f32() / 255.0f32,
+                    1.0f32,
+                ))
+                i += 1u64
+            }
+            d.indexed_rgb_planar = move pal
+        }
+        .Duotone => {
+            if cm_len > 0u64 {
+                if cm_len <= doc.MAX_COLOR_MODE_DATA_BYTES {
+                    d.color_mode_data = rd_read_vec(mut pr, cur, cm_len, doc.MAX_COLOR_MODE_DATA_BYTES, "reading Duotone data")?
+                    rd_charge_meta(mut meta_used, cm_len, options.limits.max_meta_ram_bytes, "duotone color mode data")?
+                }
+                if options.retain_foreign {
+                    let cm = ForeignCaptureMeta { scope: .ColorModeData, blob_kind: codec_io.BLOB_FOREIGN }
+                    if capture_foreign_from_store(mut budget, file_id, cur, cm_len, cm, mut d.issues)? is .Some(fb) {
+                        d.foreign_blocks.push(move fb)
+                    }
+                }
+            }
+        }
+        _ => {
+            if cm_len != 0u64 {
+                if header.depth != 32u16 {
+                    return .Err(PsdError.malformed("psd.unexpected_color_mode_data", "Section 2 must be empty for this color mode"))
+                }
+                if cm_len > doc.MAX_COLOR_MODE_DATA_BYTES {
+                    return .Err(PsdError.limit("psd.cm_len_limit", "32-bit HDR toning data exceeds maximum size"))
+                }
+                if cm_len < 4u64 {
+                    return .Err(PsdError.malformed("psd.unexpected_color_mode_data", "32-bit Section 2 data shorter than hdrt signature"))
+                }
+                let cm_sig: [u8; 4] = [0u8; 4]
+                rd_read_exact(mut pr, cur, mut cm_sig, "reading 32-bit Section 2 signature")?
+                if !codec_io.fourcc_eq(order.load_fourcc(cm_sig, 0u64), "hdrt") {
+                    return .Err(PsdError.malformed("psd.unexpected_color_mode_data", "32-bit Section 2 data must begin with hdrt"))
+                }
+                d.color_mode_data = rd_read_vec(mut pr, cur, cm_len, doc.MAX_COLOR_MODE_DATA_BYTES, "reading 32-bit HDR toning data")?
+                rd_charge_meta(mut meta_used, cm_len, options.limits.max_meta_ram_bytes, "HDR toning color mode data")?
+                if options.retain_foreign {
+                    let cm = ForeignCaptureMeta { scope: .ColorModeData, blob_kind: codec_io.BLOB_FOREIGN }
+                    if capture_foreign_from_store(mut budget, file_id, cur, cm_len, cm, mut d.issues)? is .Some(fb) {
+                        d.foreign_blocks.push(move fb)
+                    }
+                }
+            }
+        }
+    }
+    cur = cm_end
+
+    // Section 3: Image Resources (u32 length in both v1 and v2).
+    if file_len - cur < 4u64 {
+        return .Err(PsdError.truncated("missing Section 3 image resources length"))
+    }
+    let res_len = rd_u32(mut pr, cur, order, "reading Section 3 length")?.to_u64()
+    cur += 4u64
+    let res_end = psd_add_u64(cur, res_len, "Section 3 end")?
+    if res_end > file_len {
+        return .Err(PsdError.truncated("Section 3 exceeds file length"))
+    }
+    if res_len > 0u64 {
+        let rs = rd_parse_resources_inner(mut pr, cur, res_len, order, options, mut budget, mut meta_used, mut d.issues)?
+        d.resource_spans = move rs.spans
+        d.indexed_count = rs.indexed_count
+        d.indexed_transparent = rs.indexed_transparent
+        d.has_real_merged_data = rs.has_real_merged_data
+        d.icc_span = move rs.icc_span
+        let rfb = move rs.foreign_blocks
+        let ri: u64 = 0u64
+        while ri < rfb.len() {
+            d.foreign_blocks.push(clone_foreign_block(rfb[ri]))
+            ri += 1u64
+        }
+        if header.color_mode is .Indexed && d.indexed_transparent >= 0i16 {
+            let ti = d.indexed_transparent.to_u64()
+            if ti < d.indexed_palette.len() {
+                d.indexed_palette[ti].a = 0.0f32
+            }
+        }
+    }
+    cur = res_end
+
+    // Section 4: Layer and Mask Info (u32 v1 / u64 v2).
+    let lfb = header.version.len_field_bytes()
+    if file_len - cur < lfb {
+        return .Err(PsdError.truncated("missing Section 4 length"))
+    }
+    let sec4_len = rd_var_len(mut pr, cur, header.version, order, "reading Section 4 length")?
+    cur += lfb
+    let sec4_end = psd_add_u64(cur, sec4_len, "Section 4 end")?
+    if sec4_end > file_len {
+        return .Err(PsdError.truncated("Section 4 exceeds file length"))
+    }
+    if sec4_len > 0u64 {
+        if sec4_end - cur < lfb {
+            return .Err(PsdError.truncated("missing Section 4.1 layer info length"))
+        }
+        let li_len = rd_var_len(mut pr, cur, header.version, order, "reading Layer Info length")?
+        cur += lfb
+        let li_end = psd_add_u64(cur, li_len, "Layer Info end")?
+        if li_end > sec4_end {
+            return .Err(PsdError.truncated("Section 4.1 layer info exceeds Section 4"))
+        }
+        if li_len > 0u64 {
+            let lio = rd_parse_layer_info_body(mut pr, cur, li_end, header, order, options, mut budget, mut meta_used, mut d.issues)?
+            d.layers = move lio.layers
+            d.negative_layer_count = lio.negative_count
+            if lio.negative_count { d.has_merged_transparency = true }
+            d.layer_info_source = .Section4
+        }
+        cur = li_end
+        if (li_len & 1u64) != 0u64 && cur < sec4_end {
+            cur += 1u64
+        }
+
+        // Section 4.2: Global Layer Mask Info (always u32 length, even in PSB).
+        if sec4_end - cur >= 4u64 {
+            let gm_len = rd_u32(mut pr, cur, order, "reading global layer mask length")?.to_u64()
+            cur += 4u64
+            let gm_end = psd_add_u64(cur, gm_len, "global layer mask end")?
+            if gm_end > sec4_end {
+                return .Err(PsdError.truncated("global layer mask exceeds Section 4"))
+            }
+            if gm_len >= 13u64 {
+                let gmb: [u8; 13] = [0u8; 13]
+                rd_read_exact(mut pr, cur, mut gmb, "reading global layer mask")?
+                let col = match codec_io.Color10.from_bytes(gmb, 0u64, order) {
+                    .Ok(c) => c
+                    .Err(m) => return .Err(PsdError.malformed("psd.bad_global_mask", m))
+                }
+                d.global_mask = .Some(PsdGlobalMaskInfo {
+                    overlay_color: col,
+                    opacity: order.load_u16(gmb, 10u64),
+                    kind: gmb[12u64],
+                })
+            }
+            cur = gm_end
+        }
+
+        // Section 4.3: Global trailing ALI (Lr16/Lr32/Layr/Mtrn/Patt/lnk2/...).
+        if cur < sec4_end {
+            rd_parse_global_ali(mut pr, cur, sec4_end, order, options, mut d, mut budget, mut meta_used)?
+        }
+    }
+    cur = sec4_end
+
+    // Section 5: Composite Image Data (runs to EOF).
+    if file_len - cur < 2u64 {
+        return .Err(PsdError.truncated("missing Section 5 composite compression code"))
+    }
+    let comp_raw = rd_u16(mut pr, cur, order, "reading Section 5 compression")?
+    let .Some(comp) = PsdCompression.from_u16(comp_raw) else {
+        return .Err(PsdError.unsupported("psd.bad_compression", "unsupported Section 5 compression code"))
+    }
+    let c_off = cur + 2u64
+    let c_len = file_len - c_off
+    let rb = match codec_io.plane_row_bytes(header.width.to_u64(), header.depth) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.unsupported("psd.bad_depth", m))
+    }
+    let total_rows = psd_mul_u64(header.channels.to_u64(), header.height.to_u64(), "Section 5 rows")?
+    match comp {
+        .Raw => {
+            let need = psd_mul_u64(total_rows, rb, "Section 5 raw bytes")?
+            if c_len < need {
+                return .Err(PsdError.truncated("Section 5 raw composite truncated"))
+            }
+        }
+        .Rle => {
+            let need = psd_mul_u64(total_rows, header.version.rle_count_bytes(), "Section 5 RLE table")?
+            if c_len < need {
+                return .Err(PsdError.truncated("Section 5 RLE row-count table truncated"))
+            }
+        }
+        .Zip | .ZipPredict => {
+            if c_len < 6u64 {
+                return .Err(PsdError.truncated("Section 5 zlib composite shorter than 6 bytes"))
+            }
+        }
+    }
+    d.has_composite_section = true
+    d.composite_offset = c_off
+    d.composite_len = c_len
+    d.composite_comp = comp
+
+    rd_finalize_surfaces_and_limits(mut d, options, budget)?
+    .Ok(move d)
+}
+
+/// Parses 4-byte-aligned embedded layer tagged blocks (TIFF tag `0x935C` / 37724,
+/// after the 36-byte ASCII header) using `order` and per-block `8BIM`/`MIB8`
+/// signature detection (B-C6). Decode layers afterwards with `decode_psd_layer`.
+pub fn read_embedded_layer_blocks(
+    file_id: u32,
+    offset: u64,
+    len: u64,
+    header: PsdHeader,
+    order: codec_io.ByteOrder,
+    options: PsdReadOptions,
+) -> Result<PsdDocument, PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    validate_header(header)?
+    let pr = match worker_proto.PagedReader.open(file_id) {
+        .Ok(r) => r
+        .Err(e) => return .Err(PsdError.io(e, "opening PagedReader for embedded layer blocks"))
+    }
+    let end = psd_add_u64(offset, len, "embedded layer blocks end")?
+    if end > pr.file_len {
+        return .Err(PsdError.truncated("embedded layer blocks exceed file length"))
+    }
+    let eff = PsdReadOptions {
+        order,
+        block_order_mode: .PerBlock,
+        limits: clone_codec_limits(options.limits),
+        decode_limits: options.decode_limits,
+        storage_free_bytes: options.storage_free_bytes,
+        scratch_file_id: options.scratch_file_id,
+        decode_layers: options.decode_layers,
+        composite_mode: .Never,
+        unmatte_composite: options.unmatte_composite,
+        emit_default_solid_tiles: options.emit_default_solid_tiles,
+        bdt_codec: options.bdt_codec,
+        float_sanitize: options.float_sanitize,
+        retain_foreign: options.retain_foreign,
+        max_foreign_blocks: options.max_foreign_blocks,
+        enforce_channel_ratio: options.enforce_channel_ratio,
+        strict_groups: options.strict_groups,
+        prefer_scratch_for_zip_composite: options.prefer_scratch_for_zip_composite,
+        band_ram_bytes: options.band_ram_bytes,
+        parse_tagged_blocks: options.parse_tagged_blocks,
+        stream_linked_blobs: options.stream_linked_blobs,
+        strict_tagged_blocks: options.strict_tagged_blocks,
+    }
+    let d = PsdDocument { header, file_bytes: pr.file_len, order, has_composite_section: false }
+    let budget = ForeignBudget.new(eff.limits.max_foreign_bytes, eff.max_foreign_blocks)
+    let meta_used: u64 = 0u64
+    rd_parse_global_ali(mut pr, offset, end, order, eff, mut d, mut budget, mut meta_used)?
+    rd_finalize_surfaces_and_limits(mut d, eff, budget)?
+    .Ok(move d)
+}
+
+// ---------------------------------------------------------------------------
+// Public Pass 2 pixel decoders (layer, composite, and full `read_psd`)
+// ---------------------------------------------------------------------------
+
+priv fn rd_validate_empty_channel(
+    file_id: u32,
+    span: PsdChannelSpan,
+    height: u32,
+    version: PsdVersion,
+    order: codec_io.ByteOrder,
+    options: PsdReadOptions,
+) -> Result<PsdCompression, PsdError> needs { worker_proto.ByteStore } {
+    if span.data_len == 0u64 {
+        return .Ok(.Raw)
+    }
+    if span.data_len < 2u64 {
+        return .Err(PsdError.truncated("empty channel missing 2-byte compression code"))
+    }
+    let cb: [u8; 2] = [0u8; 2]
+    match worker_proto.read_exact_at(file_id, span.file_offset, mut cb) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(PsdError.io(e, "reading empty channel compression"))
+    }
+    let .Some(comp) = PsdCompression.from_u16(order.load_u16(cb, 0u64)) else {
+        return .Err(PsdError.unsupported("psd.bad_compression", "unsupported empty channel compression"))
+    }
+    let plen = span.data_len - 2u64
+    match comp {
+        .Raw => {
+            if plen != 0u64 {
+                return .Err(PsdError.malformed("psd.raw_len_mismatch", "empty raw channel has non-zero payload"))
+            }
+        }
+        .Rle => {
+            let tbytes = std.u64.saturating_mul(height.to_u64(), version.rle_count_bytes())
+            if plen != 0u64 && plen != tbytes {
+                return .Err(PsdError.malformed("psd.rle_empty_len", "empty RLE channel has unexpected payload length"))
+            }
+        }
+        .Zip | .ZipPredict => {
+            if plen > 0u64 {
+                let zr = ChannelRowReader.open_zip(
+                    file_id, span.file_offset + 2u64, plen, 0u32, 0u64, 8u16,
+                    false, options.limits.max_zlib_blocks, 0u32, options.limits.inflate_ratio_min_out,
+                )?
+                zr.finish()?
+            }
+        }
+    }
+    .Ok(comp)
+}
+
+priv fn rd_set_channel_comp(mut layer: PsdLayerMeta, id: i16, comp: PsdCompression) {
+    let i: u64 = 0u64
+    while i < layer.channels.len() {
+        if layer.channels[i].id == id {
+            layer.channels[i].comp = .Some(comp)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn rd_decode_layer_with_counter(
+    file_id: u32,
+    mut d: PsdDocument,
+    layer_idx: u64,
+    options: PsdReadOptions,
+    mut total_emitted: u64,
+) -> Result<PsdDecodeStats, PsdError> needs { worker_proto.ByteStore, TileSink } {
+    if layer_idx >= d.layers.len() {
+        return .Err(PsdError.malformed("psd.bad_layer_index", "layer_idx out of range"))
+    }
+    let h = d.header
+    let fmt = surface_pixel_format(h.color_mode, h.depth)?
+    let mfmt = mask_pixel_format(h.depth)?
+    let sorder = d.layers[layer_idx].struct_order
+    let (lw, lh) = d.layers[layer_idx].rect.dims_checked(h.version.max_dim())?
+    let stats = PsdDecodeStats {}
+
+    if lw == 0u32 || lh == 0u32 {
+        let ci: u64 = 0u64
+        while ci < d.layers[layer_idx].channels.len() {
+            let sp = d.layers[layer_idx].channels[ci]
+            if sp.id >= CH_TRANSPARENCY {
+                let comp = rd_validate_empty_channel(file_id, sp, lh, h.version, sorder, options)?
+                d.layers[layer_idx].channels[ci].comp = .Some(comp)
+            }
+            ci += 1u64
+        }
+    } else if h.color_mode is .Multichannel {
+        let p: u16 = 0u16
+        while p < h.channels {
+            let .Some(sp) = d.layers[layer_idx].find_channel(p.to_i16()) else {
+                return .Err(PsdError.malformed("psd.missing_channel", "Multichannel layer missing plate channel"))
+            }
+            let (r, comp) = open_layer_channel_reader(file_id, sp, lw, lh, h.depth, h.version, sorder, options)?
+            rd_set_channel_comp(mut d.layers[layer_idx], p.to_i16(), comp)
+            let tag = d.layers[layer_idx].plate_surface_tags[p.to_u64()]
+            let ps = decode_single_plane_rows(
+                mut r,
+                SinglePlaneDecodeSpec {
+                    surface_tag: tag,
+                    width: lw,
+                    height: lh,
+                    depth: h.depth,
+                    fmt: mfmt,
+                    default_px: default_pixel_for(mfmt, 0u8),
+                    invert: true,
+                },
+                options,
+                mut total_emitted,
+            )?
+            r.finish()?
+            d.record_surface_stats(tag, ps.emitted_tiles, ps.solid_tiles, ps.omitted_default_tiles)
+            rd_add_stats(mut stats, ps)
+            p += 1u16
+        }
+    } else {
+        let n_color = h.color_mode.min_channels()
+        let readers: Vec<ChannelRowReader> = []
+        let c: u16 = 0u16
+        while c < n_color {
+            let .Some(sp) = d.layers[layer_idx].find_channel(c.to_i16()) else {
+                return .Err(PsdError.malformed("psd.missing_channel", "layer missing required color channel"))
+            }
+            let (r, comp) = open_layer_channel_reader(file_id, sp, lw, lh, h.depth, h.version, sorder, options)?
+            rd_set_channel_comp(mut d.layers[layer_idx], c.to_i16(), comp)
+            readers.push(move r)
+            c += 1u16
+        }
+        let has_t = d.layers[layer_idx].has_transparency
+        if has_t {
+            let .Some(asp) = d.layers[layer_idx].find_channel(CH_TRANSPARENCY) else {
+                return .Err(PsdError.malformed("psd.missing_channel", "layer missing channel -1"))
+            }
+            let (ar, acomp) = open_layer_channel_reader(file_id, asp, lw, lh, h.depth, h.version, sorder, options)?
+            rd_set_channel_comp(mut d.layers[layer_idx], CH_TRANSPARENCY, acomp)
+            readers.push(move ar)
+        }
+        let af_opt: Option<doc.PixelFormat> = if has_t && !fmt.has_inline_alpha() {
+            .Some(match fmt.alpha_plane_format() { .Some(f) => f, .None => mfmt })
+        } else {
+            .None
+        }
+        let ctag = d.layers[layer_idx].surface_tag
+        let atag = d.layers[layer_idx].alpha_surface_tag
+        let am: doc.AlphaMode = if has_t && fmt.has_inline_alpha() { .Straight } else { .Opaque }
+        let res = decode_color_surface(
+            mut readers,
+            ColorSurfaceDecodeSpec {
+                surface_tag: ctag,
+                alpha_surface_tag: atag,
+                width: lw,
+                height: lh,
+                depth: h.depth,
+                mode: h.color_mode,
+                fmt,
+                alpha_fmt: af_opt,
+                alpha_mode: am,
+                has_alpha_reader: has_t,
+                unmatte_white: false, // Layer channels are straight (unpremultiplied).
+                default_px: default_pixel_for(fmt, 0u8),
+                alpha_default_px: default_pixel_for(mfmt, 0u8),
+            },
+            options,
+            mut total_emitted,
+        )?
+        d.record_surface_stats(ctag, res.color.emitted_tiles, res.color.solid_tiles, res.color.omitted_default_tiles)
+        rd_add_stats(mut stats, res.color)
+        if atag != 0u32 {
+            d.record_surface_stats(atag, res.alpha.emitted_tiles, res.alpha.solid_tiles, res.alpha.omitted_default_tiles)
+            rd_add_stats(mut stats, res.alpha)
+        }
+    }
+
+    // Channel -2 (primary mask: user mask, or rasterized vector/combined mask).
+    if d.layers[layer_idx].has_mask_channel {
+        if d.layers[layer_idx].find_channel(CH_USER_MASK) is .Some(msp) {
+            if d.layers[layer_idx].mask.primary is .Some(pm) {
+                let (mw, mh) = pm.rect.dims_checked(h.version.max_dim())?
+                if mw == 0u32 || mh == 0u32 {
+                    let comp = rd_validate_empty_channel(file_id, msp, mh, h.version, sorder, options)?
+                    rd_set_channel_comp(mut d.layers[layer_idx], CH_USER_MASK, comp)
+                } else {
+                    let (mr, comp) = open_layer_channel_reader(file_id, msp, mw, mh, h.depth, h.version, sorder, options)?
+                    rd_set_channel_comp(mut d.layers[layer_idx], CH_USER_MASK, comp)
+                    let mtag = d.layers[layer_idx].mask_surface_tag
+                    let ms = decode_single_plane_rows(
+                        mut mr,
+                        SinglePlaneDecodeSpec {
+                            surface_tag: mtag,
+                            width: mw,
+                            height: mh,
+                            depth: h.depth,
+                            fmt: mfmt,
+                            default_px: default_pixel_for(mfmt, pm.default_color),
+                        },
+                        options,
+                        mut total_emitted,
+                    )?
+                    mr.finish()?
+                    d.record_surface_stats(mtag, ms.emitted_tiles, ms.solid_tiles, ms.omitted_default_tiles)
+                    rd_add_stats(mut stats, ms)
+                }
+            } else {
+                let comp = rd_validate_empty_channel(file_id, msp, 0u32, h.version, sorder, options)?
+                rd_set_channel_comp(mut d.layers[layer_idx], CH_USER_MASK, comp)
+            }
+        }
+    }
+
+    // Channel -3 (real user-supplied mask, B-M21).
+    if d.layers[layer_idx].has_real_mask_channel {
+        if d.layers[layer_idx].find_channel(CH_REAL_MASK) is .Some(rsp) {
+            let .Some(rm) = d.layers[layer_idx].mask.real else {
+                return .Err(PsdError.malformed("psd.missing_real_mask", "channel -3 missing real mask header"))
+            }
+            let (rw, rh) = rm.rect.dims_checked(h.version.max_dim())?
+            if rw == 0u32 || rh == 0u32 {
+                let comp = rd_validate_empty_channel(file_id, rsp, rh, h.version, sorder, options)?
+                rd_set_channel_comp(mut d.layers[layer_idx], CH_REAL_MASK, comp)
+            } else {
+                let (rr, comp) = open_layer_channel_reader(file_id, rsp, rw, rh, h.depth, h.version, sorder, options)?
+                rd_set_channel_comp(mut d.layers[layer_idx], CH_REAL_MASK, comp)
+                let rtag = d.layers[layer_idx].real_mask_surface_tag
+                let rs = decode_single_plane_rows(
+                    mut rr,
+                    SinglePlaneDecodeSpec {
+                        surface_tag: rtag,
+                        width: rw,
+                        height: rh,
+                        depth: h.depth,
+                        fmt: mfmt,
+                        default_px: default_pixel_for(mfmt, rm.default_color),
+                    },
+                    options,
+                    mut total_emitted,
+                )?
+                rr.finish()?
+                d.record_surface_stats(rtag, rs.emitted_tiles, rs.solid_tiles, rs.omitted_default_tiles)
+                rd_add_stats(mut stats, rs)
+            }
+        }
+    }
+
+    if stats.non_finite_floats > 0u64 {
+        d.non_finite_float_count = std.u64.saturating_add(d.non_finite_float_count, stats.non_finite_floats)
+        let add32 = if stats.non_finite_floats > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { stats.non_finite_floats.to_u32() }
+        push_psd_issue(mut d.issues, .Warning, "psd.non_finite_float", "", add32)
+    }
+    .Ok(stats)
+}
+
+/// Decodes a single indexed layer's color, alpha, and mask (`-2`/`-3`) channels
+/// to `TileSink` as `BDT2` tiles. Suitable for cooperative `bdw_step` yielding.
+pub fn decode_psd_layer(
+    file_id: u32,
+    mut doc_meta: PsdDocument,
+    layer_idx: u64,
+    options: PsdReadOptions,
+) -> Result<PsdDecodeStats, PsdError> needs { worker_proto.ByteStore, TileSink } {
+    let total_emitted: u64 = 0u64
+    rd_decode_layer_with_counter(file_id, mut doc_meta, layer_idx, options, mut total_emitted)
+}
+
+priv fn rd_decode_composite_with_counter(
+    file_id: u32,
+    mut d: PsdDocument,
+    options: PsdReadOptions,
+    mut total_emitted: u64,
+) -> Result<PsdDecodeStats, PsdError> needs { worker_proto.ByteStore, TileSink } {
+    if !d.has_composite_section {
+        return .Ok(PsdDecodeStats {})
+    }
+    let h = d.header
+    let fmt = surface_pixel_format(h.color_mode, h.depth)?
+    let mfmt = mask_pixel_format(h.depth)?
+    let rb = match codec_io.plane_row_bytes(h.width.to_u64(), h.depth) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.unsupported("psd.bad_depth", m))
+    }
+    let plane_bytes = psd_mul_u64(rb, h.height.to_u64(), "composite plane bytes")?
+    let base_ch = h.color_mode.base_color_channels(h.channels).to_u64()
+    let has_ma = d.composite_has_merged_alpha
+    let n_ch = h.channels.to_u64()
+    let interleave = if h.color_mode is .Multichannel { 0u64 } else { base_ch + (if has_ma { 1u64 } else { 0u64 }) }
+    let c_off = d.composite_offset
+    let c_len = d.composite_len
+    let c_end = psd_add_u64(c_off, c_len, "composite end")?
+    let order = d.order
+    let stats = PsdDecodeStats {}
+    let af_opt: Option<doc.PixelFormat> = if has_ma && !fmt.has_inline_alpha() {
+        .Some(match fmt.alpha_plane_format() { .Some(f) => f, .None => mfmt })
+    } else {
+        .None
+    }
+    let am: doc.AlphaMode = if has_ma && fmt.has_inline_alpha() { .Straight } else { .Opaque }
+    let def_c = default_pixel_for(fmt, 0u8)
+    let def_m = default_pixel_for(mfmt, 0u8)
+
+    match d.composite_comp {
+        .Raw => {
+            if h.color_mode is .Multichannel {
+                let p: u64 = 0u64
+                while p < n_ch {
+                    let r = ChannelRowReader.open_raw(file_id, c_off + p * plane_bytes, plane_bytes, h.width, h.height, h.depth, true)?
+                    let tag = d.composite_plate_tags[p]
+                    let ps = decode_single_plane_rows(
+                        mut r,
+                        SinglePlaneDecodeSpec { surface_tag: tag, width: h.width, height: h.height, depth: h.depth, fmt: mfmt, default_px: def_m, invert: true },
+                        options, mut total_emitted,
+                    )?
+                    r.finish()?
+                    d.record_surface_stats(tag, ps.emitted_tiles, ps.solid_tiles, ps.omitted_default_tiles)
+                    rd_add_stats(mut stats, ps)
+                    p += 1u64
+                }
+            } else {
+                let readers: Vec<ChannelRowReader> = []
+                let p: u64 = 0u64
+                while p < interleave {
+                    readers.push(ChannelRowReader.open_raw(file_id, c_off + p * plane_bytes, plane_bytes, h.width, h.height, h.depth, true)?)
+                    p += 1u64
+                }
+                let res = decode_color_surface(
+                    mut readers,
+                    ColorSurfaceDecodeSpec {
+                        surface_tag: d.composite_surface_tag,
+                        alpha_surface_tag: d.composite_alpha_surface_tag,
+                        width: h.width, height: h.height, depth: h.depth,
+                        mode: h.color_mode, fmt, alpha_fmt: af_opt, alpha_mode: am,
+                        has_alpha_reader: has_ma,
+                        unmatte_white: has_ma && options.unmatte_composite,
+                        default_px: def_c, alpha_default_px: def_m,
+                    },
+                    options, mut total_emitted,
+                )?
+                d.record_surface_stats(d.composite_surface_tag, res.color.emitted_tiles, res.color.solid_tiles, res.color.omitted_default_tiles)
+                rd_add_stats(mut stats, res.color)
+                if d.composite_alpha_surface_tag != 0u32 {
+                    d.record_surface_stats(d.composite_alpha_surface_tag, res.alpha.emitted_tiles, res.alpha.solid_tiles, res.alpha.omitted_default_tiles)
+                    rd_add_stats(mut stats, res.alpha)
+                }
+                let ei: u64 = 0u64
+                while ei < d.extra_channel_tags.len() {
+                    let ch_i = interleave + ei
+                    let r = ChannelRowReader.open_raw(file_id, c_off + ch_i * plane_bytes, plane_bytes, h.width, h.height, h.depth, true)?
+                    let tag = d.extra_channel_tags[ei]
+                    let es = decode_single_plane_rows(
+                        mut r,
+                        SinglePlaneDecodeSpec { surface_tag: tag, width: h.width, height: h.height, depth: h.depth, fmt: mfmt, default_px: def_m },
+                        options, mut total_emitted,
+                    )?
+                    r.finish()?
+                    d.record_surface_stats(tag, es.emitted_tiles, es.solid_tiles, es.omitted_default_tiles)
+                    rd_add_stats(mut stats, es)
+                    ei += 1u64
+                }
+            }
+        }
+        .Rle => {
+            let cb = h.version.rle_count_bytes()
+            let t_per_plane = psd_mul_u64(h.height.to_u64(), cb, "Sec 5 RLE plane table")?
+            let t_total = psd_mul_u64(t_per_plane, n_ch, "Sec 5 RLE total table")?
+            let data_start = psd_add_u64(c_off, t_total, "Sec 5 RLE data start")?
+            let offs = sum_rle_plane_offsets(file_id, c_off, h.channels, h.height, h.version, order, data_start, c_end)?
+            let bram = options.effective_band_ram()
+            if h.color_mode is .Multichannel {
+                let p: u64 = 0u64
+                while p < n_ch {
+                    let r = ChannelRowReader.open_rle(file_id, c_off + p * t_per_plane, offs[p], offs[p + 1u64], h.width, h.height, h.depth, h.version, order, bram)?
+                    let tag = d.composite_plate_tags[p]
+                    let ps = decode_single_plane_rows(
+                        mut r,
+                        SinglePlaneDecodeSpec { surface_tag: tag, width: h.width, height: h.height, depth: h.depth, fmt: mfmt, default_px: def_m, invert: true },
+                        options, mut total_emitted,
+                    )?
+                    r.finish()?
+                    d.record_surface_stats(tag, ps.emitted_tiles, ps.solid_tiles, ps.omitted_default_tiles)
+                    rd_add_stats(mut stats, ps)
+                    p += 1u64
+                }
+            } else {
+                let readers: Vec<ChannelRowReader> = []
+                let p: u64 = 0u64
+                while p < interleave {
+                    readers.push(ChannelRowReader.open_rle(file_id, c_off + p * t_per_plane, offs[p], offs[p + 1u64], h.width, h.height, h.depth, h.version, order, bram)?)
+                    p += 1u64
+                }
+                let res = decode_color_surface(
+                    mut readers,
+                    ColorSurfaceDecodeSpec {
+                        surface_tag: d.composite_surface_tag,
+                        alpha_surface_tag: d.composite_alpha_surface_tag,
+                        width: h.width, height: h.height, depth: h.depth,
+                        mode: h.color_mode, fmt, alpha_fmt: af_opt, alpha_mode: am,
+                        has_alpha_reader: has_ma,
+                        unmatte_white: has_ma && options.unmatte_composite,
+                        default_px: def_c, alpha_default_px: def_m,
+                    },
+                    options, mut total_emitted,
+                )?
+                d.record_surface_stats(d.composite_surface_tag, res.color.emitted_tiles, res.color.solid_tiles, res.color.omitted_default_tiles)
+                rd_add_stats(mut stats, res.color)
+                if d.composite_alpha_surface_tag != 0u32 {
+                    d.record_surface_stats(d.composite_alpha_surface_tag, res.alpha.emitted_tiles, res.alpha.solid_tiles, res.alpha.omitted_default_tiles)
+                    rd_add_stats(mut stats, res.alpha)
+                }
+                let ei: u64 = 0u64
+                while ei < d.extra_channel_tags.len() {
+                    let ch_i = interleave + ei
+                    let r = ChannelRowReader.open_rle(file_id, c_off + ch_i * t_per_plane, offs[ch_i], offs[ch_i + 1u64], h.width, h.height, h.depth, h.version, order, bram)?
+                    let tag = d.extra_channel_tags[ei]
+                    let es = decode_single_plane_rows(
+                        mut r,
+                        SinglePlaneDecodeSpec { surface_tag: tag, width: h.width, height: h.height, depth: h.depth, fmt: mfmt, default_px: def_m },
+                        options, mut total_emitted,
+                    )?
+                    r.finish()?
+                    d.record_surface_stats(tag, es.emitted_tiles, es.solid_tiles, es.omitted_default_tiles)
+                    rd_add_stats(mut stats, es)
+                    ei += 1u64
+                }
+            }
+        }
+        .Zip | .ZipPredict => {
+            // B-M22: Section 5 ZIP is ONE continuous RFC 1950 stream covering
+            // all `channels * height` rows. Decode strictly plane by plane!
+            let total_rows = psd_mul_u64(n_ch, h.height.to_u64(), "Sec 5 ZIP total rows")?
+            let ratio = if options.enforce_channel_ratio { options.limits.max_inflate_ratio } else { 0u32 }
+            let zr = ChannelRowReader.open_zip(
+                file_id, c_off, c_len, h.width, total_rows, h.depth,
+                d.composite_comp is .ZipPredict, options.limits.max_zlib_blocks,
+                ratio, options.limits.inflate_ratio_min_out,
+            )?
+            if h.color_mode is .Multichannel {
+                let p: u64 = 0u64
+                while p < n_ch {
+                    let tag = d.composite_plate_tags[p]
+                    let ps = decode_single_plane_rows(
+                        mut zr,
+                        SinglePlaneDecodeSpec { surface_tag: tag, width: h.width, height: h.height, depth: h.depth, fmt: mfmt, default_px: def_m, invert: true },
+                        options, mut total_emitted,
+                    )?
+                    d.record_surface_stats(tag, ps.emitted_tiles, ps.solid_tiles, ps.omitted_default_tiles)
+                    rd_add_stats(mut stats, ps)
+                    p += 1u64
+                }
+                zr.finish()?
+            } else if interleave == 1u64 {
+                // Single-plane composite (no merged alpha): stream directly with zero scratch.
+                let tag = d.composite_surface_tag
+                let cs = decode_single_plane_rows(
+                    mut zr,
+                    SinglePlaneDecodeSpec { surface_tag: tag, width: h.width, height: h.height, depth: h.depth, fmt, default_px: def_c },
+                    options, mut total_emitted,
+                )?
+                d.record_surface_stats(tag, cs.emitted_tiles, cs.solid_tiles, cs.omitted_default_tiles)
+                rd_add_stats(mut stats, cs)
+                let ei: u64 = 0u64
+                while ei < d.extra_channel_tags.len() {
+                    let etag = d.extra_channel_tags[ei]
+                    let es = decode_single_plane_rows(
+                        mut zr,
+                        SinglePlaneDecodeSpec { surface_tag: etag, width: h.width, height: h.height, depth: h.depth, fmt: mfmt, default_px: def_m },
+                        options, mut total_emitted,
+                    )?
+                    d.record_surface_stats(etag, es.emitted_tiles, es.solid_tiles, es.omitted_default_tiles)
+                    rd_add_stats(mut stats, es)
+                    ei += 1u64
+                }
+                zr.finish()?
+            } else {
+                let stage_bytes = psd_mul_u64(plane_bytes, interleave, "Sec 5 ZIP stage bytes")?
+                let bram = options.effective_band_ram()
+                let use_scratch = match options.scratch_file_id {
+                    .Some(_) => options.prefer_scratch_for_zip_composite || stage_bytes > bram
+                    .None => false
+                }
+                if use_scratch {
+                    let .Some(sfid) = options.scratch_file_id else {
+                        return .Err(PsdError.limit("psd.zip_composite_scratch", "missing scratch_file_id"))
+                    }
+                    let _ = stage_zip_planes_to_scratch(mut zr, sfid, interleave, h.height)?
+                    // Stream any trailing extra alpha channels straight from the same ZIP stream.
+                    let ei: u64 = 0u64
+                    while ei < d.extra_channel_tags.len() {
+                        let etag = d.extra_channel_tags[ei]
+                        let es = decode_single_plane_rows(
+                            mut zr,
+                            SinglePlaneDecodeSpec {
+                                surface_tag: etag, width: h.width, height: h.height,
+                                depth: h.depth, fmt: mfmt, default_px: def_m,
+                                scratch_base: stage_bytes,
+                            },
+                            options, mut total_emitted,
+                        )?
+                        d.record_surface_stats(etag, es.emitted_tiles, es.solid_tiles, es.omitted_default_tiles)
+                        rd_add_stats(mut stats, es)
+                        ei += 1u64
+                    }
+                    zr.finish()?
+                    // Re-read staged raw BE planes in lockstep and interleave + unmatte.
+                    let readers: Vec<ChannelRowReader> = []
+                    let p: u64 = 0u64
+                    while p < interleave {
+                        readers.push(ChannelRowReader.open_raw(sfid, p * plane_bytes, plane_bytes, h.width, h.height, h.depth, true)?)
+                        p += 1u64
+                    }
+                    let res = decode_color_surface(
+                        mut readers,
+                        ColorSurfaceDecodeSpec {
+                            surface_tag: d.composite_surface_tag,
+                            alpha_surface_tag: d.composite_alpha_surface_tag,
+                            width: h.width, height: h.height, depth: h.depth,
+                            mode: h.color_mode, fmt, alpha_fmt: af_opt, alpha_mode: am,
+                            has_alpha_reader: has_ma,
+                            unmatte_white: has_ma && options.unmatte_composite,
+                            default_px: def_c, alpha_default_px: def_m,
+                            scratch_base: stage_bytes,
+                        },
+                        options, mut total_emitted,
+                    )?
+                    let _ = worker_proto.ByteStore.truncate(sfid, 0u64)
+                    d.record_surface_stats(d.composite_surface_tag, res.color.emitted_tiles, res.color.solid_tiles, res.color.omitted_default_tiles)
+                    rd_add_stats(mut stats, res.color)
+                    if d.composite_alpha_surface_tag != 0u32 {
+                        d.record_surface_stats(d.composite_alpha_surface_tag, res.alpha.emitted_tiles, res.alpha.solid_tiles, res.alpha.omitted_default_tiles)
+                        rd_add_stats(mut stats, res.alpha)
+                    }
+                    stats.used_scratch = true
+                } else {
+                    if stage_bytes > bram {
+                        return .Err(PsdError.limit(
+                            "psd.zip_composite_scratch",
+                            "Section 5 ZIP composite exceeds RAM budget; provide scratch_file_id",
+                        ))
+                    }
+                    let staged = Vec.zeroed_u8(stage_bytes)
+                    let row_buf: Vec<u8> = []
+                    let p: u64 = 0u64
+                    while p < interleave {
+                        let y: u64 = 0u64
+                        while y < h.height.to_u64() {
+                            let rk = zr.next_row(mut row_buf)?
+                            let dst_off = p * plane_bytes + y * rb
+                            match rk {
+                                .Solid(sb) => {
+                                    let sl = staged.slice_mut(dst_off, dst_off + rb)
+                                    let k: u64 = 0u64
+                                    while k < rb { sl[k] = sb; k += 1u64 }
+                                }
+                                .Data => {
+                                    staged.copy_from_slice(dst_off, row_buf.view_of(), 0u64, rb)
+                                }
+                            }
+                            y += 1u64
+                        }
+                        p += 1u64
+                    }
+                    let ei: u64 = 0u64
+                    while ei < d.extra_channel_tags.len() {
+                        let etag = d.extra_channel_tags[ei]
+                        let es = decode_single_plane_rows(
+                            mut zr,
+                            SinglePlaneDecodeSpec { surface_tag: etag, width: h.width, height: h.height, depth: h.depth, fmt: mfmt, default_px: def_m },
+                            options, mut total_emitted,
+                        )?
+                        d.record_surface_stats(etag, es.emitted_tiles, es.solid_tiles, es.omitted_default_tiles)
+                        rd_add_stats(mut stats, es)
+                        ei += 1u64
+                    }
+                    zr.finish()?
+                    let res = decode_staged_mem_color_surface(
+                        staged.view_of(),
+                        rb,
+                        ColorSurfaceDecodeSpec {
+                            surface_tag: d.composite_surface_tag,
+                            alpha_surface_tag: d.composite_alpha_surface_tag,
+                            width: h.width, height: h.height, depth: h.depth,
+                            mode: h.color_mode, fmt, alpha_fmt: af_opt, alpha_mode: am,
+                            has_alpha_reader: has_ma,
+                            unmatte_white: has_ma && options.unmatte_composite,
+                            default_px: def_c, alpha_default_px: def_m,
+                        },
+                        options, mut total_emitted,
+                    )?
+                    d.record_surface_stats(d.composite_surface_tag, res.color.emitted_tiles, res.color.solid_tiles, res.color.omitted_default_tiles)
+                    rd_add_stats(mut stats, res.color)
+                    if d.composite_alpha_surface_tag != 0u32 {
+                        d.record_surface_stats(d.composite_alpha_surface_tag, res.alpha.emitted_tiles, res.alpha.solid_tiles, res.alpha.omitted_default_tiles)
+                        rd_add_stats(mut stats, res.alpha)
+                    }
+                }
+            }
+        }
+    }
+
+    if stats.non_finite_floats > 0u64 {
+        d.non_finite_float_count = std.u64.saturating_add(d.non_finite_float_count, stats.non_finite_floats)
+        let add32 = if stats.non_finite_floats > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { stats.non_finite_floats.to_u32() }
+        push_psd_issue(mut d.issues, .Warning, "psd.non_finite_float", "", add32)
+    }
+    .Ok(stats)
+}
+
+/// Decodes Section 5 merged composite (and any extra alpha/spot channels or
+/// Multichannel plates) to `TileSink` as `BDT2` tiles.
+pub fn decode_psd_composite(
+    file_id: u32,
+    mut doc_meta: PsdDocument,
+    options: PsdReadOptions,
+) -> Result<PsdDecodeStats, PsdError> needs { worker_proto.ByteStore, TileSink } {
+    let total_emitted: u64 = 0u64
+    rd_decode_composite_with_counter(file_id, mut doc_meta, options, mut total_emitted)
+}
+
+priv fn rd_tb_err(
+    e: PsdError,
+    tag: str,
+    strict: bool,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<(), PsdError> {
+    if strict || e.kind is .Io { return .Err(PsdError.new(e.kind, e.code, e.detail)) }
+    let sev: doc.IssueSeverity = if e.kind is .LimitExceeded { .Skipped } else { .Warning }
+    push_psd_issue(mut issues, sev, e.code, tag)
+    .Ok(())
+}
+
+priv fn rd_tb_read_span(
+    mut pr: worker_proto.PagedReader,
+    sp: PsdRawBlockSpan,
+    hard_cap: u64,
+    mut meta_used: u64,
+    meta_cap: u64,
+    what: str,
+) -> Result<Vec<u8>, PsdError> needs { worker_proto.ByteStore } {
+    let rem = if meta_cap > meta_used { meta_cap - meta_used } else { 0u64 }
+    let cap = if hard_cap < rem { hard_cap } else { rem }
+    if sp.data_len > cap {
+        return .Err(PsdError.limit("psd.block_meta_limit", what))
+    }
+    let v = rd_read_vec(mut pr, sp.data_offset, sp.data_len, cap, what)?
+    meta_used = std.u64.saturating_add(meta_used, v.len())
+    .Ok(move v)
+}
+
+/// Decodes W4.7 Section 3 image resources, global trailing ALI blocks, and
+/// per-layer tagged blocks from the indexed `resource_spans`, `global_ali_spans`,
+/// and `layers[i].raw_blocks` produced by `inspect_psd` (or
+/// `read_embedded_layer_blocks`). Keeps all raw spans and `ForeignBlock`s intact.
+/// Malformed/oversized blocks record `doc.ImportIssue` unless
+/// `options.strict_tagged_blocks` is `true` (I/O errors always fail).
+pub fn decode_psd_tagged_blocks(
+    file_id: u32,
+    mut d: PsdDocument,
+    options: PsdReadOptions,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    let pr = match worker_proto.PagedReader.open(file_id) {
+        .Ok(r) => r
+        .Err(e) => return .Err(PsdError.io(e, "opening PagedReader for tagged blocks"))
+    }
+    let lim = options.limits
+    let dcaps = psd_desc_caps(lim)
+    let tcaps = psd_te_caps(lim)
+    let strict = options.strict_tagged_blocks
+    let meta_cap = lim.max_meta_ram_bytes
+    let meta_used: u64 = 0u64
+
+    // 1. Section 3 Image Resources + Duotone Section 2 metadata.
+    let has_duo = d.header.color_mode is .Duotone && !d.color_mode_data.is_empty()
+    if !d.resource_spans.is_empty() || has_duo {
+        let res = read_resources_from_spans(mut pr, d.resource_spans.view_of(), lim, strict, mut meta_used, mut d.issues)?
+        if has_duo {
+            res.duotone_meta = .Some(parse_duotone_color_mode_data(d.color_mode_data.view_of(), d.order))
+        }
+        d.resources = .Some(std.Box.new(move res))
+    }
+
+    // 2. Global trailing ALI blocks.
+    if !d.global_ali_spans.is_empty() {
+        let gb = PsdGlobalBlocks {}
+        let gi: u64 = 0u64
+        while gi < d.global_ali_spans.len() {
+            let sp = d.global_ali_spans[gi]
+            gi += 1u64
+            let k = sp.key
+            let bo = sp.order
+            let tag = codec_io.fourcc_to_str_lossy(k)
+            if is_lnk_key(k) {
+                match read_lnk_span(file_id, sp, lim, PsdLnkReadOptions { stream_blobs: options.stream_linked_blobs, strict_paths: strict }, mut d.issues) {
+                    .Ok(items) => {
+                        if gb.linked_assets.is_empty() && !items.is_empty() { gb.linked_key = k }
+                        gb.linked_assets.append_move(move items)
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_pattern_key(k) {
+                match rd_tb_read_span(mut pr, sp, lim.max_preset_bytes, mut meta_used, meta_cap, "reading Patt") {
+                    .Ok(buf) => match parse_patterns(k, buf.view_of(), bo, lim) {
+                        .Ok(pats) => {
+                            if gb.patterns.is_empty() && !pats.is_empty() { gb.pattern_key = k }
+                            gb.patterns.append_move(move pats)
+                        }
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_feid_key(k) {
+                match rd_tb_read_span(mut pr, sp, PSD_MAX_FEID_INLINE_BYTES, mut meta_used, meta_cap, "reading FEid") {
+                    .Ok(buf) => match parse_feid(k, buf.view_of(), bo, d.header.version.max_dim()) {
+                        .Ok(fe) => gb.filter_effects.push(move fe)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "Txt2") {
+                match rd_tb_read_span(mut pr, sp, lim.max_te_bytes, mut meta_used, meta_cap, "reading Txt2") {
+                    .Ok(buf) => match parse_txt2(buf.view_of(), tcaps) {
+                        .Ok(t2) => gb.txt2 = .Some(move t2)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "artd") {
+                // B-m15: global `artd` is document-level frame settings.
+                match rd_tb_read_span(mut pr, sp, PSD_MAX_GLOBAL_ARTD_BYTES, mut meta_used, meta_cap, "reading global artd") {
+                    .Ok(buf) => match parse_global_artd(buf.view_of(), bo, dcaps) {
+                        .Ok(gs) => gb.frame_settings = .Some(move gs)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "Anno") {
+                match rd_tb_read_span(mut pr, sp, PSD_MAX_ANNO_TOTAL_BYTES, mut meta_used, meta_cap, "reading Anno") {
+                    .Ok(buf) => match parse_anno(buf.view_of(), bo, mut d.issues) {
+                        .Ok(an) => gb.annotations = .Some(move an)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "cinf") {
+                match rd_tb_read_span(mut pr, sp, PSD_MAX_CINF_BYTES, mut meta_used, meta_cap, "reading cinf") {
+                    .Ok(buf) => match parse_cinf(buf.view_of(), bo, dcaps) {
+                        .Ok(ci) => gb.compositor_info = .Some(move ci)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "pths") {
+                match rd_tb_read_span(mut pr, sp, PSD_MAX_PTHS_BYTES, mut meta_used, meta_cap, "reading pths") {
+                    .Ok(buf) => match parse_pths(buf.view_of(), bo, dcaps) {
+                        .Ok(pi) => gb.paths_info = .Some(move pi)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "FMsk") {
+                match rd_tb_read_span(mut pr, sp, 64u64, mut meta_used, meta_cap, "reading global FMsk") {
+                    .Ok(buf) => match parse_fmsk(buf.view_of(), bo) {
+                        .Ok(fm) => gb.filter_mask = .Some(fm)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "LMsk") {
+                match rd_tb_read_span(mut pr, sp, 64u64, mut meta_used, meta_cap, "reading LMsk") {
+                    .Ok(buf) => match parse_lmsk(buf.view_of(), bo) {
+                        .Ok(lm) => gb.user_mask = .Some(lm)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_ext_key(k) {
+                if sp.data_len > PSD_MAX_EXT_INLINE_BYTES {
+                    gb.ext_blocks.push(PsdExtBlock {
+                        key: k, is_u64_len: sp.is_u64_len, is_8b64: sp.is_8b64 || sp.is_u64_len,
+                        byte_len: sp.data_len, backed_by_foreign: true,
+                    })
+                } else {
+                    match rd_tb_read_span(mut pr, sp, PSD_MAX_EXT_INLINE_BYTES, mut meta_used, meta_cap, "reading extd/extn") {
+                        .Ok(buf) => match parse_ext_block(k, buf.view_of(), PsdExtWidth { is_u64_len: sp.is_u64_len, is_8b64: sp.is_8b64 }, bo, dcaps) {
+                            .Ok(eb) => gb.ext_blocks.push(move eb)
+                            .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                        }
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                }
+            }
+        }
+        if !gb.is_empty() {
+            d.global_blocks = .Some(std.Box.new(move gb))
+        }
+    }
+
+    // 3. Per-layer tagged blocks + `shmd`/`cmls` layer-state snapshots.
+    let li: u64 = 0u64
+    while li < d.layers.len() {
+        let lb = PsdLayerBlocks {}
+        let fx_rank: u8 = 0u8 // 1 = lrFX, 2 = lfx2, 3 = lmfx
+        let bi: u64 = 0u64
+        while bi < d.layers[li].raw_blocks.len() {
+            let sp = d.layers[li].raw_blocks[bi]
+            bi += 1u64
+            let k = sp.key
+            let bo = sp.order
+            let tag = codec_io.fourcc_to_str_lossy(k)
+            if codec_io.fourcc_eq(k, "GenI") || codec_io.fourcc_eq(k, "clgn") {
+                lb.excluded_generative = true
+                push_psd_issue(mut d.issues, .Skipped, "psd.excluded_generative", tag)
+                continue
+            }
+            if codec_io.fourcc_eq(k, "CgEd") {
+                match rd_tb_read_span(mut pr, sp, lim.max_desc_raw_bytes, mut meta_used, meta_cap, "reading CgEd") {
+                    .Ok(buf) => match parse_cged_opt(buf.view_of(), bo, dcaps) {
+                        .Ok(.Some(cg)) => lb.adjustments.push(.ContentGenExtra(cg))
+                        // Preset-metadata-only `CgEd` stays in `raw_blocks`/`foreign_blocks`.
+                        .Ok(.None) => {}
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_adjustment_key(k) {
+                let hcap = if codec_io.fourcc_eq(k, "clrL") { lim.max_preset_bytes } else { lim.max_desc_raw_bytes }
+                match rd_tb_read_span(mut pr, sp, hcap, mut meta_used, meta_cap, "reading adjustment") {
+                    .Ok(buf) => match parse_adjustment_block(k, buf.view_of(), bo, lim) {
+                        .Ok(adj) => lb.adjustments.push(move adj)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_fill_key(k) {
+                match rd_tb_read_span(mut pr, sp, lim.max_desc_raw_bytes, mut meta_used, meta_cap, "reading fill") {
+                    .Ok(buf) => match parse_fill_block(k, buf.view_of(), bo, dcaps) {
+                        .Ok(f) => lb.fill = .Some(move f)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "brst") {
+                match rd_tb_read_span(mut pr, sp, 1024u64, mut meta_used, meta_cap, "reading brst") {
+                    .Ok(buf) => match parse_brst(buf.view_of(), bo) {
+                        .Ok(br) => lb.channel_restrictions = .Some(move br)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_layer_frame_key(k) {
+                match rd_tb_read_span(mut pr, sp, PSD_MAX_GLOBAL_ARTD_BYTES, mut meta_used, meta_cap, "reading artb") {
+                    .Ok(buf) => match parse_frame_block(k, buf.view_of(), bo, dcaps) {
+                        .Ok(fb) => lb.frame = .Some(move fb)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "Anno") {
+                match rd_tb_read_span(mut pr, sp, PSD_MAX_ANNO_TOTAL_BYTES, mut meta_used, meta_cap, "reading layer Anno") {
+                    .Ok(buf) => match parse_anno(buf.view_of(), bo, mut d.issues) {
+                        .Ok(an) => lb.annotations = .Some(move an)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_ext_key(k) {
+                if sp.data_len > PSD_MAX_EXT_INLINE_BYTES {
+                    lb.ext_blocks.push(PsdExtBlock {
+                        key: k, is_u64_len: sp.is_u64_len, is_8b64: sp.is_8b64 || sp.is_u64_len,
+                        byte_len: sp.data_len, backed_by_foreign: true,
+                    })
+                } else {
+                    match rd_tb_read_span(mut pr, sp, PSD_MAX_EXT_INLINE_BYTES, mut meta_used, meta_cap, "reading layer ext") {
+                        .Ok(buf) => match parse_ext_block(k, buf.view_of(), PsdExtWidth { is_u64_len: sp.is_u64_len, is_8b64: sp.is_8b64 }, bo, dcaps) {
+                            .Ok(eb) => lb.ext_blocks.push(move eb)
+                            .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                        }
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                }
+            } else if is_effects_desc_key(k) {
+                match rd_tb_read_span(mut pr, sp, lim.max_desc_raw_bytes, mut meta_used, meta_cap, "reading lfx2") {
+                    .Ok(buf) => match parse_lfx2(k, buf.view_of(), bo, dcaps) {
+                        .Ok(fx) => {
+                            if codec_io.fourcc_eq(k, "lfxs") {
+                                lb.effects_lfxs = .Some(move fx)
+                            } else {
+                                let rank: u8 = if codec_io.fourcc_eq(k, "lmfx") { 3u8 } else { 2u8 }
+                                if rank >= fx_rank {
+                                    lb.effects = .Some(move fx)
+                                    fx_rank = rank
+                                }
+                            }
+                        }
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "lrFX") {
+                if fx_rank < 2u8 {
+                    match rd_tb_read_span(mut pr, sp, 65_536u64, mut meta_used, meta_cap, "reading lrFX") {
+                        .Ok(buf) => match parse_lrfx(buf.view_of(), bo) {
+                            .Ok(fx) => { lb.effects = .Some(move fx); fx_rank = 1u8 }
+                            .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                        }
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                }
+            } else if codec_io.fourcc_eq(k, "fxrp") {
+                match rd_tb_read_span(mut pr, sp, 64u64, mut meta_used, meta_cap, "reading fxrp") {
+                    .Ok(buf) => match parse_fxrp(buf.view_of(), bo) {
+                        .Ok(rp) => lb.fx_ref_point = .Some(rp)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_vmsk_key(k) {
+                let hcap = 8u64 + PSD_MAX_PATH_RECORDS * codec_io.PATH_REC_BYTES + 4u64
+                match rd_tb_read_span(mut pr, sp, hcap, mut meta_used, meta_cap, "reading vmsk") {
+                    .Ok(buf) => match parse_vmsk(k, buf.view_of(), bo, PSD_MAX_PATH_RECORDS) {
+                        .Ok(vm) => {
+                            // Prefer `vsms` over `vmsk` when both are present.
+                            if lb.vector_mask is .None || codec_io.fourcc_eq(k, "vsms") {
+                                lb.vector_mask = .Some(move vm)
+                            }
+                        }
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "vstk") {
+                match rd_tb_read_span(mut pr, sp, lim.max_desc_raw_bytes, mut meta_used, meta_cap, "reading vstk") {
+                    .Ok(buf) => match parse_vstk(buf.view_of(), bo, dcaps) {
+                        .Ok(vs) => lb.vector_stroke = .Some(move vs)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "vscg") {
+                match rd_tb_read_span(mut pr, sp, lim.max_desc_raw_bytes, mut meta_used, meta_cap, "reading vscg") {
+                    .Ok(buf) => match parse_vscg(buf.view_of(), bo, dcaps) {
+                        .Ok(vc) => lb.vector_stroke_content = .Some(move vc)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "vogk") {
+                match rd_tb_read_span(mut pr, sp, lim.max_desc_raw_bytes, mut meta_used, meta_cap, "reading vogk") {
+                    .Ok(buf) => match parse_vogk(buf.view_of(), bo, dcaps) {
+                        .Ok(vo) => lb.vector_origination = .Some(move vo)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "vsfe") {
+                match rd_tb_read_span(mut pr, sp, PSD_MAX_VSFE_BYTES, mut meta_used, meta_cap, "reading vsfe") {
+                    .Ok(buf) => match parse_vsfe(buf.view_of(), bo, dcaps) {
+                        .Ok(ve) => lb.vector_stroke_extra = .Some(move ve)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "TySh") {
+                match rd_tb_read_span(mut pr, sp, lim.max_te_bytes, mut meta_used, meta_cap, "reading TySh") {
+                    .Ok(buf) => match parse_tysh(buf.view_of(), bo, lim, mut d.issues) {
+                        .Ok(tl) => lb.text = .Some(move tl)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_sold_key(k) {
+                match rd_tb_read_span(mut pr, sp, lim.max_desc_raw_bytes, mut meta_used, meta_cap, "reading SoLd") {
+                    .Ok(buf) => match parse_sold(k, buf.view_of(), bo, dcaps, mut d.issues) {
+                        .Ok(sl) => {
+                            if sl.excluded_generative { lb.excluded_generative = true }
+                            lb.source_layer = .Some(move sl)
+                        }
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if is_plld_key(k) && lb.source_layer is .None {
+                match rd_tb_read_span(mut pr, sp, lim.max_desc_raw_bytes, mut meta_used, meta_cap, "reading PlLd") {
+                    .Ok(buf) => match parse_plld(k, buf.view_of(), bo, dcaps) {
+                        .Ok(sl) => lb.source_layer = .Some(move sl)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "FMsk") {
+                match rd_tb_read_span(mut pr, sp, 64u64, mut meta_used, meta_cap, "reading FMsk") {
+                    .Ok(buf) => match parse_fmsk(buf.view_of(), bo) {
+                        .Ok(fm) => lb.filter_mask = .Some(fm)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            } else if codec_io.fourcc_eq(k, "LMsk") {
+                match rd_tb_read_span(mut pr, sp, 64u64, mut meta_used, meta_cap, "reading layer LMsk") {
+                    .Ok(buf) => match parse_lmsk(buf.view_of(), bo) {
+                        .Ok(lm) => lb.user_mask = .Some(lm)
+                        .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                    }
+                    .Err(e) => rd_tb_err(e, tag, strict, mut d.issues)?
+                }
+            }
+        }
+        // `shmd`/`cmls` per-layer state snapshots.
+        let mi: u64 = 0u64
+        while mi < d.layers[li].metadata_items.len() {
+            let it = d.layers[li].metadata_items[mi]
+            if codec_io.fourcc_eq(it.key, "cmls") {
+                match parse_shmd_cmls(it.data.view_of(), d.layers[li].struct_order, dcaps) {
+                    .Ok(snaps) => lb.layer_state_snapshots.append_move(move snaps)
+                    .Err(e) => rd_tb_err(e, "cmls", strict, mut d.issues)?
+                }
+            }
+            mi += 1u64
+        }
+        if !lb.is_empty() {
+            d.layers[li].blocks = .Some(std.Box.new(move lb))
+        }
+        li += 1u64
+    }
+    .Ok(())
+}
+
+/// Returns `true` when `l` represents an opaque PSD background layer (no
+/// transparency channel `-1`, not a section divider or clipped layer, and
+/// tagged with `lnsr = 'bgnd'`, named `"Background"`, or locked with both
+/// transparency and position/all protection).
+pub fn PsdLayerMeta.is_background(l: PsdLayerMeta) -> bool {
+    if l.divider is .Some(_) || l.has_transparency || l.clipped { return false }
+    if l.name_source is .Some(ns) && codec_io.fourcc_eq(ns, "bgnd") { return true }
+    if l.name == "Background" || l.pascal_name == "Background" { return true }
+    let tlock = l.transparency_protected || l.locks.has(doc.LOCK_TRANSPARENCY)
+    tlock && (l.locks.has(doc.LOCK_POSITION) || l.locks.is_all())
+}
+
+/// Returns `true` when layer `l` at bottom-to-top `layer_index` is the
+/// document's PSD background floor (for knockout and `NodeExt.is_background`).
+pub fn is_psd_background_layer(l: PsdLayerMeta, layer_index: u64) -> bool {
+    if l.divider is .Some(_) || l.has_transparency || l.clipped { return false }
+    if l.name_source is .Some(ns) && codec_io.fourcc_eq(ns, "bgnd") { return true }
+    if layer_index != 0u64 { return false }
+    l.name == "Background"
+        || l.pascal_name == "Background"
+        || l.transparency_protected
+        || l.locks.has(doc.LOCK_TRANSPARENCY)
+        || l.locks.is_all()
+}
+
+/// Full streaming read (Pass 1 + W4.7 tagged blocks + Pass 2) of a `.psd` or `.psb` file.
+pub fn read_psd(
+    file_id: u32,
+    options: PsdReadOptions,
+) -> Result<PsdDocument, PsdError> needs { worker_proto.ByteStore, TileSink, BlobSink } {
+    let d = inspect_psd(file_id, options)?
+    if options.parse_tagged_blocks {
+        decode_psd_tagged_blocks(file_id, mut d, options)?
+    }
+    let total_emitted: u64 = 0u64
+    if options.decode_layers {
+        let li: u64 = 0u64
+        while li < d.layers.len() {
+            let _ = rd_decode_layer_with_counter(file_id, mut d, li, options, mut total_emitted)?
+            li += 1u64
+        }
+    }
+    let want_comp = match options.composite_mode {
+        .Always => true
+        .Never => false
+        .Auto => d.layers.is_empty() || d.header.color_mode is .Multichannel || !d.extra_channel_tags.is_empty()
+    }
+    if want_comp && d.has_composite_section {
+        let _ = rd_decode_composite_with_counter(file_id, mut d, options, mut total_emitted)?
+    }
+    .Ok(move d)
+}
+
+// ---------------------------------------------------------------------------
+// Inline adversarial & edge-case reader tests
+// ---------------------------------------------------------------------------
+
+priv fn rd_test_minimal_psd_bytes(w: u32, h: u32, comp: u16, payload: [u8]) -> Vec<u8> {
+    let bw = codec_io.BinWriter.be()
+    let hdr = PsdHeader { version: .V1, channels: 1u16, height: h, width: w, depth: 8u16, color_mode: .Grayscale }
+    let .Ok(hb) = encode_header(hdr, .Big) else { return [] }
+    bw.write_bytes(hb)
+    bw.write_u32(0u32) // Sec 2
+    bw.write_u32(0u32) // Sec 3
+    bw.write_u32(0u32) // Sec 4
+    bw.write_u16(comp) // Sec 5
+    bw.write_bytes(payload)
+    bw.into_vec()
+}
+
+test "codec_psd.reader: adversarial truncation, OOB lengths, i16.MIN, zlib bomb, B-M29 flat 20 MiB, and depth 121" {
+    let bs = worker_proto.MemByteStore.new()
+    let ts = MemTileStore.new()
+    let opts = PsdReadOptions.browser()
+
+    // 1. Every truncated prefix of a valid minimal PSD fails cleanly (0 traps).
+    let valid = rd_test_minimal_psd_bytes(2u32, 2u32, 0u16, [10u8, 20u8, 30u8, 40u8])
+    let p: u64 = 0u64
+    while p < valid.len() {
+        assert bs.put_ro(1u32, valid.view_of()[0u64..p]) is .Ok(())
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+            assert read_psd(1u32, opts) is .Err(_)
+        }
+        p += 1u64
+    }
+
+    // 2. OOB u32.MAX in Sec 2, Sec 3, Sec 4.
+    let offs: [u64; 3] = [26u64, 30u64, 34u64]
+    let oi: u64 = 0u64
+    while oi < 3u64 {
+        let bad = Vec.zeroed_u8(valid.len())
+        bad.copy_from_slice(0u64, valid.view_of(), 0u64, valid.len())
+        {
+            let sl = bad.slice_mut(0u64, bad.len())
+            std.bytes.store_u32_be_slice(mut sl, offs[oi], 0xFFFF_FFFFu32)
+        }
+        assert bs.put_ro(1u32, bad.view_of()) is .Ok(())
+        provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+            assert read_psd(1u32, opts) is .Err(_)
+        }
+        oi += 1u64
+    }
+
+    // 3. OOB u64.MAX in PSB Sec 4.
+    let bw_psb = codec_io.BinWriter.be()
+    let .Ok(ph) = encode_header(PsdHeader { version: .V2, channels: 1u16, height: 1u32, width: 1u32, depth: 8u16, color_mode: .Grayscale }, .Big) else {
+        assert false; return
+    }
+    bw_psb.write_bytes(ph)
+    bw_psb.write_u32(0u32)
+    bw_psb.write_u32(0u32)
+    bw_psb.write_u64(0xFFFF_FFFF_FFFF_FFFFu64)
+    let psb_bad = bw_psb.into_vec()
+    assert bs.put_ro(1u32, psb_bad.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        assert read_psd(1u32, opts) is .Err(_)
+    }
+
+    // 4. i16.MIN (-32768) layer count does not overflow and is rejected cleanly.
+    let bw_min = codec_io.BinWriter.be()
+    let .Ok(vh) = encode_header(PsdHeader { version: .V1, channels: 1u16, height: 1u32, width: 1u32, depth: 8u16, color_mode: .Grayscale }, .Big) else {
+        assert false; return
+    }
+    bw_min.write_bytes(vh)
+    bw_min.write_u32(0u32)
+    bw_min.write_u32(0u32)
+    bw_min.write_u32(6u32) // sec4 len
+    bw_min.write_u32(2u32) // li len
+    bw_min.write_i16(-32768i16)
+    bw_min.write_u16(0u16)
+    bw_min.write_u8(0u8)
+    let min_bytes = bw_min.into_vec()
+    assert bs.put_ro(1u32, min_bytes.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        assert read_psd(1u32, PsdReadOptions.desktop()) is .Err(_)
+    }
+
+    // 5. Truncated RLE table & RLE row count exceeding EOF.
+    let rle_trunc = rd_test_minimal_psd_bytes(4u32, 4u32, 1u16, [0u8, 2u8, 0u8, 2u8]) // needs 8 B table
+    assert bs.put_ro(1u32, rle_trunc.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        assert read_psd(1u32, opts) is .Err(_)
+    }
+    let rle_oob = rd_test_minimal_psd_bytes(4u32, 1u32, 1u16, [0u8, 99u8, 0xFDu8, 0u8])
+    assert bs.put_ro(1u32, rle_oob.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        assert read_psd(1u32, opts) is .Err(_)
+    }
+
+    // 6. Zlib bomb: stream inflates to 64 KiB for a 2x2 (4 B) image -> rejected!
+    let zenc = codec_io.ZlibStreamEncoder.new()
+    let zout: Vec<u8> = []
+    let zeros = Vec.zeroed_u8(65_536u64)
+    assert zenc.push(zeros.view_of(), mut zout) is .Ok(_)
+    assert zenc.finish(mut zout) is .Ok(_)
+    let zbomb = rd_test_minimal_psd_bytes(2u32, 2u32, 2u16, zout.view_of())
+    assert bs.put_ro(1u32, zbomb.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Err(ze) = read_psd(1u32, opts) else { assert false; return }
+        assert ze.kind is .LimitExceeded
+    }
+
+    // 7. Huge-dimension tiny-file deflate bomb (300000x300000 PSB) rejected before decode.
+    let bw_huge = codec_io.BinWriter.be()
+    let .Ok(hh) = encode_header(PsdHeader { version: .V2, channels: 3u16, height: 300_000u32, width: 300_000u32, depth: 8u16, color_mode: .Rgb }, .Big) else {
+        assert false; return
+    }
+    bw_huge.write_bytes(hh)
+    bw_huge.write_u32(0u32)
+    bw_huge.write_u32(0u32)
+    bw_huge.write_u64(0u64)
+    bw_huge.write_u16(2u16)
+    bw_huge.write_bytes(zout.view_of())
+    let huge_b = bw_huge.into_vec()
+    assert bs.put_ro(1u32, huge_b.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Err(he) = read_psd(1u32, PsdReadOptions.desktop()) else { assert false; return }
+        assert he.kind is .LimitExceeded
+    }
+
+    // 8. B-M29: flat 20 MiB zero-filled known-size ZIP channel (4096x5120 Gray8,
+    // > 500:1 ratio) succeeds by default, and is rejected when enforce_channel_ratio = true.
+    let z20 = codec_io.ZlibStreamEncoder.with_options(codec_io.ZlibEncodeOptions { format: .Zlib, level: 6u8 })
+    let z20_out: Vec<u8> = []
+    let zchunk = Vec.zeroed_u8(65_536u64)
+    let zi: u64 = 0u64
+    while zi < 320u64 { // 320 * 64 KiB = 20 MiB
+        assert z20.push(zchunk.view_of(), mut z20_out) is .Ok(_)
+        zi += 1u64
+    }
+    assert z20.finish(mut z20_out) is .Ok(_)
+    assert z20_out.len() * 256u64 < 20_971_520u64 // verify > 256:1 compression ratio
+    let flat20 = rd_test_minimal_psd_bytes(4096u32, 5120u32, 2u16, z20_out.view_of())
+    assert bs.put_ro(1u32, flat20.view_of()) is .Ok(())
+    let cs = CountingTileSink.new()
+    provide { worker_proto.MemByteStoreLayer(bs), CountingTileSinkLayer(cs), DiscardBlobSinkLayer } {
+        let .Ok(fd) = read_psd(1u32, PsdReadOptions.browser()) else { assert false; return }
+        assert fd.header.width == 4096u32 && fd.header.height == 5120u32
+        // All 320 tiles are default zero -> omitted.
+        assert cs.counts().tiles == 0u64
+        let strict_ratio = PsdReadOptions.browser()
+        strict_ratio.enforce_channel_ratio = true
+        let .Err(re) = read_psd(1u32, strict_ratio) else { assert false; return }
+        assert re.kind is .LimitExceeded
+    }
+    assert cs.close()
+
+    // 9. Duplicate channel ID & inverted layer rect rejected cleanly.
+    let bw_dup = codec_io.BinWriter.be()
+    bw_dup.write_bytes(vh)
+    bw_dup.write_u32(0u32)
+    bw_dup.write_u32(0u32)
+    let rec = codec_io.BinWriter.be()
+    rec.write_i16(1i16)
+    rec.write_i32(0i32); rec.write_i32(0i32); rec.write_i32(0i32); rec.write_i32(0i32)
+    rec.write_u16(2u16)
+    rec.write_i16(0i16); rec.write_u32(2u32)
+    rec.write_i16(0i16); rec.write_u32(2u32) // duplicate id 0!
+    rec.write_raw4(['8', 'B', 'I', 'M']); rec.write_raw4(['n', 'o', 'r', 'm'])
+    rec.write_u8(255u8); rec.write_u8(0u8); rec.write_u8(0u8); rec.write_u8(0u8)
+    rec.write_u32(12u32) // extra: mask(4) + br(4) + name(4)
+    rec.write_u32(0u32); rec.write_u32(0u32); rec.write_u32(0u32)
+    rec.write_u16(0u16); rec.write_u16(0u16) // 2 empty channels
+    let rv = rec.into_vec()
+    bw_dup.write_u32((4u64 + rv.len()).to_u32())
+    bw_dup.write_u32(rv.len().to_u32())
+    bw_dup.write_bytes(rv.view_of())
+    bw_dup.write_u16(0u16); bw_dup.write_u8(0u8)
+    let dup_b = bw_dup.into_vec()
+    assert bs.put_ro(1u32, dup_b.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Err(de) = read_psd(1u32, opts) else { assert false; return }
+        assert de.code == "psd.dup_channel_id"
+    }
+
+    // 10. 121-deep lsct/lsdk file rejected even under desktop profile (max_group_depth=128).
+    let drec = codec_io.BinWriter.be()
+    drec.write_i16(121i16)
+    let di: u32 = 0u32
+    while di < 121u32 {
+        drec.write_i32(0i32); drec.write_i32(0i32); drec.write_i32(0i32); drec.write_i32(0i32)
+        drec.write_u16(1u16)
+        drec.write_i16(0i16); drec.write_u32(2u32)
+        drec.write_raw4(['8', 'B', 'I', 'M']); drec.write_raw4(['n', 'o', 'r', 'm'])
+        drec.write_u8(255u8); drec.write_u8(0u8); drec.write_u8(0u8); drec.write_u8(0u8)
+        drec.write_u32(28u32) // 12 + 16 (lsdk)
+        drec.write_u32(0u32); drec.write_u32(0u32); drec.write_u32(0u32)
+        drec.write_raw4(['8', 'B', 'I', 'M']); drec.write_raw4(['l', 's', 'd', 'k'])
+        drec.write_u32(4u32); drec.write_u32(3u32) // BoundingDivider
+        di += 1u32
+    }
+    let dc: u32 = 0u32
+    while dc < 121u32 { drec.write_u16(0u16); dc += 1u32 }
+    let drv = drec.into_vec()
+    let bw_d = codec_io.BinWriter.be()
+    bw_d.write_bytes(vh)
+    bw_d.write_u32(0u32); bw_d.write_u32(0u32)
+    bw_d.write_u32((4u64 + drv.len()).to_u32())
+    bw_d.write_u32(drv.len().to_u32())
+    bw_d.write_bytes(drv.view_of())
+    bw_d.write_u16(0u16); bw_d.write_u8(0u8)
+    let db = bw_d.into_vec()
+    assert bs.put_ro(1u32, db.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Err(ge) = read_psd(1u32, PsdReadOptions.desktop()) else { assert false; return }
+        assert ge.kind is .DepthLimit
+    }
+
+    // 11. Global ALI 2-byte alignment fallback & v1 8B64 non-conforming warning.
+    let bw_ali = codec_io.BinWriter.be()
+    bw_ali.write_bytes(vh)
+    bw_ali.write_u32(0u32); bw_ali.write_u32(0u32)
+    let g = codec_io.BinWriter.be()
+    g.write_u32(0u32) // li_len = 0
+    g.write_u32(0u32) // gm_len = 0
+    // 2-byte-aligned global ALI block (len = 2, NOT padded to 4) followed by another block.
+    g.write_raw4(['8', 'B', 'I', 'M']); g.write_raw4(['x', 'A', 'A', 'A'])
+    g.write_u32(2u32); g.write_u8(0x11u8); g.write_u8(0x22u8)
+    // Non-conforming v1 8B64 block with u64 length = 4 (u32 reads 0 and lands on 0x00000004, not 8BIM).
+    g.write_raw4(['8', 'B', '6', '4']); g.write_raw4(['x', 'B', 'B', 'B'])
+    g.write_u64(4u64); g.write_u32(0x3344_5566u32)
+    let gv = g.into_vec()
+    bw_ali.write_u32(gv.len().to_u32())
+    bw_ali.write_bytes(gv.view_of())
+    bw_ali.write_u16(0u16); bw_ali.write_u8(0u8)
+    let ab = bw_ali.into_vec()
+    assert bs.put_ro(1u32, ab.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Ok(ad) = read_psd(1u32, opts) else { assert false; return }
+        assert ad.global_ali_spans.len() == 2u64
+        assert has_psd_issue(ad.issues.view_of(), "psd.global_ali_2b_align")
+        assert has_psd_issue(ad.issues.view_of(), "psd.v1_8b64_block")
+    }
+
+    // 12. Inverted layer rect in wire file rejected cleanly.
+    let irec = codec_io.BinWriter.be()
+    irec.write_i16(1i16)
+    irec.write_i32(10i32); irec.write_i32(0i32); irec.write_i32(5i32); irec.write_i32(4i32) // bottom < top
+    irec.write_u16(1u16); irec.write_i16(0i16); irec.write_u32(2u32)
+    irec.write_raw4(['8', 'B', 'I', 'M']); irec.write_raw4(['n', 'o', 'r', 'm'])
+    irec.write_u8(255u8); irec.write_u8(0u8); irec.write_u8(0u8); irec.write_u8(0u8)
+    irec.write_u32(12u32); irec.write_u32(0u32); irec.write_u32(0u32); irec.write_u32(0u32)
+    irec.write_u16(0u16)
+    let irv = irec.into_vec()
+    let bw_inv = codec_io.BinWriter.be()
+    bw_inv.write_bytes(vh); bw_inv.write_u32(0u32); bw_inv.write_u32(0u32)
+    bw_inv.write_u32((4u64 + irv.len()).to_u32()); bw_inv.write_u32(irv.len().to_u32())
+    bw_inv.write_bytes(irv.view_of()); bw_inv.write_u16(0u16); bw_inv.write_u8(0u8)
+    let inv_b = bw_inv.into_vec()
+    assert bs.put_ro(1u32, inv_b.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Err(ie) = read_psd(1u32, opts) else { assert false; return }
+        assert ie.code == "psd.inverted_rect"
+    }
+
+    // 13. Corrupted zlib Adler-32 trailer rejected cleanly.
+    let zok = codec_io.ZlibStreamEncoder.new()
+    let zok_b: Vec<u8> = []
+    assert zok.push([1u8, 2u8, 3u8, 4u8], mut zok_b) is .Ok(_)
+    assert zok.finish(mut zok_b) is .Ok(_)
+    let last_i = zok_b.len() - 1u64
+    zok_b[last_i] = zok_b[last_i] ^ 0xFFu8
+    let zbad = rd_test_minimal_psd_bytes(2u32, 2u32, 2u16, zok_b.view_of())
+    assert bs.put_ro(1u32, zbad.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Err(ce) = read_psd(1u32, opts) else { assert false; return }
+        assert ce.kind is .Compression
+    }
+
+    // 14. Legacy MeSa Section 3 resource is skipped with warning; unknown sig rejected.
+    let bw_mesa = codec_io.BinWriter.be()
+    bw_mesa.write_bytes(vh); bw_mesa.write_u32(0u32)
+    let mr = codec_io.BinWriter.be()
+    mr.write_raw4(['M', 'e', 'S', 'a']); mr.write_u16(0x07D2u16); mr.write_u16(0u16)
+    mr.write_u32(3u32); mr.write_bytes([1u8, 2u8, 3u8, 0u8])
+    let mrv = mr.into_vec()
+    bw_mesa.write_u32(mrv.len().to_u32()); bw_mesa.write_bytes(mrv.view_of())
+    bw_mesa.write_u32(0u32); bw_mesa.write_u16(0u16); bw_mesa.write_u8(0u8)
+    let mesa_b = bw_mesa.into_vec()
+    assert bs.put_ro(1u32, mesa_b.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Ok(md) = read_psd(1u32, opts) else { assert false; return }
+        assert md.resource_spans.is_empty() && md.foreign_blocks.is_empty()
+        assert has_psd_issue(md.issues.view_of(), "psd.legacy_resource_skipped")
+    }
+
+    // 15. Empty 0x0 layer allows data_len == 0 (not 1); non-empty layer rejects data_len == 0.
+    let zrec = codec_io.BinWriter.be()
+    zrec.write_i16(1i16)
+    zrec.write_i32(0i32); zrec.write_i32(0i32); zrec.write_i32(0i32); zrec.write_i32(0i32)
+    zrec.write_u16(1u16); zrec.write_i16(0i16); zrec.write_u32(0u32)
+    zrec.write_raw4(['8', 'B', 'I', 'M']); zrec.write_raw4(['n', 'o', 'r', 'm'])
+    zrec.write_u8(255u8); zrec.write_u8(0u8); zrec.write_u8(0u8); zrec.write_u8(0u8)
+    zrec.write_u32(12u32); zrec.write_u32(0u32); zrec.write_u32(0u32); zrec.write_u32(0u32)
+    let zrv = zrec.into_vec()
+    let bw_z0 = codec_io.BinWriter.be()
+    bw_z0.write_bytes(vh); bw_z0.write_u32(0u32); bw_z0.write_u32(0u32)
+    bw_z0.write_u32((4u64 + zrv.len()).to_u32()); bw_z0.write_u32(zrv.len().to_u32())
+    bw_z0.write_bytes(zrv.view_of()); bw_z0.write_u16(0u16); bw_z0.write_u8(0u8)
+    let z0_b = bw_z0.into_vec()
+    assert bs.put_ro(1u32, z0_b.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Ok(zd) = read_psd(1u32, opts) else { assert false; return }
+        assert zd.layers.len() == 1u64 && zd.layers[0u64].channels[0u64].comp == .Some(.Raw)
+    }
+    let z0_ne = z0_b.clone()
+    // Layer rect bottom/right start at 26+4+4+4+4+2+8 = 52; set to 1x1.
+    z0_ne[55u64] = 1u8; z0_ne[59u64] = 1u8
+    assert bs.put_ro(1u32, z0_ne.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        assert read_psd(1u32, opts) is .Err(_)
+    }
+
+    // 16. Degenerate (0, 0, -1, 0) with 2-byte empty channel normalizes to (0, 0, 0, 0) with warning.
+    let drec = codec_io.BinWriter.be()
+    drec.write_i16(1i16)
+    drec.write_i32(0i32); drec.write_i32(0i32); drec.write_i32(-1i32); drec.write_i32(0i32)
+    drec.write_u16(1u16); drec.write_i16(0i16); drec.write_u32(2u32)
+    drec.write_raw4(['8', 'B', 'I', 'M']); drec.write_raw4(['n', 'o', 'r', 'm'])
+    drec.write_u8(255u8); drec.write_u8(0u8); drec.write_u8(0u8); drec.write_u8(0u8)
+    drec.write_u32(12u32); drec.write_u32(0u32); drec.write_u32(0u32); drec.write_u32(0u32)
+    drec.write_u16(0u16)
+    let drv = drec.into_vec()
+    let bw_deg = codec_io.BinWriter.be()
+    bw_deg.write_bytes(vh); bw_deg.write_u32(0u32); bw_deg.write_u32(0u32)
+    bw_deg.write_u32((4u64 + drv.len()).to_u32()); bw_deg.write_u32(drv.len().to_u32())
+    bw_deg.write_bytes(drv.view_of()); bw_deg.write_u16(0u16); bw_deg.write_u8(0u8)
+    let deg_b = bw_deg.into_vec()
+    assert bs.put_ro(1u32, deg_b.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Ok(dd) = read_psd(1u32, opts) else { assert false; return }
+        assert dd.layers[0u64].rect == PsdRect {}
+        assert has_psd_issue(dd.issues.view_of(), "psd.degenerate_empty_rect")
+    }
+
+    // 17. 32-bit Section 2 rejects non-hdrt data; 8-bit rejects hdrt data.
+    let h32 = PsdHeader { version: .V1, channels: 1u16, height: 1u32, width: 1u32, depth: 32u16, color_mode: .Grayscale }
+    let .Ok(h32_b) = encode_header(h32, .Big) else { assert false; return }
+    let bw_bad32 = codec_io.BinWriter.be()
+    bw_bad32.write_bytes(h32_b); bw_bad32.write_u32(8u32)
+    bw_bad32.write_raw4(['n', 'o', 'p', 'e']); bw_bad32.write_u32(3u32)
+    bw_bad32.write_u32(0u32); bw_bad32.write_u32(0u32); bw_bad32.write_u16(0u16); bw_bad32.write_u32(0u32)
+    let bad32_b = bw_bad32.into_vec()
+    assert bs.put_ro(1u32, bad32_b.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Err(e32) = read_psd(1u32, opts) else { assert false; return }
+        assert e32.code == "psd.unexpected_color_mode_data"
+    }
+    let bw_bad8 = codec_io.BinWriter.be()
+    bw_bad8.write_bytes(vh); bw_bad8.write_u32(8u32)
+    bw_bad8.write_raw4(['h', 'd', 'r', 't']); bw_bad8.write_u32(3u32)
+    bw_bad8.write_u32(0u32); bw_bad8.write_u32(0u32); bw_bad8.write_u16(0u16); bw_bad8.write_u8(0u8)
+    let bad8_b = bw_bad8.into_vec()
+    assert bs.put_ro(1u32, bad8_b.view_of()) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), MemTileSinkLayer(ts), DiscardBlobSinkLayer } {
+        let .Err(e8) = read_psd(1u32, opts) else { assert false; return }
+        assert e8.code == "psd.unexpected_color_mode_data"
+    }
+
+    // Background layer detection (A-M11).
+    let bg_named = PsdLayerMeta { name: "Background", has_transparency: false }
+    let bg_trans = PsdLayerMeta { name: "Background", has_transparency: true }
+    let bg_lnsr = PsdLayerMeta { name: "Hintergrund", has_transparency: false, name_source: .Some(['b', 'g', 'n', 'd']) }
+    let bg_lock = PsdLayerMeta { name: "Fond", has_transparency: false, transparency_protected: true }
+    let fg_plain = PsdLayerMeta { name: "Layer 0", has_transparency: false }
+    assert bg_named.is_background() && is_psd_background_layer(bg_named, 0u64) && !is_psd_background_layer(bg_named, 1u64)
+    assert !bg_trans.is_background() && !is_psd_background_layer(bg_trans, 0u64)
+    assert bg_lnsr.is_background() && is_psd_background_layer(bg_lnsr, 0u64)
+    assert is_psd_background_layer(bg_lock, 0u64) && !is_psd_background_layer(fg_plain, 0u64)
+
+    assert ts.close()
+    assert bs.close()
+}

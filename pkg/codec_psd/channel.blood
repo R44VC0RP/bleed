@@ -1,0 +1,3280 @@
+/// Streaming 8BPS channel compression/decompression (Raw, PackBits RLE, ZIP,
+/// ZIP with prediction), sample encoding helpers (16-bit full-range `0..65535`
+/// plus `0..32768` VMAL pattern rescale, 32-bit float `NaN`/`Inf` sanitization,
+/// CMYK/Multichannel ink inversion, Section 5 white-matte/unmatte), buffered
+/// `StoreWriter` with backpatching, `TileSink`/`TileSource` services (1:1 with
+/// `worker_proto.ScratchPut` + `BDT2`), and bounded-RAM 256-row tile-band
+/// interleave/de-interleave engines (with scratch staging for ultra-wide PSBs
+/// and plane-by-plane Section 5 ZIP composites).
+///
+/// Endianness rule (B-C6): `struct_order` governs compression codes and RLE
+/// row-count tables; 16-bit and 32-bit channel pixel samples and predictors
+/// ALWAYS remain big-endian on the wire, even inside LE TIFF tag `0x935C`.
+namespace codec_psd
+
+priv const CH_IO_BUF_BYTES: u64 = 262_144u64     // 256 KiB buffered I/O window
+priv const CH_ZIP_IN_BYTES: u64 = 65_536u64      // 64 KiB compressed read chunk
+priv const CH_ZERO_CHUNK_BYTES: u64 = 65_536u64  // 64 KiB zero-fill chunk
+priv const CH_RLE_BATCH_ROWS: u64 = 256u64       // 256 row counts (<= 1 KiB)
+
+priv const TB_DEFAULT: u8 = 0u8
+priv const TB_SOLID: u8 = 1u8
+priv const TB_RAM: u8 = 2u8
+priv const TB_SCRATCH: u8 = 3u8
+
+// ---------------------------------------------------------------------------
+// Streaming `TileSink` / `TileSource` services & layers
+// ---------------------------------------------------------------------------
+
+/// Streaming sink receiving encoded 256x256 `BDT2` tiles.
+/// Directly matches `worker_proto.ScratchPutHdr` + `BDW_EMIT_SCRATCH_PUT`.
+pub service TileSink {
+    fn put_tile(hdr: worker_proto.ScratchPutHdr, bdt2: [u8]) -> Result<worker_proto.EmitStatus, str>
+}
+
+/// Streaming source supplying encoded `BDT2` (or `BDT1`) tiles for export.
+/// Returning `.Ok(.None)` represents an omitted/sparse tile filled with the
+/// surface's `default_px`.
+pub service TileSource {
+    fn get_tile(surface_tag: u32, tx: i32, ty: i32) -> Result<Option<Vec<u8>>, str>
+}
+
+/// `TileSink` layer forwarding every `BDT2` tile as a `worker_proto.ScratchPut`
+/// frame over `worker_proto.JobSink` (`BDW_EMIT_SCRATCH_PUT`).
+pub layer JobSinkTileLayer(job_id: u32): TileSink needs { worker_proto.JobSink } {
+    fn put_tile(hdr: worker_proto.ScratchPutHdr, bdt2: [u8]) -> Result<worker_proto.EmitStatus, str> {
+        let .Ok(frame) = worker_proto.encode_scratch_put(hdr, bdt2) else {
+            return .Err("failed to encode ScratchPut frame")
+        }
+        .Ok(worker_proto.JobSink.emit(worker_proto.BDW_EMIT_SCRATCH_PUT, job_id, frame.view_of()))
+    }
+}
+
+/// `TileSource` layer returning `.None` for every tile (all-default surfaces).
+pub layer EmptyTileSourceLayer: TileSource {
+    fn get_tile(_surface_tag: u32, _tx: i32, _ty: i32) -> Result<Option<Vec<u8>>, str> {
+        .Ok(.None)
+    }
+}
+
+priv struct ChTileEntry {
+    surface_tag: u32
+    tx: i32
+    ty: i32
+    is_solid: bool
+    bdt2: Vec<u8>
+}
+
+priv struct ChMemTileState {
+    entries: Vec<ChTileEntry> = []
+    solid_count: u64 = 0u64
+    non_solid_count: u64 = 0u64
+    total_bytes: u64 = 0u64
+}
+
+/// In-memory `BDT2` tile store backing `MemTileSinkLayer` and `MemTileSourceLayer`
+/// for sans-I/O callers and tests. Call `close()` when finished.
+@derive(Copy, Eq, Show)
+pub struct MemTileStore {
+    priv handle: u64
+}
+
+pub fn MemTileStore.new() -> MemTileStore {
+    MemTileStore { handle: std.hot.box_new<ChMemTileState>(ChMemTileState {}) }
+}
+
+pub fn MemTileStore.close(s: MemTileStore) -> bool {
+    std.hot.try_box_drop<ChMemTileState>(s.handle)
+}
+
+pub fn MemTileStore.count(s: MemTileStore) -> u64 {
+    let .Some(st) = std.hot.try_box_take<ChMemTileState>(s.handle) else { return 0u64 }
+    let n = st.entries.len()
+    let _ = std.hot.try_box_put<ChMemTileState>(s.handle, move st)
+    n
+}
+
+pub fn MemTileStore.solid_count(s: MemTileStore) -> u64 {
+    let .Some(st) = std.hot.try_box_take<ChMemTileState>(s.handle) else { return 0u64 }
+    let n = st.solid_count
+    let _ = std.hot.try_box_put<ChMemTileState>(s.handle, move st)
+    n
+}
+
+pub fn MemTileStore.non_solid_count(s: MemTileStore) -> u64 {
+    let .Some(st) = std.hot.try_box_take<ChMemTileState>(s.handle) else { return 0u64 }
+    let n = st.non_solid_count
+    let _ = std.hot.try_box_put<ChMemTileState>(s.handle, move st)
+    n
+}
+
+pub fn MemTileStore.total_bytes(s: MemTileStore) -> u64 {
+    let .Some(st) = std.hot.try_box_take<ChMemTileState>(s.handle) else { return 0u64 }
+    let n = st.total_bytes
+    let _ = std.hot.try_box_put<ChMemTileState>(s.handle, move st)
+    n
+}
+
+pub fn MemTileStore.put(s: MemTileStore, surface_tag: u32, tx: i32, ty: i32, bdt2: [u8]) -> Result<(), str> {
+    let meta = photo.parse_bdt_header(bdt2)?
+    let is_solid = meta.is_solid()
+    let .Some(st) = std.hot.try_box_take<ChMemTileState>(s.handle) else { return .Err("closed tile store") }
+    let copy = Vec.zeroed_u8(bdt2.len())
+    if !bdt2.is_empty() {
+        copy.copy_from_slice(0u64, bdt2, 0u64, bdt2.len())
+    }
+    let i: u64 = 0u64
+    while i < st.entries.len() {
+        if st.entries[i].surface_tag == surface_tag && st.entries[i].tx == tx && st.entries[i].ty == ty {
+            st.total_bytes -= st.entries[i].bdt2.len()
+            if st.entries[i].is_solid { st.solid_count -= 1u64 } else { st.non_solid_count -= 1u64 }
+            st.entries[i].is_solid = is_solid
+            st.entries[i].bdt2 = move copy
+            st.total_bytes += bdt2.len()
+            if is_solid { st.solid_count += 1u64 } else { st.non_solid_count += 1u64 }
+            let _ = std.hot.try_box_put<ChMemTileState>(s.handle, move st)
+            return .Ok(())
+        }
+        i += 1u64
+    }
+    st.total_bytes += bdt2.len()
+    if is_solid { st.solid_count += 1u64 } else { st.non_solid_count += 1u64 }
+    st.entries.push(ChTileEntry { surface_tag, tx, ty, is_solid, bdt2: move copy })
+    let _ = std.hot.try_box_put<ChMemTileState>(s.handle, move st)
+    .Ok(())
+}
+
+/// Encodes a raw 256x256 tile as `BDT2` (scratch policy) and inserts it.
+pub fn MemTileStore.put_raw(
+    s: MemTileStore,
+    surface_tag: u32,
+    tx: i32,
+    ty: i32,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    raw: [u8],
+) -> Result<(), str> {
+    let blob = photo.encode_bdt2_scratch(raw, fmt, alpha_mode)?
+    s.put(surface_tag, tx, ty, blob.view_of())
+}
+
+/// Returns a copy of the stored `BDT2` blob for `(surface_tag, tx, ty)`.
+pub fn MemTileStore.get(s: MemTileStore, surface_tag: u32, tx: i32, ty: i32) -> Option<Vec<u8>> {
+    let .Some(st) = std.hot.try_box_take<ChMemTileState>(s.handle) else { return .None }
+    let res: Option<Vec<u8>> = .None
+    let i: u64 = 0u64
+    while i < st.entries.len() {
+        if st.entries[i].surface_tag == surface_tag && st.entries[i].tx == tx && st.entries[i].ty == ty {
+            let n = st.entries[i].bdt2.len()
+            let copy = Vec.zeroed_u8(n)
+            if n > 0u64 {
+                copy.copy_from_slice(0u64, st.entries[i].bdt2.view_of(), 0u64, n)
+            }
+            res = .Some(move copy)
+            break
+        }
+        i += 1u64
+    }
+    let _ = std.hot.try_box_put<ChMemTileState>(s.handle, move st)
+    res
+}
+
+/// `TileSink` layer backed by `MemTileStore`.
+pub layer MemTileSinkLayer(store: MemTileStore): TileSink {
+    fn put_tile(hdr: worker_proto.ScratchPutHdr, bdt2: [u8]) -> Result<worker_proto.EmitStatus, str> {
+        let meta = photo.parse_bdt2_header(bdt2)?
+        if meta.fmt.to_u8() != hdr.fmt {
+            return .Err("ScratchPutHdr.fmt does not match BDT2 header")
+        }
+        store.put(hdr.surface_tag, hdr.tx, hdr.ty, bdt2)?
+        .Ok(.Ok)
+    }
+}
+
+/// `TileSource` layer backed by `MemTileStore`.
+pub layer MemTileSourceLayer(store: MemTileStore): TileSource {
+    fn get_tile(surface_tag: u32, tx: i32, ty: i32) -> Result<Option<Vec<u8>>, str> {
+        .Ok(store.get(surface_tag, tx, ty))
+    }
+}
+
+/// Summary collected by `CountingTileSink` without retaining tile payloads.
+@derive(Copy, Eq, Show)
+pub struct TileSinkCounts {
+    pub tiles: u64 = 0u64
+    pub solid_tiles: u64 = 0u64
+    pub non_solid_tiles: u64 = 0u64
+    pub total_bdt2_bytes: u64 = 0u64
+}
+
+/// Zero-retention `TileSink` that validates every `BDT2` header and counts tiles.
+@derive(Copy, Eq, Show)
+pub struct CountingTileSink {
+    priv handle: u64
+}
+
+pub fn CountingTileSink.new() -> CountingTileSink {
+    CountingTileSink { handle: std.hot.box_new<TileSinkCounts>(TileSinkCounts {}) }
+}
+
+pub fn CountingTileSink.close(s: CountingTileSink) -> bool {
+    std.hot.try_box_drop<TileSinkCounts>(s.handle)
+}
+
+pub fn CountingTileSink.counts(s: CountingTileSink) -> TileSinkCounts {
+    let .Some(st) = std.hot.try_box_take<TileSinkCounts>(s.handle) else { return TileSinkCounts {} }
+    let c = st
+    let _ = std.hot.try_box_put<TileSinkCounts>(s.handle, move st)
+    c
+}
+
+pub layer CountingTileSinkLayer(sink: CountingTileSink): TileSink {
+    fn put_tile(hdr: worker_proto.ScratchPutHdr, bdt2: [u8]) -> Result<worker_proto.EmitStatus, str> {
+        let meta = photo.parse_bdt2_header(bdt2)?
+        if meta.fmt.to_u8() != hdr.fmt {
+            return .Err("ScratchPutHdr.fmt does not match BDT2 header")
+        }
+        let .Some(st) = std.hot.try_box_take<TileSinkCounts>(sink.handle) else { return .Err("closed sink") }
+        st.tiles += 1u64
+        if meta.is_solid() { st.solid_tiles += 1u64 } else { st.non_solid_tiles += 1u64 }
+        st.total_bdt2_bytes = std.u64.saturating_add(st.total_bdt2_bytes, bdt2.len())
+        let _ = std.hot.try_box_put<TileSinkCounts>(sink.handle, move st)
+        .Ok(.Ok)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Buffered `StoreWriter` over `worker_proto.ByteStore` with backpatching
+// ---------------------------------------------------------------------------
+
+/// Buffered sequential writer over `worker_proto.ByteStore` supporting random
+/// backpatching (for section lengths, channel `data_len`, and RLE row tables)
+/// and a strict `max_bytes` ceiling (e.g. `PSD_V1_MAX_FILE_BYTES` for `.psd`).
+pub struct StoreWriter {
+    pub file_id: u32
+    pub pos: u64
+    priv buf_base: u64
+    priv max_bytes: u64
+    priv buf: Vec<u8>
+}
+
+pub fn StoreWriter.new(file_id: u32, max_bytes: u64) -> StoreWriter {
+    StoreWriter.new_at(file_id, 0u64, max_bytes)
+}
+
+pub fn StoreWriter.new_at(file_id: u32, start_offset: u64, max_bytes: u64) -> StoreWriter {
+    let lim = if max_bytes == 0u64 || max_bytes > worker_proto.MAX_SAFE_JS_U64 {
+        worker_proto.MAX_SAFE_JS_U64
+    } else {
+        max_bytes
+    }
+    StoreWriter {
+        file_id,
+        pos: start_offset,
+        buf_base: start_offset,
+        max_bytes: lim,
+        buf: Vec.with_capacity_u8(CH_IO_BUF_BYTES),
+    }
+}
+
+pub fn StoreWriter.flush(mut w: StoreWriter) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if !w.buf.is_empty() {
+        match worker_proto.write_all_at(w.file_id, w.buf_base, w.buf.view_of()) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(PsdError.io(e, "flushing StoreWriter"))
+        }
+        w.buf.clear()
+    }
+    w.buf_base = w.pos
+    .Ok(())
+}
+
+pub fn StoreWriter.write_bytes(mut w: StoreWriter, src: [u8]) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let n = src.len()
+    if n == 0u64 { return .Ok(()) }
+    let end = psd_add_u64(w.pos, n, "output file offset")?
+    if end > w.max_bytes {
+        return .Err(PsdError.limit("psd.file_size_limit", "output exceeds maximum allowed file size"))
+    }
+    if n >= CH_IO_BUF_BYTES {
+        w.flush()?
+        match worker_proto.write_all_at(w.file_id, w.pos, src) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(PsdError.io(e, "writing large chunk"))
+        }
+        w.pos = end
+        w.buf_base = end
+        return .Ok(())
+    }
+    if w.buf.len() + n > CH_IO_BUF_BYTES {
+        w.flush()?
+    }
+    w.buf.push_bytes(src)
+    w.pos = end
+    .Ok(())
+}
+
+pub fn StoreWriter.write_zeros(mut w: StoreWriter, count: u64) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if count == 0u64 { return .Ok(()) }
+    if count <= 16u64 {
+        let z: [u8; 16] = [0u8; 16]
+        let zv: [u8] = z
+        return w.write_bytes(zv[0u64..count])
+    }
+    let chunk = if count < CH_ZERO_CHUNK_BYTES { count } else { CH_ZERO_CHUNK_BYTES }
+    let zbuf = Vec.zeroed_u8(chunk)
+    let rem = count
+    while rem > 0u64 {
+        let take = if rem < chunk { rem } else { chunk }
+        w.write_bytes(zbuf.view_of()[0u64..take])?
+        rem -= take
+    }
+    .Ok(())
+}
+
+@inline
+pub fn StoreWriter.write_u8(mut w: StoreWriter, v: u8) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 1] = [v]
+    w.write_bytes(b)
+}
+
+@inline
+pub fn StoreWriter.write_u16_ord(mut w: StoreWriter, order: codec_io.ByteOrder, v: u16) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 2] = [0u8; 2]
+    order.store_u16(mut b, 0u64, v)
+    w.write_bytes(b)
+}
+
+@inline
+pub fn StoreWriter.write_i16_ord(mut w: StoreWriter, order: codec_io.ByteOrder, v: i16) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    w.write_u16_ord(order, v.to_u16())
+}
+
+@inline
+pub fn StoreWriter.write_u32_ord(mut w: StoreWriter, order: codec_io.ByteOrder, v: u32) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 4] = [0u8; 4]
+    order.store_u32(mut b, 0u64, v)
+    w.write_bytes(b)
+}
+
+@inline
+pub fn StoreWriter.write_i32_ord(mut w: StoreWriter, order: codec_io.ByteOrder, v: i32) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    w.write_u32_ord(order, v.to_u32())
+}
+
+@inline
+pub fn StoreWriter.write_u64_ord(mut w: StoreWriter, order: codec_io.ByteOrder, v: u64) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 8] = [0u8; 8]
+    order.store_u64(mut b, 0u64, v)
+    w.write_bytes(b)
+}
+
+@inline
+pub fn StoreWriter.write_fourcc_ord(mut w: StoreWriter, order: codec_io.ByteOrder, tag: [u8; 4]) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 4] = if order is .Little {
+        [tag[3], tag[2], tag[1], tag[0]]
+    } else {
+        tag
+    }
+    w.write_bytes(b)
+}
+
+pub fn StoreWriter.pad_from(mut w: StoreWriter, base: u64, align: u64) -> Result<u64, PsdError> needs { worker_proto.ByteStore } {
+    if w.pos < base { return .Err(PsdError.overflow("pad_from base past cursor")) }
+    let pad = codec_io.pad_len_u64(w.pos - base, align)
+    if pad > 0u64 { w.write_zeros(pad)? }
+    .Ok(pad)
+}
+
+pub fn StoreWriter.patch_bytes(mut w: StoreWriter, at: u64, src: [u8]) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let n = src.len()
+    if n == 0u64 { return .Ok(()) }
+    let end = psd_add_u64(at, n, "patch offset")?
+    if end > w.pos {
+        return .Err(PsdError.overflow("patch past written end"))
+    }
+    let buf_end = w.buf_base + w.buf.len()
+    if at >= w.buf_base && end <= buf_end {
+        w.buf.copy_from_slice(at - w.buf_base, src, 0u64, n)
+        return .Ok(())
+    }
+    if end > w.buf_base && at < buf_end {
+        w.flush()?
+    }
+    match worker_proto.write_all_at(w.file_id, at, src) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(PsdError.io(e, "backpatching StoreWriter"))
+    }
+}
+
+@inline
+pub fn StoreWriter.patch_u32_ord(mut w: StoreWriter, at: u64, order: codec_io.ByteOrder, v: u32) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 4] = [0u8; 4]
+    order.store_u32(mut b, 0u64, v)
+    w.patch_bytes(at, b)
+}
+
+@inline
+pub fn StoreWriter.patch_u64_ord(mut w: StoreWriter, at: u64, order: codec_io.ByteOrder, v: u64) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let b: [u8; 8] = [0u8; 8]
+    order.store_u64(mut b, 0u64, v)
+    w.patch_bytes(at, b)
+}
+
+// ---------------------------------------------------------------------------
+// Sample encoding, 15-bit-plus-1 helpers, float sanitization, matte/unmatte
+// ---------------------------------------------------------------------------
+
+/// Rescales a 15-bit-plus-1 (`0..=32768`) 16-bit sample to full `0..=65535`.
+///
+/// NOTE: 8BPS layer and Section 5 composite 16-bit channels are ALREADY
+/// full-range `0..=65535` on disk and MUST NOT call this helper. Use it
+/// strictly for 16-bit `Patt`/`.pat` VMAL pattern samples (B-m14 / B-X6).
+@inline
+pub fn u15p1_to_u16(v: u16) -> u16 {
+    codec_io.vmal_u16_to_full(v)
+}
+
+/// Inverse of `u15p1_to_u16`: rescales full-range `0..=65535` to `0..=32768`
+/// strictly for 16-bit `Patt`/`.pat` VMAL pattern samples.
+@inline
+pub fn u16_to_u15p1(v: u16) -> u16 {
+    codec_io.vmal_full_to_u16(v)
+}
+
+/// Applies `FloatSanitize` to raw IEEE-754 binary32 bits using pure integer
+/// checks (zero libm). Finite values (including `< 0`, `> 1`, `-0.0`, and
+/// subnormals) are returned unchanged.
+@inline
+pub fn sanitize_f32_bits(
+    bits: u32,
+    policy: FloatSanitize,
+    mut non_finite_count: u64,
+) -> Result<u32, PsdError> {
+    if (bits & 0x7F80_0000u32) != 0x7F80_0000u32 {
+        return .Ok(bits)
+    }
+    non_finite_count = std.u64.saturating_add(non_finite_count, 1u64)
+    match policy {
+        .ZeroNonFinite => .Ok(0u32)
+        .ClampNonFinite => {
+            if (bits & 0x007F_FFFFu32) != 0u32 {
+                .Ok(0u32) // NaN -> +0.0
+            } else if (bits & 0x8000_0000u32) != 0u32 {
+                .Ok(0xFF7F_FFFFu32) // -Inf -> -f32.MAX
+            } else {
+                .Ok(0x7F7F_FFFFu32) // +Inf -> +f32.MAX
+            }
+        }
+        .Preserve => .Ok(bits)
+        .Reject => .Err(PsdError.non_finite("non-finite 32-bit float sample (NaN or Inf)"))
+    }
+}
+
+/// Composites straight 8-bit sample `c` over background `bg` with alpha `a`.
+@inline
+pub fn matte_u8(c: u8, a: u8, bg: u8) -> u8 {
+    if a == 0u8 { return bg }
+    if a == 255u8 { return c }
+    let ai = a.to_u32()
+    let num = c.to_u32() * ai + bg.to_u32() * (255u32 - ai) + 127u32
+    (num / 255u32).to_u8()
+}
+
+/// Reverses `matte_u8` with nearest-integer rounding and `[0, 255]` clamping.
+/// Returns `zero_val` when `a == 0`.
+@inline
+pub fn unmatte_u8(c: u8, a: u8, bg: u8, zero_val: u8) -> u8 {
+    if a == 0u8 { return zero_val }
+    if a == 255u8 { return c }
+    let ai = a.to_i32()
+    let diff = (c.to_i32() - bg.to_i32()) * 255i32
+    let half = ai / 2i32
+    let q = if diff >= 0i32 { (diff + half) / ai } else { (diff - half) / ai }
+    let v = bg.to_i32() + q
+    if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+/// Composites straight 16-bit sample `c` (`0..65535`) over `bg` with alpha `a`.
+@inline
+pub fn matte_u16(c: u16, a: u16, bg: u16) -> u16 {
+    if a == 0u16 { return bg }
+    if a == 65535u16 { return c }
+    let ai = a.to_u64()
+    let num = c.to_u64() * ai + bg.to_u64() * (65535u64 - ai) + 32767u64
+    (num / 65535u64).to_u16()
+}
+
+/// Reverses `matte_u16` using `i64` arithmetic (no overflow) and `[0, 65535]` clamping.
+@inline
+pub fn unmatte_u16(c: u16, a: u16, bg: u16, zero_val: u16) -> u16 {
+    if a == 0u16 { return zero_val }
+    if a == 65535u16 { return c }
+    let ai = a.to_i64()
+    let diff = (c.to_i64() - bg.to_i64()) * 65535i64
+    let half = ai / 2i64
+    let q = if diff >= 0i64 { (diff + half) / ai } else { (diff - half) / ai }
+    let v = bg.to_i64() + q
+    if v < 0i64 { 0u16 } else if v > 65535i64 { 65535u16 } else { v.to_u16() }
+}
+
+/// Composites straight 32-bit float `c_bits` over `bg` (typically `1.0`) with
+/// alpha `a_bits` (clamped to `[0, 1]` for matting; HDR `c` stays unclamped).
+@inline
+pub fn matte_f32_bits(c_bits: u32, a_bits: u32, bg: f32) -> u32 {
+    let a = std.f32.from_bits(a_bits)
+    if a.is_nan() || a <= 0.0f32 { return bg.to_bits() }
+    if a >= 1.0f32 { return c_bits }
+    let c = std.f32.from_bits(c_bits)
+    let v = c * a + bg * (1.0f32 - a)
+    v.to_bits()
+}
+
+/// Reverses `matte_f32_bits`, preserving finite HDR values outside `[0, 1]`.
+/// Non-finite results (e.g. from tiny subnormal alpha) pass through `policy`.
+@inline
+pub fn unmatte_f32_bits(
+    c_bits: u32,
+    a_bits: u32,
+    bg: f32,
+    policy: FloatSanitize,
+    mut non_finite_count: u64,
+) -> Result<u32, PsdError> {
+    let a = std.f32.from_bits(a_bits)
+    if a.is_nan() || a <= 0.0f32 { return .Ok(0u32) }
+    if a >= 1.0f32 { return .Ok(c_bits) }
+    let c = std.f32.from_bits(c_bits)
+    let v = (c - bg * (1.0f32 - a)) / a
+    sanitize_f32_bits(v.to_bits(), policy, mut non_finite_count)
+}
+
+/// Wire-space white background value for 8-bit Section 5 matting/unmatting.
+/// Note: in CMYK wire space, `255` is 0% ink (paper white).
+@inline
+pub fn wire_white_bg_u8(mode: PsdColorMode, ch_idx: u64) -> u8 {
+    if mode is .Lab && ch_idx > 0u64 { LAB8_NEUTRAL } else { 255u8 }
+}
+
+/// Wire-space white background value for 16-bit Section 5 matting/unmatting.
+@inline
+pub fn wire_white_bg_u16(mode: PsdColorMode, ch_idx: u64) -> u16 {
+    if mode is .Lab && ch_idx > 0u64 { LAB16_NEUTRAL } else { 65535u16 }
+}
+
+/// Wire-space sample emitted when unmatting a fully transparent (`a == 0`) pixel
+/// so the decoded Bleed tile matches `default_pixel_for`.
+@inline
+priv fn ch_wire_zero_alpha_u8(mode: PsdColorMode, ch_idx: u64) -> u8 {
+    if mode is .Cmyk { 255u8 } // inverts to 0% ink
+    else if mode is .Lab && ch_idx > 0u64 { LAB8_NEUTRAL }
+    else { 0u8 }
+}
+
+@inline
+priv fn ch_wire_zero_alpha_u16(mode: PsdColorMode, ch_idx: u64) -> u16 {
+    if mode is .Cmyk { 65535u16 } // inverts to 0% ink
+    else if mode is .Lab && ch_idx > 0u64 { LAB16_NEUTRAL }
+    else { 0u16 }
+}
+
+/// Canonical 16-byte LE default pixel for padding and sparse-tile omission.
+/// `mask_default_u8` is used for `Mask8`/`Mask16U`/`Mask32F` (e.g. `0` or `255`).
+pub fn default_pixel_for(fmt: doc.PixelFormat, mask_default_u8: u8 = 0u8) -> [u8; 16] {
+    let px: [u8; 16] = [0u8; 16]
+    match fmt {
+        .Lab8 => {
+            px[1] = LAB8_NEUTRAL
+            px[2] = LAB8_NEUTRAL
+        }
+        .Lab16U => {
+            std.bytes.store_u16_le_slice(mut px, 2u64, LAB16_NEUTRAL)
+            std.bytes.store_u16_le_slice(mut px, 4u64, LAB16_NEUTRAL)
+        }
+        .Mask8 => {
+            px[0] = mask_default_u8
+        }
+        .Mask16U => {
+            let v = mask_default_u8.to_u16() * 257u16
+            std.bytes.store_u16_le_slice(mut px, 0u64, v)
+        }
+        .Mask32F => {
+            let fv: f32 = if mask_default_u8 == 0u8 {
+                0.0f32
+            } else if mask_default_u8 == 255u8 {
+                1.0f32
+            } else {
+                mask_default_u8.to_f32() / 255.0f32
+            }
+            std.bytes.store_u32_le_slice(mut px, 0u64, fv.to_bits())
+        }
+        .Bitmap1 => {
+            px[0] = if mask_default_u8 == 0u8 { 0x00u8 } else { 0xFFu8 }
+        }
+        _ => {}
+    }
+    px
+}
+
+@inline
+priv fn ch_px_eq(a: [u8; 16], b: [u8; 16], unit: u64) -> bool {
+    let i: u64 = 0u64
+    while i < unit {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn ch_all_eq_byte(buf: [u8]) -> Option<u8> {
+    let n = buf.len()
+    if n == 0u64 { return .Some(0u8) }
+    let b0 = buf[0u64]
+    let i: u64 = 1u64
+    // Check 8 bytes at a time when aligned/long enough.
+    if n >= 16u64 {
+        let w0 = b0.to_u64() * 0x0101_0101_0101_0101u64
+        let k: u64 = 0u64
+        while k + 8u64 <= n {
+            if std.bytes.load_u64_le(buf, k) != w0 { return .None }
+            k += 8u64
+        }
+        i = k
+    }
+    while i < n {
+        if buf[i] != b0 { return .None }
+        i += 1u64
+    }
+    .Some(b0)
+}
+
+@inline
+priv fn ch_fill_bytes(mut dst: [u8], val: u8) {
+    let n = dst.len()
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let w = val.to_u64() * 0x0101_0101_0101_0101u64
+        while i + 8u64 <= n {
+            std.bytes.store_u64_le_slice(mut dst, i, w)
+            i += 8u64
+        }
+    }
+    while i < n {
+        dst[i] = val
+        i += 1u64
+    }
+}
+
+/// Checks whether a PackBits-encoded scanline expands strictly to `expected_bytes`
+/// copies of a single byte value `v` without allocating or expanding the row.
+/// Returns `.Ok(.Some(v))` if strictly valid and uniform, `.Ok(.None)` if mixed
+/// (caller should call `codec_io.packbits_decode_row`), or `.Err` if malformed.
+pub fn packbits_row_solid_byte(src: [u8], expected_bytes: u64) -> Result<Option<u8>, str> {
+    if expected_bytes == 0u64 {
+        let i: u64 = 0u64
+        while i < src.len() {
+            if src[i] != 128u8 { return .Err("PackBits trailing data on empty row") }
+            i += 1u64
+        }
+        return .Ok(.Some(0u8))
+    }
+    let si: u64 = 0u64
+    let di: u64 = 0u64
+    let slen = src.len()
+    let have = false
+    let first: u8 = 0u8
+    while si < slen && di < expected_bytes {
+        let b = src[si]
+        si += 1u64
+        if b <= 127u8 {
+            let run = b.to_u64() + 1u64
+            if run > slen - si { return .Err("PackBits literal run truncated") }
+            if run > expected_bytes - di { return .Err("PackBits literal run exceeds expected length") }
+            let k: u64 = 0u64
+            while k < run {
+                let v = src[si + k]
+                if !have { first = v; have = true }
+                else if v != first { return .Ok(.None) }
+                k += 1u64
+            }
+            si += run
+            di += run
+        } else if b == 128u8 {
+            // no-op
+        } else {
+            let run = 257u64 - b.to_u64()
+            if si >= slen { return .Err("PackBits repeat run truncated") }
+            if run > expected_bytes - di { return .Err("PackBits repeat run exceeds expected length") }
+            let v = src[si]
+            si += 1u64
+            if !have { first = v; have = true }
+            else if v != first { return .Ok(.None) }
+            di += run
+        }
+    }
+    while si < slen {
+        if src[si] != 128u8 { return .Err("PackBits trailing data past expected length") }
+        si += 1u64
+    }
+    if di != expected_bytes {
+        return .Err("PackBits output truncated")
+    }
+    .Ok(.Some(first))
+}
+
+priv fn ch_map_zlib_err(e: codec_io.ZlibError) -> PsdError {
+    match e {
+        .OutputTooLarge => PsdError.limit("psd.zlib_overflow", e.message())
+        .RatioExceeded => PsdError.limit("psd.zlib_ratio", e.message())
+        .BlockLimit => PsdError.limit("psd.zlib_blocks", e.message())
+        .Truncated => PsdError.truncated(e.message())
+        _ => PsdError.compression("psd.zlib_error", e.message())
+    }
+}
+
+/// Computes `channels + 1` byte offsets partitioning Section 5 PackBits RLE
+/// packed data by streaming the `channels * height` row-count table in 256-row
+/// chunks (`<= 1 KiB` RAM).
+pub fn sum_rle_plane_offsets(
+    file_id: u32,
+    table_off: u64,
+    channels: u16,
+    height: u32,
+    version: PsdVersion,
+    struct_order: codec_io.ByteOrder,
+    data_start: u64,
+    data_end: u64,
+) -> Result<Vec<u64>, PsdError> needs { worker_proto.ByteStore } {
+    let cb = version.rle_count_bytes()
+    let h = height.to_u64()
+    let buf = Vec.zeroed_u8(CH_RLE_BATCH_ROWS * cb)
+    let offs: Vec<u64> = []
+    let cur_data = data_start
+    offs.push(cur_data)
+    let c: u64 = 0u64
+    let nc = channels.to_u64()
+    let tcur = table_off
+    while c < nc {
+        let y: u64 = 0u64
+        while y < h {
+            let rem = h - y
+            let take = if rem < CH_RLE_BATCH_ROWS { rem } else { CH_RLE_BATCH_ROWS }
+            let nbytes = take * cb
+            {
+                let sl = buf.slice_mut(0u64, nbytes)
+                match worker_proto.read_exact_at(file_id, tcur, mut sl) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(PsdError.io(e, "reading Section 5 RLE row-count table"))
+                }
+            }
+            let bv = buf.view_of()
+            let i: u64 = 0u64
+            while i < take {
+                let cnt: u64 = if cb == 4u64 {
+                    struct_order.load_u32(bv, i * 4u64).to_u64()
+                } else {
+                    struct_order.load_u16(bv, i * 2u64).to_u64()
+                }
+                cur_data = psd_add_u64(cur_data, cnt, "RLE row count sum")?
+                if cur_data > data_end {
+                    return .Err(PsdError.truncated("Section 5 RLE row counts exceed file length"))
+                }
+                i += 1u64
+            }
+            tcur += nbytes
+            y += take
+        }
+        offs.push(cur_data)
+        c += 1u64
+    }
+    .Ok(move offs)
+}
+
+// ---------------------------------------------------------------------------
+// `ChannelRowReader` — streaming single-plane scanline decoder
+// ---------------------------------------------------------------------------
+
+/// Outcome of `ChannelRowReader.next_row`.
+@derive(Copy, Eq, Show)
+pub enum RowKind {
+    /// Every raw wire byte in the scanline equals this byte (buffer not filled).
+    Solid(u8)
+    /// Decoded (and unpredicted, big-endian) bytes live in `dst[0..row_bytes]`.
+    Data
+}
+
+/// Streaming, bounded-RAM decoder for one planar 8BPS channel (or a single
+/// multi-plane Section 5 ZIP stream of `channels * height` rows).
+pub struct ChannelRowReader {
+    priv file_id: u32
+    priv comp: PsdCompression
+    priv width: u64
+    priv depth: u16
+    priv row_bytes: u64
+    priv total_rows: u64
+    priv rows_read: u64
+    priv struct_order: codec_io.ByteOrder
+    priv rle_count_bytes: u64
+    priv rle_table_off: u64
+    priv rle_counts: Vec<u32>
+    priv rle_batch_pos: u64
+    priv rle_max_packed: u64
+    priv rle_packed: Vec<u8>
+    priv data_cur: u64
+    priv data_end: u64
+    priv in_buf: Vec<u8>
+    priv in_pos: u64
+    priv in_len: u64
+    priv in_cap: u64
+    priv zlib: Option<codec_io.ZlibStreamDecoder>
+    priv pred_scratch: Vec<u8>
+}
+
+pub fn ChannelRowReader.open_raw(
+    file_id: u32,
+    data_off: u64,
+    data_len: u64,
+    width: u32,
+    height: u32,
+    depth: u16,
+    strict_len: bool,
+) -> Result<ChannelRowReader, PsdError> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let rb = match codec_io.plane_row_bytes(w, depth) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.unsupported("psd.bad_depth", m))
+    }
+    let expected = psd_mul_u64(rb, h, "raw channel size")?
+    if data_len < expected {
+        return .Err(PsdError.truncated("raw channel payload shorter than expected"))
+    }
+    if strict_len && data_len != expected {
+        return .Err(PsdError.malformed("psd.raw_len_mismatch", "raw channel payload length mismatch"))
+    }
+    let data_end = psd_add_u64(data_off, expected, "raw channel end")?
+    let cap = if rb >= CH_IO_BUF_BYTES || expected == 0u64 {
+        0u64
+    } else if expected < CH_IO_BUF_BYTES {
+        expected
+    } else {
+        CH_IO_BUF_BYTES
+    }
+    .Ok(ChannelRowReader {
+        file_id,
+        comp: .Raw,
+        width: w,
+        depth,
+        row_bytes: rb,
+        total_rows: h,
+        rows_read: 0u64,
+        struct_order: .Big,
+        rle_count_bytes: 0u64,
+        rle_table_off: 0u64,
+        rle_counts: [],
+        rle_batch_pos: 0u64,
+        rle_max_packed: 0u64,
+        rle_packed: [],
+        data_cur: data_off,
+        data_end,
+        in_buf: if cap > 0u64 { Vec.zeroed_u8(cap) } else { [] },
+        in_pos: 0u64,
+        in_len: 0u64,
+        in_cap: cap,
+        zlib: .None,
+        pred_scratch: [],
+    })
+}
+
+pub fn ChannelRowReader.open_rle(
+    file_id: u32,
+    table_off: u64,
+    data_off: u64,
+    data_end: u64,
+    width: u32,
+    height: u32,
+    depth: u16,
+    version: PsdVersion,
+    struct_order: codec_io.ByteOrder,
+    max_band_ram: u64,
+) -> Result<ChannelRowReader, PsdError> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let rb = match codec_io.plane_row_bytes(w, depth) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.unsupported("psd.bad_depth", m))
+    }
+    if data_end < data_off {
+        return .Err(PsdError.truncated("RLE channel data_end before data_off"))
+    }
+    let cb = version.rle_count_bytes()
+    // Worst-case valid PackBits row is ~2 * rb (plus modest no-op slack), capped by band RAM.
+    let worst = std.u64.saturating_add(std.u64.saturating_mul(rb, 2u64), 65_536u64)
+    let cap_floor = if max_band_ram < 65_536u64 { 65_536u64 } else { max_band_ram }
+    let max_packed = if worst < cap_floor { worst } else { cap_floor }
+    let avail = data_end - data_off
+    let in_cap = if avail == 0u64 { 0u64 } else if avail < CH_IO_BUF_BYTES { avail } else { CH_IO_BUF_BYTES }
+    .Ok(ChannelRowReader {
+        file_id,
+        comp: .Rle,
+        width: w,
+        depth,
+        row_bytes: rb,
+        total_rows: h,
+        rows_read: 0u64,
+        struct_order,
+        rle_count_bytes: cb,
+        rle_table_off: table_off,
+        rle_counts: [],
+        rle_batch_pos: 0u64,
+        rle_max_packed: max_packed,
+        rle_packed: [],
+        data_cur: data_off,
+        data_end,
+        in_buf: if in_cap > 0u64 { Vec.zeroed_u8(in_cap) } else { [] },
+        in_pos: 0u64,
+        in_len: 0u64,
+        in_cap,
+        zlib: .None,
+        pred_scratch: [],
+    })
+}
+
+pub fn ChannelRowReader.open_zip(
+    file_id: u32,
+    data_off: u64,
+    data_len: u64,
+    width: u32,
+    total_rows: u64,
+    depth: u16,
+    predict: bool,
+    max_blocks: u64,
+    max_ratio: u32,
+    ratio_min_out: u64,
+) -> Result<ChannelRowReader, PsdError> {
+    let w = width.to_u64()
+    let rb = match codec_io.plane_row_bytes(w, depth) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.unsupported("psd.bad_depth", m))
+    }
+    let expected = psd_mul_u64(rb, total_rows, "zlib expected channel bytes")?
+    if data_len < 6u64 {
+        return .Err(PsdError.truncated("zlib channel payload shorter than 6 bytes"))
+    }
+    let data_end = psd_add_u64(data_off, data_len, "zlib channel end")?
+    let zopts = codec_io.ZlibDecodeOptions {
+        format: .Zlib,
+        max_out: expected,
+        max_blocks,
+        max_ratio,
+        ratio_min_out,
+    }
+    let in_cap = if data_len < CH_ZIP_IN_BYTES { data_len } else { CH_ZIP_IN_BYTES }
+    .Ok(ChannelRowReader {
+        file_id,
+        comp: if predict { .ZipPredict } else { .Zip },
+        width: w,
+        depth,
+        row_bytes: rb,
+        total_rows,
+        rows_read: 0u64,
+        struct_order: .Big,
+        rle_count_bytes: 0u64,
+        rle_table_off: 0u64,
+        rle_counts: [],
+        rle_batch_pos: 0u64,
+        rle_max_packed: 0u64,
+        rle_packed: [],
+        data_cur: data_off,
+        data_end,
+        in_buf: Vec.zeroed_u8(in_cap),
+        in_pos: 0u64,
+        in_len: 0u64,
+        in_cap,
+        zlib: .Some(codec_io.ZlibStreamDecoder.with_options(zopts)),
+        pred_scratch: [],
+    })
+}
+
+/// Opens a `ChannelRowReader` for a single layer channel span (reads and
+/// validates the leading 2-byte compression code in `struct_order`).
+pub fn open_layer_channel_reader(
+    file_id: u32,
+    span: PsdChannelSpan,
+    width: u32,
+    height: u32,
+    depth: u16,
+    version: PsdVersion,
+    struct_order: codec_io.ByteOrder,
+    options: PsdReadOptions,
+) -> Result<(ChannelRowReader, PsdCompression), PsdError> needs { worker_proto.ByteStore } {
+    if span.data_len < 2u64 {
+        return .Err(PsdError.truncated("layer channel data_len shorter than 2-byte compression code"))
+    }
+    let cb: [u8; 2] = [0u8; 2]
+    match worker_proto.read_exact_at(file_id, span.file_offset, mut cb) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(PsdError.io(e, "reading layer channel compression"))
+    }
+    let raw_comp = struct_order.load_u16(cb, 0u64)
+    let .Some(comp) = PsdCompression.from_u16(raw_comp) else {
+        return .Err(PsdError.unsupported("psd.bad_compression", "unsupported channel compression code"))
+    }
+    let p_off = psd_add_u64(span.file_offset, 2u64, "channel payload offset")?
+    let p_len = span.data_len - 2u64
+    let r = match comp {
+        .Raw => ChannelRowReader.open_raw(file_id, p_off, p_len, width, height, depth, true)?
+        .Rle => {
+            let tbytes = psd_mul_u64(height.to_u64(), version.rle_count_bytes(), "RLE table bytes")?
+            if p_len < tbytes {
+                return .Err(PsdError.truncated("layer channel RLE row-count table truncated"))
+            }
+            let d_off = psd_add_u64(p_off, tbytes, "RLE data offset")?
+            let d_end = psd_add_u64(p_off, p_len, "RLE data end")?
+            ChannelRowReader.open_rle(
+                file_id, p_off, d_off, d_end, width, height, depth,
+                version, struct_order, options.effective_band_ram(),
+            )?
+        }
+        .Zip | .ZipPredict => {
+            let ratio = if options.enforce_channel_ratio { options.limits.max_inflate_ratio } else { 0u32 }
+            ChannelRowReader.open_zip(
+                file_id, p_off, p_len, width, height.to_u64(), depth,
+                comp is .ZipPredict, options.limits.max_zlib_blocks, ratio,
+                options.limits.inflate_ratio_min_out,
+            )?
+        }
+    }
+    .Ok((move r, comp))
+}
+
+@inline
+pub fn ChannelRowReader.row_bytes(r: ChannelRowReader) -> u64 { r.row_bytes }
+
+priv fn ch_reader_remaining_stream(r: ChannelRowReader) -> u64 {
+    (r.in_len - r.in_pos) + (r.data_end - r.data_cur)
+}
+
+priv fn ch_reader_read_exact(
+    mut r: ChannelRowReader,
+    mut dst: Vec<u8>,
+    n: u64,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if dst.len() < n { dst.resize_u8(n, 0u8) }
+    if n == 0u64 { return .Ok(()) }
+    if n > ch_reader_remaining_stream(r) {
+        return .Err(PsdError.truncated("channel stream truncated"))
+    }
+    let done: u64 = 0u64
+    // Drain any buffered bytes first.
+    let bavail = r.in_len - r.in_pos
+    if bavail > 0u64 {
+        let take = if n < bavail { n } else { bavail }
+        dst.copy_from_slice(0u64, r.in_buf.view_of(), r.in_pos, take)
+        r.in_pos += take
+        done = take
+    }
+    if done == n { return .Ok(()) }
+    let rem = n - done
+    if r.in_cap == 0u64 || rem >= r.in_cap {
+        let sl = dst.slice_mut(done, n)
+        match worker_proto.read_exact_at(r.file_id, r.data_cur, mut sl) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(PsdError.io(e, "reading channel payload"))
+        }
+        r.data_cur += rem
+        return .Ok(())
+    }
+    // Refill window and copy remainder.
+    let favail = r.data_end - r.data_cur
+    let fill = if favail < r.in_cap { favail } else { r.in_cap }
+    {
+        let sl = r.in_buf.slice_mut(0u64, fill)
+        match worker_proto.read_exact_at(r.file_id, r.data_cur, mut sl) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(PsdError.io(e, "refilling channel read buffer"))
+        }
+    }
+    r.data_cur += fill
+    r.in_pos = 0u64
+    r.in_len = fill
+    dst.copy_from_slice(done, r.in_buf.view_of(), 0u64, rem)
+    r.in_pos = rem
+    .Ok(())
+}
+
+priv fn ch_reader_next_rle_count(mut r: ChannelRowReader) -> Result<u64, PsdError> needs { worker_proto.ByteStore } {
+    if r.rle_batch_pos >= r.rle_counts.len() {
+        let rem_rows = r.total_rows - r.rows_read
+        let take = if rem_rows < CH_RLE_BATCH_ROWS { rem_rows } else { CH_RLE_BATCH_ROWS }
+        let cb = r.rle_count_bytes
+        let nbytes = take * cb
+        let off = psd_add_u64(r.rle_table_off, r.rows_read * cb, "RLE table cursor")?
+        let raw = Vec.zeroed_u8(nbytes)
+        {
+            let sl = raw.slice_mut(0u64, nbytes)
+            match worker_proto.read_exact_at(r.file_id, off, mut sl) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(PsdError.io(e, "reading RLE row counts"))
+            }
+        }
+        r.rle_counts.clear()
+        let rv = raw.view_of()
+        let i: u64 = 0u64
+        while i < take {
+            let v = if cb == 4u64 {
+                r.struct_order.load_u32(rv, i * 4u64)
+            } else {
+                r.struct_order.load_u16(rv, i * 2u64).to_u32()
+            }
+            r.rle_counts.push(v)
+            i += 1u64
+        }
+        r.rle_batch_pos = 0u64
+    }
+    let cnt = r.rle_counts[r.rle_batch_pos].to_u64()
+    r.rle_batch_pos += 1u64
+    .Ok(cnt)
+}
+
+/// Decodes the next scanline in big-endian wire sample order.
+/// When `.Solid(b)` is returned, `dst` is intentionally not written.
+pub fn ChannelRowReader.next_row(
+    mut r: ChannelRowReader,
+    mut dst: Vec<u8>,
+) -> Result<RowKind, PsdError> needs { worker_proto.ByteStore } {
+    if r.rows_read >= r.total_rows {
+        return .Err(PsdError.truncated("read past end of channel rows"))
+    }
+    let rb = r.row_bytes
+    match r.comp {
+        .Raw => {
+            ch_reader_read_exact(mut r, mut dst, rb)?
+            r.rows_read += 1u64
+            if ch_all_eq_byte(dst.view_of()[0u64..rb]) is .Some(b) {
+                return .Ok(.Solid(b))
+            }
+            .Ok(.Data)
+        }
+        .Rle => {
+            let plen = ch_reader_next_rle_count(mut r)?
+            if plen > r.rle_max_packed {
+                return .Err(PsdError.limit("psd.rle_row_limit", "PackBits row byte count exceeds limit"))
+            }
+            if plen > ch_reader_remaining_stream(r) {
+                return .Err(PsdError.truncated("PackBits row exceeds channel payload"))
+            }
+            let packed = std.mem.replace(mut r.rle_packed, [])
+            let rres = ch_reader_read_exact(mut r, mut packed, plen)
+            if rres is .Err(e) {
+                let _ = std.mem.replace(mut r.rle_packed, move packed)
+                return .Err(e)
+            }
+            let solid_res = packbits_row_solid_byte(packed.view_of()[0u64..plen], rb)
+            match solid_res {
+                .Ok(.Some(b)) => {
+                    let _ = std.mem.replace(mut r.rle_packed, move packed)
+                    r.rows_read += 1u64
+                    return .Ok(.Solid(b))
+                }
+                .Ok(.None) => {}
+                .Err(msg) => {
+                    let _ = std.mem.replace(mut r.rle_packed, move packed)
+                    return .Err(PsdError.compression("psd.bad_packbits", msg))
+                }
+            }
+            if dst.len() < rb { dst.resize_u8(rb, 0u8) }
+            let dres = codec_io.packbits_decode_row(packed.view_of()[0u64..plen], rb, mut dst, 0u64)
+            let _ = std.mem.replace(mut r.rle_packed, move packed)
+            match dres {
+                .Ok(()) => {
+                    r.rows_read += 1u64
+                    .Ok(.Data)
+                }
+                .Err(msg) => .Err(PsdError.compression("psd.bad_packbits", msg))
+            }
+        }
+        .Zip | .ZipPredict => {
+            let prev = std.mem.replace(mut r.zlib, .None)
+            let .Some(dec) = move prev else {
+                return .Err(PsdError.compression("psd.zlib_state", "missing zlib decoder"))
+            }
+            dst.clear()
+            if rb > 0u64 {
+                dst.reserve_u8(codec_io.capped_reserve(rb, 1u64))
+            }
+            while dst.len() < rb {
+                if r.in_pos >= r.in_len && r.data_cur < r.data_end && !dec.has_pending_output() {
+                    let favail = r.data_end - r.data_cur
+                    let fill = if favail < r.in_cap { favail } else { r.in_cap }
+                    let sl = r.in_buf.slice_mut(0u64, fill)
+                    match worker_proto.read_exact_at(r.file_id, r.data_cur, mut sl) {
+                        .Ok(()) => {}
+                        .Err(e) => {
+                            let _ = std.mem.replace(mut r.zlib, .Some(move dec))
+                            return .Err(PsdError.io(e, "reading zlib channel chunk"))
+                        }
+                    }
+                    r.data_cur += fill
+                    r.in_pos = 0u64
+                    r.in_len = fill
+                }
+                let need = rb - dst.len()
+                let chunk = r.in_buf.view_of()[r.in_pos..r.in_len]
+                let step = dec.push_bounded(chunk, need, mut dst)
+                let (used, prod) = match step {
+                    .Ok(v) => v
+                    .Err(ze) => {
+                        let _ = std.mem.replace(mut r.zlib, .Some(move dec))
+                        return .Err(ch_map_zlib_err(ze))
+                    }
+                }
+                r.in_pos += used
+                if used == 0u64 && prod == 0u64 {
+                    if r.in_pos >= r.in_len && r.data_cur < r.data_end {
+                        // Refill even if decoder stalled waiting for another byte.
+                        let favail = r.data_end - r.data_cur
+                        let fill = if favail < r.in_cap { favail } else { r.in_cap }
+                        let sl = r.in_buf.slice_mut(0u64, fill)
+                        match worker_proto.read_exact_at(r.file_id, r.data_cur, mut sl) {
+                            .Ok(()) => {}
+                            .Err(e) => {
+                                let _ = std.mem.replace(mut r.zlib, .Some(move dec))
+                                return .Err(PsdError.io(e, "reading zlib channel chunk"))
+                            }
+                        }
+                        r.data_cur += fill
+                        r.in_pos = 0u64
+                        r.in_len = fill
+                        continue
+                    }
+                    let _ = std.mem.replace(mut r.zlib, .Some(move dec))
+                    return .Err(PsdError.truncated("zlib channel stream ended before expected row bytes"))
+                }
+            }
+            let _ = std.mem.replace(mut r.zlib, .Some(move dec))
+            if r.comp is .ZipPredict && rb > 0u64 {
+                let sl = dst.slice_mut(0u64, rb)
+                // B-C6: channel samples are always big-endian.
+                match codec_io.unpredict_plane_row(mut sl, r.width, r.depth, .Big, mut r.pred_scratch) {
+                    .Ok(()) => {}
+                    .Err(msg) => return .Err(PsdError.compression("psd.bad_predictor", msg))
+                }
+            }
+            r.rows_read += 1u64
+            if ch_all_eq_byte(dst.view_of()[0u64..rb]) is .Some(b) {
+                return .Ok(.Solid(b))
+            }
+            .Ok(.Data)
+        }
+    }
+}
+
+/// Finalizes the reader, verifying the RFC 1950 Adler-32 trailer and rejecting
+/// any extra inflated bytes beyond `expected_bytes` for `Zip`/`ZipPredict`.
+pub fn ChannelRowReader.finish(mut r: ChannelRowReader) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if r.rows_read != r.total_rows {
+        return .Err(PsdError.truncated("channel finished before all rows were read"))
+    }
+    if r.comp is .Zip | .ZipPredict {
+        let prev = std.mem.replace(mut r.zlib, .None)
+        let .Some(dec) = move prev else { return .Ok(()) }
+        let extra: Vec<u8> = []
+        while !dec.is_finished() {
+            if r.in_pos >= r.in_len && r.data_cur < r.data_end {
+                let favail = r.data_end - r.data_cur
+                let fill = if favail < r.in_cap { favail } else { r.in_cap }
+                let sl = r.in_buf.slice_mut(0u64, fill)
+                match worker_proto.read_exact_at(r.file_id, r.data_cur, mut sl) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(PsdError.io(e, "reading zlib trailer"))
+                }
+                r.data_cur += fill
+                r.in_pos = 0u64
+                r.in_len = fill
+            }
+            let chunk = r.in_buf.view_of()[r.in_pos..r.in_len]
+            // Request 1 byte so any unexpected extra inflated byte triggers OutputTooLarge.
+            let (used, prod) = match dec.push_bounded(chunk, 1u64, mut extra) {
+                .Ok(v) => v
+                .Err(ze) => return .Err(ch_map_zlib_err(ze))
+            }
+            if prod > 0u64 || !extra.is_empty() {
+                return .Err(PsdError.limit("psd.zlib_overflow", "zlib stream produced more bytes than expected"))
+            }
+            r.in_pos += used
+            if used == 0u64 { break }
+        }
+        match dec.finish() {
+            .Ok(()) => {}
+            .Err(ze) => return .Err(ch_map_zlib_err(ze))
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `BandAccumulator` — lazy solid / RAM / scratch 256-row `BDT2` tile builder
+// ---------------------------------------------------------------------------
+
+priv struct ChBandAcc {
+    surface_tag: u32
+    width: u64
+    tiles_x: u64
+    fmt: doc.PixelFormat
+    alpha_mode: doc.AlphaMode
+    bdt_codec: photo.BdtCodec
+    emit_default_solid: bool
+    unit: u64
+    tile_row_bytes: u64
+    tile_bytes: u64
+    default_px: [u8; 16]
+    max_ram_tiles: u64
+    scratch_file_id: Option<u32>
+    scratch_base: u64
+    state: Vec<u8>
+    solid_px: Vec<[u8; 16]>
+    ram_slot: Vec<u32>
+    pool: Vec<Vec<u8>>
+    ram_used: u64
+    fill_row: Vec<u8>
+    spill_buf: Vec<u8>
+    bdt_out: Vec<u8>
+    bdt_scratch: photo.BdtScratch
+    emitted: u64
+    solid_emitted: u64
+    omitted: u64
+    used_scratch: bool
+    saw_backpressure: bool
+}
+
+priv fn ch_band_new(
+    surface_tag: u32,
+    width: u32,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    default_px: [u8; 16],
+    bdt_codec: photo.BdtCodec,
+    emit_default_solid: bool,
+    band_ram_cap: u64,
+    scratch_file_id: Option<u32>,
+    scratch_base: u64,
+) -> ChBandAcc {
+    let w = width.to_u64()
+    let tx_cnt = if w == 0u64 { 0u64 } else { (w - 1u64) / PSD_TILE_SIZE_U64 + 1u64 }
+    let tb = fmt.tile_bytes()
+    let trb = tb / PSD_TILE_SIZE_U64
+    let unit = fmt.solid_payload_bytes().to_u64()
+    let max_ram = band_ram_cap / tb
+    let state = Vec.zeroed_u8(tx_cnt)
+    let solid_px: Vec<[u8; 16]> = []
+    let ram_slot: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < tx_cnt {
+        solid_px.push(default_px)
+        ram_slot.push(0u32)
+        i += 1u64
+    }
+    ChBandAcc {
+        surface_tag,
+        width: w,
+        tiles_x: tx_cnt,
+        fmt,
+        alpha_mode,
+        bdt_codec,
+        emit_default_solid,
+        unit,
+        tile_row_bytes: trb,
+        tile_bytes: tb,
+        default_px,
+        max_ram_tiles: max_ram,
+        scratch_file_id,
+        scratch_base,
+        state: move state,
+        solid_px: move solid_px,
+        ram_slot: move ram_slot,
+        pool: [],
+        ram_used: 0u64,
+        fill_row: Vec.zeroed_u8(trb),
+        spill_buf: [],
+        bdt_out: [],
+        bdt_scratch: photo.BdtScratch.new(),
+        emitted: 0u64,
+        solid_emitted: 0u64,
+        omitted: 0u64,
+        used_scratch: false,
+        saw_backpressure: false,
+    }
+}
+
+priv fn ch_fill_tile_row(
+    mut dst: [u8],
+    fmt: doc.PixelFormat,
+    unit: u64,
+    tw: u64,
+    px: [u8; 16],
+    def_px: [u8; 16],
+) {
+    if fmt is .Bitmap1 {
+        // 32 bytes per 256-bit row, MSB-first.
+        let full = tw / 8u64
+        let rem = tw % 8u64
+        let i: u64 = 0u64
+        while i < full { dst[i] = px[0]; i += 1u64 }
+        if rem > 0u64 {
+            let mask = (0xFFu32 << (8u32 - rem.to_u32())).to_u8()
+            dst[full] = (px[0] & mask) | (def_px[0] & (0xFFu8 ^ mask))
+            i = full + 1u64
+        }
+        while i < 32u64 { dst[i] = def_px[0]; i += 1u64 }
+        return
+    }
+    if unit == 1u64 {
+        let i: u64 = 0u64
+        while i < tw { dst[i] = px[0]; i += 1u64 }
+        while i < 256u64 { dst[i] = def_px[0]; i += 1u64 }
+        return
+    }
+    if unit == 4u64 {
+        let pv = std.bytes.load_u32_le(px, 0u64)
+        let dv = std.bytes.load_u32_le(def_px, 0u64)
+        let x: u64 = 0u64
+        while x < tw { std.bytes.store_u32_le_slice(mut dst, x * 4u64, pv); x += 1u64 }
+        while x < 256u64 { std.bytes.store_u32_le_slice(mut dst, x * 4u64, dv); x += 1u64 }
+        return
+    }
+    let x: u64 = 0u64
+    while x < tw {
+        let base = x * unit
+        let k: u64 = 0u64
+        while k < unit { dst[base + k] = px[k]; k += 1u64 }
+        x += 1u64
+    }
+    while x < 256u64 {
+        let base = x * unit
+        let k: u64 = 0u64
+        while k < unit { dst[base + k] = def_px[k]; k += 1u64 }
+        x += 1u64
+    }
+}
+
+priv fn ch_tile_row_solid_px(row: [u8], fmt: doc.PixelFormat, unit: u64) -> Option<[u8; 16]> {
+    let px: [u8; 16] = [0u8; 16]
+    if fmt is .Bitmap1 {
+        let b0 = row[0u64]
+        if b0 != 0x00u8 && b0 != 0xFFu8 { return .None }
+        let i: u64 = 1u64
+        while i < 32u64 {
+            if row[i] != b0 { return .None }
+            i += 1u64
+        }
+        px[0] = b0
+        return .Some(px)
+    }
+    if unit == 1u64 {
+        let .Some(b0) = ch_all_eq_byte(row) else { return .None }
+        px[0] = b0
+        return .Some(px)
+    }
+    if unit == 4u64 {
+        let w0 = std.bytes.load_u32_le(row, 0u64)
+        let x: u64 = 1u64
+        while x < 256u64 {
+            if std.bytes.load_u32_le(row, x * 4u64) != w0 { return .None }
+            x += 1u64
+        }
+        std.bytes.store_u32_le_slice(mut px, 0u64, w0)
+        return .Some(px)
+    }
+    let k: u64 = 0u64
+    while k < unit { px[k] = row[k]; k += 1u64 }
+    let x: u64 = 1u64
+    while x < 256u64 {
+        let base = x * unit
+        let j: u64 = 0u64
+        while j < unit {
+            if row[base + j] != px[j] { return .None }
+            j += 1u64
+        }
+        x += 1u64
+    }
+    .Some(px)
+}
+
+priv fn ch_band_materialize(
+    mut b: ChBandAcc,
+    tx: u64,
+    prior_rows: u64,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let st = b.state[tx]
+    if st == TB_RAM || st == TB_SCRATCH { return .Ok(()) }
+    let prior_px = if st == TB_SOLID { b.solid_px[tx] } else { b.default_px }
+    let trb = b.tile_row_bytes
+    {
+        let fr = b.fill_row.slice_mut(0u64, trb)
+        ch_fill_tile_row(mut fr, b.fmt, b.unit, 256u64, prior_px, prior_px)
+    }
+    // Always allow at least 1 RAM tile when no scratch file is configured? No:
+    // if max_ram_tiles == 0 and no scratch, fail with LimitExceeded.
+    if b.ram_used < b.max_ram_tiles {
+        let slot = b.ram_used
+        if slot >= b.pool.len() {
+            b.pool.push(Vec.zeroed_u8(b.tile_bytes))
+        }
+        let fv = b.fill_row.view_of()
+        let r: u64 = 0u64
+        while r < prior_rows {
+            b.pool[slot].copy_from_slice(r * trb, fv, 0u64, trb)
+            r += 1u64
+        }
+        b.ram_slot[tx] = slot.to_u32()
+        b.ram_used = slot + 1u64
+        b.state[tx] = TB_RAM
+        return .Ok(())
+    }
+    let .Some(sfid) = b.scratch_file_id else {
+        return .Err(PsdError.limit(
+            "psd.band_ram_limit",
+            "tile band exceeds RAM budget; provide scratch_file_id for ultra-wide staging",
+        ))
+    }
+    b.used_scratch = true
+    let tile_off = psd_add_u64(b.scratch_base, psd_mul_u64(tx, b.tile_bytes, "scratch tile off")?, "scratch off")?
+    let fv = b.fill_row.view_of()
+    let r: u64 = 0u64
+    while r < prior_rows {
+        match worker_proto.write_all_at(sfid, tile_off + r * trb, fv) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(PsdError.io(e, "backfilling scratch tile row"))
+        }
+        r += 1u64
+    }
+    b.state[tx] = TB_SCRATCH
+    .Ok(())
+}
+
+priv fn ch_band_write_row_raw(
+    mut b: ChBandAcc,
+    tx: u64,
+    ly: u64,
+    row: [u8],
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let trb = b.tile_row_bytes
+    if b.state[tx] == TB_RAM {
+        let slot = b.ram_slot[tx].to_u64()
+        b.pool[slot].copy_from_slice(ly * trb, row, 0u64, trb)
+        return .Ok(())
+    }
+    let .Some(sfid) = b.scratch_file_id else {
+        return .Err(PsdError.limit("psd.band_ram_limit", "missing scratch_file_id"))
+    }
+    let off = b.scratch_base + tx * b.tile_bytes + ly * trb
+    match worker_proto.write_all_at(sfid, off, row) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(PsdError.io(e, "writing scratch tile row"))
+    }
+}
+
+priv fn ch_band_push_solid_tile_row(
+    mut b: ChBandAcc,
+    tx: u64,
+    ly: u64,
+    tw: u64,
+    px: [u8; 16],
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let st = b.state[tx]
+    let is_def = ch_px_eq(px, b.default_px, b.unit)
+    if st == TB_DEFAULT {
+        if is_def { return .Ok(()) }
+        if ly == 0u64 && tw == 256u64 {
+            b.state[tx] = TB_SOLID
+            b.solid_px[tx] = px
+            return .Ok(())
+        }
+        ch_band_materialize(mut b, tx, ly)?
+    } else if st == TB_SOLID {
+        if tw == 256u64 && ch_px_eq(px, b.solid_px[tx], b.unit) { return .Ok(()) }
+        ch_band_materialize(mut b, tx, ly)?
+    }
+    let trb = b.tile_row_bytes
+    let tmp = std.mem.replace(mut b.fill_row, [])
+    {
+        let sl = tmp.slice_mut(0u64, trb)
+        ch_fill_tile_row(mut sl, b.fmt, b.unit, tw, px, b.default_px)
+    }
+    let res = ch_band_write_row_raw(mut b, tx, ly, tmp.view_of()[0u64..trb])
+    let _ = std.mem.replace(mut b.fill_row, move tmp)
+    res
+}
+
+priv fn ch_band_push_solid_scanline(
+    mut b: ChBandAcc,
+    ly: u64,
+    px: [u8; 16],
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let tx: u64 = 0u64
+    while tx < b.tiles_x {
+        let x0 = tx * 256u64
+        let rem = b.width - x0
+        let tw = if rem < 256u64 { rem } else { 256u64 }
+        ch_band_push_solid_tile_row(mut b, tx, ly, tw, px)?
+        tx += 1u64
+    }
+    .Ok(())
+}
+
+/// Pushes one already-padded 256-pixel tile row (`row.len() == tile_row_bytes`).
+priv fn ch_band_push_tile_row(
+    mut b: ChBandAcc,
+    tx: u64,
+    ly: u64,
+    row: [u8],
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let st = b.state[tx]
+    if st == TB_DEFAULT || st == TB_SOLID {
+        if ch_tile_row_solid_px(row, b.fmt, b.unit) is .Some(px) {
+            return ch_band_push_solid_tile_row(mut b, tx, ly, 256u64, px)
+        }
+        ch_band_materialize(mut b, tx, ly)?
+    }
+    ch_band_write_row_raw(mut b, tx, ly, row)
+}
+
+priv fn ch_emit_bdt2(
+    mut b: ChBandAcc,
+    tx: u64,
+    ty: u64,
+    bdt2: [u8],
+    is_solid: bool,
+    mut total_emitted: u64,
+    max_tile_refs: u64,
+) -> Result<(), PsdError> needs { TileSink } {
+    if total_emitted >= max_tile_refs {
+        return .Err(PsdError.limit("psd.tile_ref_limit", "emitted tile count exceeds DecodeLimits.max_tile_refs"))
+    }
+    let hdr = worker_proto.ScratchPutHdr {
+        surface_tag: b.surface_tag,
+        mip: 0u8,
+        fmt: b.fmt.to_u8(),
+        flags: 0u16,
+        tx: tx.to_i32(),
+        ty: ty.to_i32(),
+    }
+    let status = match TileSink.put_tile(hdr, bdt2) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(PsdError.sink(msg))
+    }
+    match status {
+        .Ok => {}
+        .Backpressure => { b.saw_backpressure = true }
+        .Err => return .Err(PsdError.sink("TileSink rejected tile"))
+        .TooLarge => return .Err(PsdError.sink("TileSink reported tile too large"))
+    }
+    total_emitted += 1u64
+    b.emitted += 1u64
+    if is_solid { b.solid_emitted += 1u64 }
+    .Ok(())
+}
+
+priv fn ch_band_encode_opts(b: ChBandAcc) -> photo.BdtEncodeOpts {
+    let o = photo.BdtEncodeOpts.scratch(b.fmt, b.alpha_mode)
+    o.codec = b.bdt_codec
+    o
+}
+
+priv fn ch_band_flush(
+    mut b: ChBandAcc,
+    ty: u64,
+    band_h: u64,
+    mut total_emitted: u64,
+    max_tile_refs: u64,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, TileSink } {
+    let linear = b.fmt.is_float() && !(b.fmt is .Lab32F)
+    let trb = b.tile_row_bytes
+    let opts = ch_band_encode_opts(b)
+    let tx: u64 = 0u64
+    while tx < b.tiles_x {
+        let st = b.state[tx]
+        if st == TB_DEFAULT {
+            if b.emit_default_solid {
+                let blob = match photo.encode_bdt2_solid(b.fmt, b.alpha_mode, b.default_px, linear, false, 0u8) {
+                    .Ok(v) => v
+                    .Err(m) => return .Err(PsdError.compression("psd.bdt2_encode", m))
+                }
+                ch_emit_bdt2(mut b, tx, ty, blob.view_of(), true, mut total_emitted, max_tile_refs)?
+            } else {
+                b.omitted += 1u64
+            }
+        } else if st == TB_SOLID && band_h == 256u64 {
+            let blob = match photo.encode_bdt2_solid(b.fmt, b.alpha_mode, b.solid_px[tx], linear, false, 0u8) {
+                .Ok(v) => v
+                .Err(m) => return .Err(PsdError.compression("psd.bdt2_encode", m))
+            }
+            ch_emit_bdt2(mut b, tx, ty, blob.view_of(), true, mut total_emitted, max_tile_refs)?
+        } else if st == TB_SOLID {
+            // Bottom edge tile (band_h < 256): rows 0..band_h are solid_px, rest default_px.
+            if b.spill_buf.len() < b.tile_bytes { b.spill_buf.resize_u8(b.tile_bytes, 0u8) }
+            {
+                let fr = b.fill_row.slice_mut(0u64, trb)
+                ch_fill_tile_row(mut fr, b.fmt, b.unit, 256u64, b.solid_px[tx], b.solid_px[tx])
+            }
+            let r: u64 = 0u64
+            while r < band_h {
+                b.spill_buf.copy_from_slice(r * trb, b.fill_row.view_of(), 0u64, trb)
+                r += 1u64
+            }
+            {
+                let fr = b.fill_row.slice_mut(0u64, trb)
+                ch_fill_tile_row(mut fr, b.fmt, b.unit, 256u64, b.default_px, b.default_px)
+            }
+            while r < 256u64 {
+                b.spill_buf.copy_from_slice(r * trb, b.fill_row.view_of(), 0u64, trb)
+                r += 1u64
+            }
+            let out = std.mem.replace(mut b.bdt_out, [])
+            out.clear()
+            let meta = match photo.encode_bdt2_into(b.spill_buf.view_of()[0u64..b.tile_bytes], opts, mut b.bdt_scratch, mut out) {
+                .Ok(m) => m
+                .Err(m) => {
+                    let _ = std.mem.replace(mut b.bdt_out, move out)
+                    return .Err(PsdError.compression("psd.bdt2_encode", m))
+                }
+            }
+            let eres = ch_emit_bdt2(mut b, tx, ty, out.view_of(), meta.is_solid(), mut total_emitted, max_tile_refs)
+            let _ = std.mem.replace(mut b.bdt_out, move out)
+            eres?
+        } else if st == TB_RAM {
+            let slot = b.ram_slot[tx].to_u64()
+            if band_h < 256u64 {
+                {
+                    let fr = b.fill_row.slice_mut(0u64, trb)
+                    ch_fill_tile_row(mut fr, b.fmt, b.unit, 256u64, b.default_px, b.default_px)
+                }
+                let r = band_h
+                while r < 256u64 {
+                    b.pool[slot].copy_from_slice(r * trb, b.fill_row.view_of(), 0u64, trb)
+                    r += 1u64
+                }
+            }
+            let out = std.mem.replace(mut b.bdt_out, [])
+            out.clear()
+            let meta = match photo.encode_bdt2_into(b.pool[slot].view_of()[0u64..b.tile_bytes], opts, mut b.bdt_scratch, mut out) {
+                .Ok(m) => m
+                .Err(m) => {
+                    let _ = std.mem.replace(mut b.bdt_out, move out)
+                    return .Err(PsdError.compression("psd.bdt2_encode", m))
+                }
+            }
+            let eres = ch_emit_bdt2(mut b, tx, ty, out.view_of(), meta.is_solid(), mut total_emitted, max_tile_refs)
+            let _ = std.mem.replace(mut b.bdt_out, move out)
+            eres?
+        } else {
+            // TB_SCRATCH
+            let .Some(sfid) = b.scratch_file_id else {
+                return .Err(PsdError.limit("psd.band_ram_limit", "missing scratch_file_id"))
+            }
+            if b.spill_buf.len() < b.tile_bytes { b.spill_buf.resize_u8(b.tile_bytes, 0u8) }
+            let valid_bytes = band_h * trb
+            let off = b.scratch_base + tx * b.tile_bytes
+            {
+                let sl = b.spill_buf.slice_mut(0u64, valid_bytes)
+                match worker_proto.read_exact_at(sfid, off, mut sl) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(PsdError.io(e, "reading back scratch tile"))
+                }
+            }
+            if band_h < 256u64 {
+                {
+                    let fr = b.fill_row.slice_mut(0u64, trb)
+                    ch_fill_tile_row(mut fr, b.fmt, b.unit, 256u64, b.default_px, b.default_px)
+                }
+                let r = band_h
+                while r < 256u64 {
+                    b.spill_buf.copy_from_slice(r * trb, b.fill_row.view_of(), 0u64, trb)
+                    r += 1u64
+                }
+            }
+            let out = std.mem.replace(mut b.bdt_out, [])
+            out.clear()
+            let meta = match photo.encode_bdt2_into(b.spill_buf.view_of()[0u64..b.tile_bytes], opts, mut b.bdt_scratch, mut out) {
+                .Ok(m) => m
+                .Err(m) => {
+                    let _ = std.mem.replace(mut b.bdt_out, move out)
+                    return .Err(PsdError.compression("psd.bdt2_encode", m))
+                }
+            }
+            let eres = ch_emit_bdt2(mut b, tx, ty, out.view_of(), meta.is_solid(), mut total_emitted, max_tile_refs)
+            let _ = std.mem.replace(mut b.bdt_out, move out)
+            eres?
+        }
+        b.state[tx] = TB_DEFAULT
+        b.solid_px[tx] = b.default_px
+        tx += 1u64
+    }
+    b.ram_used = 0u64
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Single-plane and multi-plane streaming surface decoders
+// ---------------------------------------------------------------------------
+
+/// Configuration for decoding a single-plane surface (mask, extra alpha, or
+/// Multichannel ink plate).
+@derive(Copy, Eq, Show)
+pub struct SinglePlaneDecodeSpec {
+    pub surface_tag: u32
+    pub width: u32
+    pub height: u32
+    pub depth: u16
+    pub fmt: doc.PixelFormat
+    pub default_px: [u8; 16]
+    pub invert: bool = false
+    pub scratch_base: u64 = 0u64
+}
+
+/// Streams `spec.height` rows from `reader` into `BDT2` tiles on `TileSink`.
+/// Does NOT call `reader.finish()` so callers can reuse one multi-plane
+/// Section 5 ZIP reader across consecutive planes.
+pub fn decode_single_plane_rows(
+    mut reader: ChannelRowReader,
+    spec: SinglePlaneDecodeSpec,
+    options: PsdReadOptions,
+    mut total_emitted: u64,
+) -> Result<PsdDecodeStats, PsdError> needs { worker_proto.ByteStore, TileSink } {
+    let stats = PsdDecodeStats {}
+    if spec.width == 0u32 || spec.height == 0u32 { return .Ok(stats) }
+    let w = spec.width.to_u64()
+    let h = spec.height.to_u64()
+    let rb = reader.row_bytes()
+    let band = ch_band_new(
+        spec.surface_tag, spec.width, spec.fmt, .Opaque, spec.default_px,
+        options.bdt_codec, options.emit_default_solid_tiles,
+        options.effective_band_ram(), options.scratch_file_id, spec.scratch_base,
+    )
+    let row_buf: Vec<u8> = []
+    let trb = band.tile_row_bytes
+    let trow = Vec.zeroed_u8(trb)
+    let tiles_y = (h - 1u64) / 256u64 + 1u64
+    let nf: u64 = 0u64
+    let ty: u64 = 0u64
+    while ty < tiles_y {
+        let y0 = ty * 256u64
+        let band_h = if h - y0 < 256u64 { h - y0 } else { 256u64 }
+        let ly: u64 = 0u64
+        while ly < band_h {
+            let rk = reader.next_row(mut row_buf)?
+            let handled_solid = false
+            if rk is .Solid(sb) {
+                if spec.depth == 1u16 && sb != 0x00u8 && sb != 0xFFu8 {
+                    if row_buf.len() < rb { row_buf.resize_u8(rb, 0u8) }
+                    let sl = row_buf.slice_mut(0u64, rb)
+                    ch_fill_bytes(mut sl, sb)
+                } else {
+                    let px: [u8; 16] = [0u8; 16]
+                    match spec.depth {
+                        1u16 => { px[0] = sb }
+                        8u16 => { px[0] = if spec.invert { 255u8 - sb } else { sb } }
+                        16u16 => {
+                            let v = sb.to_u16() * 257u16
+                            let ov = if spec.invert { 65535u16 - v } else { v }
+                            std.bytes.store_u16_le_slice(mut px, 0u64, ov)
+                        }
+                        32u16 => {
+                            let raw_b = sb.to_u32() * 0x0101_0101u32
+                            let one_nf: u64 = 0u64
+                            let clean = sanitize_f32_bits(raw_b, options.float_sanitize, mut one_nf)?
+                            if one_nf > 0u64 { nf = std.u64.saturating_add(nf, w) }
+                            std.bytes.store_u32_le_slice(mut px, 0u64, clean)
+                        }
+                        _ => return .Err(PsdError.unsupported("psd.bad_depth", "unsupported plane depth"))
+                    }
+                    ch_band_push_solid_scanline(mut band, ly, px)?
+                    handled_solid = true
+                }
+            }
+            if !handled_solid {
+                let rv = row_buf.view_of()
+                let tx: u64 = 0u64
+                while tx < band.tiles_x {
+                    let x0 = tx * 256u64
+                    let tw = if w - x0 < 256u64 { w - x0 } else { 256u64 }
+                    {
+                        let ts = trow.slice_mut(0u64, trb)
+                        ch_pack_single_tile_row(rv, x0, tw, spec.depth, spec.invert, spec.default_px, options.float_sanitize, mut nf, mut ts)?
+                    }
+                    ch_band_push_tile_row(mut band, tx, ly, trow.view_of()[0u64..trb])?
+                    tx += 1u64
+                }
+            }
+            ly += 1u64
+        }
+        ch_band_flush(mut band, ty, band_h, mut total_emitted, options.decode_limits.max_tile_refs)?
+        ty += 1u64
+    }
+    stats.emitted_tiles = band.emitted
+    stats.solid_tiles = band.solid_emitted
+    stats.omitted_default_tiles = band.omitted
+    stats.non_finite_floats = nf
+    stats.saw_backpressure = band.saw_backpressure
+    stats.used_scratch = band.used_scratch
+    .Ok(stats)
+}
+
+priv fn ch_pack_single_tile_row(
+    src: [u8],
+    x0: u64,
+    tw: u64,
+    depth: u16,
+    invert: bool,
+    def_px: [u8; 16],
+    policy: FloatSanitize,
+    mut nf: u64,
+    mut dst: [u8],
+) -> Result<(), PsdError> {
+    match depth {
+        1u16 => {
+            // x0 is always a multiple of 256, so byte-aligned at x0 / 8.
+            let b0 = x0 / 8u64
+            let full = tw / 8u64
+            let rem = tw % 8u64
+            let i: u64 = 0u64
+            while i < full { dst[i] = src[b0 + i]; i += 1u64 }
+            if rem > 0u64 {
+                let mask = (0xFFu32 << (8u32 - rem.to_u32())).to_u8()
+                dst[full] = (src[b0 + full] & mask) | (def_px[0] & (0xFFu8 ^ mask))
+                i = full + 1u64
+            }
+            while i < 32u64 { dst[i] = def_px[0]; i += 1u64 }
+        }
+        8u16 => {
+            let x: u64 = 0u64
+            if invert {
+                while x < tw { dst[x] = 255u8 - src[x0 + x]; x += 1u64 }
+            } else {
+                while x < tw { dst[x] = src[x0 + x]; x += 1u64 }
+            }
+            while x < 256u64 { dst[x] = def_px[0]; x += 1u64 }
+        }
+        16u16 => {
+            let x: u64 = 0u64
+            while x < tw {
+                let v = std.bytes.load_u16_be(src, (x0 + x) * 2u64)
+                let ov = if invert { 65535u16 - v } else { v }
+                std.bytes.store_u16_le_slice(mut dst, x * 2u64, ov)
+                x += 1u64
+            }
+            let dv = std.bytes.load_u16_le(def_px, 0u64)
+            while x < 256u64 {
+                std.bytes.store_u16_le_slice(mut dst, x * 2u64, dv)
+                x += 1u64
+            }
+        }
+        32u16 => {
+            let x: u64 = 0u64
+            while x < tw {
+                let raw = std.bytes.load_u32_be(src, (x0 + x) * 4u64)
+                let clean = sanitize_f32_bits(raw, policy, mut nf)?
+                std.bytes.store_u32_le_slice(mut dst, x * 4u64, clean)
+                x += 1u64
+            }
+            let dv = std.bytes.load_u32_le(def_px, 0u64)
+            while x < 256u64 {
+                std.bytes.store_u32_le_slice(mut dst, x * 4u64, dv)
+                x += 1u64
+            }
+        }
+        _ => return .Err(PsdError.unsupported("psd.bad_depth", "unsupported plane depth"))
+    }
+    .Ok(())
+}
+
+/// Configuration for decoding a color surface (plus optional inline or separate
+/// alpha plane, and optional Section 5 white-unmatting).
+@derive(Copy, Eq, Show)
+pub struct ColorSurfaceDecodeSpec {
+    pub surface_tag: u32
+    pub alpha_surface_tag: u32 = 0u32
+    pub width: u32
+    pub height: u32
+    pub depth: u16
+    pub mode: PsdColorMode
+    pub fmt: doc.PixelFormat
+    pub alpha_fmt: Option<doc.PixelFormat> = .None
+    pub alpha_mode: doc.AlphaMode = .Straight
+    pub has_alpha_reader: bool = false
+    pub unmatte_white: bool = false
+    pub default_px: [u8; 16] = [0u8; 16]
+    pub alpha_default_px: [u8; 16] = [0u8; 16]
+    pub scratch_base: u64 = 0u64
+}
+
+/// Per-surface stats pair `(color, alpha)` returned by `decode_color_surface`.
+@derive(Eq, Show)
+pub struct ColorDecodeResult {
+    pub color: PsdDecodeStats = PsdDecodeStats {}
+    pub alpha: PsdDecodeStats = PsdDecodeStats {}
+}
+
+@inline
+priv fn ch_sample_u8(kind: RowKind, buf: [u8], x: u64) -> u8 {
+    match kind { .Solid(b) => b, .Data => buf[x] }
+}
+
+@inline
+priv fn ch_sample_u16_be(kind: RowKind, buf: [u8], x: u64) -> u16 {
+    match kind {
+        .Solid(b) => b.to_u16() * 257u16
+        .Data => std.bytes.load_u16_be(buf, x * 2u64)
+    }
+}
+
+@inline
+priv fn ch_sample_u32_be(kind: RowKind, buf: [u8], x: u64) -> u32 {
+    match kind {
+        .Solid(b) => b.to_u32() * 0x0101_0101u32
+        .Data => std.bytes.load_u32_be(buf, x * 4u64)
+    }
+}
+
+priv fn ch_interleave_one_pixel(
+    spec: ColorSurfaceDecodeSpec,
+    n_color: u64,
+    kinds: [RowKind],
+    bufs: [Vec<u8>],
+    x: u64,
+    policy: FloatSanitize,
+    mut nf: u64,
+    mut out_px: [u8; 16],
+    mut out_apx: [u8; 16],
+) -> Result<(), PsdError> {
+    let has_a = spec.has_alpha_reader
+    let unmatte = spec.unmatte_white && has_a
+    let invert = spec.mode is .Cmyk
+    match spec.depth {
+        8u16 => {
+            let a: u8 = if has_a { ch_sample_u8(kinds[n_color], bufs[n_color].view_of(), x) } else { 255u8 }
+            let c: u64 = 0u64
+            while c < n_color {
+                let s = ch_sample_u8(kinds[c], bufs[c].view_of(), x)
+                if unmatte {
+                    s = unmatte_u8(s, a, wire_white_bg_u8(spec.mode, c), ch_wire_zero_alpha_u8(spec.mode, c))
+                }
+                if invert { s = 255u8 - s }
+                out_px[c] = s
+                c += 1u64
+            }
+            if spec.fmt.has_inline_alpha() {
+                out_px[3u64] = a
+            } else if has_a {
+                out_apx[0u64] = a
+            }
+        }
+        16u16 => {
+            let a: u16 = if has_a { ch_sample_u16_be(kinds[n_color], bufs[n_color].view_of(), x) } else { 65535u16 }
+            let c: u64 = 0u64
+            while c < n_color {
+                let s = ch_sample_u16_be(kinds[c], bufs[c].view_of(), x)
+                if unmatte {
+                    s = unmatte_u16(s, a, wire_white_bg_u16(spec.mode, c), ch_wire_zero_alpha_u16(spec.mode, c))
+                }
+                if invert { s = 65535u16 - s }
+                std.bytes.store_u16_le_slice(mut out_px, c * 2u64, s)
+                c += 1u64
+            }
+            if spec.fmt.has_inline_alpha() {
+                std.bytes.store_u16_le_slice(mut out_px, 6u64, a)
+            } else if has_a {
+                std.bytes.store_u16_le_slice(mut out_apx, 0u64, a)
+            }
+        }
+        32u16 => {
+            let a_bits: u32 = if has_a {
+                let ra = ch_sample_u32_be(kinds[n_color], bufs[n_color].view_of(), x)
+                sanitize_f32_bits(ra, policy, mut nf)?
+            } else {
+                0x3F80_0000u32 // 1.0f32
+            }
+            let c: u64 = 0u64
+            while c < n_color {
+                let rs = ch_sample_u32_be(kinds[c], bufs[c].view_of(), x)
+                let s = sanitize_f32_bits(rs, policy, mut nf)?
+                if unmatte {
+                    s = unmatte_f32_bits(s, a_bits, 1.0f32, policy, mut nf)?
+                }
+                std.bytes.store_u32_le_slice(mut out_px, c * 4u64, s)
+                c += 1u64
+            }
+            if spec.fmt.has_inline_alpha() {
+                std.bytes.store_u32_le_slice(mut out_px, 12u64, a_bits)
+            } else if has_a {
+                std.bytes.store_u32_le_slice(mut out_apx, 0u64, a_bits)
+            }
+        }
+        _ => return .Err(PsdError.unsupported("psd.bad_depth", "unsupported color depth"))
+    }
+    .Ok(())
+}
+
+priv fn ch_push_color_scanline(
+    spec: ColorSurfaceDecodeSpec,
+    n_color: u64,
+    ly: u64,
+    kinds: [RowKind],
+    bufs: [Vec<u8>],
+    policy: FloatSanitize,
+    mut nf: u64,
+    mut c_trow: Vec<u8>,
+    mut a_trow: Vec<u8>,
+    mut c_band: ChBandAcc,
+    mut a_band: Option<ChBandAcc>,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    let w = spec.width.to_u64()
+    let n_planes = if spec.has_alpha_reader { n_color + 1u64 } else { n_color }
+    let all_solid = true
+    let p: u64 = 0u64
+    while p < n_planes {
+        if !(kinds[p] is .Solid(_)) { all_solid = false; break }
+        p += 1u64
+    }
+    if all_solid {
+        let px: [u8; 16] = [0u8; 16]
+        let apx: [u8; 16] = [0u8; 16]
+        let one_nf: u64 = 0u64
+        ch_interleave_one_pixel(spec, n_color, kinds, bufs, 0u64, policy, mut one_nf, mut px, mut apx)?
+        if one_nf > 0u64 { nf = std.u64.saturating_add(nf, std.u64.saturating_mul(one_nf, w)) }
+        ch_band_push_solid_scanline(mut c_band, ly, px)?
+        if a_band is .Some(_) {
+            let prev = std.mem.replace(mut a_band, .None)
+            if move prev is .Some(ab) {
+                let r = ch_band_push_solid_scanline(mut ab, ly, apx)
+                let _ = std.mem.replace(mut a_band, .Some(move ab))
+                r?
+            }
+        }
+        return .Ok(())
+    }
+
+    let c_unit = c_band.unit
+    let c_trb = c_band.tile_row_bytes
+    let sep_alpha = spec.has_alpha_reader && !spec.fmt.has_inline_alpha() && (a_band is .Some(_))
+    let a_unit = if sep_alpha { (spec.depth.to_u64()) / 8u64 } else { 0u64 }
+    let a_trb = a_unit * 256u64
+    let tx: u64 = 0u64
+    while tx < c_band.tiles_x {
+        let x0 = tx * 256u64
+        let tw = if w - x0 < 256u64 { w - x0 } else { 256u64 }
+        // Fast path for common Rgba8 (no unmatte) and general path for everything else.
+        if spec.fmt is .Rgba8 && !spec.unmatte_white {
+            let cs = c_trow.slice_mut(0u64, c_trb)
+            let k0 = kinds[0u64]; let b0 = bufs[0u64].view_of()
+            let k1 = kinds[1u64]; let b1 = bufs[1u64].view_of()
+            let k2 = kinds[2u64]; let b2 = bufs[2u64].view_of()
+            let has_a = spec.has_alpha_reader
+            let x: u64 = 0u64
+            while x < tw {
+                let sx = x0 + x
+                let o = x * 4u64
+                cs[o] = ch_sample_u8(k0, b0, sx)
+                cs[o + 1u64] = ch_sample_u8(k1, b1, sx)
+                cs[o + 2u64] = ch_sample_u8(k2, b2, sx)
+                cs[o + 3u64] = if has_a { ch_sample_u8(kinds[3u64], bufs[3u64].view_of(), sx) } else { 255u8 }
+                x += 1u64
+            }
+            let dv = std.bytes.load_u32_le(spec.default_px, 0u64)
+            while x < 256u64 {
+                std.bytes.store_u32_le_slice(mut cs, x * 4u64, dv)
+                x += 1u64
+            }
+        } else {
+            let px: [u8; 16] = [0u8; 16]
+            let apx: [u8; 16] = [0u8; 16]
+            let x: u64 = 0u64
+            while x < tw {
+                ch_interleave_one_pixel(spec, n_color, kinds, bufs, x0 + x, policy, mut nf, mut px, mut apx)?
+                let co = x * c_unit
+                let k: u64 = 0u64
+                while k < c_unit { c_trow[co + k] = px[k]; k += 1u64 }
+                if sep_alpha {
+                    let ao = x * a_unit
+                    let j: u64 = 0u64
+                    while j < a_unit { a_trow[ao + j] = apx[j]; j += 1u64 }
+                }
+                x += 1u64
+            }
+            while x < 256u64 {
+                let co = x * c_unit
+                let k: u64 = 0u64
+                while k < c_unit { c_trow[co + k] = spec.default_px[k]; k += 1u64 }
+                if sep_alpha {
+                    let ao = x * a_unit
+                    let j: u64 = 0u64
+                    while j < a_unit { a_trow[ao + j] = spec.alpha_default_px[j]; j += 1u64 }
+                }
+                x += 1u64
+            }
+        }
+        ch_band_push_tile_row(mut c_band, tx, ly, c_trow.view_of()[0u64..c_trb])?
+        if sep_alpha {
+            let prev = std.mem.replace(mut a_band, .None)
+            if move prev is .Some(ab) {
+                let r = ch_band_push_tile_row(mut ab, tx, ly, a_trow.view_of()[0u64..a_trb])
+                let _ = std.mem.replace(mut a_band, .Some(move ab))
+                r?
+            }
+        }
+        tx += 1u64
+    }
+    .Ok(())
+}
+
+/// Decodes a color surface (and optional separate alpha plane) in lockstep from
+/// `readers` (`0..n_color` plus optional `n_color` alpha reader), calling
+/// `finish()` on every reader.
+pub fn decode_color_surface(
+    mut readers: Vec<ChannelRowReader>,
+    spec: ColorSurfaceDecodeSpec,
+    options: PsdReadOptions,
+    mut total_emitted: u64,
+) -> Result<ColorDecodeResult, PsdError> needs { worker_proto.ByteStore, TileSink } {
+    if spec.width == 0u32 || spec.height == 0u32 {
+        return .Ok(ColorDecodeResult {})
+    }
+    if spec.depth == 1u16 {
+        if readers.is_empty() {
+            return .Err(PsdError.malformed("psd.missing_channel", "Bitmap surface missing channel 0"))
+        }
+        let sp = SinglePlaneDecodeSpec {
+            surface_tag: spec.surface_tag,
+            width: spec.width,
+            height: spec.height,
+            depth: 1u16,
+            fmt: .Bitmap1,
+            default_px: spec.default_px,
+            invert: false,
+            scratch_base: spec.scratch_base,
+        }
+        let cs = decode_single_plane_rows(mut readers[0u64], sp, options, mut total_emitted)?
+        readers[0u64].finish()?
+        return .Ok(ColorDecodeResult { color: cs })
+    }
+    let n_color = spec.mode.min_channels().to_u64()
+    let n_planes = if spec.has_alpha_reader { n_color + 1u64 } else { n_color }
+    if readers.len() != n_planes {
+        return .Err(PsdError.malformed("psd.channel_count", "reader count does not match color surface spec"))
+    }
+    let band_cap = options.effective_band_ram()
+    let sep_alpha = spec.has_alpha_reader && !spec.fmt.has_inline_alpha() && spec.alpha_surface_tag != 0u32
+    let c_cap = if sep_alpha { (band_cap / 4u64) * 3u64 } else { band_cap }
+    let a_cap = if sep_alpha { band_cap - c_cap } else { 0u64 }
+    let c_band = ch_band_new(
+        spec.surface_tag, spec.width, spec.fmt, spec.alpha_mode, spec.default_px,
+        options.bdt_codec, options.emit_default_solid_tiles,
+        c_cap, options.scratch_file_id, spec.scratch_base,
+    )
+    let a_scratch_base = psd_add_u64(
+        spec.scratch_base,
+        psd_mul_u64(c_band.tiles_x, c_band.tile_bytes, "color scratch band")?,
+        "alpha scratch base",
+    )?
+    let a_band: Option<ChBandAcc> = if sep_alpha {
+        let .Some(af) = spec.alpha_fmt else {
+            return .Err(PsdError.malformed("psd.missing_alpha_fmt", "missing alpha plane PixelFormat"))
+        }
+        .Some(ch_band_new(
+            spec.alpha_surface_tag, spec.width, af, .Opaque, spec.alpha_default_px,
+            options.bdt_codec, options.emit_default_solid_tiles,
+            a_cap, options.scratch_file_id, a_scratch_base,
+        ))
+    } else {
+        .None
+    }
+
+    let bufs: Vec<Vec<u8>> = []
+    let kinds: Vec<RowKind> = []
+    let pi: u64 = 0u64
+    while pi < n_planes {
+        bufs.push([])
+        kinds.push(.Solid(0u8))
+        pi += 1u64
+    }
+    let c_trow = Vec.zeroed_u8(c_band.tile_row_bytes)
+    let a_trow = if sep_alpha { Vec.zeroed_u8((spec.depth.to_u64() / 8u64) * 256u64) } else { [] }
+    let h = spec.height.to_u64()
+    let tiles_y = (h - 1u64) / 256u64 + 1u64
+    let nf: u64 = 0u64
+    let ty: u64 = 0u64
+    while ty < tiles_y {
+        let y0 = ty * 256u64
+        let band_h = if h - y0 < 256u64 { h - y0 } else { 256u64 }
+        let ly: u64 = 0u64
+        while ly < band_h {
+            let p: u64 = 0u64
+            while p < n_planes {
+                let b = std.mem.replace(mut bufs[p], [])
+                let rk_res = readers[p].next_row(mut b)
+                let _ = std.mem.replace(mut bufs[p], move b)
+                kinds[p] = rk_res?
+                p += 1u64
+            }
+            ch_push_color_scanline(
+                spec, n_color, ly, kinds.view_of(), bufs.view_of(),
+                options.float_sanitize, mut nf, mut c_trow, mut a_trow,
+                mut c_band, mut a_band,
+            )?
+            ly += 1u64
+        }
+        ch_band_flush(mut c_band, ty, band_h, mut total_emitted, options.decode_limits.max_tile_refs)?
+        if a_band is .Some(_) {
+            let prev = std.mem.replace(mut a_band, .None)
+            if move prev is .Some(ab) {
+                let r = ch_band_flush(mut ab, ty, band_h, mut total_emitted, options.decode_limits.max_tile_refs)
+                let _ = std.mem.replace(mut a_band, .Some(move ab))
+                r?
+            }
+        }
+        ty += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < n_planes {
+        readers[fi].finish()?
+        fi += 1u64
+    }
+    let cs = PsdDecodeStats {
+        emitted_tiles: c_band.emitted,
+        solid_tiles: c_band.solid_emitted,
+        omitted_default_tiles: c_band.omitted,
+        non_finite_floats: nf,
+        saw_backpressure: c_band.saw_backpressure,
+        used_scratch: c_band.used_scratch,
+    }
+    let as_ = match move a_band {
+        .Some(ab) => PsdDecodeStats {
+            emitted_tiles: ab.emitted,
+            solid_tiles: ab.solid_emitted,
+            omitted_default_tiles: ab.omitted,
+            saw_backpressure: ab.saw_backpressure,
+            used_scratch: ab.used_scratch,
+        }
+        .None => PsdDecodeStats {}
+    }
+    .Ok(ColorDecodeResult { color: cs, alpha: as_ })
+}
+
+/// Streams `num_planes` unpredicted big-endian planes sequentially from a
+/// single Section 5 ZIP `ChannelRowReader` into `scratch_file_id` starting at
+/// offset 0 (B-M22). Returns total staged bytes (`num_planes * height * row_bytes`).
+pub fn stage_zip_planes_to_scratch(
+    mut zip_reader: ChannelRowReader,
+    scratch_file_id: u32,
+    num_planes: u64,
+    height: u32,
+) -> Result<u64, PsdError> needs { worker_proto.ByteStore } {
+    let writable = match worker_proto.ByteStore.is_writable(scratch_file_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(PsdError.io(e, "checking scratch_file_id writability"))
+    }
+    if !writable {
+        return .Err(PsdError.new(.ReadOnly, "psd.scratch_read_only", "scratch_file_id is not writable"))
+    }
+    let rb = zip_reader.row_bytes()
+    let h = height.to_u64()
+    let plane_bytes = psd_mul_u64(rb, h, "staged plane bytes")?
+    let total = psd_mul_u64(plane_bytes, num_planes, "staged composite bytes")?
+    let sw = StoreWriter.new(scratch_file_id, 0u64)
+    let row_buf = Vec.zeroed_u8(rb)
+    let last_solid: Option<u8> = .None
+    let p: u64 = 0u64
+    while p < num_planes {
+        let y: u64 = 0u64
+        while y < h {
+            let rk = zip_reader.next_row(mut row_buf)?
+            match rk {
+                .Solid(sb) => {
+                    if last_solid != .Some(sb) || row_buf.len() < rb {
+                        if row_buf.len() < rb { row_buf.resize_u8(rb, 0u8) }
+                        let sl = row_buf.slice_mut(0u64, rb)
+                        ch_fill_bytes(mut sl, sb)
+                        last_solid = .Some(sb)
+                    }
+                    sw.write_bytes(row_buf.view_of()[0u64..rb])?
+                }
+                .Data => {
+                    last_solid = .None
+                    sw.write_bytes(row_buf.view_of()[0u64..rb])?
+                }
+            }
+            y += 1u64
+        }
+        p += 1u64
+    }
+    sw.flush()?
+    .Ok(total)
+}
+
+/// Decodes a small multi-plane Section 5 ZIP composite that was staged plane by
+/// plane into `staged` (`num_planes * height * row_bytes`, bounded by
+/// `effective_band_ram`) when no `scratch_file_id` was supplied.
+pub fn decode_staged_mem_color_surface(
+    staged: [u8],
+    row_bytes: u64,
+    spec: ColorSurfaceDecodeSpec,
+    options: PsdReadOptions,
+    mut total_emitted: u64,
+) -> Result<ColorDecodeResult, PsdError> needs { worker_proto.ByteStore, TileSink } {
+    let n_color = spec.mode.min_channels().to_u64()
+    let n_planes = if spec.has_alpha_reader { n_color + 1u64 } else { n_color }
+    let h = spec.height.to_u64()
+    let plane_bytes = psd_mul_u64(row_bytes, h, "mem staged plane")?
+    let need = psd_mul_u64(plane_bytes, n_planes, "mem staged total")?
+    if staged.len() < need {
+        return .Err(PsdError.truncated("staged composite buffer truncated"))
+    }
+    let band_cap = options.effective_band_ram()
+    let sep_alpha = spec.has_alpha_reader && !spec.fmt.has_inline_alpha() && spec.alpha_surface_tag != 0u32
+    let c_cap = if sep_alpha { (band_cap / 4u64) * 3u64 } else { band_cap }
+    let a_cap = if sep_alpha { band_cap - c_cap } else { 0u64 }
+    let c_band = ch_band_new(
+        spec.surface_tag, spec.width, spec.fmt, spec.alpha_mode, spec.default_px,
+        options.bdt_codec, options.emit_default_solid_tiles,
+        c_cap, options.scratch_file_id, spec.scratch_base,
+    )
+    let a_band: Option<ChBandAcc> = if sep_alpha {
+        let .Some(af) = spec.alpha_fmt else {
+            return .Err(PsdError.malformed("psd.missing_alpha_fmt", "missing alpha plane PixelFormat"))
+        }
+        .Some(ch_band_new(
+            spec.alpha_surface_tag, spec.width, af, .Opaque, spec.alpha_default_px,
+            options.bdt_codec, options.emit_default_solid_tiles,
+            a_cap, options.scratch_file_id, 0u64,
+        ))
+    } else {
+        .None
+    }
+    let bufs: Vec<Vec<u8>> = []
+    let kinds: Vec<RowKind> = []
+    let pi: u64 = 0u64
+    while pi < n_planes {
+        bufs.push(Vec.zeroed_u8(row_bytes))
+        kinds.push(.Data)
+        pi += 1u64
+    }
+    let c_trow = Vec.zeroed_u8(c_band.tile_row_bytes)
+    let a_trow = if sep_alpha { Vec.zeroed_u8((spec.depth.to_u64() / 8u64) * 256u64) } else { [] }
+    let tiles_y = (h - 1u64) / 256u64 + 1u64
+    let nf: u64 = 0u64
+    let ty: u64 = 0u64
+    while ty < tiles_y {
+        let y0 = ty * 256u64
+        let band_h = if h - y0 < 256u64 { h - y0 } else { 256u64 }
+        let ly: u64 = 0u64
+        while ly < band_h {
+            let y = y0 + ly
+            let p: u64 = 0u64
+            while p < n_planes {
+                let off = p * plane_bytes + y * row_bytes
+                bufs[p].copy_from_slice(0u64, staged, off, row_bytes)
+                kinds[p] = match ch_all_eq_byte(bufs[p].view_of()) {
+                    .Some(b) => .Solid(b)
+                    .None => .Data
+                }
+                p += 1u64
+            }
+            ch_push_color_scanline(
+                spec, n_color, ly, kinds.view_of(), bufs.view_of(),
+                options.float_sanitize, mut nf, mut c_trow, mut a_trow,
+                mut c_band, mut a_band,
+            )?
+            ly += 1u64
+        }
+        ch_band_flush(mut c_band, ty, band_h, mut total_emitted, options.decode_limits.max_tile_refs)?
+        if a_band is .Some(_) {
+            let prev = std.mem.replace(mut a_band, .None)
+            if move prev is .Some(ab) {
+                let r = ch_band_flush(mut ab, ty, band_h, mut total_emitted, options.decode_limits.max_tile_refs)
+                let _ = std.mem.replace(mut a_band, .Some(move ab))
+                r?
+            }
+        }
+        ty += 1u64
+    }
+    let cs = PsdDecodeStats {
+        emitted_tiles: c_band.emitted,
+        solid_tiles: c_band.solid_emitted,
+        omitted_default_tiles: c_band.omitted,
+        non_finite_floats: nf,
+        saw_backpressure: c_band.saw_backpressure,
+        used_scratch: c_band.used_scratch,
+    }
+    let as_ = match move a_band {
+        .Some(ab) => PsdDecodeStats {
+            emitted_tiles: ab.emitted,
+            solid_tiles: ab.solid_emitted,
+            omitted_default_tiles: ab.omitted,
+            saw_backpressure: ab.saw_backpressure,
+            used_scratch: ab.used_scratch,
+        }
+        .None => PsdDecodeStats {}
+    }
+    .Ok(ColorDecodeResult { color: cs, alpha: as_ })
+}
+
+// ---------------------------------------------------------------------------
+// `ChannelRowWriter` & bounded-RAM `TileSource` de-interleaver
+// ---------------------------------------------------------------------------
+
+/// Streaming encoder for one planar channel (or one continuous Section 5 ZIP
+/// stream spanning multiple planes).
+pub struct ChannelRowWriter {
+    priv comp: PsdCompression
+    priv version: PsdVersion
+    priv struct_order: codec_io.ByteOrder
+    priv width: u64
+    priv depth: u16
+    priv row_bytes: u64
+    priv rle_table_off: u64
+    priv rle_rows_written: u64
+    priv rle_batch_start: u64
+    priv rle_batch_buf: Vec<u8>
+    priv rle_out: Vec<u8>
+    priv rle_solid_byte: Option<u8>
+    priv rle_solid_encoded: Vec<u8>
+    priv solid_row_byte: Option<u8>
+    priv solid_row_buf: Vec<u8>
+    priv pred_row: Vec<u8>
+    priv pred_scratch: Vec<u8>
+    priv zlib: Option<codec_io.ZlibStreamEncoder>
+    priv zbuf: Vec<u8>
+}
+
+pub fn ChannelRowWriter.new_raw(width: u32, depth: u16) -> Result<ChannelRowWriter, PsdError> {
+    let rb = match codec_io.plane_row_bytes(width.to_u64(), depth) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.unsupported("psd.bad_depth", m))
+    }
+    .Ok(ChannelRowWriter {
+        comp: .Raw,
+        version: .V1,
+        struct_order: .Big,
+        width: width.to_u64(),
+        depth,
+        row_bytes: rb,
+        rle_table_off: 0u64,
+        rle_rows_written: 0u64,
+        rle_batch_start: 0u64,
+        rle_batch_buf: [],
+        rle_out: [],
+        rle_solid_byte: .None,
+        rle_solid_encoded: [],
+        solid_row_byte: .None,
+        solid_row_buf: [],
+        pred_row: [],
+        pred_scratch: [],
+        zlib: .None,
+        zbuf: [],
+    })
+}
+
+pub fn ChannelRowWriter.new_rle(
+    width: u32,
+    depth: u16,
+    version: PsdVersion,
+    struct_order: codec_io.ByteOrder,
+    table_off: u64,
+) -> Result<ChannelRowWriter, PsdError> {
+    let rb = match codec_io.plane_row_bytes(width.to_u64(), depth) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.unsupported("psd.bad_depth", m))
+    }
+    let cb = version.rle_count_bytes()
+    .Ok(ChannelRowWriter {
+        comp: .Rle,
+        version,
+        struct_order,
+        width: width.to_u64(),
+        depth,
+        row_bytes: rb,
+        rle_table_off: table_off,
+        rle_rows_written: 0u64,
+        rle_batch_start: 0u64,
+        rle_batch_buf: Vec.with_capacity_u8(CH_RLE_BATCH_ROWS * cb),
+        rle_out: [],
+        rle_solid_byte: .None,
+        rle_solid_encoded: [],
+        solid_row_byte: .None,
+        solid_row_buf: [],
+        pred_row: [],
+        pred_scratch: [],
+        zlib: .None,
+        zbuf: [],
+    })
+}
+
+pub fn ChannelRowWriter.new_zip(
+    width: u32,
+    depth: u16,
+    predict: bool,
+    level: u8,
+) -> Result<ChannelRowWriter, PsdError> {
+    let rb = match codec_io.plane_row_bytes(width.to_u64(), depth) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.unsupported("psd.bad_depth", m))
+    }
+    let enc = codec_io.ZlibStreamEncoder.with_options(codec_io.ZlibEncodeOptions {
+        format: .Zlib,
+        level,
+    })
+    .Ok(ChannelRowWriter {
+        comp: if predict { .ZipPredict } else { .Zip },
+        version: .V1,
+        struct_order: .Big,
+        width: width.to_u64(),
+        depth,
+        row_bytes: rb,
+        rle_table_off: 0u64,
+        rle_rows_written: 0u64,
+        rle_batch_start: 0u64,
+        rle_batch_buf: [],
+        rle_out: [],
+        rle_solid_byte: .None,
+        rle_solid_encoded: [],
+        solid_row_byte: .None,
+        solid_row_buf: [],
+        pred_row: [],
+        pred_scratch: [],
+        zlib: .Some(move enc),
+        zbuf: [],
+    })
+}
+
+priv fn ch_wr_flush_rle_counts(mut rw: ChannelRowWriter, mut sw: StoreWriter) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if rw.rle_batch_buf.is_empty() { return .Ok(()) }
+    let cb = rw.version.rle_count_bytes()
+    let off = psd_add_u64(rw.rle_table_off, rw.rle_batch_start * cb, "RLE count patch offset")?
+    sw.patch_bytes(off, rw.rle_batch_buf.view_of())?
+    rw.rle_batch_buf.clear()
+    rw.rle_batch_start = rw.rle_rows_written
+    .Ok(())
+}
+
+priv fn ch_wr_record_rle_count(mut rw: ChannelRowWriter, mut sw: StoreWriter, plen: u64) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if rw.version is .V1 {
+        if plen > PSD_V1_MAX_RLE_ROW_BYTES {
+            return .Err(PsdError.unsupported(
+                "psd.rle_row_overflow",
+                "PackBits row exceeds 65535 bytes in .psd v1; use Raw, Zip, ZipPredict, or .psb",
+            ))
+        }
+        rw.struct_order.push_u16(mut rw.rle_batch_buf, plen.to_u16())
+    } else {
+        if plen > codec_io.U32_MAX_U64 {
+            return .Err(PsdError.overflow("PackBits row exceeds u32 in .psb"))
+        }
+        rw.struct_order.push_u32(mut rw.rle_batch_buf, plen.to_u32())
+    }
+    rw.rle_rows_written += 1u64
+    if rw.rle_rows_written - rw.rle_batch_start >= CH_RLE_BATCH_ROWS {
+        ch_wr_flush_rle_counts(mut rw, mut sw)?
+    }
+    .Ok(())
+}
+
+/// Writes one big-endian scanline (`row.len() == row_bytes`).
+pub fn ChannelRowWriter.write_row(
+    mut rw: ChannelRowWriter,
+    mut sw: StoreWriter,
+    row: [u8],
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if row.len() != rw.row_bytes {
+        return .Err(PsdError.malformed("psd.row_len", "encoded row length mismatch"))
+    }
+    match rw.comp {
+        .Raw => sw.write_bytes(row)
+        .Rle => {
+            rw.rle_out.clear()
+            let plen = codec_io.packbits_encode_into(row, mut rw.rle_out)
+            ch_wr_record_rle_count(mut rw, mut sw, plen)?
+            sw.write_bytes(rw.rle_out.view_of())
+        }
+        .Zip => {
+            let prev = std.mem.replace(mut rw.zlib, .None)
+            let .Some(enc) = move prev else {
+                return .Err(PsdError.compression("psd.zlib_state", "missing zlib encoder"))
+            }
+            let pres = enc.push(row, mut rw.zbuf)
+            let _ = std.mem.replace(mut rw.zlib, .Some(move enc))
+            match pres {
+                .Ok(_) => {}
+                .Err(ze) => return .Err(ch_map_zlib_err(ze))
+            }
+            if rw.zbuf.len() >= CH_IO_BUF_BYTES {
+                sw.write_bytes(rw.zbuf.view_of())?
+                rw.zbuf.clear()
+            }
+            .Ok(())
+        }
+        .ZipPredict => {
+            let rb = rw.row_bytes
+            if rw.pred_row.len() < rb { rw.pred_row.resize_u8(rb, 0u8) }
+            rw.pred_row.copy_from_slice(0u64, row, 0u64, rb)
+            {
+                let sl = rw.pred_row.slice_mut(0u64, rb)
+                // B-C6: channel samples are always big-endian.
+                match codec_io.predict_plane_row(mut sl, rw.width, rw.depth, .Big, mut rw.pred_scratch) {
+                    .Ok(()) => {}
+                    .Err(m) => return .Err(PsdError.compression("psd.bad_predictor", m))
+                }
+            }
+            let prev = std.mem.replace(mut rw.zlib, .None)
+            let .Some(enc) = move prev else {
+                return .Err(PsdError.compression("psd.zlib_state", "missing zlib encoder"))
+            }
+            let pres = enc.push(rw.pred_row.view_of()[0u64..rb], mut rw.zbuf)
+            let _ = std.mem.replace(mut rw.zlib, .Some(move enc))
+            match pres {
+                .Ok(_) => {}
+                .Err(ze) => return .Err(ch_map_zlib_err(ze))
+            }
+            if rw.zbuf.len() >= CH_IO_BUF_BYTES {
+                sw.write_bytes(rw.zbuf.view_of())?
+                rw.zbuf.clear()
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Fast path for a scanline whose every raw wire byte equals `val`.
+pub fn ChannelRowWriter.write_solid_row(
+    mut rw: ChannelRowWriter,
+    mut sw: StoreWriter,
+    val: u8,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    if rw.comp is .Rle {
+        if rw.rle_solid_byte != .Some(val) {
+            rw.rle_solid_encoded.clear()
+            let _ = codec_io.packbits_encode_solid(val, rw.row_bytes, mut rw.rle_solid_encoded)
+            rw.rle_solid_byte = .Some(val)
+        }
+        let plen = rw.rle_solid_encoded.len()
+        ch_wr_record_rle_count(mut rw, mut sw, plen)?
+        return sw.write_bytes(rw.rle_solid_encoded.view_of())
+    }
+    let rb = rw.row_bytes
+    if rw.solid_row_byte != .Some(val) || rw.solid_row_buf.len() < rb {
+        if rw.solid_row_buf.len() < rb { rw.solid_row_buf.resize_u8(rb, 0u8) }
+        let sl = rw.solid_row_buf.slice_mut(0u64, rb)
+        ch_fill_bytes(mut sl, val)
+        rw.solid_row_byte = .Some(val)
+    }
+    let tmp = std.mem.replace(mut rw.solid_row_buf, [])
+    let res = rw.write_row(mut sw, tmp.view_of()[0u64..rb])
+    let _ = std.mem.replace(mut rw.solid_row_buf, move tmp)
+    res
+}
+
+/// Flushes remaining RLE row counts or finishes the RFC 1950 zlib stream.
+pub fn ChannelRowWriter.finish(
+    mut rw: ChannelRowWriter,
+    mut sw: StoreWriter,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore } {
+    match rw.comp {
+        .Raw => .Ok(())
+        .Rle => ch_wr_flush_rle_counts(mut rw, mut sw)
+        .Zip | .ZipPredict => {
+            let prev = std.mem.replace(mut rw.zlib, .None)
+            let .Some(enc) = move prev else { return .Ok(()) }
+            match enc.finish(mut rw.zbuf) {
+                .Ok(_) => {}
+                .Err(ze) => return .Err(ch_map_zlib_err(ze))
+            }
+            if !rw.zbuf.is_empty() {
+                sw.write_bytes(rw.zbuf.view_of())?
+                rw.zbuf.clear()
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Describes one planar wire channel to extract from `TileSource`.
+@derive(Copy, Eq, Show)
+pub struct PlaneExtractSpec {
+    pub width: u32
+    pub height: u32
+    pub depth: u16
+    pub mode: PsdColorMode
+    pub fmt: doc.PixelFormat
+    pub surface_tag: u32
+    pub default_px: [u8; 16] = [0u8; 16]
+    /// Component index inside `fmt` (`0..3`, or `0` for single-plane).
+    pub component: u8 = 0u8
+    /// Invert sample (`max - v`) for CMYK / Multichannel ink planes.
+    pub invert: bool = false
+    /// White-matte color sample over wire white using inline or separate alpha.
+    pub matte_white: bool = false
+    /// Optional separate alpha surface (for `Gray*`/`Duotone`/`Cmyk*` white-matting).
+    pub alpha_fmt: Option<doc.PixelFormat> = .None
+    pub alpha_surface_tag: u32 = 0u32
+    pub alpha_default_px: [u8; 16] = [0u8; 16]
+}
+
+priv enum ChCachedTile {
+    Solid([u8; 16])
+    Raw(Vec<u8>)
+}
+
+priv fn ch_fetch_tile(
+    surface_tag: u32,
+    tx: i32,
+    ty: i32,
+    expected_fmt: doc.PixelFormat,
+    default_px: [u8; 16],
+    mut scratch: photo.BdtScratch,
+) -> Result<ChCachedTile, PsdError> needs { TileSource } {
+    if surface_tag == 0u32 {
+        return .Ok(.Solid(default_px))
+    }
+    let blob_opt = match TileSource.get_tile(surface_tag, tx, ty) {
+        .Ok(v) => v
+        .Err(m) => return .Err(PsdError.source(m))
+    }
+    let .Some(blob) = move blob_opt else {
+        return .Ok(.Solid(default_px))
+    }
+    match photo.decode_bdt_solid_px(blob.view_of()) {
+        .Ok(.Some((meta, px))) => {
+            if meta.fmt != expected_fmt {
+                return .Err(PsdError.source("TileSource BDT2 solid tile PixelFormat mismatch"))
+            }
+            return .Ok(.Solid(px))
+        }
+        .Ok(.None) => {}
+        .Err(m) => return .Err(PsdError.source(m))
+    }
+    let raw = Vec.zeroed_u8(expected_fmt.tile_bytes())
+    {
+        let sl = raw.view_of_mut()
+        let meta = match photo.decode_tile_v2(blob.view_of(), mut sl, mut scratch) {
+            .Ok(m) => m
+            .Err(m) => return .Err(PsdError.source(m))
+        }
+        if meta.fmt != expected_fmt {
+            return .Err(PsdError.source("TileSource BDT2 tile PixelFormat mismatch"))
+        }
+    }
+    .Ok(.Raw(move raw))
+}
+
+@inline
+priv fn ch_extract_solid_wire_bytes(
+    spec: PlaneExtractSpec,
+    px: [u8; 16],
+    apx: [u8; 16],
+) -> (u32, u64) {
+    let comp = spec.component.to_u64()
+    match spec.depth {
+        1u16 => (px[0].to_u32(), 1u64)
+        8u16 => {
+            let s = px[comp]
+            if spec.invert { s = 255u8 - s }
+            if spec.matte_white {
+                let a = if spec.fmt.has_inline_alpha() { px[3u64] } else { apx[0u64] }
+                s = matte_u8(s, a, wire_white_bg_u8(spec.mode, comp))
+            }
+            (s.to_u32(), 1u64)
+        }
+        16u16 => {
+            let s = std.bytes.load_u16_le(px, comp * 2u64)
+            if spec.invert { s = 65535u16 - s }
+            if spec.matte_white {
+                let a = if spec.fmt.has_inline_alpha() {
+                    std.bytes.load_u16_le(px, 6u64)
+                } else {
+                    std.bytes.load_u16_le(apx, 0u64)
+                }
+                s = matte_u16(s, a, wire_white_bg_u16(spec.mode, comp))
+            }
+            (s.to_u32(), 2u64)
+        }
+        _ => {
+            let s = std.bytes.load_u32_le(px, comp * 4u64)
+            if spec.matte_white {
+                let a = if spec.fmt.has_inline_alpha() {
+                    std.bytes.load_u32_le(px, 12u64)
+                } else {
+                    std.bytes.load_u32_le(apx, 0u64)
+                }
+                s = matte_f32_bits(s, a, 1.0f32)
+            }
+            (s, 4u64)
+        }
+    }
+}
+
+priv fn ch_extract_tile_row_into(
+    spec: PlaneExtractSpec,
+    ct: ChCachedTile,
+    at: ChCachedTile,
+    ly: u64,
+    x0: u64,
+    tw: u64,
+    mut dst: [u8],
+) {
+    let comp = spec.component.to_u64()
+    if spec.depth == 1u16 {
+        let b0 = x0 / 8u64
+        let nbytes = (tw + 7u64) / 8u64
+        let rem = tw % 8u64
+        match ct {
+            .Solid(px) => {
+                let i: u64 = 0u64
+                while i < nbytes { dst[b0 + i] = px[0]; i += 1u64 }
+            }
+            .Raw(raw) => {
+                let roff = ly * 32u64
+                let i: u64 = 0u64
+                while i < nbytes { dst[b0 + i] = raw[roff + i]; i += 1u64 }
+            }
+        }
+        if rem > 0u64 {
+            let mask = (0xFFu32 << (8u32 - rem.to_u32())).to_u8()
+            dst[b0 + nbytes - 1u64] = dst[b0 + nbytes - 1u64] & mask
+        }
+        return
+    }
+    let unit = spec.fmt.bytes_per_pixel().to_u64()
+    let trb = unit * 256u64
+    let inline_a = spec.fmt.has_inline_alpha()
+    let need_sep_a = spec.matte_white && !inline_a
+    // Both solid fast path.
+    if ct is .Solid(px) && (!need_sep_a || at is .Solid(_)) {
+        let apx = match at { .Solid(p) => p, .Raw(_) => spec.alpha_default_px }
+        let (val, bps) = ch_extract_solid_wire_bytes(spec, px, apx)
+        if bps == 1u64 {
+            let b = val.to_u8()
+            let x: u64 = 0u64
+            while x < tw { dst[x0 + x] = b; x += 1u64 }
+        } else if bps == 2u64 {
+            let v16 = val.to_u16()
+            let x: u64 = 0u64
+            while x < tw { std.bytes.store_u16_be_slice(mut dst, (x0 + x) * 2u64, v16); x += 1u64 }
+        } else {
+            let x: u64 = 0u64
+            while x < tw { std.bytes.store_u32_be_slice(mut dst, (x0 + x) * 4u64, val); x += 1u64 }
+        }
+        return
+    }
+    let roff = ly * trb
+    match spec.depth {
+        8u16 => {
+            let bg = wire_white_bg_u8(spec.mode, comp)
+            let x: u64 = 0u64
+            while x < tw {
+                let s = match ct {
+                    .Solid(px) => px[comp]
+                    .Raw(raw) => raw[roff + x * unit + comp]
+                }
+                if spec.invert { s = 255u8 - s }
+                if spec.matte_white {
+                    let a = if inline_a {
+                        match ct { .Solid(px) => px[3u64], .Raw(raw) => raw[roff + x * unit + 3u64] }
+                    } else {
+                        match at { .Solid(apx) => apx[0u64], .Raw(araw) => araw[ly * 256u64 + x] }
+                    }
+                    s = matte_u8(s, a, bg)
+                }
+                dst[x0 + x] = s
+                x += 1u64
+            }
+        }
+        16u16 => {
+            let bg = wire_white_bg_u16(spec.mode, comp)
+            let x: u64 = 0u64
+            while x < tw {
+                let s = match ct {
+                    .Solid(px) => std.bytes.load_u16_le(px, comp * 2u64)
+                    .Raw(raw) => std.bytes.load_u16_le(raw.view_of(), roff + x * unit + comp * 2u64)
+                }
+                if spec.invert { s = 65535u16 - s }
+                if spec.matte_white {
+                    let a = if inline_a {
+                        match ct {
+                            .Solid(px) => std.bytes.load_u16_le(px, 6u64)
+                            .Raw(raw) => std.bytes.load_u16_le(raw.view_of(), roff + x * unit + 6u64)
+                        }
+                    } else {
+                        match at {
+                            .Solid(apx) => std.bytes.load_u16_le(apx, 0u64)
+                            .Raw(araw) => std.bytes.load_u16_le(araw.view_of(), ly * 512u64 + x * 2u64)
+                        }
+                    }
+                    s = matte_u16(s, a, bg)
+                }
+                std.bytes.store_u16_be_slice(mut dst, (x0 + x) * 2u64, s)
+                x += 1u64
+            }
+        }
+        _ => {
+            let x: u64 = 0u64
+            while x < tw {
+                let s = match ct {
+                    .Solid(px) => std.bytes.load_u32_le(px, comp * 4u64)
+                    .Raw(raw) => std.bytes.load_u32_le(raw.view_of(), roff + x * unit + comp * 4u64)
+                }
+                if spec.matte_white {
+                    let a = if inline_a {
+                        match ct {
+                            .Solid(px) => std.bytes.load_u32_le(px, 12u64)
+                            .Raw(raw) => std.bytes.load_u32_le(raw.view_of(), roff + x * unit + 12u64)
+                        }
+                    } else {
+                        match at {
+                            .Solid(apx) => std.bytes.load_u32_le(apx, 0u64)
+                            .Raw(araw) => std.bytes.load_u32_le(araw.view_of(), ly * 1024u64 + x * 4u64)
+                        }
+                    }
+                    s = matte_f32_bits(s, a, 1.0f32)
+                }
+                std.bytes.store_u32_be_slice(mut dst, (x0 + x) * 4u64, s)
+                x += 1u64
+            }
+        }
+    }
+}
+
+/// Streams all `spec.height` scanlines of one channel from `TileSource` into
+/// `rw` / `sw` using bounded RAM (256-row tile-band cache when it fits in
+/// `band_ram_bytes`, otherwise `B`-row single-channel sub-bands fetching one
+/// tile at a time). Does NOT call `rw.finish()`.
+pub fn encode_plane_from_tiles(
+    spec: PlaneExtractSpec,
+    band_ram_bytes: u64,
+    mut rw: ChannelRowWriter,
+    mut sw: StoreWriter,
+) -> Result<(), PsdError> needs { worker_proto.ByteStore, TileSource } {
+    if spec.width == 0u32 || spec.height == 0u32 { return .Ok(()) }
+    let w = spec.width.to_u64()
+    let h = spec.height.to_u64()
+    let rb = rw.row_bytes
+    let tiles_x = (w - 1u64) / 256u64 + 1u64
+    let tiles_y = (h - 1u64) / 256u64 + 1u64
+    let need_sep_a = spec.matte_white && !spec.fmt.has_inline_alpha() && spec.alpha_surface_tag != 0u32
+    let afmt: doc.PixelFormat = match spec.alpha_fmt { .Some(f) => f, .None => doc.PixelFormat.Mask8 }
+    let per_tile = spec.fmt.tile_bytes() + (if need_sep_a { afmt.tile_bytes() } else { 0u64 })
+    let cap = if band_ram_bytes < 65_536u64 { 65_536u64 } else { band_ram_bytes }
+    let band_fits = match codec_io.checked_mul_u64(tiles_x, per_tile) {
+        .Some(v) => v <= cap
+        .None => false
+    }
+    let bdt_scratch = photo.BdtScratch.new()
+    let dummy_a = ChCachedTile.Solid(spec.alpha_default_px)
+
+    if band_fits {
+        let row_buf = Vec.zeroed_u8(rb)
+        let ty: u64 = 0u64
+        while ty < tiles_y {
+            let y0 = ty * 256u64
+            let band_h = if h - y0 < 256u64 { h - y0 } else { 256u64 }
+            let ctiles: Vec<ChCachedTile> = []
+            let atiles: Vec<ChCachedTile> = []
+            let all_same_solid = true
+            let first_val: u32 = 0u32
+            let first_bps: u64 = 1u64
+            let tx: u64 = 0u64
+            while tx < tiles_x {
+                let ct = ch_fetch_tile(spec.surface_tag, tx.to_i32(), ty.to_i32(), spec.fmt, spec.default_px, mut bdt_scratch)?
+                let at = if need_sep_a {
+                    ch_fetch_tile(spec.alpha_surface_tag, tx.to_i32(), ty.to_i32(), afmt, spec.alpha_default_px, mut bdt_scratch)?
+                } else {
+                    ChCachedTile.Solid(spec.alpha_default_px)
+                }
+                if all_same_solid {
+                    if ct is .Solid(px) && (!need_sep_a || at is .Solid(_)) {
+                        let apx = match at { .Solid(p) => p, .Raw(_) => spec.alpha_default_px }
+                        let (val, bps) = ch_extract_solid_wire_bytes(spec, px, apx)
+                        if tx == 0u64 { first_val = val; first_bps = bps }
+                        else if val != first_val { all_same_solid = false }
+                    } else {
+                        all_same_solid = false
+                    }
+                }
+                ctiles.push(move ct)
+                if need_sep_a { atiles.push(move at) }
+                tx += 1u64
+            }
+            // Fast path when the entire 256-row band is a single constant sample.
+            if all_same_solid && !(spec.depth == 1u16 && (w % 8u64) != 0u64 && first_val != 0u32) {
+                let same_byte: Option<u8> = if first_bps == 1u64 {
+                    .Some(first_val.to_u8())
+                } else if first_bps == 2u64 && (first_val & 0xFFu32) == ((first_val >> 8u32) & 0xFFu32) {
+                    .Some((first_val & 0xFFu32).to_u8())
+                } else if first_bps == 4u64
+                    && (first_val & 0xFFu32) == ((first_val >> 8u32) & 0xFFu32)
+                    && (first_val & 0xFFu32) == ((first_val >> 16u32) & 0xFFu32)
+                    && (first_val & 0xFFu32) == ((first_val >> 24u32) & 0xFFu32)
+                {
+                    .Some((first_val & 0xFFu32).to_u8())
+                } else {
+                    .None
+                }
+                if same_byte is .Some(sb) {
+                    let ly: u64 = 0u64
+                    while ly < band_h {
+                        rw.write_solid_row(mut sw, sb)?
+                        ly += 1u64
+                    }
+                    ty += 1u64
+                    continue
+                }
+                // Build one repeated row for 16/32-bit uniform non-repeating-byte sample.
+                {
+                    let rs = row_buf.slice_mut(0u64, rb)
+                    if first_bps == 2u64 {
+                        let v16 = first_val.to_u16()
+                        let x: u64 = 0u64
+                        while x < w { std.bytes.store_u16_be_slice(mut rs, x * 2u64, v16); x += 1u64 }
+                    } else {
+                        let x: u64 = 0u64
+                        while x < w { std.bytes.store_u32_be_slice(mut rs, x * 4u64, first_val); x += 1u64 }
+                    }
+                }
+                let ly: u64 = 0u64
+                while ly < band_h {
+                    rw.write_row(mut sw, row_buf.view_of()[0u64..rb])?
+                    ly += 1u64
+                }
+                ty += 1u64
+                continue
+            }
+            let ly: u64 = 0u64
+            while ly < band_h {
+                {
+                    let rs = row_buf.slice_mut(0u64, rb)
+                    let t: u64 = 0u64
+                    while t < tiles_x {
+                        let x0 = t * 256u64
+                        let tw = if w - x0 < 256u64 { w - x0 } else { 256u64 }
+                        if need_sep_a {
+                            ch_extract_tile_row_into(spec, ctiles[t], atiles[t], ly, x0, tw, mut rs)
+                        } else {
+                            ch_extract_tile_row_into(spec, ctiles[t], dummy_a, ly, x0, tw, mut rs)
+                        }
+                        t += 1u64
+                    }
+                }
+                rw.write_row(mut sw, row_buf.view_of()[0u64..rb])?
+                ly += 1u64
+            }
+            ty += 1u64
+        }
+        return .Ok(())
+    }
+
+    // Ultra-wide PSB path: extract `sub_h` rows of this single channel at a time,
+    // holding at most one decoded tile (plus optional alpha tile) in RAM.
+    let sub_h_raw = if rb == 0u64 { 256u64 } else { cap / rb }
+    let sub_h = if sub_h_raw == 0u64 { 1u64 } else if sub_h_raw > 256u64 { 256u64 } else { sub_h_raw }
+    let sub_buf = Vec.zeroed_u8(psd_mul_u64(sub_h, rb, "ultra-wide sub-band")?)
+    let ty: u64 = 0u64
+    while ty < tiles_y {
+        let y0 = ty * 256u64
+        let band_h = if h - y0 < 256u64 { h - y0 } else { 256u64 }
+        let sy: u64 = 0u64
+        while sy < band_h {
+            let sh = if band_h - sy < sub_h { band_h - sy } else { sub_h }
+            let tx: u64 = 0u64
+            while tx < tiles_x {
+                let x0 = tx * 256u64
+                let tw = if w - x0 < 256u64 { w - x0 } else { 256u64 }
+                let ct = ch_fetch_tile(spec.surface_tag, tx.to_i32(), ty.to_i32(), spec.fmt, spec.default_px, mut bdt_scratch)?
+                let at = if need_sep_a {
+                    ch_fetch_tile(spec.alpha_surface_tag, tx.to_i32(), ty.to_i32(), afmt, spec.alpha_default_px, mut bdt_scratch)?
+                } else {
+                    ChCachedTile.Solid(spec.alpha_default_px)
+                }
+                let r: u64 = 0u64
+                while r < sh {
+                    let rs = sub_buf.slice_mut(r * rb, (r + 1u64) * rb)
+                    ch_extract_tile_row_into(spec, ct, at, sy + r, x0, tw, mut rs)
+                    r += 1u64
+                }
+                tx += 1u64
+            }
+            let r: u64 = 0u64
+            while r < sh {
+                rw.write_row(mut sw, sub_buf.view_of()[(r * rb)..((r + 1u64) * rb)])?
+                r += 1u64
+            }
+            sy += sh
+        }
+        ty += 1u64
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "codec_psd.channel: matte/unmatte, u15p1 rescale, f32 sanitize, and packbits solid check" {
+    // 15-bit-plus-1 pattern rescale helpers (0..32768 <-> 0..65535).
+    assert u15p1_to_u16(0u16) == 0u16
+    assert u15p1_to_u16(32768u16) == 65535u16
+    assert u16_to_u15p1(0u16) == 0u16
+    assert u16_to_u15p1(65535u16) == 32768u16
+
+    // 8-bit white matte/unmatte.
+    assert matte_u8(42u8, 0u8, 255u8) == 255u8
+    assert matte_u8(42u8, 255u8, 255u8) == 42u8
+    assert matte_u8(0u8, 128u8, 255u8) == 127u8
+    assert unmatte_u8(127u8, 128u8, 255u8, 0u8) == 0u8
+    assert matte_u8(100u8, 128u8, 255u8) == 177u8
+    assert unmatte_u8(177u8, 128u8, 255u8, 0u8) == 100u8
+    assert unmatte_u8(255u8, 0u8, 255u8, 0u8) == 0u8
+    // Lab a* neutral matte/unmatte around 128.
+    let lm = matte_u8(200u8, 128u8, 128u8)
+    let lu = unmatte_u8(lm, 128u8, 128u8, 128u8)
+    assert lu >= 199u8 && lu <= 201u8
+
+    // 16-bit full-range 0..65535 matte/unmatte.
+    assert matte_u16(0u16, 32768u16, 65535u16) == 32767u16
+    assert unmatte_u16(32767u16, 32768u16, 65535u16, 0u16) == 0u16
+    let m16 = matte_u16(50000u16, 40000u16, 65535u16)
+    let u16v = unmatte_u16(m16, 40000u16, 65535u16, 0u16)
+    assert u16v >= 49999u16 && u16v <= 50001u16
+
+    // 32-bit HDR float matte/unmatte (unclamped > 1.0 and < 0.0).
+    let nf: u64 = 0u64
+    let hdr_m = matte_f32_bits(4.0f32.to_bits(), 0.5f32.to_bits(), 1.0f32)
+    assert std.f32.from_bits(hdr_m) == 2.5f32
+    let .Ok(hdr_u) = unmatte_f32_bits(hdr_m, 0.5f32.to_bits(), 1.0f32, .ZeroNonFinite, mut nf) else {
+        assert false; return
+    }
+    assert std.f32.from_bits(hdr_u) == 4.0f32 && nf == 0u64
+
+    // Float sanitization policies.
+    let qnan = 0x7FC0_1234u32
+    let pinf = 0x7F80_0000u32
+    let ninf = 0xFF80_0000u32
+    assert sanitize_f32_bits(qnan, .ZeroNonFinite, mut nf) == .Ok(0u32)
+    assert sanitize_f32_bits(pinf, .ZeroNonFinite, mut nf) == .Ok(0u32)
+    assert sanitize_f32_bits(qnan, .ClampNonFinite, mut nf) == .Ok(0u32)
+    assert sanitize_f32_bits(pinf, .ClampNonFinite, mut nf) == .Ok(0x7F7F_FFFFu32)
+    assert sanitize_f32_bits(ninf, .ClampNonFinite, mut nf) == .Ok(0xFF7F_FFFFu32)
+    assert sanitize_f32_bits(qnan, .Preserve, mut nf) == .Ok(qnan)
+    assert sanitize_f32_bits(pinf, .Reject, mut nf) is .Err(_)
+    assert nf == 7u64
+    // Negative zero and negative finite preserved bit-verbatim.
+    assert sanitize_f32_bits(0x8000_0000u32, .Reject, mut nf) == .Ok(0x8000_0000u32)
+    assert sanitize_f32_bits((-2.5f32).to_bits(), .Reject, mut nf) == .Ok((-2.5f32).to_bits())
+
+    // PackBits solid-row detector.
+    let enc: Vec<u8> = []
+    let _ = codec_io.packbits_encode_solid(0xABu8, 300u64, mut enc)
+    assert packbits_row_solid_byte(enc.view_of(), 300u64) == .Ok(.Some(0xABu8))
+    assert packbits_row_solid_byte(enc.view_of(), 299u64) is .Err(_)
+    assert packbits_row_solid_byte(enc.view_of(), 301u64) is .Err(_)
+    let mixed = codec_io.packbits_encode([1u8, 1u8, 2u8, 1u8])
+    assert packbits_row_solid_byte(mixed.view_of(), 4u64) == .Ok(.None)
+}

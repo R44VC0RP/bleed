@@ -1,0 +1,1165 @@
+/// Clean-room iterative V-cycle geometric multigrid Poisson solver for seamless
+/// and mixed-gradient image editing (Perez, Gangnet & Blake 2003).
+///
+/// Properties:
+/// - Strictly iterative (zero recursion) with flat multi-level scratch buffers.
+/// - Red-black Gauss-Seidel smoother, conservative 2x2 mask coarsening,
+///   2x2 residual restriction (`b_c = 4 * avg(r_f)`), and cell-centered
+///   bilinear prolongation (`9/16, 3/16, 3/16, 1/16`).
+/// - Dirichlet boundary on unmasked in-ROI pixels; homogeneous Neumann on
+///   masked pixels touching the outer canvas edge.
+/// - Bounded ROI, iteration, and memory caps; NaN/Inf sanitized on input and output.
+/// - Supports `f32` buffers, 8-bit `TileSurface`, and 8/16U/16F/32F `TileSurfaceV2`.
+namespace photo
+
+/// Maximum width or height of a single Poisson solve ROI in pixels.
+pub const POISSON_MAX_DIM: u32 = 2048u32
+/// Maximum pixel count of a single Poisson solve ROI (4 MP).
+pub const POISSON_MAX_PIXELS: u64 = 4_194_304u64
+/// Hard cap on multigrid V-cycles per channel.
+pub const POISSON_MAX_CYCLES: u32 = 64u32
+/// Hard cap on multigrid pyramid levels.
+pub const POISSON_MAX_LEVELS: u32 = 10u32
+/// Default scratch-memory cap for the multigrid pyramid (96 MiB).
+pub const POISSON_DEFAULT_MAX_BYTES: u64 = 100_663_296u64
+
+/// Guidance vector field mode for the discrete Poisson equation.
+@derive(Copy, Eq, Show)
+pub enum PoissonMode {
+    /// Standard seamless cloning: `v_pq = s_p - s_q`.
+    Seamless
+    /// Mixed gradients (RGB L2 magnitude): keeps the stronger of `d_p - d_q` and `s_p - s_q`.
+    Mixed
+    /// Weighted average of source and destination gradients controlled by `mix_alpha`.
+    Average
+    /// Zero guidance field (`v_pq = 0`): smooth harmonic membrane interpolation.
+    Harmonic
+}
+
+/// Errors returned by the Poisson solver and surface-blending helpers.
+@derive(Copy, Eq, Show)
+pub enum PoissonError {
+    InvalidInput
+    BudgetExceeded
+    UnsupportedFormat
+    Paging { tx: i32, ty: i32, count: u32, fault: TileFault }
+    Tile(TileFault)
+}
+
+/// Solver configuration for `poisson_solve_scalar` / `poisson_solve_rgba`.
+@derive(Copy, Eq, Show)
+pub struct PoissonConfig {
+    pub mode: PoissonMode = .Seamless
+    pub max_cycles: u32 = 10u32
+    pub max_levels: u32 = 6u32
+    pub pre_smooth: u32 = 2u32
+    pub post_smooth: u32 = 2u32
+    pub coarse_smooth: u32 = 24u32
+    /// Stopping tolerance on the max-norm discrete residual `||b - A x||_inf`.
+    pub tol: f32 = 1.0e-4f32
+    /// Optional screened-Poisson fidelity weight `lambda >= 0` (0 = exact Poisson).
+    pub screening: f32 = 0.0f32
+    /// Blend factor for `PoissonMode.Average` (`0` = source, `1` = destination).
+    pub mix_alpha: f32 = 0.5f32
+    /// When false, clamp output to `[0, 1]`; when true, clamp to `[-max_abs, max_abs]`.
+    pub hdr: bool = false
+    pub max_abs: f32 = 65504.0f32
+    pub max_bytes: u64 = POISSON_DEFAULT_MAX_BYTES
+    /// Initialize `Seamless` interior to `src + mean_boundary(dst - src)`.
+    pub smart_init: bool = true
+}
+
+/// Convergence and domain diagnostics returned by a Poisson solve.
+@derive(Copy, Eq, Show)
+pub struct PoissonStats {
+    pub cycles: u32 = 0u32
+    pub levels: u32 = 0u32
+    pub masked_px: u64 = 0u64
+    pub initial_residual: f32 = 0.0f32
+    pub final_residual: f32 = 0.0f32
+    pub converged: bool = true
+    pub had_boundary: bool = false
+}
+
+/// Maps a healing/patch `diffusion` slider (`1..=7`, default `5`) to a
+/// `PoissonConfig`. Higher values diffuse boundary color farther across the mask.
+pub fn poisson_config_for_diffusion(diffusion: u8, mode: PoissonMode = .Seamless) -> PoissonConfig {
+    let d = if diffusion < 1u8 { 1u8 } else if diffusion > 7u8 { 7u8 } else { diffusion }
+    let (cycles, screening) = match d {
+        1u8 => (4u32, 0.04f32),
+        2u8 => (5u32, 0.02f32),
+        3u8 => (6u32, 0.008f32),
+        4u8 => (7u32, 0.002f32),
+        5u8 => (9u32, 0.0f32),
+        6u8 => (12u32, 0.0f32),
+        _ => (16u32, 0.0f32),
+    }
+    PoissonConfig { mode, max_cycles: cycles, screening }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PsLevelMeta {
+    w: u32
+    h: u32
+    off: u64
+    len: u64
+    lambda: f32
+    active: u64
+}
+
+priv struct PsPyramid {
+    meta: Vec<PsLevelMeta>
+    /// `0` = Dirichlet/outside mask; `1..=4` = inside mask with valid 4-neighbor count.
+    deg: Vec<u8>
+    x: Vec<f32>
+    b: Vec<f32>
+    r: Vec<f32>
+}
+
+priv fn ps_clamp_levels(max_levels: u32) -> u32 {
+    if max_levels < 1u32 { 1u32 }
+    else if max_levels > POISSON_MAX_LEVELS { POISSON_MAX_LEVELS }
+    else { max_levels }
+}
+
+priv fn ps_plan_levels(w: u32, h: u32, max_levels: u32, lambda0: f32) -> Result<(Vec<PsLevelMeta>, u64), PoissonError> {
+    if w == 0u32 || h == 0u32 || w > POISSON_MAX_DIM || h > POISSON_MAX_DIM {
+        return .Err(.InvalidInput)
+    }
+    let px0 = w.to_u64() * h.to_u64()
+    if px0 > POISSON_MAX_PIXELS {
+        return .Err(.BudgetExceeded)
+    }
+    let cap = ps_clamp_levels(max_levels)
+    let meta: Vec<PsLevelMeta> = Vec.with_capacity(cap.to_u64())
+    let cw = w
+    let ch = h
+    let off: u64 = 0u64
+    let lam = if std.f32.is_finite(lambda0) && lambda0 > 0.0f32 { lambda0 } else { 0.0f32 }
+    let l: u32 = 0u32
+    while l < cap {
+        let len = cw.to_u64() * ch.to_u64()
+        meta.push(PsLevelMeta { w: cw, h: ch, off, len, lambda: lam, active: 0u64 })
+        off += len
+        l += 1u32
+        if cw <= 4u32 && ch <= 4u32 { break }
+        cw = (cw + 1u32) >> 1u32
+        ch = (ch + 1u32) >> 1u32
+        lam = if lam * 4.0f32 > 1.0e4f32 { 1.0e4f32 } else { lam * 4.0f32 }
+    }
+    .Ok((move meta, off))
+}
+
+/// Estimates scratch memory (bytes) required by the single-channel multigrid
+/// pyramid (`x`, `b`, `r` in `f32` + `deg` in `u8` = 13 bytes per pyramid cell).
+pub fn poisson_estimate_bytes(w: u32, h: u32, max_levels: u32) -> Result<u64, PoissonError> {
+    let (_meta, total_cells) = ps_plan_levels(w, h, max_levels, 0.0f32)?
+    .Ok(std.u64.saturating_mul(total_cells, 13u64))
+}
+
+priv fn ps_build_pyramid(
+    w: u32,
+    h: u32,
+    mask: [u8],
+    config: PoissonConfig,
+) -> Result<(PsPyramid, u64, bool), PoissonError> {
+    let (meta, total_cells) = ps_plan_levels(w, h, config.max_levels, config.screening)?
+    let need = std.u64.saturating_mul(total_cells, 13u64)
+    if need > config.max_bytes {
+        return .Err(.BudgetExceeded)
+    }
+    let deg = Vec.zeroed_u8(total_cells)
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let masked_px: u64 = 0u64
+    let had_boundary = false
+
+    // Level 0 degree map (0 = Dirichlet, 1..=4 = interior/Neumann-edge unknown).
+    let y: u64 = 0u64
+    while y < hu {
+        let row = y * wu
+        let x: u64 = 0u64
+        while x < wu {
+            let i = row + x
+            if mask[i] > 0u8 {
+                let d: u8 = 0u8
+                if x > 0u64 {
+                    d += 1u8
+                    if mask[i - 1u64] == 0u8 { had_boundary = true }
+                }
+                if x + 1u64 < wu {
+                    d += 1u8
+                    if mask[i + 1u64] == 0u8 { had_boundary = true }
+                }
+                if y > 0u64 {
+                    d += 1u8
+                    if mask[i - wu] == 0u8 { had_boundary = true }
+                }
+                if y + 1u64 < hu {
+                    d += 1u8
+                    if mask[i + wu] == 0u8 { had_boundary = true }
+                }
+                deg[i] = d
+                masked_px += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    meta[0u64].active = masked_px
+
+    // Conservative 2x2 mask coarsening: a coarse cell is active only when all
+    // in-bounds fine cells in its 2x2 block are active.
+    let l: u64 = 1u64
+    let usable_levels: u64 = 1u64
+    while l < meta.len() {
+        let fm = meta[l - 1u64]
+        let cm = meta[l]
+        let fwu = fm.w.to_u64()
+        let fhu = fm.h.to_u64()
+        let cwu = cm.w.to_u64()
+        let chu = cm.h.to_u64()
+        let act: u64 = 0u64
+        let cy: u64 = 0u64
+        while cy < chu {
+            let fy0 = cy * 2u64
+            let fy1 = if fy0 + 1u64 < fhu { fy0 + 1u64 } else { fy0 }
+            let cx: u64 = 0u64
+            while cx < cwu {
+                let fx0 = cx * 2u64
+                let fx1 = if fx0 + 1u64 < fwu { fx0 + 1u64 } else { fx0 }
+                let all_in = deg[fm.off + fy0 * fwu + fx0] > 0u8
+                    && deg[fm.off + fy0 * fwu + fx1] > 0u8
+                    && deg[fm.off + fy1 * fwu + fx0] > 0u8
+                    && deg[fm.off + fy1 * fwu + fx1] > 0u8
+                if all_in {
+                    let d: u8 = 0u8
+                    if cx > 0u64 { d += 1u8 }
+                    if cx + 1u64 < cwu { d += 1u8 }
+                    if cy > 0u64 { d += 1u8 }
+                    if cy + 1u64 < chu { d += 1u8 }
+                    if d > 0u8 {
+                        deg[cm.off + cy * cwu + cx] = d
+                        act += 1u64
+                    }
+                }
+                cx += 1u64
+            }
+            cy += 1u64
+        }
+        meta[l].active = act
+        if act == 0u64 { break }
+        usable_levels = l + 1u64
+        l += 1u64
+    }
+    meta.truncate(usable_levels)
+    let used_cells = meta[usable_levels - 1u64].off + meta[usable_levels - 1u64].len
+    deg.truncate(used_cells)
+    let pyr = PsPyramid {
+        meta: move meta,
+        deg: move deg,
+        x: Vec.filled(used_cells, 0.0f32),
+        b: Vec.filled(used_cells, 0.0f32),
+        r: Vec.filled(used_cells, 0.0f32),
+    }
+    .Ok((move pyr, masked_px, had_boundary))
+}
+
+/// Red-black Gauss-Seidel relaxation on pyramid level `lvl`.
+priv fn ps_rbgs(mut pyr: PsPyramid, lvl: u64, iters: u32) {
+    let m = pyr.meta[lvl]
+    if m.active == 0u64 || iters == 0u32 { return }
+    let wu = m.w.to_u64()
+    let hu = m.h.to_u64()
+    let off = m.off
+    let lam = m.lambda
+    let inv4 = 1.0f32 / (4.0f32 + lam)
+    let it: u32 = 0u32
+    while it < iters {
+        let parity: u64 = 0u64
+        while parity < 2u64 {
+            let y: u64 = 0u64
+            while y < hu {
+                let row = off + y * wu
+                let x_start = (y + parity) & 1u64
+                let x = x_start
+                while x < wu {
+                    let i = row + x
+                    let d = pyr.deg[i]
+                    if d == 4u8 {
+                        let sum = pyr.x[i - 1u64] + pyr.x[i + 1u64] + pyr.x[i - wu] + pyr.x[i + wu]
+                        pyr.x[i] = f32_sanitize((pyr.b[i] + sum) * inv4)
+                    } else if d > 0u8 {
+                        let sum: f32 = 0.0f32
+                        if x > 0u64 { sum += pyr.x[i - 1u64] }
+                        if x + 1u64 < wu { sum += pyr.x[i + 1u64] }
+                        if y > 0u64 { sum += pyr.x[i - wu] }
+                        if y + 1u64 < hu { sum += pyr.x[i + wu] }
+                        let denom = d.to_f32() + lam
+                        pyr.x[i] = f32_sanitize((pyr.b[i] + sum) / denom)
+                    }
+                    x += 2u64
+                }
+                y += 1u64
+            }
+            parity += 1u64
+        }
+        it += 1u32
+    }
+}
+
+/// Computes `r = b - A x` on `lvl` and returns `||r||_inf` over active unknowns.
+priv fn ps_residual(mut pyr: PsPyramid, lvl: u64) -> f32 {
+    let m = pyr.meta[lvl]
+    let wu = m.w.to_u64()
+    let hu = m.h.to_u64()
+    let off = m.off
+    let lam = m.lambda
+    let max_r: f32 = 0.0f32
+    let y: u64 = 0u64
+    while y < hu {
+        let row = off + y * wu
+        let x: u64 = 0u64
+        while x < wu {
+            let i = row + x
+            let d = pyr.deg[i]
+            if d == 0u8 {
+                pyr.r[i] = 0.0f32
+            } else {
+                let sum = if d == 4u8 {
+                    pyr.x[i - 1u64] + pyr.x[i + 1u64] + pyr.x[i - wu] + pyr.x[i + wu]
+                } else {
+                    let s: f32 = 0.0f32
+                    if x > 0u64 { s += pyr.x[i - 1u64] }
+                    if x + 1u64 < wu { s += pyr.x[i + 1u64] }
+                    if y > 0u64 { s += pyr.x[i - wu] }
+                    if y + 1u64 < hu { s += pyr.x[i + wu] }
+                    s
+                }
+                let rv = f32_sanitize(pyr.b[i] - ((d.to_f32() + lam) * pyr.x[i] - sum))
+                pyr.r[i] = rv
+                let ar = std.f32.abs(rv)
+                if ar > max_r { max_r = ar }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    max_r
+}
+
+/// Restricts fine residual `lvl` into coarse RHS `lvl + 1` (`b_c = 4 * avg(r_f)`)
+/// and zeroes the coarse error vector `x_c`.
+priv fn ps_restrict(mut pyr: PsPyramid, fine_lvl: u64) {
+    let fm = pyr.meta[fine_lvl]
+    let cm = pyr.meta[fine_lvl + 1u64]
+    let fwu = fm.w.to_u64()
+    let fhu = fm.h.to_u64()
+    let cwu = cm.w.to_u64()
+    let chu = cm.h.to_u64()
+    let cy: u64 = 0u64
+    while cy < chu {
+        let fy0 = cy * 2u64
+        let has_y1 = fy0 + 1u64 < fhu
+        let crow = cm.off + cy * cwu
+        let cx: u64 = 0u64
+        while cx < cwu {
+            let ci = crow + cx
+            pyr.x[ci] = 0.0f32
+            if pyr.deg[ci] == 0u8 {
+                pyr.b[ci] = 0.0f32
+            } else {
+                let fx0 = cx * 2u64
+                let has_x1 = fx0 + 1u64 < fwu
+                let r0 = fm.off + fy0 * fwu + fx0
+                if has_x1 && has_y1 {
+                    // Exact sum of 4 fine residuals == 4 * avg(r_f) for 2h scaling.
+                    pyr.b[ci] = f32_sanitize(
+                        pyr.r[r0] + pyr.r[r0 + 1u64] + pyr.r[r0 + fwu] + pyr.r[r0 + fwu + 1u64],
+                    )
+                } else {
+                    let s = pyr.r[r0]
+                    let cnt: f32 = 1.0f32
+                    if has_x1 { s += pyr.r[r0 + 1u64]; cnt += 1.0f32 }
+                    if has_y1 { s += pyr.r[r0 + fwu]; cnt += 1.0f32 }
+                    pyr.b[ci] = f32_sanitize((s / cnt) * 4.0f32)
+                }
+            }
+            cx += 1u64
+        }
+        cy += 1u64
+    }
+}
+
+/// Cell-centered bilinear prolongation (`9/16, 3/16, 3/16, 1/16`) adding the
+/// coarse error `fine_lvl + 1` onto active fine unknowns at `fine_lvl`.
+priv fn ps_prolongate_add(mut pyr: PsPyramid, fine_lvl: u64) {
+    let fm = pyr.meta[fine_lvl]
+    let cm = pyr.meta[fine_lvl + 1u64]
+    let fwu = fm.w.to_u64()
+    let fhu = fm.h.to_u64()
+    let cwu = cm.w.to_u64()
+    let chu = cm.h.to_u64()
+    let fy: u64 = 0u64
+    while fy < fhu {
+        let cy0 = fy >> 1u64
+        let cy1 = if (fy & 1u64) == 0u64 {
+            if cy0 > 0u64 { cy0 - 1u64 } else { cy0 }
+        } else {
+            if cy0 + 1u64 < chu { cy0 + 1u64 } else { cy0 }
+        }
+        let frow = fm.off + fy * fwu
+        let cr0 = cm.off + cy0 * cwu
+        let cr1 = cm.off + cy1 * cwu
+        let fx: u64 = 0u64
+        while fx < fwu {
+            let fi = frow + fx
+            if pyr.deg[fi] > 0u8 {
+                let cx0 = fx >> 1u64
+                let cx1 = if (fx & 1u64) == 0u64 {
+                    if cx0 > 0u64 { cx0 - 1u64 } else { cx0 }
+                } else {
+                    if cx0 + 1u64 < cwu { cx0 + 1u64 } else { cx0 }
+                }
+                let e00 = pyr.x[cr0 + cx0]
+                let e10 = pyr.x[cr0 + cx1]
+                let e01 = pyr.x[cr1 + cx0]
+                let e11 = pyr.x[cr1 + cx1]
+                let corr = (9.0f32 * e00 + 3.0f32 * (e10 + e01) + e11) * 0.0625f32
+                pyr.x[fi] = f32_sanitize(pyr.x[fi] + corr)
+            }
+            fx += 1u64
+        }
+        fy += 1u64
+    }
+}
+
+/// Runs strictly iterative V-cycles on the already-populated level 0 of `pyr`.
+priv fn ps_run_vcycles(mut pyr: PsPyramid, config: PoissonConfig) -> (u32, f32, f32, bool) {
+    let n_lvl = pyr.meta.len()
+    let max_cyc = if config.max_cycles < 1u32 { 1u32 }
+        else if config.max_cycles > POISSON_MAX_CYCLES { POISSON_MAX_CYCLES }
+        else { config.max_cycles }
+    let pre = if config.pre_smooth > 16u32 { 16u32 } else { config.pre_smooth }
+    let post = if config.post_smooth > 16u32 { 16u32 } else { config.post_smooth }
+    let coarse = if config.coarse_smooth < 1u32 { 1u32 }
+        else if config.coarse_smooth > 128u32 { 128u32 }
+        else { config.coarse_smooth }
+    let tol = safe_clamp_f32(config.tol, 0.0f32, 1.0e6f32, 1.0e-4f32)
+
+    let init_r = ps_residual(mut pyr, 0u64)
+    if init_r <= tol {
+        return (0u32, init_r, init_r, true)
+    }
+    let cur_r = init_r
+    let cyc: u32 = 0u32
+    let converged = false
+    while cyc < max_cyc {
+        if n_lvl == 1u64 {
+            ps_rbgs(mut pyr, 0u64, coarse)
+        } else {
+            // Down-sweep.
+            let l: u64 = 0u64
+            while l + 1u64 < n_lvl {
+                ps_rbgs(mut pyr, l, pre)
+                let _ = ps_residual(mut pyr, l)
+                ps_restrict(mut pyr, l)
+                l += 1u64
+            }
+            // Coarsest-grid relaxation.
+            ps_rbgs(mut pyr, n_lvl - 1u64, coarse)
+            // Up-sweep.
+            let u = n_lvl - 1u64
+            while u > 0u64 {
+                u -= 1u64
+                ps_prolongate_add(mut pyr, u)
+                ps_rbgs(mut pyr, u, post)
+            }
+        }
+        cyc += 1u32
+        cur_r = ps_residual(mut pyr, 0u64)
+        if cur_r <= tol {
+            converged = true
+            break
+        }
+    }
+    (cyc, init_r, cur_r, converged)
+}
+
+@inline
+priv fn ps_clamp_out(v: f32, hdr: bool, max_abs: f32) -> f32 {
+    if hdr { f32_sanitize_clamp(v, max_abs) } else { clamp01_f32(v) }
+}
+
+/// Solves a single-channel 2D Poisson problem on a `w x h` ROI.
+/// Pixels with `mask[i] > 0` are solved; `mask[i] == 0` are fixed Dirichlet `dst[i]`.
+pub fn poisson_solve_scalar(
+    w: u32,
+    h: u32,
+    src: [f32],
+    dst: [f32],
+    mask: [u8],
+    config: PoissonConfig,
+) -> Result<(Vec<f32>, PoissonStats), PoissonError> {
+    if w == 0u32 || h == 0u32 || w > POISSON_MAX_DIM || h > POISSON_MAX_DIM {
+        return .Err(.InvalidInput)
+    }
+    let n = w.to_u64() * h.to_u64()
+    if n > POISSON_MAX_PIXELS { return .Err(.BudgetExceeded) }
+    if src.len() < n || dst.len() < n || mask.len() < n {
+        return .Err(.InvalidInput)
+    }
+    let (pyr, masked_px, had_boundary) = ps_build_pyramid(w, h, mask, config)?
+    let out = Vec.filled(n, 0.0f32)
+    let lam = pyr.meta[0u64].lambda
+    let max_abs = safe_clamp_f32(config.max_abs, 1.0f32, 1.0e9f32, 65504.0f32)
+    if masked_px == 0u64 {
+        for i in 0u64..n { out[i] = ps_clamp_out(f32_sanitize(dst[i]), config.hdr, max_abs) }
+        return .Ok((move out, PoissonStats { levels: pyr.meta.len().to_u32() }))
+    }
+    if !had_boundary && lam <= 0.0f32 {
+        for i in 0u64..n {
+            let v = if config.mode is .Harmonic { f32_sanitize(dst[i]) } else { f32_sanitize(src[i]) }
+            out[i] = ps_clamp_out(v, config.hdr, max_abs)
+        }
+        return .Ok((move out, PoissonStats {
+            levels: pyr.meta.len().to_u32(),
+            masked_px,
+            converged: true,
+            had_boundary: false,
+        }))
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    // Compute mean boundary offset (dst - src) and mean boundary dst for smart init.
+    let diff_sum: f64 = 0.0f64
+    let dst_sum: f64 = 0.0f64
+    let b_cnt: u64 = 0u64
+    for y in 0u64..hu {
+        let row = y * wu
+        for x in 0u64..wu {
+            let i = row + x
+            if pyr.deg[i] > 0u8 {
+                if x > 0u64 && pyr.deg[i - 1u64] == 0u8 {
+                    let dq = f32_sanitize(dst[i - 1u64]).to_f64()
+                    diff_sum += dq - f32_sanitize(src[i - 1u64]).to_f64()
+                    dst_sum += dq; b_cnt += 1u64
+                }
+                if x + 1u64 < wu && pyr.deg[i + 1u64] == 0u8 {
+                    let dq = f32_sanitize(dst[i + 1u64]).to_f64()
+                    diff_sum += dq - f32_sanitize(src[i + 1u64]).to_f64()
+                    dst_sum += dq; b_cnt += 1u64
+                }
+                if y > 0u64 && pyr.deg[i - wu] == 0u8 {
+                    let dq = f32_sanitize(dst[i - wu]).to_f64()
+                    diff_sum += dq - f32_sanitize(src[i - wu]).to_f64()
+                    dst_sum += dq; b_cnt += 1u64
+                }
+                if y + 1u64 < hu && pyr.deg[i + wu] == 0u8 {
+                    let dq = f32_sanitize(dst[i + wu]).to_f64()
+                    diff_sum += dq - f32_sanitize(src[i + wu]).to_f64()
+                    dst_sum += dq; b_cnt += 1u64
+                }
+            }
+        }
+    }
+    let mean_diff = if b_cnt > 0u64 { f32_sanitize((diff_sum / b_cnt.to_f64()).to_f32()) } else { 0.0f32 }
+    let mean_dst = if b_cnt > 0u64 { f32_sanitize((dst_sum / b_cnt.to_f64()).to_f32()) } else { 0.0f32 }
+    let ma = clamp01_f32(config.mix_alpha)
+
+    for y in 0u64..hu {
+        let row = y * wu
+        for x in 0u64..wu {
+            let i = row + x
+            let dp = f32_sanitize(dst[i])
+            if pyr.deg[i] == 0u8 {
+                pyr.x[i] = dp
+                pyr.b[i] = 0.0f32
+            } else {
+                let sp = f32_sanitize(src[i])
+                let target = match config.mode {
+                    .Seamless => sp + mean_diff,
+                    .Harmonic => mean_dst,
+                    .Mixed | .Average => dp,
+                }
+                pyr.x[i] = if config.smart_init { target } else { 0.0f32 }
+                let rhs: f32 = 0.0f32
+                if !(config.mode is .Harmonic) {
+                    if x > 0u64 { rhs += ps_edge_scalar(config.mode, sp, f32_sanitize(src[i - 1u64]), dp, f32_sanitize(dst[i - 1u64]), ma) }
+                    if x + 1u64 < wu { rhs += ps_edge_scalar(config.mode, sp, f32_sanitize(src[i + 1u64]), dp, f32_sanitize(dst[i + 1u64]), ma) }
+                    if y > 0u64 { rhs += ps_edge_scalar(config.mode, sp, f32_sanitize(src[i - wu]), dp, f32_sanitize(dst[i - wu]), ma) }
+                    if y + 1u64 < hu { rhs += ps_edge_scalar(config.mode, sp, f32_sanitize(src[i + wu]), dp, f32_sanitize(dst[i + wu]), ma) }
+                }
+                pyr.b[i] = f32_sanitize(rhs + lam * target)
+            }
+        }
+    }
+
+    let (cyc, init_r, fin_r, conv) = ps_run_vcycles(mut pyr, config)
+    for i in 0u64..n {
+        out[i] = ps_clamp_out(pyr.x[i], config.hdr, max_abs)
+    }
+    .Ok((move out, PoissonStats {
+        cycles: cyc,
+        levels: pyr.meta.len().to_u32(),
+        masked_px,
+        initial_residual: init_r,
+        final_residual: fin_r,
+        converged: conv,
+        had_boundary,
+    }))
+}
+
+@inline
+priv fn ps_edge_scalar(mode: PoissonMode, sp: f32, sq: f32, dp: f32, dq: f32, ma: f32) -> f32 {
+    let gs = sp - sq
+    match mode {
+        .Seamless => gs,
+        .Mixed => {
+            let gd = dp - dq
+            if std.f32.abs(gd) > std.f32.abs(gs) { gd } else { gs }
+        }
+        .Average => {
+            let gd = dp - dq
+            gs + (gd - gs) * ma
+        }
+        .Harmonic => 0.0f32,
+    }
+}
+
+@inline
+priv fn ps_edge_rgba(
+    mode: PoissonMode,
+    src: [f32],
+    dst: [f32],
+    p4: u64,
+    q4: u64,
+    ch: u64,
+    ma: f32,
+) -> f32 {
+    let gs = f32_sanitize(src[p4 + ch]) - f32_sanitize(src[q4 + ch])
+    match mode {
+        .Seamless => gs,
+        .Mixed => {
+            // Compare RGB L2 gradient magnitude so all 3 channels pick the same edge.
+            let sr = f32_sanitize(src[p4]) - f32_sanitize(src[q4])
+            let sg = f32_sanitize(src[p4 + 1u64]) - f32_sanitize(src[q4 + 1u64])
+            let sb = f32_sanitize(src[p4 + 2u64]) - f32_sanitize(src[q4 + 2u64])
+            let dr = f32_sanitize(dst[p4]) - f32_sanitize(dst[q4])
+            let dg = f32_sanitize(dst[p4 + 1u64]) - f32_sanitize(dst[q4 + 1u64])
+            let db = f32_sanitize(dst[p4 + 2u64]) - f32_sanitize(dst[q4 + 2u64])
+            if dr * dr + dg * dg + db * db > sr * sr + sg * sg + sb * sb {
+                f32_sanitize(dst[p4 + ch]) - f32_sanitize(dst[q4 + ch])
+            } else {
+                gs
+            }
+        }
+        .Average => {
+            let gd = f32_sanitize(dst[p4 + ch]) - f32_sanitize(dst[q4 + ch])
+            gs + (gd - gs) * ma
+        }
+        .Harmonic => 0.0f32,
+    }
+}
+
+/// Solves a 3-channel RGB Poisson problem over interleaved straight-alpha
+/// `RGBA f32` buffers, reusing one single-channel multigrid pyramid (3x lower
+/// peak memory). Soft-blends the solved RGB with `dst_rgba` by
+/// `(mask[i] / 255) * opacity` and preserves `dst_rgba`'s alpha.
+pub fn poisson_solve_rgba(
+    w: u32,
+    h: u32,
+    src_rgba: [f32],
+    dst_rgba: [f32],
+    mask: [u8],
+    config: PoissonConfig,
+    opacity: f32 = 1.0f32,
+) -> Result<(Vec<f32>, PoissonStats), PoissonError> {
+    if w == 0u32 || h == 0u32 || w > POISSON_MAX_DIM || h > POISSON_MAX_DIM {
+        return .Err(.InvalidInput)
+    }
+    let n = w.to_u64() * h.to_u64()
+    if n > POISSON_MAX_PIXELS { return .Err(.BudgetExceeded) }
+    if src_rgba.len() < n * 4u64 || dst_rgba.len() < n * 4u64 || mask.len() < n {
+        return .Err(.InvalidInput)
+    }
+    let est = poisson_estimate_bytes(w, h, config.max_levels)?
+    let out_bytes = n * 16u64
+    if std.u64.saturating_add(est, out_bytes) > config.max_bytes {
+        return .Err(.BudgetExceeded)
+    }
+    let (pyr, masked_px, had_boundary) = ps_build_pyramid(w, h, mask, config)?
+    let out = Vec.filled(n * 4u64, 0.0f32)
+    let max_abs = safe_clamp_f32(config.max_abs, 1.0f32, 1.0e9f32, 65504.0f32)
+    let op = clamp01_f32(opacity)
+    for i in 0u64..n {
+        let o = i * 4u64
+        out[o] = ps_clamp_out(f32_sanitize(dst_rgba[o]), config.hdr, max_abs)
+        out[o + 1u64] = ps_clamp_out(f32_sanitize(dst_rgba[o + 1u64]), config.hdr, max_abs)
+        out[o + 2u64] = ps_clamp_out(f32_sanitize(dst_rgba[o + 2u64]), config.hdr, max_abs)
+        out[o + 3u64] = clamp01_f32(dst_rgba[o + 3u64])
+    }
+    let lam = pyr.meta[0u64].lambda
+    if masked_px == 0u64 || op <= 0.0f32 {
+        return .Ok((move out, PoissonStats {
+            levels: pyr.meta.len().to_u32(),
+            masked_px,
+            converged: true,
+            had_boundary,
+        }))
+    }
+    if !had_boundary && lam <= 0.0f32 {
+        if !(config.mode is .Harmonic) {
+            for i in 0u64..n {
+                let mw = u8_to_f32(mask[i]) * op
+                if mw > 0.0f32 {
+                    let o = i * 4u64
+                    for ch in 0u64..3u64 {
+                        let dv = out[o + ch]
+                        let sv = f32_sanitize(src_rgba[o + ch])
+                        out[o + ch] = ps_clamp_out(dv + (sv - dv) * mw, config.hdr, max_abs)
+                    }
+                }
+            }
+        }
+        return .Ok((move out, PoissonStats {
+            levels: pyr.meta.len().to_u32(),
+            masked_px,
+            converged: true,
+            had_boundary: false,
+        }))
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let ma = clamp01_f32(config.mix_alpha)
+    let max_cyc_used: u32 = 0u32
+    let max_init_r: f32 = 0.0f32
+    let max_fin_r: f32 = 0.0f32
+    let all_conv = true
+
+    for ch in 0u64..3u64 {
+        let diff_sum: f64 = 0.0f64
+        let dst_sum: f64 = 0.0f64
+        let b_cnt: u64 = 0u64
+        for y in 0u64..hu {
+            let row = y * wu
+            for x in 0u64..wu {
+                let i = row + x
+                if pyr.deg[i] > 0u8 {
+                    if x > 0u64 && pyr.deg[i - 1u64] == 0u8 {
+                        let q = (i - 1u64) * 4u64 + ch
+                        let dq = f32_sanitize(dst_rgba[q]).to_f64()
+                        diff_sum += dq - f32_sanitize(src_rgba[q]).to_f64()
+                        dst_sum += dq; b_cnt += 1u64
+                    }
+                    if x + 1u64 < wu && pyr.deg[i + 1u64] == 0u8 {
+                        let q = (i + 1u64) * 4u64 + ch
+                        let dq = f32_sanitize(dst_rgba[q]).to_f64()
+                        diff_sum += dq - f32_sanitize(src_rgba[q]).to_f64()
+                        dst_sum += dq; b_cnt += 1u64
+                    }
+                    if y > 0u64 && pyr.deg[i - wu] == 0u8 {
+                        let q = (i - wu) * 4u64 + ch
+                        let dq = f32_sanitize(dst_rgba[q]).to_f64()
+                        diff_sum += dq - f32_sanitize(src_rgba[q]).to_f64()
+                        dst_sum += dq; b_cnt += 1u64
+                    }
+                    if y + 1u64 < hu && pyr.deg[i + wu] == 0u8 {
+                        let q = (i + wu) * 4u64 + ch
+                        let dq = f32_sanitize(dst_rgba[q]).to_f64()
+                        diff_sum += dq - f32_sanitize(src_rgba[q]).to_f64()
+                        dst_sum += dq; b_cnt += 1u64
+                    }
+                }
+            }
+        }
+        let mean_diff = if b_cnt > 0u64 { f32_sanitize((diff_sum / b_cnt.to_f64()).to_f32()) } else { 0.0f32 }
+        let mean_dst = if b_cnt > 0u64 { f32_sanitize((dst_sum / b_cnt.to_f64()).to_f32()) } else { 0.0f32 }
+
+        for y in 0u64..hu {
+            let row = y * wu
+            for x in 0u64..wu {
+                let i = row + x
+                let p4 = i * 4u64
+                let dp = f32_sanitize(dst_rgba[p4 + ch])
+                if pyr.deg[i] == 0u8 {
+                    pyr.x[i] = dp
+                    pyr.b[i] = 0.0f32
+                } else {
+                    let sp = f32_sanitize(src_rgba[p4 + ch])
+                    let target = match config.mode {
+                        .Seamless => sp + mean_diff,
+                        .Harmonic => mean_dst,
+                        .Mixed | .Average => dp,
+                    }
+                    pyr.x[i] = if config.smart_init { target } else { 0.0f32 }
+                    let rhs: f32 = 0.0f32
+                    if !(config.mode is .Harmonic) {
+                        if x > 0u64 { rhs += ps_edge_rgba(config.mode, src_rgba, dst_rgba, p4, (i - 1u64) * 4u64, ch, ma) }
+                        if x + 1u64 < wu { rhs += ps_edge_rgba(config.mode, src_rgba, dst_rgba, p4, (i + 1u64) * 4u64, ch, ma) }
+                        if y > 0u64 { rhs += ps_edge_rgba(config.mode, src_rgba, dst_rgba, p4, (i - wu) * 4u64, ch, ma) }
+                        if y + 1u64 < hu { rhs += ps_edge_rgba(config.mode, src_rgba, dst_rgba, p4, (i + wu) * 4u64, ch, ma) }
+                    }
+                    pyr.b[i] = f32_sanitize(rhs + lam * target)
+                }
+            }
+        }
+
+        let (cyc, init_r, fin_r, conv) = ps_run_vcycles(mut pyr, config)
+        if cyc > max_cyc_used { max_cyc_used = cyc }
+        if init_r > max_init_r { max_init_r = init_r }
+        if fin_r > max_fin_r { max_fin_r = fin_r }
+        if !conv { all_conv = false }
+
+        for i in 0u64..n {
+            if pyr.deg[i] > 0u8 {
+                let mw = u8_to_f32(mask[i]) * op
+                let o = i * 4u64 + ch
+                let dv = out[o]
+                let sv = ps_clamp_out(pyr.x[i], config.hdr, max_abs)
+                out[o] = ps_clamp_out(dv + (sv - dv) * mw, config.hdr, max_abs)
+            }
+        }
+    }
+
+    .Ok((move out, PoissonStats {
+        cycles: max_cyc_used,
+        levels: pyr.meta.len().to_u32(),
+        masked_px,
+        initial_residual: max_init_r,
+        final_residual: max_fin_r,
+        converged: all_conv,
+        had_boundary,
+    }))
+}
+
+priv fn ps_from_brush_err(e: BrushError) -> PoissonError {
+    match e {
+        .Paging { tx, ty, count, fault } => .Paging { tx, ty, count, fault },
+        .Tile(f) => .Tile(f),
+        .UnsupportedFormat => .UnsupportedFormat,
+        .BudgetExceeded => .BudgetExceeded,
+        _ => .InvalidInput,
+    }
+}
+
+priv fn ps_check_res(rc: ResidencyCheck) -> Result<(), PoissonError> {
+    if rc.ready { return .Ok(()) }
+    let m = rc.misses[0u64]
+    .Err(.Paging { tx: m.tx, ty: m.ty, count: rc.misses.len().to_u32(), fault: m.fault })
+}
+
+/// Poisson-blends `src` (sampled at `(x + src_dx, y + src_dy)`, clamped to `src`
+/// bounds) into `dst` over `mask` within `dst_roi` (padded by 1 px for the
+/// Dirichlet border). Gates all reads/writes with `ensure_resident`.
+pub fn poisson_blend_surface(
+    mut arena: TileArena,
+    src: TileSurface,
+    mut dst: TileSurface,
+    mask: MaskSurface,
+    dst_roi: IRect,
+    src_dx: i32,
+    src_dy: i32,
+    config: PoissonConfig,
+    opacity: f32,
+    mut undo: TileUndo,
+) -> Result<PoissonStats, PoissonError> {
+    if dst.width == 0u32 || dst.height == 0u32 || src.width == 0u32 || src.height == 0u32 {
+        return .Ok(PoissonStats {})
+    }
+    let roi = br_clip_surface(dst_roi.expand(1i32), dst.width, dst.height)
+    if roi.is_empty() { return .Ok(PoissonStats {}) }
+    let rw = roi.w.to_u32()
+    let rh = roi.h.to_u32()
+    if rw > POISSON_MAX_DIM || rh > POISSON_MAX_DIM { return .Err(.BudgetExceeded) }
+    let _ = poisson_estimate_bytes(rw, rh, config.max_levels)?
+
+    let src_rect = IRect.new(
+        tl_clamp_i64_to_i32(roi.x.to_i64() + src_dx.to_i64()),
+        tl_clamp_i64_to_i32(roi.y.to_i64() + src_dy.to_i64()),
+        roi.w,
+        roi.h,
+    )
+    let src_clip = br_clip_surface(src_rect, src.width, src.height)
+    ps_check_res(dst.ensure_resident(mut arena, roi, 0u8))?
+    ps_check_res(mask.ensure_resident(mut arena, roi, 0u8))?
+    if !src_clip.is_empty() {
+        ps_check_res(src.ensure_resident(mut arena, src_clip, 0u8))?
+    }
+
+    let dst_buf = match v1_read_rect_rgba_f32(dst, mut arena, roi) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(ps_from_brush_err(e)),
+    }
+    let m_buf = mask.to_u8(arena, roi)
+    let n = rw.to_u64() * rh.to_u64()
+    let src_buf = Vec.filled(n * 4u64, 0.0f32)
+    let sw_max = src.width.to_i32() - 1i32
+    let sh_max = src.height.to_i32() - 1i32
+    let y: i32 = 0i32
+    while y < roi.h {
+        let sy_raw = roi.y.to_i64() + y.to_i64() + src_dy.to_i64()
+        let sy = if sy_raw < 0i64 { 0i32 } else if sy_raw > sh_max.to_i64() { sh_max } else { sy_raw.to_i32() }
+        let row = y.to_u64() * rw.to_u64()
+        let x: i32 = 0i32
+        while x < roi.w {
+            let sx_raw = roi.x.to_i64() + x.to_i64() + src_dx.to_i64()
+            let sx = if sx_raw < 0i64 { 0i32 } else if sx_raw > sw_max.to_i64() { sw_max } else { sx_raw.to_i32() }
+            let (r, g, b, a) = src.get_px(arena, sx, sy)
+            let o = (row + x.to_u64()) * 4u64
+            src_buf[o] = u8_to_f32(r)
+            src_buf[o + 1u64] = u8_to_f32(g)
+            src_buf[o + 2u64] = u8_to_f32(b)
+            src_buf[o + 3u64] = u8_to_f32(a)
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let c = config
+    c.hdr = false
+    let (solved, stats) = poisson_solve_rgba(rw, rh, src_buf.view_of(), dst_buf.view_of(), m_buf.view_of(), c, opacity)?
+    if stats.masked_px > 0u64 && opacity > 0.0f32 {
+        if v1_write_rect_rgba_f32(mut dst, mut arena, roi, solved.view_of(), mut undo) is .Err(e) {
+            return .Err(ps_from_brush_err(e))
+        }
+    }
+    .Ok(stats)
+}
+
+/// Poisson-blends `src` into `dst` for `TileSurfaceV2` (`Rgba8`, `Rgba16U`,
+/// `Rgba16F`, `Rgba32F`), preserving HDR range on float formats.
+pub fn poisson_blend_typed(
+    mut arena: TileArena,
+    src: TileSurfaceV2,
+    mut dst: TileSurfaceV2,
+    mask: MaskSurface,
+    dst_roi: IRect,
+    src_dx: i32,
+    src_dy: i32,
+    config: PoissonConfig,
+    opacity: f32,
+    mut tx: TileTxV2,
+) -> Result<PoissonStats, PoissonError> {
+    if !v2_format_supported(dst.fmt) || dst.fmt is .Mask8 || !v2_format_supported(src.fmt) || src.fmt is .Mask8 {
+        return .Err(.UnsupportedFormat)
+    }
+    if dst.width == 0u32 || dst.height == 0u32 || src.width == 0u32 || src.height == 0u32 {
+        return .Ok(PoissonStats {})
+    }
+    let roi = br_clip_surface(dst_roi.expand(1i32), dst.width, dst.height)
+    if roi.is_empty() { return .Ok(PoissonStats {}) }
+    let rw = roi.w.to_u32()
+    let rh = roi.h.to_u32()
+    if rw > POISSON_MAX_DIM || rh > POISSON_MAX_DIM { return .Err(.BudgetExceeded) }
+    let _ = poisson_estimate_bytes(rw, rh, config.max_levels)?
+
+    let src_rect = IRect.new(
+        tl_clamp_i64_to_i32(roi.x.to_i64() + src_dx.to_i64()),
+        tl_clamp_i64_to_i32(roi.y.to_i64() + src_dy.to_i64()),
+        roi.w,
+        roi.h,
+    )
+    let src_clip = br_clip_surface(src_rect, src.width, src.height)
+    ps_check_res(dst.ensure_resident(mut arena, roi, 0u8))?
+    ps_check_res(mask.ensure_resident(mut arena, roi, 0u8))?
+    if !src_clip.is_empty() {
+        ps_check_res(src.ensure_resident(mut arena, src_clip, 0u8))?
+    }
+
+    let dst_buf = match v2_read_rect_rgba_f32(dst, mut arena, roi) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(ps_from_brush_err(e)),
+    }
+    let m_buf = mask.to_u8(arena, roi)
+    let n = rw.to_u64() * rh.to_u64()
+    let src_buf = Vec.filled(n * 4u64, 0.0f32)
+    let sw_max = src.width.to_i32() - 1i32
+    let sh_max = src.height.to_i32() - 1i32
+    let y: i32 = 0i32
+    while y < roi.h {
+        let sy_raw = roi.y.to_i64() + y.to_i64() + src_dy.to_i64()
+        let sy = if sy_raw < 0i64 { 0i32 } else if sy_raw > sh_max.to_i64() { sh_max } else { sy_raw.to_i32() }
+        let row = y.to_u64() * rw.to_u64()
+        let x: i32 = 0i32
+        while x < roi.w {
+            let sx_raw = roi.x.to_i64() + x.to_i64() + src_dx.to_i64()
+            let sx = if sx_raw < 0i64 { 0i32 } else if sx_raw > sw_max.to_i64() { sw_max } else { sx_raw.to_i32() }
+            let px = match v2_get_px_f32(src, arena, sx, sy) {
+                .Ok(v) => v,
+                .Err(f) => return .Err(.Tile(f)),
+            }
+            let o = (row + x.to_u64()) * 4u64
+            src_buf[o] = px.0
+            src_buf[o + 1u64] = px.1
+            src_buf[o + 2u64] = px.2
+            src_buf[o + 3u64] = px.3
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let c = config
+    c.hdr = dst.fmt.is_float()
+    if dst.fmt is .Rgba16F && c.max_abs > F16_MAX_FINITE {
+        c.max_abs = F16_MAX_FINITE
+    }
+    let (solved, stats) = poisson_solve_rgba(rw, rh, src_buf.view_of(), dst_buf.view_of(), m_buf.view_of(), c, opacity)?
+    if stats.masked_px > 0u64 && opacity > 0.0f32 {
+        if v2_write_rect_rgba_f32(mut dst, mut arena, roi, solved.view_of(), mut tx) is .Err(e) {
+            return .Err(ps_from_brush_err(e))
+        }
+    }
+    .Ok(stats)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "poisson: multigrid residual convergence, seamless constant-offset, mixed, and NaN safety" {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let n = (w * h).to_u64()
+    let src = Vec.filled(n, 0.0f32)
+    let dst = Vec.filled(n, 0.0f32)
+    let mask = Vec.zeroed_u8(n)
+
+    // Constant-offset textured test: src = tex + 0.15, dst = tex + 0.55 outside hole,
+    // corrupted to 0.0 inside hole -> exact solution is tex + 0.55 everywhere.
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let i = y * 64u64 + x
+            let tex = 0.1f32 * std.f32.sin(x.to_f32() * 0.4f32) * std.f32.cos(y.to_f32() * 0.35f32)
+            src[i] = 0.25f32 + tex
+            if x >= 12u64 && x < 52u64 && y >= 12u64 && y < 52u64 {
+                mask[i] = 255u8
+                dst[i] = 0.0f32
+            } else {
+                dst[i] = 0.65f32 + tex
+            }
+        }
+    }
+    // Disable smart_init to prove the V-cycle itself drives the residual down sharply.
+    let config = PoissonConfig {
+        mode: .Seamless,
+        max_cycles: 16u32,
+        max_levels: 6u32,
+        pre_smooth: 2u32,
+        post_smooth: 2u32,
+        coarse_smooth: 24u32,
+        tol: 1.0e-4f32,
+        smart_init: false,
+    }
+    let .Ok((out, st)) = poisson_solve_scalar(w, h, src.view_of(), dst.view_of(), mask.view_of(), config) else {
+        assert false
+        return
+    }
+    assert st.levels >= 4u32 && st.had_boundary
+    assert st.final_residual < st.initial_residual * 1.0e-3f32
+    let max_err: f32 = 0.0f32
+    for y in 12u64..52u64 {
+        for x in 12u64..52u64 {
+            let i = y * 64u64 + x
+            let tex = 0.1f32 * std.f32.sin(x.to_f32() * 0.4f32) * std.f32.cos(y.to_f32() * 0.35f32)
+            let err = std.f32.abs(out[i] - (0.65f32 + tex))
+            if err > max_err { max_err = err }
+        }
+    }
+    assert max_err < 2.0e-3f32
+
+    // With smart_init on constant offset, residual is already ~0 in 0 cycles!
+    let cfg_fast = PoissonConfig { mode: .Seamless, smart_init: true, tol: 1.0e-4f32 }
+    let .Ok((_out2, st2)) = poisson_solve_scalar(w, h, src.view_of(), dst.view_of(), mask.view_of(), cfg_fast) else {
+        assert false
+        return
+    }
+    assert st2.converged && st2.cycles <= 1u32
+
+    // Non-constant linear ramp + NaN/Inf input sanitization + budget guard.
+    let src_bad = Vec.filled(n * 4u64, 0.2f32)
+    let dst_bad = Vec.filled(n * 4u64, 0.5f32)
+    src_bad[20u64 * 64u64 * 4u64 + 20u64 * 4u64] = std.f32.NAN
+    dst_bad[21u64 * 64u64 * 4u64 + 21u64 * 4u64] = std.f32.INFINITY
+    let cfg_mix = PoissonConfig { mode: .Mixed, max_cycles: 8u32, hdr: true }
+    let .Ok((out_m, _stm)) = poisson_solve_rgba(w, h, src_bad.view_of(), dst_bad.view_of(), mask.view_of(), cfg_mix) else {
+        assert false
+        return
+    }
+    for i in 0u64..out_m.len() {
+        assert std.f32.is_finite(out_m[i])
+    }
+    let cfg_tiny = PoissonConfig { max_bytes: 128u64 }
+    assert poisson_solve_scalar(w, h, src.view_of(), dst.view_of(), mask.view_of(), cfg_tiny) is .Err(.BudgetExceeded)
+}
+
+test "poisson: TileSurfaceV2 Rgba16U and Rgba32F seamless blend with zero leaks" {
+    let arena = TileArena.new(32u64 * 1_048_576u64, 16u64 * 1_048_576u64)
+    let src = TileSurfaceV2.new(mut arena, 1u64, 48u32, 48u32, .Rgba32F, .Straight)
+    let dst = TileSurfaceV2.new(mut arena, 2u64, 48u32, 48u32, .Rgba32F, .Straight)
+    let mask = MaskSurface.new(3u64, 48u32, 48u32, 0u8)
+    let y: i32 = 0i32
+    while y < 48i32 {
+        let x: i32 = 0i32
+        while x < 48i32 {
+            // HDR values > 1.0 preserved on Rgba32F.
+            let _ = v2_set_px_f32(mut src, mut arena, x, y, 0.5f32, 0.5f32, 0.5f32, 1.0f32)
+            let in_m = x >= 10i32 && x < 38i32 && y >= 10i32 && y < 38i32
+            if in_m {
+                mask.set(mut arena, x, y, 255u8)
+                let _ = v2_set_px_f32(mut dst, mut arena, x, y, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+            } else {
+                let _ = v2_set_px_f32(mut dst, mut arena, x, y, 2.5f32, 1.25f32, 0.75f32, 1.0f32)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let tx = TileTxV2.begin(dst)
+    let config = poisson_config_for_diffusion(5u8, .Seamless)
+    let .Ok(st) = poisson_blend_typed(
+        mut arena, src, mut dst, mask, IRect.new(10i32, 10i32, 28i32, 28i32),
+        0i32, 0i32, config, 1.0f32, mut tx,
+    ) else { assert false; return }
+    assert st.converged && st.masked_px == 28u64 * 28u64
+    let .Ok(cp) = v2_get_px_f32(dst, arena, 24i32, 24i32) else { assert false; return }
+    assert std.f32.abs(cp.0 - 2.5f32) < 1.0e-3f32
+    assert std.f32.abs(cp.1 - 1.25f32) < 1.0e-3f32
+    assert std.f32.abs(cp.2 - 0.75f32) < 1.0e-3f32
+
+    // Rollback restores original 0.0 and leaves zero leaked arena slots.
+    tx.rollback(mut dst, mut arena)
+    let .Ok(rp) = v2_get_px_f32(dst, arena, 24i32, 24i32) else { assert false; return }
+    assert rp.0 == 0.0f32
+    mask.release_mask(mut arena)
+    src.release_surface(mut arena)
+    dst.release_surface(mut arena)
+
+    // Rgba16U seamless blend including a mask touching the x=0 canvas edge (Neumann).
+    let s16 = TileSurfaceV2.new(mut arena, 4u64, 32u32, 32u32, .Rgba16U, .Straight)
+    let d16 = TileSurfaceV2.new(mut arena, 5u64, 32u32, 32u32, .Rgba16U, .Straight)
+    let m16 = MaskSurface.new_in(mut arena, 6u64, 32u32, 32u32, 0u8)
+    for yy in 0i32..32i32 {
+        for xx in 0i32..32i32 {
+            let _ = v2_set_px_f32(mut s16, mut arena, xx, yy, 0.2f32, 0.2f32, 0.2f32, 1.0f32)
+            if xx < 12i32 && yy >= 8i32 && yy < 24i32 {
+                m16.set(mut arena, xx, yy, 255u8)
+                let _ = v2_set_px_f32(mut d16, mut arena, xx, yy, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+            } else {
+                let _ = v2_set_px_f32(mut d16, mut arena, xx, yy, 0.8f32, 0.6f32, 0.4f32, 1.0f32)
+            }
+        }
+    }
+    let tx16 = TileTxV2.begin(d16)
+    let .Ok(st16) = poisson_blend_typed(mut arena, s16, mut d16, m16, IRect.new(0i32, 8i32, 12i32, 16i32), 0i32, 0i32, config, 1.0f32, mut tx16) else {
+        assert false; return
+    }
+    assert st16.converged
+    let .Ok(ep) = v2_get_px_f32(d16, arena, 0i32, 16i32) else { assert false; return }
+    assert std.f32.abs(ep.0 - 0.8f32) < 1.0e-3f32 && std.f32.abs(ep.1 - 0.6f32) < 1.0e-3f32
+    tx16.release(mut arena)
+    m16.release_mask(mut arena)
+    s16.release_surface(mut arena)
+    d16.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}

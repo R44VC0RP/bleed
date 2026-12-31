@@ -1,0 +1,2776 @@
+/// Complete, baseline-WebGPU WGSL compute shaders for the Develop pipeline
+/// (`R0-R8`, `D0-D17`, and `AdjustKind.RawDevelop = 95` entry `C3b`).
+///
+/// Shared prelude chunks are stored once and concatenated at pipeline creation
+/// to keep `editor.wasm` compact. Every kernel:
+/// - uses one of the 4 explicit op-38 layouts (`CK_RAW`, `CK_IMG`, `CK_PYR`, `CK_REDUCE`),
+/// - matches `graph.blood`'s `std140` `UBO_*` packers byte-for-byte (all `vec4` fields),
+/// - uses `@workgroup_size(16, 16, 1)` (`256` invocations) and `<= 4096 B` workgroup memory,
+/// - sanitizes NaN/Inf via `(bitcast<u32>(v) & 0x7f800000u) == 0x7f800000u`, and
+/// - clamps finite `rgba16float` writes to `[-65504.0, 65504.0]`.
+///
+/// Demosaicing is 100% clean-room from published papers:
+/// - `Half`: 2x2 Bayer superpixel / 3x3 X-Trans weighted average.
+/// - `Fast`: Malvar, He & Cutler, IEEE ICASSP 2004 (5x5 gradient-corrected linear).
+/// - `Balanced`: Hamilton & Adams (1997) + Pekkucuksen & Altunbasak GBTF
+///   (IEEE TIP 2010/2013, 3-pass directional color-difference interpolation).
+namespace develop
+
+// ============================================================================
+// Shared WGSL preludes
+// ============================================================================
+
+priv const WGSL_COMMON: str = r#"
+const PI: f32 = 3.141592653589793;
+const TAU: f32 = 6.283185307179586;
+const DEG2RAD: f32 = 0.017453292519943295;
+const RAD2DEG: f32 = 57.29577951308232;
+const F16_MAX: f32 = 65504.0;
+const SHAPER_FLOOR: f32 = 0.0009765625; // exact 2^-10
+const SHAPER_MIN_EV: f32 = -10.0;
+const MID_GRAY: f32 = 0.18;
+const EXP_NEG_2: f32 = 0.1353352832366127;
+const ROMM_LUMA: vec3f = vec3f(0.288038085, 0.711876281, 0.00008563328);
+
+fn is_bad_f32(v: f32) -> bool {
+  return (bitcast<u32>(v) & 0x7f800000u) == 0x7f800000u;
+}
+
+fn san_f32(v: f32) -> f32 {
+  return select(v, 0.0, is_bad_f32(v));
+}
+
+fn san_f16(v: f32) -> f32 {
+  return clamp(san_f32(v), -F16_MAX, F16_MAX);
+}
+
+fn san_v3(v: vec3f) -> vec3f {
+  return vec3f(san_f32(v.x), san_f32(v.y), san_f32(v.z));
+}
+
+fn san_v4(v: vec4f) -> vec4f {
+  return vec4f(san_f32(v.x), san_f32(v.y), san_f32(v.z), san_f32(v.w));
+}
+
+fn san_f16_v4(v: vec4f) -> vec4f {
+  return vec4f(san_f16(v.x), san_f16(v.y), san_f16(v.z), san_f16(v.w));
+}
+
+fn mul_rows(r0: vec4f, r1: vec4f, r2: vec4f, v: vec3f) -> vec3f {
+  return vec3f(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
+}
+
+fn emod(x: f32, y: f32) -> f32 {
+  return x - y * floor(x / y);
+}
+
+fn clamp_coord(p: vec2i, dims: vec2i) -> vec2i {
+  return clamp(p, vec2i(0, 0), max(dims - vec2i(1, 1), vec2i(0, 0)));
+}
+
+fn safe_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+  let d = e1 - e0;
+  if (abs(d) < 1e-7) {
+    return select(0.0, 1.0, x >= e1);
+  }
+  let t = clamp((x - e0) / d, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+fn shaper_enc(y: f32, span: f32) -> f32 {
+  let ys = max(san_f32(y), SHAPER_FLOOR);
+  return clamp((log2(ys) - SHAPER_MIN_EV) / max(span, 1.0), 0.0, 1.0);
+}
+
+fn shaper_dec(u_val: f32, span: f32) -> f32 {
+  return exp2(SHAPER_MIN_EV + clamp(san_f32(u_val), 0.0, 1.0) * max(span, 1.0));
+}
+
+fn soft_gamut_neg(rgb_in: vec3f, lw: vec3f) -> vec3f {
+  let c = san_v3(rgb_in);
+  let mn = min(c.r, min(c.g, c.b));
+  if (mn >= 0.0) { return c; }
+  let y = dot(c, lw);
+  if (y <= 0.0) { return vec3f(0.0); }
+  let t = clamp(y / max(y - mn, 1e-7), 0.0, 1.0);
+  return max(vec3f(y) + (c - vec3f(y)) * t, vec3f(0.0));
+}
+"#
+
+priv const WGSL_CFA: str = r#"
+// Bayer 2x2 color index: 0=R, 1=G, 2=B.
+// cfa_pattern: 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR.
+fn bayer_phase(x: u32, y: u32, pat: u32, ox: u32, oy: u32) -> vec2u {
+  let px = (x + ox + (pat & 1u)) & 1u;
+  let py = (y + oy + ((pat >> 1u) & 1u)) & 1u;
+  return vec2u(px, py);
+}
+
+fn bayer_color(x: u32, y: u32, pat: u32, ox: u32, oy: u32) -> u32 {
+  let p = bayer_phase(x, y, pat, ox, oy);
+  if (p.x == 0u && p.y == 0u) { return 0u; }
+  if (p.x == 1u && p.y == 1u) { return 2u; }
+  return 1u;
+}
+
+// Standard 6x6 X-Trans periodic CFA (0=R, 1=G, 2=B).
+fn xtrans_color(x: u32, y: u32, ox: u32, oy: u32) -> u32 {
+  let rx = (x + ox) % 6u;
+  let ry = (y + oy) % 6u;
+  let bx = rx % 3u;
+  let by = ry % 3u;
+  if (bx == by || (bx + by) == 2u) { return 1u; }
+  let q = ((rx / 3u) + (ry / 3u)) & 1u;
+  if (by == 1u) { return select(0u, 2u, q == 1u); }
+  return select(2u, 0u, q == 1u);
+}
+
+fn load_cfa_f32(tex: texture_2d<f32>, p: vec2i, dims: vec2i) -> f32 {
+  return san_f32(textureLoad(tex, clamp_coord(p, dims), 0).r);
+}
+"#
+
+priv const WGSL_COLOR: str = r#"
+fn signed_cbrt(x: f32) -> f32 {
+  let s = san_f32(x);
+  let a = abs(s);
+  if (a <= 1e-20) { return 0.0; }
+  return sign(s) * pow(a, 1.0 / 3.0);
+}
+
+fn romm_to_oklab(rgb: vec3f) -> vec3f {
+  let c = san_v3(rgb);
+  let l = signed_cbrt(0.715397734 * c.r + 0.352824036 * c.g - 0.068221770 * c.b);
+  let m = signed_cbrt(0.274396697 * c.r + 0.667808099 * c.g + 0.057795204 * c.b);
+  let s = signed_cbrt(0.109780042 * c.r + 0.186191329 * c.g + 0.704028629 * c.b);
+  return vec3f(
+    0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+  );
+}
+
+fn oklab_to_romm(lab: vec3f) -> vec3f {
+  let c = san_v3(lab);
+  let l = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
+  let m = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
+  let s = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
+  let l3 = l * l * l;
+  let m3 = m * m * m;
+  let s3 = s * s * s;
+  return vec3f(
+     1.738518609 * l3 - 0.988099712 * m3 + 0.249581102 * s3,
+    -0.707064608 * l3 + 1.934377743 * m3 - 0.227313135 * s3,
+    -0.084095084 * l3 - 0.357500711 * m3 + 1.441595796 * s3
+  );
+}
+
+fn rgb_to_hsv(rgb: vec3f) -> vec3f {
+  let c = max(san_v3(rgb), vec3f(0.0));
+  let mx = max(c.r, max(c.g, c.b));
+  let mn = min(c.r, min(c.g, c.b));
+  let d = mx - mn;
+  let s = select(0.0, d / max(mx, 1e-7), mx > 1e-7);
+  var h = 0.0;
+  if (d > 1e-7) {
+    if (mx == c.r) {
+      h = 60.0 * emod((c.g - c.b) / d, 6.0);
+    } else if (mx == c.g) {
+      h = 60.0 * ((c.b - c.r) / d + 2.0);
+    } else {
+      h = 60.0 * ((c.r - c.g) / d + 4.0);
+    }
+  }
+  return vec3f(h, s, mx);
+}
+
+fn hsv_to_rgb(hsv: vec3f) -> vec3f {
+  let h = emod(san_f32(hsv.x), 360.0) / 60.0;
+  let s = clamp(san_f32(hsv.y), 0.0, 1.0);
+  let v = max(san_f32(hsv.z), 0.0);
+  let c = v * s;
+  let x = c * (1.0 - abs(emod(h, 2.0) - 1.0));
+  let m = v - c;
+  if (h < 1.0) { return vec3f(c + m, x + m, m); }
+  if (h < 2.0) { return vec3f(x + m, c + m, m); }
+  if (h < 3.0) { return vec3f(m, c + m, x + m); }
+  if (h < 4.0) { return vec3f(m, x + m, c + m); }
+  if (h < 5.0) { return vec3f(x + m, m, c + m); }
+  return vec3f(c + m, m, x + m);
+}
+
+fn srgb_enc1(x: f32) -> f32 {
+  let sx = san_f32(x);
+  let ax = abs(sx);
+  let y = select(1.055 * pow(max(ax, 1e-12), 1.0 / 2.4) - 0.055, ax * 12.92, ax <= 0.0031308);
+  return sign(sx) * y;
+}
+
+fn srgb_dec1(x: f32) -> f32 {
+  let sx = san_f32(x);
+  let ax = abs(sx);
+  let y = select(pow((ax + 0.055) / 1.055, 2.4), ax / 12.92, ax <= 0.04045);
+  return sign(sx) * y;
+}
+
+fn romm_enc1(x: f32) -> f32 {
+  let sx = san_f32(x);
+  let ax = abs(sx);
+  let y = select(pow(max(ax, 1e-12), 1.0 / 1.8), 16.0 * ax, ax < 0.001953125);
+  return sign(sx) * y;
+}
+
+fn romm_dec1(x: f32) -> f32 {
+  let sx = san_f32(x);
+  let ax = abs(sx);
+  let y = select(pow(max(ax, 1e-12), 1.8), ax * 0.0625, ax < 0.03125);
+  return sign(sx) * y;
+}
+
+fn oprgb_enc1(x: f32) -> f32 {
+  let sx = san_f32(x);
+  let ax = abs(sx);
+  if (ax <= 1e-20) { return 0.0; }
+  return sign(sx) * pow(ax, 256.0 / 563.0);
+}
+
+fn oprgb_dec1(x: f32) -> f32 {
+  let sx = san_f32(x);
+  let ax = abs(sx);
+  if (ax <= 1e-20) { return 0.0; }
+  return sign(sx) * pow(ax, 563.0 / 256.0);
+}
+
+fn rec709_enc1(x: f32) -> f32 {
+  let sx = san_f32(x);
+  let ax = abs(sx);
+  let y = select(1.099 * pow(max(ax, 1e-12), 0.45) - 0.099, 4.5 * ax, ax < 0.018);
+  return sign(sx) * y;
+}
+
+fn rec709_dec1(x: f32) -> f32 {
+  let sx = san_f32(x);
+  let ax = abs(sx);
+  let y = select(pow((ax + 0.099) / 1.099, 1.0 / 0.45), ax / 4.5, ax < 0.081);
+  return sign(sx) * y;
+}
+
+// SMPTE ST 2084 PQ (1.0 = 10,000 nits).
+fn pq_enc1(lin_10k: f32) -> f32 {
+  let y = clamp(san_f32(lin_10k), 0.0, 1.0);
+  let m1 = 0.1593017578125;
+  let m2 = 78.84375;
+  let c1 = 0.8359375;
+  let c2 = 18.8515625;
+  let c3 = 18.6875;
+  let ym = pow(y, m1);
+  return pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2);
+}
+
+fn pq_dec1(sig: f32) -> f32 {
+  let e = clamp(san_f32(sig), 0.0, 1.0);
+  let m1 = 0.1593017578125;
+  let m2 = 78.84375;
+  let c1 = 0.8359375;
+  let c2 = 18.8515625;
+  let c3 = 18.6875;
+  let ep = pow(e, 1.0 / m2);
+  let num = max(ep - c1, 0.0);
+  let den = max(c2 - c3 * ep, 1e-6);
+  return pow(num / den, 1.0 / m1);
+}
+
+// ITU-R BT.2100 HLG OETF / inverse OETF (scene-linear [0, 1]).
+fn hlg_oetf1(e_in: f32) -> f32 {
+  let e = max(san_f32(e_in), 0.0);
+  let a = 0.17883277;
+  let b = 0.28466892;
+  let c = 0.55991073;
+  if (e <= 1.0 / 12.0) { return sqrt(3.0 * e); }
+  return a * log(max(12.0 * e - b, 1e-6)) + c;
+}
+
+fn hlg_inv_oetf1(s_in: f32) -> f32 {
+  let s = clamp(san_f32(s_in), 0.0, 1.0);
+  let a = 0.17883277;
+  let b = 0.28466892;
+  let c = 0.55991073;
+  if (s <= 0.5) { return (s * s) / 3.0; }
+  return (exp((s - c) / a) + b) / 12.0;
+}
+
+fn decode_transfer(rgb: vec3f, tk: u32, sdr_w: f32, hlg_peak: f32) -> vec3f {
+  switch tk {
+    case 1u: { return vec3f(srgb_dec1(rgb.r), srgb_dec1(rgb.g), srgb_dec1(rgb.b)); }
+    case 2u: { return vec3f(oprgb_dec1(rgb.r), oprgb_dec1(rgb.g), oprgb_dec1(rgb.b)); }
+    case 3u: { return vec3f(romm_dec1(rgb.r), romm_dec1(rgb.g), romm_dec1(rgb.b)); }
+    case 4u: { return vec3f(rec709_dec1(rgb.r), rec709_dec1(rgb.g), rec709_dec1(rgb.b)); }
+    case 5u: {
+      let sc = 10000.0 / max(sdr_w, 10.0);
+      return vec3f(pq_dec1(rgb.r), pq_dec1(rgb.g), pq_dec1(rgb.b)) * sc;
+    }
+    case 6u: {
+      let sc = vec3f(hlg_inv_oetf1(rgb.r), hlg_inv_oetf1(rgb.g), hlg_inv_oetf1(rgb.b));
+      let ys = dot(sc, vec3f(0.2627, 0.6780, 0.0593));
+      if (ys <= 0.0) { return vec3f(0.0); }
+      let gam = clamp(1.2 + 0.42 * log2(max(hlg_peak, 100.0) / 1000.0) * 0.301029996, 0.5, 3.0);
+      let alpha = max(hlg_peak, 100.0) / max(sdr_w, 10.0);
+      return sc * (alpha * pow(ys, gam - 1.0));
+    }
+    default: { return rgb; }
+  }
+}
+
+fn encode_transfer(rgb: vec3f, tk: u32, sdr_w: f32, hlg_peak: f32, hlg_gam: f32) -> vec3f {
+  switch tk {
+    case 1u: { return vec3f(srgb_enc1(rgb.r), srgb_enc1(rgb.g), srgb_enc1(rgb.b)); }
+    case 2u: { return vec3f(oprgb_enc1(rgb.r), oprgb_enc1(rgb.g), oprgb_enc1(rgb.b)); }
+    case 3u: { return vec3f(romm_enc1(rgb.r), romm_enc1(rgb.g), romm_enc1(rgb.b)); }
+    case 4u: { return vec3f(rec709_enc1(rgb.r), rec709_enc1(rgb.g), rec709_enc1(rgb.b)); }
+    case 5u: {
+      let sc = max(sdr_w, 10.0) / 10000.0;
+      return vec3f(pq_enc1(rgb.r * sc), pq_enc1(rgb.g * sc), pq_enc1(rgb.b * sc));
+    }
+    case 6u: {
+      let yd = dot(rgb, vec3f(0.2627, 0.6780, 0.0593));
+      let alpha = max(hlg_peak, 100.0) / max(sdr_w, 10.0);
+      if (yd <= 0.0 || alpha <= 0.0) { return vec3f(0.0); }
+      let gam = clamp(hlg_gam, 0.5, 3.0);
+      let sc = pow(yd / alpha, (1.0 - gam) / gam) / alpha;
+      let s = rgb * sc;
+      return vec3f(hlg_oetf1(s.r), hlg_oetf1(s.g), hlg_oetf1(s.b));
+    }
+    default: { return rgb; }
+  }
+}
+
+// Tetrahedral interpolation of a DCP 3D HSV LUT (H wraps, S & V clamp).
+// Texel stores (delta_hue_deg, sat_scale, val_scale, _).
+fn sample_hsv_lut_tetra(
+  lut: texture_3d<f32>,
+  dims: vec3u,
+  hsv_in: vec3f,
+  srgb_v: bool,
+  amount: f32
+) -> vec3f {
+  let td = textureDimensions(lut);
+  let hd = min(dims.x, td.x);
+  let sd = min(dims.y, td.y);
+  let vd = min(dims.z, td.z);
+  if (hd == 0u || sd == 0u || vd == 0u || amount <= 1e-6) { return hsv_in; }
+  let hf = emod(hsv_in.x, 360.0) * (f32(hd) / 360.0);
+  let sf = clamp(hsv_in.y, 0.0, 1.0) * f32(max(sd, 1u) - 1u);
+  let v_idx = select(clamp(hsv_in.z, 0.0, 1.0), clamp(srgb_enc1(hsv_in.z), 0.0, 1.0), srgb_v);
+  let vf = v_idx * f32(max(vd, 1u) - 1u);
+
+  let h0 = i32(floor(hf)) % i32(hd);
+  let h1 = (h0 + 1) % i32(hd);
+  let s0 = min(i32(floor(sf)), i32(sd) - 1);
+  let s1 = min(s0 + 1, i32(sd) - 1);
+  let v0 = min(i32(floor(vf)), i32(vd) - 1);
+  let v1 = min(v0 + 1, i32(vd) - 1);
+
+  let fx = hf - floor(hf);
+  let fy = sf - f32(s0);
+  let fz = vf - f32(v0);
+
+  let c000 = san_v3(textureLoad(lut, vec3i(h0, s0, v0), 0).rgb);
+  let c111 = san_v3(textureLoad(lut, vec3i(h1, s1, v1), 0).rgb);
+  var out = c000;
+  if (fx >= fy) {
+    if (fy >= fz) {
+      let c100 = san_v3(textureLoad(lut, vec3i(h1, s0, v0), 0).rgb);
+      let c110 = san_v3(textureLoad(lut, vec3i(h1, s1, v0), 0).rgb);
+      out = c000 + fx * (c100 - c000) + fy * (c110 - c100) + fz * (c111 - c110);
+    } else if (fx >= fz) {
+      let c100 = san_v3(textureLoad(lut, vec3i(h1, s0, v0), 0).rgb);
+      let c101 = san_v3(textureLoad(lut, vec3i(h1, s0, v1), 0).rgb);
+      out = c000 + fx * (c100 - c000) + fz * (c101 - c100) + fy * (c111 - c101);
+    } else {
+      let c001 = san_v3(textureLoad(lut, vec3i(h0, s0, v1), 0).rgb);
+      let c101 = san_v3(textureLoad(lut, vec3i(h1, s0, v1), 0).rgb);
+      out = c000 + fz * (c001 - c000) + fx * (c101 - c001) + fy * (c111 - c101);
+    }
+  } else {
+    if (fz >= fy) {
+      let c001 = san_v3(textureLoad(lut, vec3i(h0, s0, v1), 0).rgb);
+      let c011 = san_v3(textureLoad(lut, vec3i(h0, s1, v1), 0).rgb);
+      out = c000 + fz * (c001 - c000) + fy * (c011 - c001) + fx * (c111 - c011);
+    } else if (fz >= fx) {
+      let c010 = san_v3(textureLoad(lut, vec3i(h0, s1, v0), 0).rgb);
+      let c011 = san_v3(textureLoad(lut, vec3i(h0, s1, v1), 0).rgb);
+      out = c000 + fy * (c010 - c000) + fz * (c011 - c010) + fx * (c111 - c011);
+    } else {
+      let c010 = san_v3(textureLoad(lut, vec3i(h0, s1, v0), 0).rgb);
+      let c110 = san_v3(textureLoad(lut, vec3i(h1, s1, v0), 0).rgb);
+      out = c000 + fy * (c010 - c000) + fx * (c110 - c010) + fz * (c111 - c110);
+    }
+  }
+  let dh = out.x * amount;
+  let ss = max(0.0, 1.0 + (out.y - 1.0) * amount);
+  let vs = max(0.0, 1.0 + (out.z - 1.0) * amount);
+  return vec3f(emod(hsv_in.x + dh, 360.0), clamp(hsv_in.y * ss, 0.0, 1.0), max(0.0, hsv_in.z * vs));
+}
+
+fn apply_shadow_tint(rgb: vec3f, tint: f32) -> vec3f {
+  if (abs(tint) < 1e-6) { return rgb; }
+  let y = max(dot(rgb, ROMM_LUMA), 0.0);
+  let w0 = 1.0 - safe_smoothstep(0.0, 0.15, y);
+  let w = w0 * w0 * tint * 0.12;
+  // Positive tint shifts deep shadows toward magenta (G down, R/B up).
+  return vec3f(rgb.r * (1.0 + 0.5 * w), rgb.g * (1.0 - w), rgb.b * (1.0 + 0.5 * w));
+}
+"#
+
+// ============================================================================
+// C0-C3: RAW CFA shaders (R0-R6, CK_RAW / CK_REDUCE / CK_IMG)
+// ============================================================================
+
+priv const WGSL_RAW_PREP: str = r#"
+struct RawPrepUbo {
+  dims: vec4u,
+  origin: vec4u,
+  cfg: vec4u,
+  tbl_off: vec4u,
+  black: vec4f,
+  white: vec4f,
+  clip_noise: vec4f,
+  poly: vec4f,
+  tile_uv: vec4f,
+  gm_cfg: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: RawPrepUbo;
+@group(0) @binding(1) var t_raw_u16: texture_2d<u32>;
+@group(0) @binding(2) var t_raw_f32: texture_2d<f32>;
+@group(0) @binding(3) var t_gain: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> raw_tbl: array<f32>;
+@group(0) @binding(5) var t_dst_cfa: texture_storage_2d<r32float, write>;
+@group(0) @binding(6) var t_dst_clip: texture_storage_2d<rgba16float, write>;
+
+fn tbl_at(idx: u32, fallback: f32) -> f32 {
+  if (idx < arrayLength(&raw_tbl)) { return san_f32(raw_tbl[idx]); }
+  return fallback;
+}
+
+fn read_norm(sx: i32, sy: i32, dx: u32, dy: u32, sdims: vec2i) -> vec2f {
+  let sp = clamp_coord(vec2i(sx, sy), sdims);
+  let flags = u.cfg.y;
+  var raw_v = 0.0;
+  var raw_u = 0u;
+  if ((flags & 1u) != 0u) {
+    raw_v = san_f32(textureLoad(t_raw_f32, sp, 0).r);
+    raw_u = u32(clamp(raw_v, 0.0, 65535.0));
+  } else {
+    raw_u = textureLoad(t_raw_u16, sp, 0).r;
+    raw_v = f32(raw_u);
+  }
+  if ((flags & 2u) != 0u && u.cfg.z > 0u) {
+    let li = min(raw_u, u.cfg.z - 1u);
+    raw_v = tbl_at(u.tbl_off.x + li, raw_v);
+  }
+  let ph = bayer_phase(dx, dy, u.cfg.x, u.origin.z, u.origin.w);
+  let bi = ph.y * 2u + ph.x;
+  var bl = u.black[bi];
+  if ((flags & 4u) != 0u) {
+    bl += tbl_at(u.tbl_off.y + dx, 0.0) + tbl_at(u.tbl_off.z + dy, 0.0);
+  }
+  let ch = select(bayer_color(dx, dy, u.cfg.x, u.origin.z, u.origin.w), 1u, (flags & 512u) != 0u);
+  // Normalize strictly by WhiteLevel; LinearResponseLimit is clip-threshold only.
+  let wl = select(u.white[ch], u.white.w, ((flags & 512u) == 0u) && ph.x == 0u && ph.y == 1u);
+  let v = (raw_v - bl) / max(wl - bl, 1.0);
+  let is_bad = select(0.0, 1.0, ((flags & 64u) != 0u) && (raw_u == u.cfg.w));
+  return vec2f(max(v, u.gm_cfg.y), is_bad);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let dw = u.dims.z;
+  let dh = u.dims.w;
+  if (gid.x >= dw || gid.y >= dh) { return; }
+  let sdims = vec2i(i32(max(u.dims.x, 1u)), i32(max(u.dims.y, 1u)));
+  let sx = i32(gid.x + u.origin.x);
+  let sy = i32(gid.y + u.origin.y);
+  let flags = u.cfg.y;
+  let step_c = select(2, 1, (flags & 512u) != 0u);
+
+  let cur = read_norm(sx, sy, gid.x, gid.y, sdims);
+  var v = cur.x;
+  var bad = cur.y > 0.5;
+
+  // R2: constant bad-pixel & optional impulse hot-pixel repair (same-color neighbors).
+  if (bad || (flags & 32u) != 0u) {
+    let n = read_norm(sx, sy - step_c, gid.x, gid.y, sdims).x;
+    let s = read_norm(sx, sy + step_c, gid.x, gid.y, sdims).x;
+    let w = read_norm(sx - step_c, sy, gid.x, gid.y, sdims).x;
+    let e = read_norm(sx + step_c, sy, gid.x, gid.y, sdims).x;
+    let mx_nb = max(max(n, s), max(w, e));
+    let sig = sqrt(max(u.clip_noise.z * max(mx_nb, 0.0) + u.clip_noise.w, 0.0));
+    if ((flags & 32u) != 0u && v > 4.0 * max(mx_nb, 0.0) + 3.0 * sig + 0.02) {
+      bad = true;
+    }
+    if (bad) {
+      let gh = 1.0 / (abs(e - w) + 1e-4);
+      let gv = 1.0 / (abs(s - n) + 1e-4);
+      v = (gh * 0.5 * (e + w) + gv * 0.5 * (s + n)) / (gh + gv);
+    }
+  }
+
+  let clip_thr = max(u.clip_noise.x - u.clip_noise.y, 0.1);
+  let clipped = select(0.0, 1.0, v >= clip_thr);
+
+  // R3: OpcodeList2 (GainMap, MapPolynomial, Delta/ScalePerRow/Col), clipped per spec when set.
+  let clip_op2 = (flags & 128u) != 0u;
+  if ((flags & 8u) != 0u) {
+    let gd = vec2i(textureDimensions(t_gain));
+    let guv = (vec2f(f32(gid.x), f32(gid.y)) + u.tile_uv.zw + vec2f(0.5)) / max(u.tile_uv.xy, vec2f(1.0));
+    let gp = clamp_coord(vec2i(guv * vec2f(gd)), gd);
+    let gm = max(san_f32(textureLoad(t_gain, gp, 0).r), 0.0);
+    v *= mix(1.0, gm, u.gm_cfg.x);
+    if (clip_op2) { v = clamp(v, 0.0, 1.0); }
+  }
+  if ((flags & 16u) != 0u) {
+    let p = u.poly;
+    v = p.x + v * (p.y + v * (p.z + v * p.w));
+    if (clip_op2) { v = clamp(v, 0.0, 1.0); }
+  }
+  if ((flags & 256u) != 0u) {
+    let base = u.tbl_off.w;
+    let fw = max(u32(round(u.tile_uv.x)), dw);
+    let fh = max(u32(round(u.tile_uv.y)), dh);
+    let gx = gid.x + u32(round(max(u.tile_uv.z, 0.0)));
+    let gy = gid.y + u32(round(max(u.tile_uv.w, 0.0)));
+    let dr = tbl_at(base + gy, 0.0);
+    let sr = tbl_at(base + fh + gy, 1.0);
+    let dc = tbl_at(base + 2u * fh + gx, 0.0);
+    let sc = tbl_at(base + 2u * fh + fw + gx, 1.0);
+    v = (v + dr) * sr;
+    v = (v + dc) * sc;
+    if (clip_op2) { v = clamp(v, 0.0, 1.0); }
+  }
+
+  let out_v = san_f32(max(v, u.gm_cfg.y));
+  let dp = vec2i(i32(gid.x), i32(gid.y));
+  textureStore(t_dst_cfa, dp, vec4f(out_v, 0.0, 0.0, 1.0));
+  let cd = textureDimensions(t_dst_clip);
+  if (gid.x < cd.x && gid.y < cd.y) {
+    textureStore(t_dst_clip, dp, vec4f(clipped, 0.0, 0.0, 1.0));
+  }
+}
+"#
+
+priv const WGSL_RAW_CA_NR: str = r#"
+struct RawCaNrUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  noise: vec4f,
+  ca: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: RawCaNrUbo;
+@group(0) @binding(2) var t_cfa: texture_2d<f32>;
+@group(0) @binding(5) var t_dst_cfa: texture_storage_2d<r32float, write>;
+
+fn cr_w(x: f32) -> f32 {
+  let a = abs(x);
+  if (a < 1.0) { return 1.5 * a * a * a - 2.5 * a * a + 1.0; }
+  if (a < 2.0) { return -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0; }
+  return 0.0;
+}
+
+// Sub-lattice Catmull-Rom sample keeping exact Bayer phase (stride 2).
+fn sample_sublattice(p: vec2f, phase: vec2i, dims: vec2i) -> f32 {
+  let base = vec2i(floor((p - vec2f(phase)) * 0.5)) * 2 + phase;
+  let frac = (p - vec2f(base)) * 0.5;
+  var acc = 0.0;
+  var ws = 0.0;
+  for (var j = -1; j <= 2; j++) {
+    let wy = cr_w(frac.y - f32(j));
+    for (var i = -1; i <= 2; i++) {
+      let w = wy * cr_w(frac.x - f32(i));
+      acc += w * load_cfa_f32(t_cfa, base + vec2i(i * 2, j * 2), dims);
+      ws += w;
+    }
+  }
+  return select(load_cfa_f32(t_cfa, vec2i(p), dims), acc / ws, abs(ws) > 1e-6);
+}
+
+// Generalized Anscombe VST (Makitalo & Foi, IEEE TIP 2011).
+fn gat_fwd(x: f32, s: f32, o: f32) -> f32 {
+  return (2.0 / s) * sqrt(max(s * x + 0.375 * s * s + o, 0.0));
+}
+
+fn gat_inv(z: f32, s: f32, o: f32) -> f32 {
+  let d = max(z, 0.0);
+  if (d < 1.0) { return max((0.25 * d * d * s * s - o) / s, -0.1); }
+  let inv_d = 1.0 / d;
+  // Asymptotic exact-unbiased inverse Anscombe (closed-form approximation).
+  let y = 0.25 * d * d + 0.25 * sqrt(1.5) * inv_d - 11.0 / (8.0 * d * d) + (5.0 / 8.0) * sqrt(1.5) * inv_d * inv_d * inv_d - 0.125;
+  return max(s * y - o / s, -0.1);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let dims = vec2i(i32(u.dims.x), i32(u.dims.y));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let flags = u.cfg.y;
+  let is_mono = (flags & 4u) != 0u;
+  let ch = select(bayer_color(gid.x, gid.y, u.cfg.x, u.dims.z, u.dims.w), 1u, is_mono);
+
+  var v = load_cfa_f32(t_cfa, p, dims);
+  if ((flags & 1u) != 0u && !is_mono && ch != 1u) {
+    let k1 = select(u.ca.y, u.ca.x, ch == 0u);
+    let full = max(u.ca.zw, vec2f(1.0));
+    let gp = vec2f(f32(gid.x + u.cfg.z), f32(gid.y + u.cfg.w)) + vec2f(0.5);
+    let rel = (gp - 0.5 * full) / max(min(full.x, full.y), 1.0);
+    let r2 = dot(rel, rel);
+    let shift = clamp(rel * (k1 * r2 * min(full.x, full.y)), vec2f(-4.0), vec2f(4.0));
+    v = sample_sublattice(vec2f(p) + shift, p & vec2i(1, 1), dims);
+  }
+
+  if ((flags & 2u) != 0u && u.noise.z > 1e-5) {
+    let ns = max(u.noise.x, 1e-6);
+    let no = max(u.noise.y, 0.0);
+    let stride = select(2, 1, is_mono);
+    let z0 = gat_fwd(v, ns, no);
+    let inv_2sr2 = 0.5 / max(u.noise.w * u.noise.w, 0.04);
+    var acc = 0.0;
+    var ws = 0.0;
+    // 2-scale per-CFA-phase edge-preserving bilateral in unit-variance VST domain.
+    for (var dy = -2; dy <= 2; dy++) {
+      for (var dx = -2; dx <= 2; dx++) {
+        let q = p + vec2i(dx * stride, dy * stride);
+        let zq = select(gat_fwd(load_cfa_f32(t_cfa, q, dims), ns, no), z0, dx == 0 && dy == 0);
+        let dz = zq - z0;
+        let ds2 = f32(dx * dx + dy * dy);
+        let w = exp(-ds2 * 0.25 - dz * dz * inv_2sr2);
+        acc += w * zq;
+        ws += w;
+      }
+    }
+    let z_f = acc / max(ws, 1e-6);
+    let v_dn = gat_inv(z_f, ns, no);
+    v = mix(v, v_dn, clamp(u.noise.z, 0.0, 1.0));
+  }
+
+  textureStore(t_dst_cfa, p, vec4f(san_f32(v), 0.0, 0.0, 1.0));
+}
+"#
+
+priv const WGSL_HL_OPPOSED_STATS: str = r#"
+struct HlReconUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  wb: vec4f,
+  delta0: vec4f,
+  delta1: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: HlReconUbo;
+@group(0) @binding(2) var t_cfa: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read_write> buf_out: array<atomic<u32>>;
+
+fn add_signed_fp(slot: u32, val: f32) {
+  let n = arrayLength(&buf_out);
+  if (slot + 12u >= n) { return; }
+  let fp = u32(clamp(round(abs(val) * 1024.0), 0.0, 16384.0));
+  if (val >= 0.0) {
+    atomicAdd(&buf_out[slot], fp);
+  } else {
+    atomicAdd(&buf_out[slot + 6u], fp);
+  }
+  atomicAdd(&buf_out[slot + 12u], 1u);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let x0 = gid.x * 2u;
+  let y0 = gid.y * 2u;
+  if (x0 + 1u >= u.dims.x || y0 + 1u >= u.dims.y) { return; }
+  let dims = vec2i(i32(u.dims.x), i32(u.dims.y));
+  var r = 0.0; var g = 0.0; var b = 0.0; var gc = 0.0;
+  for (var j = 0u; j < 2u; j++) {
+    for (var i = 0u; i < 2u; i++) {
+      let c = bayer_color(x0 + i, y0 + j, u.cfg.x, u.dims.z, u.dims.w);
+      let v = load_cfa_f32(t_cfa, vec2i(i32(x0 + i), i32(y0 + j)), dims);
+      if (c == 0u) { r = v; }
+      else if (c == 2u) { b = v; }
+      else { g += v; gc += 1.0; }
+    }
+  }
+  g /= max(gc, 1.0);
+  let thr = u.wb.w;
+  if (r >= thr || g >= thr || b >= thr) { return; }
+  let wr = r * u.wb.x;
+  let wg = g * u.wb.y;
+  let wb = b * u.wb.z;
+  if (r >= 0.7 * thr) { add_signed_fp(0u, wr - 0.5 * (wg + wb)); }
+  if (g >= 0.7 * thr) { add_signed_fp(1u, wg - 0.5 * (wr + wb)); }
+  if (b >= 0.7 * thr) { add_signed_fp(2u, wb - 0.5 * (wr + wg)); }
+  if (max(r, max(g, b)) >= 0.7 * thr) {
+    add_signed_fp(3u, wg - wb);
+    add_signed_fp(4u, wr - wb);
+    add_signed_fp(5u, wr - wg);
+  }
+}
+"#
+
+priv const WGSL_HL_RECON: str = r#"
+struct HlReconUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  wb: vec4f,
+  delta0: vec4f,
+  delta1: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: HlReconUbo;
+@group(0) @binding(2) var t_cfa: texture_2d<f32>;
+@group(0) @binding(3) var t_aux: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> raw_tbl: array<u32>;
+@group(0) @binding(5) var t_dst_cfa: texture_storage_2d<r32float, write>;
+@group(0) @binding(6) var t_dst_rgba: texture_storage_2d<rgba16float, write>;
+
+fn read_stat(slot: u32, fallback: f32) -> f32 {
+  if ((u.cfg.w & 1u) == 0u || slot + 12u >= arrayLength(&raw_tbl)) { return fallback; }
+  let cnt = raw_tbl[slot + 12u];
+  if (cnt < 8u) { return fallback; }
+  return (f32(raw_tbl[slot]) - f32(raw_tbl[slot + 6u])) / (1024.0 * f32(cnt));
+}
+
+fn local_bayer_rgb(p: vec2i, dims: vec2i) -> vec3f {
+  let bx = (p.x / 2) * 2;
+  let by = (p.y / 2) * 2;
+  var r = 0.0; var g = 0.0; var b = 0.0; var gc = 0.0;
+  for (var j = 0; j < 2; j++) {
+    for (var i = 0; i < 2; i++) {
+      let q = clamp_coord(vec2i(bx + i, by + j), dims);
+      let c = bayer_color(u32(q.x), u32(q.y), u.cfg.x, u.dims.z, u.dims.w);
+      let v = load_cfa_f32(t_cfa, q, dims);
+      if (c == 0u) { r = v; }
+      else if (c == 2u) { b = v; }
+      else { g += v; gc += 1.0; }
+    }
+  }
+  return vec3f(r, g / max(gc, 1.0), b);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let dims = vec2i(i32(u.dims.x), i32(u.dims.y));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let thr = u.wb.w;
+  let gains = u.wb.xyz;
+  let is_mono = (u.cfg.w & 2u) != 0u;
+  let raw_v = load_cfa_f32(t_cfa, p, dims);
+
+  if (is_mono) {
+    textureStore(t_dst_cfa, p, vec4f(san_f32(raw_v), 0.0, 0.0, 1.0));
+    return;
+  }
+
+  let ch = bayer_color(gid.x, gid.y, u.cfg.x, u.dims.z, u.dims.w);
+  let loc = local_bayer_rgb(p, dims);
+  let wloc = loc * gains;
+  let cr = loc.r >= thr;
+  let cg = loc.g >= thr;
+  let cb = loc.b >= thr;
+  let n_clip = u32(cr) + u32(cg) + u32(cb);
+  let mode = u.cfg.y;
+  let pass_kind = u.cfg.z;
+  let g_min_clip = min(gains.x, min(gains.y, gains.z)) * thr;
+  let g_max_clip = max(gains.x, max(gains.y, gains.z)) * thr;
+
+  // Inpaint seed pass (writes confidence-weighted (R/G, B/G, G, w) at half-res).
+  if (pass_kind == 1u) {
+    let wb_v = raw_v * gains[ch];
+    textureStore(t_dst_cfa, p, vec4f(san_f32(wb_v), 0.0, 0.0, 1.0));
+    if ((gid.x & 1u) == 0u && (gid.y & 1u) == 0u) {
+      let hp = vec2i(i32(gid.x >> 1u), i32(gid.y >> 1u));
+      let rd = textureDimensions(t_dst_rgba);
+      if (u32(hp.x) < rd.x && u32(hp.y) < rd.y) {
+        let valid = (n_clip == 0u) && (max(loc.r, max(loc.g, loc.b)) > 0.25 * thr);
+        let w = select(0.0, 1.0, valid);
+        let gd = max(wloc.g, 1e-4);
+        let rg = clamp(wloc.r / gd, 0.05, 8.0);
+        let bg = clamp(wloc.b / gd, 0.05, 8.0);
+        textureStore(t_dst_rgba, hp, san_f16_v4(vec4f(rg * w, bg * w, wloc.g * w, w)));
+      }
+    }
+    return;
+  }
+
+  var out_v = raw_v * gains[ch];
+  if (mode == 0u) {
+    // Clip: neutral white at min_c(g_c * thr).
+    out_v = min(out_v, g_min_clip);
+  } else if (mode == 2u && pass_kind == 2u) {
+    // Inpaint apply: t_cfa already holds pre-WB values from seed pass.
+    out_v = raw_v;
+    let c_clip = gains[ch] * thr;
+    let blend = safe_smoothstep(0.95 * c_clip, c_clip, out_v);
+    if (blend > 0.0) {
+      let ad = vec2i(textureDimensions(t_aux));
+      let ap = clamp_coord(vec2i(i32(gid.x >> 1u), i32(gid.y >> 1u)), ad);
+      let s = san_v4(textureLoad(t_aux, ap, 0));
+      let rg = select(1.0, s.x / max(s.w, 1e-4), s.w > 1e-4);
+      let bg = select(1.0, s.y / max(s.w, 1e-4), s.w > 1e-4);
+      let lwb = loc; // already pre-WB in pass 2
+      let r_ok = lwb.r < gains.x * thr;
+      let g_ok = lwb.g < gains.y * thr;
+      let b_ok = lwb.b < gains.z * thr;
+      var g_ref = g_max_clip;
+      if (g_ok) { g_ref = lwb.g; }
+      else if (r_ok && b_ok) { g_ref = 0.5 * (lwb.r / max(rg, 1e-3) + lwb.b / max(bg, 1e-3)); }
+      else if (r_ok) { g_ref = lwb.r / max(rg, 1e-3); }
+      else if (b_ok) { g_ref = lwb.b / max(bg, 1e-3); }
+      let ratio = select(select(bg, 1.0, ch == 1u), rg, ch == 0u);
+      let all_clip = !r_ok && !g_ok && !b_ok;
+      let rec = select(max(c_clip, ratio * g_ref), g_max_clip, all_clip);
+      out_v = mix(out_v, min(rec, g_max_clip * 1.5), blend);
+    }
+  } else if (raw_v >= thr) {
+    // Opposed (default): chrominance-offset reconstruction.
+    let dr = read_stat(0u, u.delta0.x);
+    let dg = read_stat(1u, u.delta0.y);
+    let db = read_stat(2u, u.delta0.z);
+    let dgb = read_stat(3u, u.delta1.x);
+    let drb = read_stat(4u, u.delta1.y);
+    let drg = read_stat(5u, u.delta1.z);
+    if (n_clip >= 3u) {
+      out_v = g_max_clip;
+    } else if (n_clip == 1u) {
+      if (ch == 0u) { out_v = max(out_v, 0.5 * (wloc.g + wloc.b) + dr); }
+      else if (ch == 1u) { out_v = max(out_v, 0.5 * (wloc.r + wloc.b) + dg); }
+      else { out_v = max(out_v, 0.5 * (wloc.r + wloc.g) + db); }
+    } else {
+      if (!cb) {
+        out_v = select(max(out_v, wloc.b + dgb), max(out_v, wloc.b + drb), ch == 0u);
+      } else if (!cr) {
+        out_v = select(max(out_v, wloc.r - drb), max(out_v, wloc.r - drg), ch == 1u);
+      } else {
+        out_v = select(max(out_v, wloc.g - dgb), max(out_v, wloc.g + drg), ch == 0u);
+      }
+    }
+    out_v = min(out_v, g_max_clip * 1.5);
+  }
+
+  textureStore(t_dst_cfa, p, vec4f(san_f32(out_v), 0.0, 0.0, 1.0));
+}
+"#
+
+priv const WGSL_HL_INPAINT_PYR: str = r#"
+struct HlReconUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  wb: vec4f,
+  delta0: vec4f,
+  delta1: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: HlReconUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(2) var t_coarse: texture_2d<f32>;
+@group(0) @binding(5) var s_lin: sampler;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  if (u.cfg.z == 3u) {
+    // Pull (confidence-weighted 2x2 downsample).
+    let sd = vec2i(textureDimensions(t_src));
+    var acc = vec4f(0.0);
+    for (var j = 0; j < 2; j++) {
+      for (var i = 0; i < 2; i++) {
+        let s = san_v4(textureLoad(t_src, clamp_coord(p * 2 + vec2i(i, j), sd), 0));
+        acc += vec4f(s.xyz, max(s.w, 0.0));
+      }
+    }
+    let w_out = min(acc.w * 0.25, 1.0);
+    let out = select(vec4f(0.0), vec4f((acc.xyz / max(acc.w, 1e-5)) * w_out, w_out), acc.w > 1e-5);
+    textureStore(t_dst, p, san_f16_v4(out));
+  } else {
+    // Push (fill low-confidence fine pixels from bilinearly upsampled coarse).
+    let sd = vec2i(textureDimensions(t_src));
+    let fine = san_v4(textureLoad(t_src, clamp_coord(p, sd), 0));
+    let uv = (vec2f(f32(gid.x), f32(gid.y)) + vec2f(0.5)) / max(vec2f(f32(u.dims.x), f32(u.dims.y)), vec2f(1.0));
+    let coarse = san_v4(textureSampleLevel(t_coarse, s_lin, uv, 0.0));
+    let wf = clamp(fine.w, 0.0, 1.0);
+    let out = fine + coarse * (1.0 - wf);
+    textureStore(t_dst, p, san_f16_v4(out));
+  }
+}
+"#
+
+priv const WGSL_DEMOSAIC_HALF: str = r#"
+struct DemosaicUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DemosaicUbo;
+@group(0) @binding(2) var t_cfa: texture_2d<f32>;
+@group(0) @binding(6) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.z || gid.y >= u.dims.w) { return; }
+  let sdims = vec2i(i32(max(u.dims.x, 1u)), i32(max(u.dims.y, 1u)));
+  let dp = vec2i(i32(gid.x), i32(gid.y));
+  let flags = u.cfg.w;
+  if ((flags & 1u) != 0u) {
+    let v = load_cfa_f32(t_cfa, dp, sdims);
+    textureStore(t_dst, dp, san_f16_v4(vec4f(v, v, v, 1.0)));
+    return;
+  }
+  let is_xt = (flags & 2u) != 0u;
+  let step_n = select(2u, 3u, is_xt);
+  let x0 = gid.x * step_n;
+  let y0 = gid.y * step_n;
+  var sum = vec3f(0.0);
+  var cnt = vec3f(0.0);
+  for (var j = 0u; j < step_n; j++) {
+    for (var i = 0u; i < step_n; i++) {
+      let sx = x0 + i;
+      let sy = y0 + j;
+      let c = select(
+        bayer_color(sx, sy, u.cfg.x, u.cfg.y, u.cfg.z),
+        xtrans_color(sx, sy, u.cfg.y, u.cfg.z),
+        is_xt
+      );
+      let v = load_cfa_f32(t_cfa, vec2i(i32(sx), i32(sy)), sdims);
+      if (c == 0u) { sum.r += v; cnt.r += 1.0; }
+      else if (c == 1u) { sum.g += v; cnt.g += 1.0; }
+      else { sum.b += v; cnt.b += 1.0; }
+    }
+  }
+  let rgb = sum / max(cnt, vec3f(1.0));
+  textureStore(t_dst, dp, san_f16_v4(vec4f(rgb, 1.0)));
+}
+"#
+
+priv const WGSL_DEMOSAIC_MALVAR: str = r#"
+// Malvar, He & Cutler, IEEE ICASSP 2004: 5x5 gradient-corrected linear Bayer demosaic.
+struct DemosaicUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DemosaicUbo;
+@group(0) @binding(2) var t_cfa: texture_2d<f32>;
+@group(0) @binding(6) var t_dst: texture_storage_2d<rgba16float, write>;
+
+// 20x20 f32 tile = 1600 bytes (16x16 workgroup + 2 px halo on each side).
+var<workgroup> wg_tile: array<f32, 400>;
+
+fn t_at(lx: i32, ly: i32) -> f32 {
+  return wg_tile[u32((ly + 2) * 20 + (lx + 2))];
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(workgroup_id) wid: vec3u,
+  @builtin(local_invocation_index) lidx: u32
+) {
+  let sdims = vec2i(i32(max(u.dims.x, 1u)), i32(max(u.dims.y, 1u)));
+  let base = vec2i(i32(wid.x * 16u) - 2, i32(wid.y * 16u) - 2);
+  // Cooperative load of all 400 elements (uniform control flow before barrier).
+  for (var idx = lidx; idx < 400u; idx += 256u) {
+    let ty = i32(idx / 20u);
+    let tx = i32(idx % 20u);
+    wg_tile[idx] = load_cfa_f32(t_cfa, base + vec2i(tx, ty), sdims);
+  }
+  workgroupBarrier();
+
+  if (gid.x >= u.dims.z || gid.y >= u.dims.w) { return; }
+  let lx = i32(lid.x);
+  let ly = i32(lid.y);
+  let c = t_at(lx, ly);
+  let dp = vec2i(i32(gid.x), i32(gid.y));
+  if ((u.cfg.w & 1u) != 0u) {
+    textureStore(t_dst, dp, san_f16_v4(vec4f(c, c, c, 1.0)));
+    return;
+  }
+
+  let n = t_at(lx, ly - 1);
+  let s = t_at(lx, ly + 1);
+  let w = t_at(lx - 1, ly);
+  let e = t_at(lx + 1, ly);
+  let n2 = t_at(lx, ly - 2);
+  let s2 = t_at(lx, ly + 2);
+  let w2 = t_at(lx - 2, ly);
+  let e2 = t_at(lx + 2, ly);
+  let diag = t_at(lx - 1, ly - 1) + t_at(lx + 1, ly - 1) + t_at(lx - 1, ly + 1) + t_at(lx + 1, ly + 1);
+
+  let ph = bayer_phase(gid.x, gid.y, u.cfg.x, u.cfg.y, u.cfg.z);
+  var rgb = vec3f(c);
+  if (ph.x == 0u && ph.y == 0u) {
+    // R site
+    let g = (4.0 * c + 2.0 * (n + s + e + w) - (n2 + s2 + e2 + w2)) * 0.125;
+    let b = (6.0 * c + 2.0 * diag - 1.5 * (n2 + s2 + e2 + w2)) * 0.125;
+    rgb = vec3f(c, g, b);
+  } else if (ph.x == 1u && ph.y == 1u) {
+    // B site
+    let g = (4.0 * c + 2.0 * (n + s + e + w) - (n2 + s2 + e2 + w2)) * 0.125;
+    let r = (6.0 * c + 2.0 * diag - 1.5 * (n2 + s2 + e2 + w2)) * 0.125;
+    rgb = vec3f(r, g, c);
+  } else if (ph.y == 0u) {
+    // G site on R row, B col
+    let r = (5.0 * c + 4.0 * (e + w) - diag - (e2 + w2) + 0.5 * (n2 + s2)) * 0.125;
+    let b = (5.0 * c + 4.0 * (n + s) - diag - (n2 + s2) + 0.5 * (e2 + w2)) * 0.125;
+    rgb = vec3f(r, c, b);
+  } else {
+    // G site on B row, R col
+    let r = (5.0 * c + 4.0 * (n + s) - diag - (n2 + s2) + 0.5 * (e2 + w2)) * 0.125;
+    let b = (5.0 * c + 4.0 * (e + w) - diag - (e2 + w2) + 0.5 * (n2 + s2)) * 0.125;
+    rgb = vec3f(r, c, b);
+  }
+  textureStore(t_dst, dp, san_f16_v4(vec4f(clamp(rgb, vec3f(u.params.y), vec3f(u.params.z)), 1.0)));
+}
+"#
+
+priv const WGSL_DEMOSAIC_GBTF_DIR: str = r#"
+// Balanced Pass 1: Hamilton-Adams (1997) directional H/V color differences (G - C).
+struct DemosaicUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DemosaicUbo;
+@group(0) @binding(2) var t_cfa: texture_2d<f32>;
+@group(0) @binding(6) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.z || gid.y >= u.dims.w) { return; }
+  let dims = vec2i(i32(max(u.dims.x, 1u)), i32(max(u.dims.y, 1u)));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let c = load_cfa_f32(t_cfa, p, dims);
+  let w = load_cfa_f32(t_cfa, p + vec2i(-1, 0), dims);
+  let e = load_cfa_f32(t_cfa, p + vec2i(1, 0), dims);
+  let w2 = load_cfa_f32(t_cfa, p + vec2i(-2, 0), dims);
+  let e2 = load_cfa_f32(t_cfa, p + vec2i(2, 0), dims);
+  let n = load_cfa_f32(t_cfa, p + vec2i(0, -1), dims);
+  let s = load_cfa_f32(t_cfa, p + vec2i(0, 1), dims);
+  let n2 = load_cfa_f32(t_cfa, p + vec2i(0, -2), dims);
+  let s2 = load_cfa_f32(t_cfa, p + vec2i(0, 2), dims);
+
+  let ih = 0.5 * (w + e) + 0.25 * (2.0 * c - w2 - e2);
+  let iv = 0.5 * (n + s) + 0.25 * (2.0 * c - n2 - s2);
+  let col = bayer_color(gid.x, gid.y, u.cfg.x, u.cfg.y, u.cfg.z);
+  let dh = select(ih - c, c - ih, col == 1u);
+  let dv = select(iv - c, c - iv, col == 1u);
+  textureStore(t_dst, p, san_f16_v4(vec4f(dh, dv, c, 1.0)));
+}
+"#
+
+priv const WGSL_DEMOSAIC_GBTF_GREEN: str = r#"
+// Balanced Pass 2: GBTF (Pekkucuksen & Altunbasak, IEEE TIP 2010/2013)
+// 4-direction inverse-gradient-weighted color-difference fusion for G.
+struct DemosaicUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DemosaicUbo;
+@group(0) @binding(2) var t_cfa: texture_2d<f32>;
+@group(0) @binding(3) var t_dir: texture_2d<f32>;
+@group(0) @binding(6) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn load_dir(p: vec2i, dims: vec2i) -> vec2f {
+  let v = textureLoad(t_dir, clamp_coord(p, dims), 0);
+  return vec2f(san_f32(v.x), san_f32(v.y));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.z || gid.y >= u.dims.w) { return; }
+  let dims = vec2i(i32(max(u.dims.x, 1u)), i32(max(u.dims.y, 1u)));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let c = load_cfa_f32(t_cfa, p, dims);
+  let col = bayer_color(gid.x, gid.y, u.cfg.x, u.cfg.y, u.cfg.z);
+  if (col == 1u) {
+    textureStore(t_dst, p, san_f16_v4(vec4f(c, 0.0, c, 1.0)));
+    return;
+  }
+
+  let d0 = load_dir(p, dims);
+  // Directional color-difference gradients over 5x5-like directional strips.
+  var gn = 0.0; var gs = 0.0; var gw = 0.0; var ge = 0.0;
+  for (var k = -1; k <= 1; k++) {
+    let wk = select(1.0, 2.0, k == 0);
+    for (var s = 0; s < 4; s++) {
+      gn += wk * abs(load_dir(p + vec2i(k, -s), dims).y - load_dir(p + vec2i(k, -s - 2), dims).y);
+      gs += wk * abs(load_dir(p + vec2i(k, s), dims).y - load_dir(p + vec2i(k, s + 2), dims).y);
+      gw += wk * abs(load_dir(p + vec2i(-s, k), dims).x - load_dir(p + vec2i(-s - 2, k), dims).x);
+      ge += wk * abs(load_dir(p + vec2i(s, k), dims).x - load_dir(p + vec2i(s + 2, k), dims).x);
+    }
+  }
+  let eps = max(u.params.x, 1e-6);
+  let wn = 1.0 / (gn * gn + eps);
+  let ws = 1.0 / (gs * gs + eps);
+  let ww = 1.0 / (gw * gw + eps);
+  let we = 1.0 / (ge * ge + eps);
+
+  // 3-tap normalized directional color-difference estimates along each ray (0.56 + 0.35 + 0.09 = 1).
+  let dn = 0.56 * d0.y + 0.35 * load_dir(p + vec2i(0, -2), dims).y + 0.09 * load_dir(p + vec2i(0, -4), dims).y;
+  let ds = 0.56 * d0.y + 0.35 * load_dir(p + vec2i(0, 2), dims).y + 0.09 * load_dir(p + vec2i(0, 4), dims).y;
+  let dw = 0.56 * d0.x + 0.35 * load_dir(p + vec2i(-2, 0), dims).x + 0.09 * load_dir(p + vec2i(-4, 0), dims).x;
+  let de = 0.56 * d0.x + 0.35 * load_dir(p + vec2i(2, 0), dims).x + 0.09 * load_dir(p + vec2i(4, 0), dims).x;
+
+  let dg = (wn * dn + ws * ds + ww * dw + we * de) / max(wn + ws + ww + we, eps);
+  let g = clamp(c + dg, u.params.y, u.params.z);
+  textureStore(t_dst, p, san_f16_v4(vec4f(g, g - c, c, 1.0)));
+}
+"#
+
+priv const WGSL_DEMOSAIC_GBTF_COLOR: str = r#"
+// Balanced Pass 3: GBTF gradient-weighted R/B color-difference interpolation + refinement.
+struct DemosaicUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DemosaicUbo;
+@group(0) @binding(2) var t_cfa: texture_2d<f32>;
+@group(0) @binding(3) var t_gd: texture_2d<f32>;
+@group(0) @binding(6) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn load_gd(p: vec2i, dims: vec2i) -> vec2f {
+  let v = textureLoad(t_gd, clamp_coord(p, dims), 0);
+  return vec2f(san_f32(v.x), san_f32(v.y)); // (G, G - C)
+}
+
+fn diag_diff(p: vec2i, dims: vec2i, eps: f32) -> f32 {
+  let nw = load_gd(p + vec2i(-1, -1), dims);
+  let ne = load_gd(p + vec2i(1, -1), dims);
+  let sw = load_gd(p + vec2i(-1, 1), dims);
+  let se = load_gd(p + vec2i(1, 1), dims);
+  let g0 = load_gd(p, dims).x;
+  let d1 = abs(nw.y - se.y) + abs(nw.x - g0) + abs(se.x - g0);
+  let d2 = abs(ne.y - sw.y) + abs(ne.x - g0) + abs(sw.x - g0);
+  let w1 = 1.0 / (d1 * d1 + eps);
+  let w2 = 1.0 / (d2 * d2 + eps);
+  return (w1 * 0.5 * (nw.y + se.y) + w2 * 0.5 * (ne.y + sw.y)) / max(w1 + w2, eps);
+}
+
+fn axis_diff(p: vec2i, step_v: vec2i, dims: vec2i, eps: f32) -> f32 {
+  let a = load_gd(p - step_v, dims);
+  let b = load_gd(p + step_v, dims);
+  let a2 = load_gd(p - step_v * 3, dims);
+  let b2 = load_gd(p + step_v * 3, dims);
+  let g0 = load_gd(p, dims).x;
+  let ga = abs(a.y - a2.y) + abs(a.x - g0);
+  let gb = abs(b.y - b2.y) + abs(b.x - g0);
+  let wa = 1.0 / (ga * ga + eps);
+  let wb = 1.0 / (gb * gb + eps);
+  return (wa * a.y + wb * b.y) / max(wa + wb, eps);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.z || gid.y >= u.dims.w) { return; }
+  let dims = vec2i(i32(max(u.dims.x, 1u)), i32(max(u.dims.y, 1u)));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let eps = max(u.params.x, 1e-6);
+  let c = load_cfa_f32(t_cfa, p, dims);
+  let gd = load_gd(p, dims);
+  let ph = bayer_phase(gid.x, gid.y, u.cfg.x, u.cfg.y, u.cfg.z);
+  var rgb = vec3f(c);
+  if (ph.x == 0u && ph.y == 0u) {
+    // R site
+    let g = gd.x;
+    let b = g - diag_diff(p, dims, eps);
+    rgb = vec3f(c, g, b);
+  } else if (ph.x == 1u && ph.y == 1u) {
+    // B site
+    let g = gd.x;
+    let r = g - diag_diff(p, dims, eps);
+    rgb = vec3f(r, g, c);
+  } else if (ph.y == 0u) {
+    // G site on R row, B col
+    let r = c - axis_diff(p, vec2i(1, 0), dims, eps);
+    let b = c - axis_diff(p, vec2i(0, 1), dims, eps);
+    rgb = vec3f(r, c, b);
+  } else {
+    // G site on B row, R col
+    let r = c - axis_diff(p, vec2i(0, 1), dims, eps);
+    let b = c - axis_diff(p, vec2i(1, 0), dims, eps);
+    rgb = vec3f(r, c, b);
+  }
+  textureStore(t_dst, p, san_f16_v4(vec4f(clamp(rgb, vec3f(u.params.y), vec3f(u.params.z)), 1.0)));
+}
+"#
+// ============================================================================
+// C3b & C4: InputToRomm (RawDevelop = 95) and DcpColor (R7-R8, D0-D2)
+// ============================================================================
+
+priv const WGSL_INPUT_TO_ROMM: str = r#"
+struct InputRommUbo {
+  dims: vec4u,
+  m0: vec4f,
+  m1: vec4f,
+  m2: vec4f,
+  ev_hdr: vec4f,
+  vig: vec4f,
+  tile: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: InputRommUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let sd = vec2i(textureDimensions(t_src));
+  let raw = san_v4(textureLoad(t_src, clamp_coord(p, sd), 0));
+  let a = clamp(raw.a, 0.0, 1.0);
+  var rgb = raw.rgb;
+  if ((u.dims.w & 1u) != 0u) {
+    rgb = select(vec3f(0.0), rgb / max(a, 1e-6), a > 1e-6);
+  }
+  let lin = decode_transfer(rgb, u.dims.z, u.ev_hdr.z, u.ev_hdr.w);
+  var romm = mul_rows(u.m0, u.m1, u.m2, lin);
+  romm = apply_shadow_tint(romm, u.ev_hdr.y);
+  if ((u.dims.w & 2u) != 0u) {
+    let uv = (vec2f(f32(gid.x), f32(gid.y)) + u.tile.xy + vec2f(0.5)) / max(u.vig.zw, vec2f(1.0));
+    let d = (uv - vec2f(0.5)) * 2.0;
+    let r = length(d) * 0.70710678;
+    let m = safe_smoothstep(u.vig.y * 0.8, 1.05, r);
+    romm *= max(0.0, 1.0 + u.vig.x * m);
+  }
+  romm *= u.ev_hdr.x;
+  romm = soft_gamut_neg(romm, ROMM_LUMA);
+  textureStore(t_dst, p, san_f16_v4(vec4f(romm, a)));
+}
+"#
+
+priv const WGSL_DCP_COLOR: str = r#"
+struct DcpColorUbo {
+  dims: vec4u,
+  hsm_dims: vec4u,
+  cam0: vec4f,
+  cam1: vec4f,
+  cam2: vec4f,
+  cal0: vec4f,
+  cal1: vec4f,
+  cal2: vec4f,
+  tone: vec4f,
+  vig_k: vec4f,
+  vig_c: vec4f,
+  tile: vec4f,
+  poly: vec4f,
+  gtm: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DcpColorUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(2) var t_gain: texture_2d<f32>;
+@group(0) @binding(3) var t_gtm: texture_2d<f32>;
+@group(0) @binding(4) var t_hsm: texture_3d<f32>;
+@group(0) @binding(5) var s_lin: sampler;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let sd = vec2i(textureDimensions(t_src));
+  let src = san_v4(textureLoad(t_src, clamp_coord(p, sd), 0));
+  var rgb = src.rgb;
+  let flags = u.dims.z;
+  let clip_op3 = (flags & 16u) != 0u;
+  let uv = (vec2f(f32(gid.x), f32(gid.y)) + u.tile.xy + vec2f(0.5)) / max(u.tile.zw, vec2f(1.0));
+
+  // R7: OpcodeList3 photometric (FixVignetteRadial, GainMap, MapPolynomial) in linear light.
+  if ((flags & 4u) != 0u) {
+    let dc = uv - u.vig_c.yz;
+    let mx_d = max(length(max(u.vig_c.yz, vec2f(1.0) - u.vig_c.yz)), 1e-4);
+    let r2 = clamp(dot(dc, dc) / (mx_d * mx_d), 0.0, 4.0);
+    let g_raw = 1.0 + r2 * (u.vig_k.x + r2 * (u.vig_k.y + r2 * (u.vig_k.z + r2 * (u.vig_k.w + r2 * u.vig_c.x))));
+    let g_lens = max(0.05, mix(1.0, g_raw, u.tone.w));
+    let mv_w = safe_smoothstep(u.gtm.w * 0.8, 1.05, sqrt(r2));
+    let g_man = max(0.0, 1.0 + u.vig_c.w * mv_w);
+    rgb *= g_lens * g_man;
+    if (clip_op3) { rgb = clamp(rgb, vec3f(0.0), vec3f(1.0)); }
+  }
+  if ((flags & 2u) != 0u) {
+    let gm = max(san_v3(textureSampleLevel(t_gain, s_lin, uv, 0.0).rgb), vec3f(0.0));
+    rgb *= gm;
+    if (clip_op3) { rgb = clamp(rgb, vec3f(0.0), vec3f(1.0)); }
+  }
+  if ((flags & 8u) != 0u) {
+    let c = u.poly;
+    rgb = vec3f(c.x) + rgb * (vec3f(c.y) + rgb * (vec3f(c.z) + rgb * vec3f(c.w)));
+    if (clip_op3) { rgb = clamp(rgb, vec3f(0.0), vec3f(1.0)); }
+  }
+
+  // R8 + D1: CameraToROMM (with diag(1/wb0) folded in) + neutral-locked Calibration.
+  if ((flags & 64u) == 0u) {
+    rgb = mul_rows(u.cam0, u.cam1, u.cam2, rgb);
+    rgb = mul_rows(u.cal0, u.cal1, u.cal2, rgb);
+    rgb = apply_shadow_tint(rgb, u.tone.z);
+  }
+  rgb = soft_gamut_neg(rgb, ROMM_LUMA);
+
+  // ProfileHueSatMap (3D tetrahedral HSV, scaled by profile_amount).
+  if ((flags & 1u) != 0u && (flags & 64u) == 0u) {
+    let hsv = rgb_to_hsv(rgb);
+    let mapped = sample_hsv_lut_tetra(t_hsm, u.hsm_dims.xyz, hsv, u.dims.w == 1u, u.tone.y);
+    rgb = hsv_to_rgb(mapped);
+  }
+
+  // D2: Exposure (baseline + offset + user EV).
+  rgb *= u.tone.x;
+
+  // Optional spatially varying ProfileGainTableMap (2D packed gain raised to profile_amount).
+  if ((flags & 32u) != 0u) {
+    let g_val = max(san_f32(textureSampleLevel(t_gtm, s_lin, uv, 0.0).r), 1e-4);
+    let w_y = clamp(dot(rgb, u.gtm.xyz), 0.0, 1.0);
+    let g_eff = pow(mix(1.0, g_val, 0.5 + 0.5 * w_y), u.tone.y);
+    rgb *= clamp(g_eff, 0.0625, 16.0);
+  }
+
+  rgb = soft_gamut_neg(rgb, ROMM_LUMA);
+  textureStore(t_dst, p, san_f16_v4(vec4f(rgb, clamp(src.a, 0.0, 1.0))));
+}
+"#
+
+// ============================================================================
+// C5: NrDefringe (D3-D4)
+// ============================================================================
+
+priv const WGSL_NR_DEFRINGE: str = r#"
+struct NrDefringeUbo {
+  dims: vec4u,
+  luma_nr: vec4f,
+  color_nr: vec4f,
+  noise: vec4f,
+  fringe_hue: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: NrDefringeUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn load_rgb(p: vec2i, dims: vec2i) -> vec3f {
+  return san_v3(textureLoad(t_src, clamp_coord(p, dims), 0).rgb);
+}
+
+fn hue_in_band(h: f32, lo: f32, hi: f32) -> f32 {
+  let pad = 10.0;
+  return safe_smoothstep(lo - pad, lo, h) * (1.0 - safe_smoothstep(hi, hi + pad, h));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let dims = vec2i(i32(u.dims.x), i32(u.dims.y));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let src = san_v4(textureLoad(t_src, p, 0));
+  let flags = u.dims.z;
+  let lab0 = romm_to_oklab(src.rgb);
+  var lab = lab0;
+
+  let y0 = max(dot(src.rgb, ROMM_LUMA), 0.0);
+  let ev = max(u.color_nr.w, 1e-4);
+  let sig_y = sqrt(max(u.noise.x * y0 * ev + u.noise.y * ev * ev, 1e-8));
+
+  // D3a: Luminance NR (2-scale edge-aware bilateral in Oklab L).
+  if ((flags & 1u) != 0u) {
+    let amt = u.luma_nr.x;
+    let det = u.luma_nr.y;
+    let cnt = u.luma_nr.z;
+    let sr = max(0.008, (0.04 + sig_y * 2.5) * (0.35 + 1.4 * amt) * (1.25 - 0.85 * det));
+    let inv_2sr2 = 0.5 / (sr * sr);
+    var acc = 0.0;
+    var ws = 0.0;
+    for (var dy = -2; dy <= 2; dy++) {
+      for (var dx = -2; dx <= 2; dx++) {
+        let lq = romm_to_oklab(load_rgb(p + vec2i(dx, dy), dims)).x;
+        let dl = lq - lab0.x;
+        let w = exp(-f32(dx * dx + dy * dy) * 0.25 - dl * dl * inv_2sr2);
+        acc += w * lq;
+        ws += w;
+      }
+    }
+    let lf = acc / max(ws, 1e-6);
+    let resid = lab0.x - lf;
+    let keep = resid * cnt * 0.5 * safe_smoothstep(sr * 0.25, sr * 1.5, abs(resid));
+    lab.x = mix(lab0.x, lf + keep, amt);
+  }
+
+  // D3b: Color NR (wide chroma-only joint bilateral guided by Oklab L).
+  if ((flags & 2u) != 0u) {
+    let amt = u.color_nr.x;
+    let det = u.color_nr.y;
+    let sm = u.color_nr.z;
+    let stride = max(1, i32(round((1.0 + sm * 3.0) * u.luma_nr.w)));
+    let sr = max(0.015, 0.16 * (1.25 - 0.85 * det));
+    let inv_2sr2 = 0.5 / (sr * sr);
+    var acc_ab = vec2f(0.0);
+    var ws = 0.0;
+    for (var dy = -2; dy <= 2; dy++) {
+      for (var dx = -2; dx <= 2; dx++) {
+        let q = romm_to_oklab(load_rgb(p + vec2i(dx * stride, dy * stride), dims));
+        let dl = q.x - lab0.x;
+        let w = exp(-f32(dx * dx + dy * dy) * 0.2 - dl * dl * inv_2sr2);
+        acc_ab += w * q.yz;
+        ws += w;
+      }
+    }
+    let ab_f = acc_ab / max(ws, 1e-6);
+    lab = vec3f(lab.x, mix(lab.yz, ab_f, amt));
+  }
+
+  var rgb = soft_gamut_neg(oklab_to_romm(lab), ROMM_LUMA);
+
+  // D4: Purple/Green axial defringe (edge-proximity + hue-band gate).
+  if ((flags & 4u) != 0u) {
+    let gx = dot(load_rgb(p + vec2i(1, 0), dims) - load_rgb(p + vec2i(-1, 0), dims), ROMM_LUMA);
+    let gy = dot(load_rgb(p + vec2i(0, 1), dims) - load_rgb(p + vec2i(0, -1), dims), ROMM_LUMA);
+    let gx2 = dot(load_rgb(p + vec2i(2, 0), dims) - load_rgb(p + vec2i(-2, 0), dims), ROMM_LUMA);
+    let gy2 = dot(load_rgb(p + vec2i(0, 2), dims) - load_rgb(p + vec2i(0, -2), dims), ROMM_LUMA);
+    let grad = max(length(vec2f(gx, gy)), 0.6 * length(vec2f(gx2, gy2)));
+    let edge_w = safe_smoothstep(0.06, 0.25, grad / max(y0 + 0.15, 0.15));
+    let hsv = rgb_to_hsv(rgb);
+    let wp = hue_in_band(hsv.x, u.fringe_hue.x, u.fringe_hue.y) * u.noise.z;
+    let wg = hue_in_band(hsv.x, u.fringe_hue.z, u.fringe_hue.w) * u.noise.w;
+    let sat_gate = safe_smoothstep(0.08, 0.25, hsv.y);
+    let fm = clamp(edge_w * sat_gate * max(wp, wg), 0.0, 1.0);
+    if ((flags & 8u) != 0u) {
+      textureStore(t_dst, p, vec4f(fm, fm, fm, 1.0));
+      return;
+    }
+    if (fm > 1e-4) {
+      var acc_ab = vec2f(0.0);
+      var ws = 0.0;
+      for (var dy = -3; dy <= 3; dy += 2) {
+        for (var dx = -3; dx <= 3; dx += 2) {
+          let qr = load_rgb(p + vec2i(dx, dy), dims);
+          let qh = rgb_to_hsv(qr);
+          let qf = max(
+            hue_in_band(qh.x, u.fringe_hue.x, u.fringe_hue.y),
+            hue_in_band(qh.x, u.fringe_hue.z, u.fringe_hue.w)
+          );
+          if (qf < 0.35) {
+            let ql = romm_to_oklab(qr);
+            let w = (1.0 - qf) * exp(-abs(ql.x - lab.x) * 6.0);
+            acc_ab += w * ql.yz;
+            ws += w;
+          }
+        }
+      }
+      let target_ab = select(vec2f(0.0), acc_ab / ws, ws > 1e-4);
+      let cur_l = romm_to_oklab(rgb);
+      rgb = soft_gamut_neg(oklab_to_romm(vec3f(cur_l.x, mix(cur_l.yz, target_ab, fm))), ROMM_LUMA);
+    }
+  }
+
+  textureStore(t_dst, p, san_f16_v4(vec4f(rgb, clamp(src.a, 0.0, 1.0))));
+}
+"#
+
+// ============================================================================
+// C6: Dehaze (D5 — He, Sun & Tang 2009 + Fast Guided Filter 2015)
+// ============================================================================
+
+priv const WGSL_DEHAZE_DARK: str = r#"
+struct DehazeUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+  airlight: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DehazeUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(5) var s_lin: sampler;
+@group(0) @binding(6) var<storage, read> params_buf: array<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn get_airlight() -> vec3f {
+  if ((u.cfg.x & 1u) != 0u && arrayLength(&params_buf) >= 3u) {
+    return max(vec3f(san_f32(params_buf[0u]), san_f32(params_buf[1u]), san_f32(params_buf[2u])), vec3f(0.05));
+  }
+  return max(u.airlight.xyz, vec3f(0.05));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let dims = vec2i(i32(u.dims.x), i32(u.dims.y));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let mode = u.dims.z;
+  let rad = i32(min(u.dims.w, 64u));
+  let air = get_airlight();
+
+  if (mode == 0u || mode == 2u) {
+    // Horizontal min filter on fixed 4-px stride so tiled and untiled match for w % 4 != 0.
+    let sd = vec2i(textureDimensions(t_src));
+    let ph = vec2i(i32(u.cfg.w & 3u), i32((u.cfg.w >> 2u) & 3u));
+    let sy = p.y * 4 + 2 - ph.y;
+    var mn = 1e6;
+    for (var k = -rad; k <= rad; k++) {
+      let qx = clamp(p.x + k, 0, dims.x - 1);
+      let sx = qx * 4 + 2 - ph.x;
+      let c00 = san_v3(textureLoad(t_src, clamp_coord(vec2i(sx - 1, sy - 1), sd), 0).rgb);
+      let c10 = san_v3(textureLoad(t_src, clamp_coord(vec2i(sx, sy - 1), sd), 0).rgb);
+      let c01 = san_v3(textureLoad(t_src, clamp_coord(vec2i(sx - 1, sy), sd), 0).rgb);
+      let c11 = san_v3(textureLoad(t_src, clamp_coord(vec2i(sx, sy), sd), 0).rgb);
+      var c = max(0.25 * ((c00 + c10) + (c01 + c11)), vec3f(0.0));
+      if (mode == 2u) { c = c / air; }
+      mn = min(mn, min(c.r, min(c.g, c.b)));
+    }
+    textureStore(t_dst, p, san_f16_v4(vec4f(mn, 0.0, 0.0, 1.0)));
+  } else {
+    // Vertical min filter on horizontal intermediate.
+    let sd = vec2i(textureDimensions(t_src));
+    var mn = 1e6;
+    for (var k = -rad; k <= rad; k++) {
+      let q = clamp_coord(vec2i(p.x, p.y + k), sd);
+      mn = min(mn, san_f32(textureLoad(t_src, q, 0).r));
+    }
+    let out_v = select(mn, clamp(1.0 - u.params.y * mn, u.params.w, 1.0), mode == 3u);
+    textureStore(t_dst, p, san_f16_v4(vec4f(out_v, 0.0, 0.0, 1.0)));
+  }
+}
+"#
+
+priv const WGSL_DEHAZE_AIRLIGHT: str = r#"
+// Global atmospheric light A: mean RGB of the brightest 0.1% of dark-channel pixels.
+// buf_out layout (1028 u32s): [0..3] finalized f32 bits (Ar, Ag, Ab, thresh),
+// [4 + bin*4 + 0..3] = (count, r_fp, g_fp, b_fp) with fixed-point scale 64.
+struct DehazeUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+  airlight: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DehazeUbo;
+@group(0) @binding(1) var t_img: texture_2d<f32>;
+@group(0) @binding(2) var t_dark: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read_write> buf_out: array<atomic<u32>>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let n = arrayLength(&buf_out);
+  if (n < 1028u) { return; }
+  if (u.dims.z == 2u) {
+    // Single-thread finalize: scan bins 255 -> 0 until >= 0.1% of pixels gathered.
+    if (gid.x != 0u || gid.y != 0u) { return; }
+    var total = 0u;
+    for (var b = 0u; b < 256u; b++) {
+      total += atomicLoad(&buf_out[4u + b * 4u]);
+    }
+    let want = max(1u, total / 1000u);
+    var acc_c = 0u;
+    var acc_rgb = vec3f(0.0);
+    var thr_bin = 255u;
+    for (var r = 0u; r < 256u; r++) {
+      let b = 255u - r;
+      let base = 4u + b * 4u;
+      let cnt = atomicLoad(&buf_out[base]);
+      if (cnt > 0u) {
+        acc_c += cnt;
+        acc_rgb += vec3f(
+          f32(atomicLoad(&buf_out[base + 1u])),
+          f32(atomicLoad(&buf_out[base + 2u])),
+          f32(atomicLoad(&buf_out[base + 3u]))
+        ) / 64.0;
+        thr_bin = b;
+        if (acc_c >= want) { break; }
+      }
+    }
+    let air = select(u.airlight.xyz, clamp(acc_rgb / f32(max(acc_c, 1u)), vec3f(0.05), vec3f(16.0)), acc_c > 0u);
+    atomicStore(&buf_out[0u], bitcast<u32>(san_f32(air.r)));
+    atomicStore(&buf_out[1u], bitcast<u32>(san_f32(air.g)));
+    atomicStore(&buf_out[2u], bitcast<u32>(san_f32(air.b)));
+    atomicStore(&buf_out[3u], bitcast<u32>(f32(thr_bin) / 255.0));
+    return;
+  }
+
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let dd = vec2i(textureDimensions(t_dark));
+  let id = vec2i(textureDimensions(t_img));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let d = clamp(san_f32(textureLoad(t_dark, clamp_coord(p, dd), 0).r), 0.0, 2.0);
+  let bin = min(u32(floor(d * 127.5)), 255u);
+  let ph = vec2i(i32(u.cfg.w & 3u), i32((u.cfg.w >> 2u) & 3u));
+  let ip = clamp_coord(vec2i(p.x * 4 + 2 - ph.x, p.y * 4 + 2 - ph.y), id);
+  let rgb = clamp(san_v3(textureLoad(t_img, ip, 0).rgb), vec3f(0.0), vec3f(16.0));
+  let base = 4u + bin * 4u;
+  atomicAdd(&buf_out[base], 1u);
+  atomicAdd(&buf_out[base + 1u], u32(round(rgb.r * 64.0)));
+  atomicAdd(&buf_out[base + 2u], u32(round(rgb.g * 64.0)));
+  atomicAdd(&buf_out[base + 3u], u32(round(rgb.b * 64.0)));
+}
+"#
+
+priv const WGSL_DEHAZE_GUIDED: str = r#"
+struct DehazeUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+  airlight: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DehazeUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(2) var t_trans: texture_2d<f32>;
+@group(0) @binding(5) var s_lin: sampler;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let mode = u.dims.z;
+  let rad = i32(min(u.dims.w, 64u));
+  if (mode == 0u) {
+    // Moments: (I, p, I*I, I*p) on fixed 4-px stride where I = guide luminance, p = coarse transmission.
+    let sd = vec2i(textureDimensions(t_src));
+    let ph = vec2i(i32(u.cfg.w & 3u), i32((u.cfg.w >> 2u) & 3u));
+    let sx = p.x * 4 + 2 - ph.x;
+    let sy = p.y * 4 + 2 - ph.y;
+    let c00 = san_v3(textureLoad(t_src, clamp_coord(vec2i(sx - 1, sy - 1), sd), 0).rgb);
+    let c10 = san_v3(textureLoad(t_src, clamp_coord(vec2i(sx, sy - 1), sd), 0).rgb);
+    let c01 = san_v3(textureLoad(t_src, clamp_coord(vec2i(sx - 1, sy), sd), 0).rgb);
+    let c11 = san_v3(textureLoad(t_src, clamp_coord(vec2i(sx, sy), sd), 0).rgb);
+    let iv = clamp(dot(0.25 * ((c00 + c10) + (c01 + c11)), ROMM_LUMA), 0.0, 16.0);
+    let td = vec2i(textureDimensions(t_trans));
+    let pv = clamp(san_f32(textureLoad(t_trans, clamp_coord(p, td), 0).r), 0.0, 1.0);
+    textureStore(t_dst, p, san_f16_v4(vec4f(iv, pv, iv * iv, iv * pv)));
+    return;
+  }
+  let sd = vec2i(textureDimensions(t_src));
+  var acc = vec4f(0.0);
+  let cnt = f32(2 * rad + 1);
+  if (mode == 1u) {
+    for (var k = -rad; k <= rad; k++) {
+      acc += san_v4(textureLoad(t_src, clamp_coord(vec2i(p.x + k, p.y), sd), 0));
+    }
+    textureStore(t_dst, p, san_f16_v4(acc / cnt));
+  } else {
+    for (var k = -rad; k <= rad; k++) {
+      acc += san_v4(textureLoad(t_src, clamp_coord(vec2i(p.x, p.y + k), sd), 0));
+    }
+    let m = acc / cnt;
+    let var_i = max(m.z - m.x * m.x, 0.0);
+    let cov_ip = m.w - m.x * m.y;
+    let a = cov_ip / (var_i + max(u.params.z, 1e-5));
+    let b = m.y - a * m.x;
+    textureStore(t_dst, p, san_f16_v4(vec4f(a, b, m.y, 1.0)));
+  }
+}
+"#
+
+priv const WGSL_DEHAZE_APPLY: str = r#"
+struct DehazeUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  params: vec4f,
+  airlight: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: DehazeUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(2) var t_ab: texture_2d<f32>;
+@group(0) @binding(5) var s_lin: sampler;
+@group(0) @binding(6) var<storage, read> params_buf: array<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let src = san_v4(textureLoad(t_src, p, 0));
+  let ad = vec2i(textureDimensions(t_ab));
+  let ph = vec2f(f32(u.cfg.w & 3u), f32((u.cfg.w >> 2u) & 3u));
+  let qf = (vec2f(f32(gid.x), f32(gid.y)) + vec2f(0.5) + ph) * 0.25 - vec2f(0.5);
+  let q0 = vec2i(floor(qf));
+  let fr = qf - vec2f(q0);
+  let ab00 = san_v4(textureLoad(t_ab, clamp_coord(q0, ad), 0));
+  let ab10 = san_v4(textureLoad(t_ab, clamp_coord(q0 + vec2i(1, 0), ad), 0));
+  let ab01 = san_v4(textureLoad(t_ab, clamp_coord(q0 + vec2i(0, 1), ad), 0));
+  let ab11 = san_v4(textureLoad(t_ab, clamp_coord(q0 + vec2i(1, 1), ad), 0));
+  let ab = mix(mix(ab00, ab10, fr.x), mix(ab01, ab11, fr.x), fr.y);
+  var air = max(u.airlight.xyz, vec3f(0.05));
+  if ((u.cfg.x & 1u) != 0u && arrayLength(&params_buf) >= 3u) {
+    air = max(vec3f(san_f32(params_buf[0u]), san_f32(params_buf[1u]), san_f32(params_buf[2u])), vec3f(0.05));
+  }
+  let y = clamp(dot(src.rgb, ROMM_LUMA), 0.0, 16.0);
+  let t = clamp(ab.x * y + ab.y, u.params.w, 1.0);
+  var out_rgb = src.rgb;
+  if (u.params.x >= 0.0) {
+    out_rgb = (src.rgb - air) / max(t, u.params.w) + air;
+  } else {
+    let veil = clamp(abs(u.params.x) * (1.0 - 0.5 * t), 0.0, 1.0);
+    out_rgb = mix(src.rgb, air, veil);
+  }
+  out_rgb = soft_gamut_neg(out_rgb, ROMM_LUMA);
+  textureStore(t_dst, p, san_f16_v4(vec4f(out_rgb, clamp(src.a, 0.0, 1.0))));
+}
+"#
+
+// ============================================================================
+// C8: Fast Local Laplacian Pyramid (D6 — Aubry et al. 2014, CK_PYR)
+// ============================================================================
+
+priv const WGSL_LLF_UBO: str = r#"
+struct LlfUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  stitch: vec4u,
+  remap: vec4f,
+  tone: vec4f,
+  bands: vec4f,
+}
+
+// Continuous across |i - g0| = sigma_r (edge branch offset by detail value at sigma_r).
+fn llf_remap_fn(i_val: f32, g0: f32, sr: f32, c_gain: f32, beta: f32) -> f32 {
+  let diff = i_val - g0;
+  let ad = abs(diff);
+  if (ad <= sr) {
+    let d = diff / max(sr, 1e-4);
+    return g0 + diff * (1.0 + c_gain * exp(-2.0 * d * d));
+  }
+  let sgn = select(-1.0, 1.0, diff >= 0.0);
+  let detail_at_sr = sr * (1.0 + c_gain * EXP_NEG_2);
+  return g0 + sgn * (beta * (ad - sr) + detail_at_sr);
+}
+
+fn llf_residual_tone(g: f32, hi: f32, sh: f32) -> f32 {
+  let x = clamp(g, 0.0, 1.0);
+  let w_sh = (1.0 - safe_smoothstep(0.15, 0.65, x)) * safe_smoothstep(0.0, 0.12, x);
+  let w_hi = safe_smoothstep(0.35, 0.85, x) * (1.0 - 0.35 * safe_smoothstep(0.92, 1.0, x));
+  return clamp(x + 0.14 * sh * w_sh + 0.14 * hi * w_hi, 0.0, 1.0);
+}
+"#
+
+priv const WGSL_LLF_REMAP: str = r#"
+@group(0) @binding(0) var<uniform> u: LlfUbo;
+@group(0) @binding(1) var t_img: texture_2d<f32>;
+@group(0) @binding(6) var t_dst2d: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var t_dst_arr: texture_storage_2d_array<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let ks = max(u.cfg.z, 2u);
+  let n_layers = (ks + 3u) / 4u;
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y || gid.z >= n_layers) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let sd = vec2i(textureDimensions(t_img));
+  let rgb = san_v3(textureLoad(t_img, clamp_coord(p, sd), 0).rgb);
+  let y = max(dot(rgb, ROMM_LUMA), 0.0);
+  let iv = shaper_enc(y, u.bands.w);
+  if (gid.z == 0u) {
+    textureStore(t_dst2d, p, san_f16_v4(vec4f(iv, 0.0, 0.0, 1.0)));
+  }
+  var packed = vec4f(0.0);
+  let inv_km1 = 1.0 / f32(ks - 1u);
+  for (var c = 0u; c < 4u; c++) {
+    let k = min(gid.z * 4u + c, ks - 1u);
+    let gamma = f32(k) * inv_km1;
+    let beta = select(u.remap.w, u.remap.z, gamma >= 0.5);
+    packed[c] = llf_remap_fn(iv, gamma, u.remap.x, u.remap.y, beta);
+  }
+  textureStore(t_dst_arr, p, i32(gid.z), san_f16_v4(packed));
+}
+"#
+
+priv const WGSL_LLF_DOWN: str = r#"
+@group(0) @binding(0) var<uniform> u: LlfUbo;
+@group(0) @binding(1) var t_img: texture_2d<f32>;
+@group(0) @binding(3) var t_arr0: texture_2d_array<f32>;
+@group(0) @binding(6) var t_dst2d: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var t_dst_arr: texture_storage_2d_array<rgba16float, write>;
+
+const BA_W: array<f32, 5> = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let n_layers = (max(u.cfg.z, 2u) + 3u) / 4u;
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y || gid.z >= n_layers) { return; }
+  let sdims = vec2i(i32(max(u.dims.z, 1u)), i32(max(u.dims.w, 1u)));
+  let dp = vec2i(i32(gid.x), i32(gid.y));
+  let base = dp * 2;
+  let layer = i32(gid.z);
+  var acc_a = vec4f(0.0);
+  var acc_g = 0.0;
+  let do_2d = (gid.z == 0u) && ((u.cfg.w & 16u) == 0u);
+  for (var j = -2; j <= 2; j++) {
+    let wy = BA_W[u32(j + 2)];
+    for (var i = -2; i <= 2; i++) {
+      let w = wy * BA_W[u32(i + 2)];
+      let sp = clamp_coord(base + vec2i(i, j), sdims);
+      acc_a += w * san_v4(textureLoad(t_arr0, sp, layer, 0));
+      if (do_2d) {
+        acc_g += w * san_f32(textureLoad(t_img, sp, 0).r);
+      }
+    }
+  }
+  textureStore(t_dst_arr, dp, layer, san_f16_v4(acc_a));
+  if (do_2d) {
+    textureStore(t_dst2d, dp, san_f16_v4(vec4f(acc_g, 0.0, 0.0, 1.0)));
+  }
+}
+"#
+
+priv const WGSL_LLF_COLLAPSE: str = r#"
+@group(0) @binding(0) var<uniform> u: LlfUbo;
+@group(0) @binding(1) var t_g: texture_2d<f32>;
+@group(0) @binding(2) var t_o_coarse: texture_2d<f32>;
+@group(0) @binding(3) var t_r_fine: texture_2d_array<f32>;
+@group(0) @binding(4) var t_r_coarse: texture_2d_array<f32>;
+@group(0) @binding(6) var t_dst2d: texture_storage_2d<rgba16float, write>;
+
+fn up_row_2d(tex: texture_2d<f32>, dims: vec2i, kx: i32, ex: bool, ry: i32) -> f32 {
+  if (ex) {
+    return 0.125 * san_f32(textureLoad(tex, clamp_coord(vec2i(kx - 1, ry), dims), 0).r)
+         + 0.75  * san_f32(textureLoad(tex, clamp_coord(vec2i(kx, ry), dims), 0).r)
+         + 0.125 * san_f32(textureLoad(tex, clamp_coord(vec2i(kx + 1, ry), dims), 0).r);
+  }
+  return 0.5 * san_f32(textureLoad(tex, clamp_coord(vec2i(kx, ry), dims), 0).r)
+       + 0.5 * san_f32(textureLoad(tex, clamp_coord(vec2i(kx + 1, ry), dims), 0).r);
+}
+
+fn up_2d(tex: texture_2d<f32>, dims: vec2i, x: u32, y: u32) -> f32 {
+  let kx = i32(x >> 1u);
+  let ky = i32(y >> 1u);
+  let ex = (x & 1u) == 0u;
+  if ((y & 1u) == 0u) {
+    return 0.125 * up_row_2d(tex, dims, kx, ex, ky - 1)
+         + 0.75  * up_row_2d(tex, dims, kx, ex, ky)
+         + 0.125 * up_row_2d(tex, dims, kx, ex, ky + 1);
+  }
+  return 0.5 * up_row_2d(tex, dims, kx, ex, ky) + 0.5 * up_row_2d(tex, dims, kx, ex, ky + 1);
+}
+
+fn up_row_arr(tex: texture_2d_array<f32>, dims: vec2i, layer: i32, ch: u32, kx: i32, ex: bool, ry: i32) -> f32 {
+  if (ex) {
+    return 0.125 * san_f32(textureLoad(tex, clamp_coord(vec2i(kx - 1, ry), dims), layer, 0)[ch])
+         + 0.75  * san_f32(textureLoad(tex, clamp_coord(vec2i(kx, ry), dims), layer, 0)[ch])
+         + 0.125 * san_f32(textureLoad(tex, clamp_coord(vec2i(kx + 1, ry), dims), layer, 0)[ch]);
+  }
+  return 0.5 * san_f32(textureLoad(tex, clamp_coord(vec2i(kx, ry), dims), layer, 0)[ch])
+       + 0.5 * san_f32(textureLoad(tex, clamp_coord(vec2i(kx + 1, ry), dims), layer, 0)[ch]);
+}
+
+fn up_arr(tex: texture_2d_array<f32>, dims: vec2i, k: u32, x: u32, y: u32) -> f32 {
+  let layer = i32(k >> 2u);
+  let ch = k & 3u;
+  let kx = i32(x >> 1u);
+  let ky = i32(y >> 1u);
+  let ex = (x & 1u) == 0u;
+  if ((y & 1u) == 0u) {
+    return 0.125 * up_row_arr(tex, dims, layer, ch, kx, ex, ky - 1)
+         + 0.75  * up_row_arr(tex, dims, layer, ch, kx, ex, ky)
+         + 0.125 * up_row_arr(tex, dims, layer, ch, kx, ex, ky + 1);
+  }
+  return 0.5 * up_row_arr(tex, dims, layer, ch, kx, ex, ky)
+       + 0.5 * up_row_arr(tex, dims, layer, ch, kx, ex, ky + 1);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let flags = u.cfg.w;
+
+  if ((flags & 4u) != 0u) {
+    // Stitch directly from global 1/8-res O_3 on tiled export.
+    let gd = vec2i(textureDimensions(t_o_coarse));
+    let gp = clamp_coord(vec2i(i32(u.stitch.x + gid.x), i32(u.stitch.y + gid.y)), gd);
+    let v = san_f32(textureLoad(t_o_coarse, gp, 0).r);
+    textureStore(t_dst2d, p, san_f16_v4(vec4f(v, 0.0, 0.0, 1.0)));
+    return;
+  }
+  let gdims = vec2i(textureDimensions(t_g));
+  let g = clamp(san_f32(textureLoad(t_g, clamp_coord(p, gdims), 0).r), 0.0, 1.0);
+  if ((flags & 2u) != 0u) {
+    let o_top = llf_residual_tone(g, u.tone.x, u.tone.y);
+    textureStore(t_dst2d, p, san_f16_v4(vec4f(o_top, 0.0, 0.0, 1.0)));
+    return;
+  }
+
+  let ks = max(u.cfg.z, 2u);
+  let kf = g * f32(ks - 1u);
+  let k0 = min(u32(floor(kf)), ks - 2u);
+  let k1 = k0 + 1u;
+  let t = clamp(kf - f32(k0), 0.0, 1.0);
+  let cdims = vec2i(i32(max(u.dims.z, 1u)), i32(max(u.dims.w, 1u)));
+  let fdims = vec2i(textureDimensions(t_r_fine));
+  let fp = clamp_coord(p, fdims);
+  let rf0 = san_f32(textureLoad(t_r_fine, fp, i32(k0 >> 2u), 0)[k0 & 3u]);
+  let rf1 = san_f32(textureLoad(t_r_fine, fp, i32(k1 >> 2u), 0)[k1 & 3u]);
+  let lap0 = rf0 - up_arr(t_r_coarse, cdims, k0, gid.x, gid.y);
+  let lap1 = rf1 - up_arr(t_r_coarse, cdims, k1, gid.x, gid.y);
+  var lap = mix(lap0, lap1, t) * u.bands.z;
+  let lv = u.cfg.x;
+  if ((lv == 1u || lv == 2u) && abs(u.bands.y) > 1e-6) {
+    lap += u.bands.y * 0.06 * tanh(clamp(lap / 0.06, -10.0, 10.0));
+  }
+  let up_o = up_2d(t_o_coarse, cdims, gid.x, gid.y);
+  textureStore(t_dst2d, p, san_f16_v4(vec4f(up_o + lap, 0.0, 0.0, 1.0)));
+}
+"#
+
+priv const WGSL_LLF_RECONSTRUCT: str = r#"
+@group(0) @binding(0) var<uniform> u: LlfUbo;
+@group(0) @binding(1) var t_img: texture_2d<f32>;
+@group(0) @binding(2) var t_o0: texture_2d<f32>;
+@group(0) @binding(6) var t_dst2d: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let src = san_v4(textureLoad(t_img, p, 0));
+  let od = vec2i(textureDimensions(t_o0));
+  let u0 = clamp(san_f32(textureLoad(t_o0, clamp_coord(p, od), 0).r), 0.0, 1.0);
+
+  // Whites / Blacks C^2 Hermite endpoint remap + Contrast pivoted at 0.18 middle gray.
+  let w_bl = 1.0 - safe_smoothstep(0.0, 0.45, u0);
+  let w_wh = safe_smoothstep(0.55, 1.0, u0);
+  var u1 = clamp(u0 + 0.12 * u.tone.w * w_bl * w_bl + 0.12 * u.tone.z * w_wh * w_wh, 0.0, 1.0);
+  let ct = u.bands.x;
+  if (abs(ct) > 1e-6) {
+    let piv = shaper_enc(MID_GRAY, u.bands.w);
+    let d = u1 - piv;
+    let k = 1.0 + ct * 0.65;
+    if (ct >= 0.0) {
+      u1 = piv + 0.5 * tanh(clamp(2.0 * k * d, -10.0, 10.0)) / max(tanh(k), 1e-5);
+    } else {
+      u1 = piv + d * k;
+    }
+    u1 = clamp(u1, 0.0, 1.0);
+  }
+
+  let y_old = max(dot(src.rgb, ROMM_LUMA), 0.0);
+  let y_new = shaper_dec(u1, u.bands.w);
+  let y_ref = max(y_old, SHAPER_FLOOR);
+  let ratio = select(1.0, y_new / y_ref, y_old > 1e-7);
+  var rgb = src.rgb * ratio;
+  // Mantiuk-style gentle saturation compensation in Oklab.
+  let sat_c = clamp(pow(max(ratio, 1e-4), -0.15), 0.85, 1.15);
+  let lab = romm_to_oklab(rgb);
+  rgb = soft_gamut_neg(oklab_to_romm(vec3f(lab.x, lab.yz * sat_c)), ROMM_LUMA);
+  textureStore(t_dst2d, p, san_f16_v4(vec4f(rgb, clamp(src.a, 0.0, 1.0))));
+}
+"#
+// ============================================================================
+// C9: ColorGrade (D7-D11: Look, ProfileToneCurve, Curves, HSL, PointColor[8],
+//     3-way Grading, Vibrance & Saturation)
+// ============================================================================
+
+priv const WGSL_COLOR_GRADE: str = r#"
+struct ColorGradeUbo {
+  dims: vec4u,
+  look_cfg: vec4u,
+  prof: vec4f,
+  prof2: vec4f,
+  para: vec4f,
+  splits: vec4f,
+  vib_sat: vec4f,
+  hsl_h0: vec4f,
+  hsl_h1: vec4f,
+  hsl_s0: vec4f,
+  hsl_s1: vec4f,
+  hsl_l0: vec4f,
+  hsl_l1: vec4f,
+  bw0: vec4f,
+  bw1: vec4f,
+  g_sh: vec4f,
+  g_mid: vec4f,
+  g_hi: vec4f,
+  g_gl: vec4f,
+  reserved: vec4f,
+  pt: array<vec4f, 40>,
+}
+
+@group(0) @binding(0) var<uniform> u: ColorGradeUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(2) var t_curve: texture_2d<f32>;
+@group(0) @binding(3) var t_prof_curve: texture_2d<f32>;
+@group(0) @binding(4) var t_look: texture_3d<f32>;
+@group(0) @binding(5) var s_lin: sampler;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn sample_1d_ext(tex: texture_2d<f32>, x: f32, ch: u32) -> f32 {
+  let wi = textureDimensions(tex).x;
+  if (wi < 2u) { return max(x, 0.0); }
+  let w = f32(wi);
+  if (x <= 1.0) {
+    let uv = vec2f(clamp(x, 0.0, 1.0) * ((w - 1.0) / w) + 0.5 / w, 0.5);
+    return san_f32(textureSampleLevel(tex, s_lin, uv, 0.0)[ch]);
+  }
+  // Linear-tangent extrapolation above 1.0 for HDR.
+  let y1 = san_f32(textureLoad(tex, vec2i(i32(w) - 1, 0), 0)[ch]);
+  let y0 = san_f32(textureLoad(tex, vec2i(i32(w) - 2, 0), 0)[ch]);
+  let slope = clamp((y1 - y0) * (w - 1.0), 0.0, 4.0);
+  return y1 + slope * (x - 1.0);
+}
+
+fn eval_prof_curve1(x: f32, hdr_hr: f32, is_hdr: bool) -> f32 {
+  let xv = max(x, 0.0);
+  if (!is_hdr || xv <= 1.0) {
+    return sample_1d_ext(t_prof_curve, xv, 0u);
+  }
+  let y1 = sample_1d_ext(t_prof_curve, 1.0, 0u);
+  let ex = xv - 1.0;
+  let rem = max(hdr_hr - y1, 0.0);
+  return y1 + rem * (ex / (ex + max(rem, 1e-4)));
+}
+
+// DNG RGB-sorted hue-preserving tone curve (ProfileToneMethod 0 and 1).
+fn apply_prof_curve_rgb(rgb: vec3f, method: u32, hdr_hr: f32, is_hdr: bool) -> vec3f {
+  let c = max(rgb, vec3f(0.0));
+  let per_ch = vec3f(
+    eval_prof_curve1(c.r, hdr_hr, is_hdr),
+    eval_prof_curve1(c.g, hdr_hr, is_hdr),
+    eval_prof_curve1(c.b, hdr_hr, is_hdr)
+  );
+  let mx = max(c.r, max(c.g, c.b));
+  let mn = min(c.r, min(c.g, c.b));
+  if (mx - mn < 1e-6) { return per_ch; }
+  let fmx = eval_prof_curve1(mx, hdr_hr, is_hdr);
+  let fmn = eval_prof_curve1(mn, hdr_hr, is_hdr);
+  let sc = (fmx - fmn) / (mx - mn);
+  let hp = vec3f(fmn) + (c - vec3f(mn)) * sc;
+  if (method == 2u) {
+    // ProfileToneMethod 2: blend smoothly toward per-channel shoulder in bright highlights.
+    let w = safe_smoothstep(0.5, 1.0, mx) * 0.5;
+    return mix(hp, per_ch, w);
+  }
+  return hp;
+}
+
+fn raised_bell(x: f32, lo: f32, mid: f32, hi: f32) -> f32 {
+  if (x <= lo || x >= hi) { return 0.0; }
+  let t = select((hi - x) / max(hi - mid, 1e-5), (x - lo) / max(mid - lo, 1e-5), x < mid);
+  let c = 0.5 - 0.5 * cos(clamp(t, 0.0, 1.0) * PI);
+  return c * c;
+}
+
+fn eval_para(x: f32) -> f32 {
+  if (x >= 1.0) { return x; }
+  let xc = clamp(x, 0.0, 1.0);
+  let s0 = u.splits.x; let s1 = u.splits.y; let s2 = u.splits.z;
+  let d = 0.16 * (
+    u.para.x * raised_bell(xc, 0.0, 0.5 * s0, s1) +
+    u.para.y * raised_bell(xc, 0.0, 0.5 * (s0 + s1), s2) +
+    u.para.z * raised_bell(xc, s0, 0.5 * (s1 + s2), 1.0) +
+    u.para.w * raised_bell(xc, s1, 0.5 * (s2 + 1.0), 1.0)
+  );
+  return clamp(xc + d, 0.0, 1.0);
+}
+
+const HSL_CENTERS: array<f32, 8> = array<f32, 8>(0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0);
+
+fn band_val(v0: vec4f, v1: vec4f, i: u32) -> f32 {
+  return select(v1[i & 3u], v0[i & 3u], i < 4u);
+}
+
+fn hsl_mix(h_deg: f32, v0: vec4f, v1: vec4f) -> f32 {
+  let h = emod(h_deg, 360.0);
+  for (var i = 0u; i < 8u; i++) {
+    let j = (i + 1u) & 7u;
+    let c0 = HSL_CENTERS[i];
+    let c1 = select(HSL_CENTERS[j], 360.0, j == 0u);
+    if (h >= c0 && h < c1) {
+      let cs = cos(((h - c0) / (c1 - c0)) * (PI * 0.5));
+      let w0 = cs * cs;
+      return w0 * band_val(v0, v1, i) + (1.0 - w0) * band_val(v0, v1, j);
+    }
+  }
+  return v0.x;
+}
+
+fn trap_w(x: f32, r: vec4f, range_amt: f32) -> f32 {
+  if (r.w <= r.x + 1e-6) { return 1.0; }
+  let mid = 0.5 * (r.y + r.z);
+  let sc = 0.35 + 1.3 * clamp(range_amt, 0.0, 1.0);
+  let a = mid + (r.x - mid) * sc;
+  let b = mid + (r.y - mid) * sc;
+  let c = mid + (r.z - mid) * sc;
+  let d = mid + (r.w - mid) * sc;
+  return safe_smoothstep(a, b, x) * (1.0 - safe_smoothstep(c, d, x));
+}
+
+fn apply_wheel(lab: vec3f, wh: vec4f, wt: f32) -> vec3f {
+  if (wh.y <= 1e-6 && abs(wh.z) <= 1e-6) { return lab; }
+  let amp = wh.y * 0.08 * wt;
+  return vec3f(max(0.0, lab.x + wh.z * 0.12 * wt), lab.y + cos(wh.x) * amp, lab.z + sin(wh.x) * amp);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let src = san_v4(textureLoad(t_src, p, 0));
+  let flags = u.dims.z;
+  let p_amt = u.prof.x;
+  let is_hdr = (flags & 16u) != 0u;
+  let is_bw = (flags & 8u) != 0u;
+  var rgb = max(src.rgb, vec3f(0.0));
+
+  // D7: ProfileLookTable (3D HSV) + ProfileToneCurve + built-in profile contrast/shoulder.
+  if ((flags & 1u) != 0u && p_amt > 1e-6) {
+    rgb = hsv_to_rgb(sample_hsv_lut_tetra(t_look, u.look_cfg.xyz, rgb_to_hsv(rgb), (flags & 32u) != 0u, p_amt));
+  }
+  if ((flags & 2u) != 0u && p_amt > 1e-6) {
+    let tc = apply_prof_curve_rgb(rgb, u.look_cfg.w, u.prof2.z, is_hdr);
+    rgb = max(mix(rgb, tc, clamp(p_amt, 0.0, 2.0)), vec3f(0.0));
+  }
+  let p_ct = u.prof.y * p_amt;
+  if (abs(p_ct) > 1e-5) {
+    let gam = exp2(clamp(p_ct, -0.5, 0.5));
+    let ct_rgb = vec3f(MID_GRAY) * pow(max(rgb / MID_GRAY, vec3f(1e-6)), vec3f(gam));
+    rgb = select(vec3f(0.0), ct_rgb, rgb > vec3f(0.0));
+  }
+
+  // D8: Parametric + Point Tone Curve (ROMM-1.8 indexed, refine_sat).
+  if ((flags & 64u) != 0u) {
+    let pre_lab = romm_to_oklab(rgb);
+    var e = vec3f(romm_enc1(rgb.r), romm_enc1(rgb.g), romm_enc1(rgb.b));
+    e = vec3f(eval_para(e.r), eval_para(e.g), eval_para(e.b));
+    if ((flags & 4u) != 0u) {
+      let mr = sample_1d_ext(t_curve, e.r, 3u);
+      let mg = sample_1d_ext(t_curve, e.g, 3u);
+      let mb = sample_1d_ext(t_curve, e.b, 3u);
+      e = vec3f(sample_1d_ext(t_curve, mr, 0u), sample_1d_ext(t_curve, mg, 1u), sample_1d_ext(t_curve, mb, 2u));
+    }
+    rgb = vec3f(romm_dec1(e.r), romm_dec1(e.g), romm_dec1(e.b));
+    if (u.prof2.w < 0.999) {
+      let post_lab = romm_to_oklab(rgb);
+      rgb = soft_gamut_neg(oklab_to_romm(vec3f(post_lab.x, mix(pre_lab.yz, post_lab.yz, u.prof2.w))), ROMM_LUMA);
+    }
+  }
+
+  // D9: 8-band HSL / B&W + up to 8 19-float Point Color swatches (+ variance).
+  if ((flags & 128u) != 0u || is_bw) {
+    let hsv = rgb_to_hsv(rgb);
+    if (is_bw) {
+      let y = dot(rgb, ROMM_LUMA);
+      let mg = 1.0 + clamp(hsl_mix(hsv.x, u.bw0, u.bw1), -1.0, 1.0);
+      let yb = max(0.0, y * (1.0 + (mg - 1.0) * hsv.y));
+      rgb = vec3f(yb);
+    } else {
+      let dh = clamp(hsl_mix(hsv.x, u.hsl_h0, u.hsl_h1), -1.0, 1.0) * 30.0;
+      let ds = clamp(hsl_mix(hsv.x, u.hsl_s0, u.hsl_s1), -1.0, 1.0);
+      let dl = clamp(hsl_mix(hsv.x, u.hsl_l0, u.hsl_l1), -1.0, 1.0) * 0.5;
+      var nh = emod(hsv.x + dh, 360.0);
+      var ns = clamp(hsv.y * (1.0 + ds), 0.0, 1.0);
+      var nv = max(0.0, hsv.z * (1.0 + dl * hsv.y));
+      let pt_n = min(u.dims.w, 8u);
+      for (var i = 0u; i < pt_n; i++) {
+        let base = i * 5u;
+        let v0 = u.pt[base];
+        let v1 = u.pt[base + 1u];
+        let hr = u.pt[base + 2u];
+        let sr = u.pt[base + 3u];
+        let lr = u.pt[base + 4u];
+        let h01 = nh / 360.0;
+        let l01 = clamp(romm_enc1(nv), 0.0, 1.0);
+        let dhw = emod(h01 - v0.x + 0.5, 1.0) - 0.5;
+        let w = trap_w(v0.x + dhw, hr, v0.w) * trap_w(ns, sr, v0.w) * trap_w(l01, lr, v0.w);
+        if (w > 1e-6) {
+          let vf = exp2(clamp(v1.w, -1.0, 1.0));
+          let th = emod(v0.x + v1.x + dhw * vf, 1.0) * 360.0;
+          let ts = clamp(v0.y + v1.y + (ns - v0.y) * vf, 0.0, 1.0);
+          let tl = clamp(v0.z + v1.z + (l01 - v0.z) * vf, 0.0, 1.0);
+          let da = emod(th - nh + 180.0, 360.0) - 180.0;
+          nh = emod(nh + da * w, 360.0);
+          ns = mix(ns, ts, w);
+          nv = mix(nv, romm_dec1(tl), w);
+        }
+      }
+      rgb = hsv_to_rgb(vec3f(nh, ns, nv));
+    }
+  }
+
+  // D10: 3-way + Global Color Grading (Oklab, normalized w_s + w_m + w_h = 1).
+  var lab = romm_to_oklab(rgb);
+  if ((flags & 256u) != 0u) {
+    let bld = u.vib_sat.z;
+    let piv = clamp(0.5 * exp2(-u.vib_sat.w), 0.15, 0.85);
+    let sig = 0.12 + 0.35 * bld;
+    let l = clamp(lab.x, 0.0, 1.0);
+    let ws = 1.0 - safe_smoothstep(piv - sig, piv + sig * 0.25, l);
+    let wh = safe_smoothstep(piv - sig * 0.25, piv + sig, l);
+    let wm = max(0.0, 1.0 - ws - wh) + 0.25 * bld;
+    let wn = 1.0 / max(ws + wm + wh, 1e-5);
+    lab = apply_wheel(lab, u.g_sh, ws * wn);
+    lab = apply_wheel(lab, u.g_mid, wm * wn);
+    lab = apply_wheel(lab, u.g_hi, wh * wn);
+    lab = apply_wheel(lab, u.g_gl, 1.0);
+  }
+
+  // D11: Vibrance (with Oklch 35..65 deg skin-tone protection) & Saturation.
+  let vib = u.vib_sat.x + u.prof.w * p_amt;
+  let sat = u.vib_sat.y + u.prof.z * p_amt;
+  if (!is_bw && (abs(vib) > 1e-6 || abs(sat) > 1e-6)) {
+    let ch = length(lab.yz);
+    let hd = emod(atan2(lab.z, lab.y) * RAD2DEG, 360.0);
+    let skin = safe_smoothstep(25.0, 40.0, hd) * (1.0 - safe_smoothstep(60.0, 75.0, hd));
+    let vf = max(0.0, 1.0 + vib * (1.0 - safe_smoothstep(0.05, 0.30, ch)) * (1.0 - 0.55 * skin));
+    let sf = max(0.0, 1.0 + sat);
+    lab = vec3f(lab.x, lab.yz * (vf * sf));
+  }
+
+  rgb = soft_gamut_neg(oklab_to_romm(lab), ROMM_LUMA);
+  textureStore(t_dst, p, san_f16_v4(vec4f(rgb, clamp(src.a, 0.0, 1.0))));
+}
+"#
+
+// ============================================================================
+// C10: Sharpen (D13)
+// ============================================================================
+
+priv const WGSL_SHARPEN: str = r#"
+struct SharpenUbo {
+  dims: vec4u,
+  params: vec4f,
+  extra: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: SharpenUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn load_y(p: vec2i, dims: vec2i) -> f32 {
+  return max(dot(san_v3(textureLoad(t_src, clamp_coord(p, dims), 0).rgb), ROMM_LUMA), 0.0);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let dims = vec2i(i32(u.dims.x), i32(u.dims.y));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let src = san_v4(textureLoad(t_src, p, 0));
+  let amt = u.params.x;
+  let rad = max(u.params.y * u.extra.x, 0.35);
+  let det = u.params.z;
+  let msk = u.params.w;
+
+  let inv_2r2 = 0.5 / (rad * rad);
+  let inv_2f2 = 0.5 / max(0.25 * rad * rad, 0.08);
+  var acc_r = 0.0; var ws_r = 0.0;
+  var acc_f = 0.0; var ws_f = 0.0;
+  var y_min = 1e6; var y_max = 0.0;
+  let y0 = max(dot(src.rgb, ROMM_LUMA), 0.0);
+  let k_rad = min(i32(ceil(rad * 2.0)), 4);
+  for (var dy = -k_rad; dy <= k_rad; dy++) {
+    for (var dx = -k_rad; dx <= k_rad; dx++) {
+      let yq = load_y(p + vec2i(dx, dy), dims);
+      let d2 = f32(dx * dx + dy * dy);
+      let wr = exp(-d2 * inv_2r2);
+      let wf = exp(-d2 * inv_2f2);
+      acc_r += wr * yq; ws_r += wr;
+      acc_f += wf * yq; ws_f += wf;
+      if (abs(dx) <= 1 && abs(dy) <= 1) {
+        y_min = min(y_min, yq);
+        y_max = max(y_max, yq);
+      }
+    }
+  }
+  let gr = acc_r / max(ws_r, 1e-6);
+  let gf = acc_f / max(ws_f, 1e-6);
+
+  // Sobel edge mask.
+  let tl = load_y(p + vec2i(-1, -1), dims); let tc = load_y(p + vec2i(0, -1), dims); let tr = load_y(p + vec2i(1, -1), dims);
+  let ml = load_y(p + vec2i(-1, 0), dims);                                          let mr = load_y(p + vec2i(1, 0), dims);
+  let bl = load_y(p + vec2i(-1, 1), dims);  let bc = load_y(p + vec2i(0, 1), dims);  let br = load_y(p + vec2i(1, 1), dims);
+  let sx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+  let sy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+  let edge = length(vec2f(sx, sy)) / max(y0 + 0.2, 0.2);
+  let m = select(1.0, safe_smoothstep(msk * 0.12, msk * 0.45 + 0.02, edge), msk > 1e-4);
+
+  if ((u.dims.z & 1u) != 0u) {
+    textureStore(t_dst, p, vec4f(m, m, m, 1.0));
+    return;
+  }
+  let usm = y0 - gr;
+  let fine = (y0 - gf) * 1.45;
+  let hi = mix(usm, fine, det);
+  if ((u.dims.z & 2u) != 0u) {
+    let ev = clamp(0.5 + hi * 4.0, 0.0, 1.0);
+    textureStore(t_dst, p, vec4f(ev, ev, ev, 1.0));
+    return;
+  }
+  let halo = (y_max - y_min) * u.extra.y;
+  let y_new = clamp(y0 + hi * amt * m, max(0.0, y_min - halo), y_max + halo);
+  let sc = select(1.0, y_new / max(y0, 1e-5), y0 > 1e-5);
+  textureStore(t_dst, p, san_f16_v4(vec4f(src.rgb * sc, clamp(src.a, 0.0, 1.0))));
+}
+"#
+
+// ============================================================================
+// C11: WarpGeom (D14 — single-pass backward map, Catmull-Rom / Lanczos-3)
+// ============================================================================
+
+priv const WGSL_WARP_GEOM: str = r#"
+struct WarpGeomUbo {
+  dims: vec4u,
+  cfg: vec4u,
+  h0: vec4f,
+  h1: vec4f,
+  h2: vec4f,
+  full_out: vec4f,
+  full_src: vec4f,
+  dist_k: vec4f,
+  dist_c: vec4f,
+  tca: vec4f,
+  tca2: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: WarpGeomUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn distort_uv(uv: vec2f, ch: u32) -> vec2f {
+  let flags = u.cfg.x;
+  if ((flags & 4u) == 0u) { return uv; }
+  let f = max(u.full_src.zw, vec2f(0.05));
+  let c = u.dist_c.yz;
+  let xy = (uv - c) / f;
+  let r2 = clamp(dot(xy, xy), 0.0, 16.0);
+  var d = xy;
+  if ((flags & 2u) != 0u) {
+    let r = sqrt(r2);
+    if (r > 1e-6) {
+      let th = atan(r);
+      let th2 = th * th;
+      let rd = th * (1.0 + u.dist_k.x * th2 + u.dist_k.y * th2 * th2);
+      d = xy * (rd / r);
+    }
+  } else {
+    let r4 = r2 * r2;
+    let rad = 1.0 + u.dist_k.x * r2 + u.dist_k.y * r4 + u.dist_k.z * r4 * r2;
+    let p1 = u.dist_k.w;
+    let p2 = u.dist_c.x;
+    d = vec2f(
+      xy.x * rad + 2.0 * p1 * xy.x * xy.y + p2 * (r2 + 2.0 * xy.x * xy.x),
+      xy.y * rad + p1 * (r2 + 2.0 * xy.y * xy.y) + 2.0 * p2 * xy.x * xy.y
+    );
+  }
+  if (ch == 0u) {
+    d *= u.tca.x + u.tca.y * r2 + u.tca2.x * r2 * r2;
+  } else if (ch == 2u) {
+    d *= u.tca.z + u.tca.w * r2 + u.tca2.y * r2 * r2;
+  }
+  return c + d * f;
+}
+
+fn w_catmull(x: f32) -> f32 {
+  let a = abs(x);
+  if (a < 1.0) { return 1.5 * a * a * a - 2.5 * a * a + 1.0; }
+  if (a < 2.0) { return -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0; }
+  return 0.0;
+}
+
+fn w_lanczos3(x: f32) -> f32 {
+  let a = abs(x);
+  if (a < 1e-5) { return 1.0; }
+  if (a >= 3.0) { return 0.0; }
+  let px = PI * a;
+  let px3 = px / 3.0;
+  return (sin(px) / px) * (sin(px3) / px3);
+}
+
+fn sample_resample(sensor_uv: vec2f, sdims: vec2i, use_l3: bool, clamp_b: bool) -> vec4f {
+  if (!clamp_b && (sensor_uv.x < 0.0 || sensor_uv.x > 1.0 || sensor_uv.y < 0.0 || sensor_uv.y > 1.0)) {
+    return vec4f(0.0);
+  }
+  let sp = sensor_uv * u.full_src.xy - vec2f(0.5);
+  let gbase = vec2i(floor(sp));
+  let frac = sp - vec2f(gbase);
+  let base = gbase - vec2i(u.full_out.zw);
+  let lo = select(-1, -2, use_l3);
+  let hi = select(2, 3, use_l3);
+  var acc = vec4f(0.0);
+  var ws = 0.0;
+  var mn = vec4f(F16_MAX);
+  var mx = vec4f(-F16_MAX);
+  for (var j = lo; j <= hi; j++) {
+    let wy = select(w_catmull(frac.y - f32(j)), w_lanczos3(frac.y - f32(j)), use_l3);
+    for (var i = lo; i <= hi; i++) {
+      let wx = select(w_catmull(frac.x - f32(i)), w_lanczos3(frac.x - f32(i)), use_l3);
+      let s = san_v4(textureLoad(t_src, clamp_coord(base + vec2i(i, j), sdims), 0));
+      let w = wx * wy;
+      acc += s * w;
+      ws += w;
+      if (i >= 0 && i <= 1 && j >= 0 && j <= 1) {
+        mn = min(mn, s);
+        mx = max(mx, s);
+      }
+    }
+  }
+  let res = acc / max(ws, 1e-6);
+  // Anti-ringing clamp to the immediate 2x2 neighborhood.
+  return clamp(res, mn, mx);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let dp = vec2i(i32(gid.x), i32(gid.y));
+  let out_uv = (vec2f(f32(gid.x + u.cfg.y), f32(gid.y + u.cfg.z)) + vec2f(0.5)) / max(u.full_out.xy, vec2f(1.0));
+  let hp = mul_rows(u.h0, u.h1, u.h2, vec3f(out_uv, 1.0));
+  if (abs(hp.z) < 1e-6 || is_bad_f32(hp.z)) {
+    textureStore(t_dst, dp, vec4f(0.0));
+    return;
+  }
+  let pu = hp.xy / hp.z;
+  let sdims = vec2i(i32(max(u.dims.z, 1u)), i32(max(u.dims.w, 1u)));
+  let use_l3 = (u.cfg.x & 1u) != 0u;
+  let clamp_b = (u.cfg.x & 16u) != 0u;
+  let g_s = sample_resample(distort_uv(pu, 1u), sdims, use_l3, clamp_b);
+  var out = g_s;
+  if ((u.cfg.x & 8u) != 0u) {
+    let r_s = sample_resample(distort_uv(pu, 0u), sdims, use_l3, clamp_b);
+    let b_s = sample_resample(distort_uv(pu, 2u), sdims, use_l3, clamp_b);
+    out = vec4f(r_s.r, g_s.g, b_s.b, g_s.a);
+  }
+  textureStore(t_dst, dp, san_f16_v4(out));
+}
+"#
+
+// ============================================================================
+// C13 & C13b: FinishOut (D16-D17) and HistReduce (CK_REDUCE)
+// ============================================================================
+
+priv const WGSL_FINISH_OUT: str = r#"
+struct FinishOutUbo {
+  dims: vec4u,
+  vig_cfg: vec4u,
+  full: vec4f,
+  vig0: vec4f,
+  vig1: vec4f,
+  m0: vec4f,
+  m1: vec4f,
+  m2: vec4f,
+  luma_w: vec4f,
+  tm: vec4f,
+  hdr: vec4f,
+  sdr0: vec4f,
+  sdr1: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: FinishOutUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn pcg3d(v_in: vec3u) -> vec3u {
+  var v = v_in * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> vec3u(16u);
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v;
+}
+
+fn gauss_lattice(ip: vec2i, seed: u32) -> f32 {
+  let h = pcg3d(vec3u(bitcast<u32>(ip.x), bitcast<u32>(ip.y), seed));
+  let u1 = max(f32(h.x >> 8u) * (1.0 / 16777216.0), 1e-6);
+  let u2 = f32(h.y >> 8u) * (1.0 / 16777216.0);
+  return clamp(sqrt(-2.0 * log(u1)) * cos(TAU * u2), -3.5, 3.5);
+}
+
+fn smooth_noise(p: vec2f, seed: u32) -> f32 {
+  let ip = vec2i(floor(p));
+  let f = p - floor(p);
+  let s = f * f * (3.0 - 2.0 * f);
+  let a = gauss_lattice(ip, seed);
+  let b = gauss_lattice(ip + vec2i(1, 0), seed);
+  let c = gauss_lattice(ip + vec2i(0, 1), seed);
+  let d = gauss_lattice(ip + vec2i(1, 1), seed);
+  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn ign(pc: vec2f) -> f32 {
+  return fract(52.9829189 * fract(dot(pc, vec2f(0.06711056, 0.00583715))));
+}
+
+// Mirrors cms.tonemap_parametric (exact identity below knee).
+fn tonemap_parametric(rgb_in: vec3f, hs_in: f32, ht_in: f32, knee_in: f32, desat: f32) -> vec3f {
+  let ht = max(ht_in, 1e-4);
+  let hs = max(hs_in, ht);
+  let k = clamp(knee_in, 0.0, ht);
+  let peak = max(rgb_in.r, max(rgb_in.g, rgb_in.b));
+  if (peak <= k || (hs <= ht + 1e-6 && peak <= ht)) { return rgb_in; }
+  let rem = ht - k;
+  var new_peak = ht;
+  if (rem > 1e-6 && peak < hs) {
+    let uu = peak - k;
+    let m = hs - k;
+    let alpha = (m - rem) / (m * rem);
+    new_peak = k + uu / (1.0 + alpha * uu);
+  }
+  var c = rgb_in * (new_peak / max(peak, 1e-7));
+  if (desat > 0.0 && peak > new_peak) {
+    let w = clamp(desat, 0.0, 1.0) * clamp((peak - new_peak) / peak, 0.0, 1.0);
+    c = mix(c, vec3f(new_peak), w);
+  }
+  return clamp(c, vec3f(0.0), vec3f(ht));
+}
+
+fn gamut_compress(rgb_in: vec3f, lw: vec3f, peak: f32) -> vec3f {
+  let c = soft_gamut_neg(rgb_in, lw);
+  let mx = max(c.r, max(c.g, c.b));
+  if (mx <= peak) { return c; }
+  let y = clamp(dot(c, lw), 0.0, peak);
+  let t = clamp((peak - y) / max(mx - y, 1e-7), 0.0, 1.0);
+  return clamp(vec3f(y) + (c - vec3f(y)) * t, vec3f(0.0), vec3f(peak));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let src = san_v4(textureLoad(t_src, p, 0));
+  let flags = u.dims.w;
+  let a = clamp(src.a, 0.0, 1.0);
+  var rgb = src.rgb;
+  let gpx = vec2f(f32(gid.x + u.vig_cfg.z), f32(gid.y + u.vig_cfg.w)) + vec2f(0.5);
+  let uv = gpx / max(u.full.xy, vec2f(1.0));
+
+  // D16a: Post-crop vignette (superellipse; 3 styles).
+  if ((flags & 64u) != 0u) {
+    let amt = u.vig0.x;
+    let mid = u.vig0.y;
+    let rnd = u.vig0.z;
+    let fea = max(u.vig0.w, 0.02);
+    let hl_prot = u.vig1.x;
+    let nd = abs((uv - vec2f(0.5)) * 2.0);
+    let exp_p = clamp(exp2(-rnd * 1.2) * 2.0, 1.2, 8.0);
+    let dist = pow(max(pow(max(nd.x, 1e-6), exp_p) + pow(max(nd.y, 1e-6), exp_p), 1e-12), 1.0 / exp_p) * 0.70710678;
+    let vm = safe_smoothstep(mid * 0.85, mid * 0.85 + fea * 0.85, dist);
+    let style = u.vig_cfg.x;
+    if (style == 0u) {
+      // HighlightPriority: linear-light attenuation with highlight protection.
+      let y = max(dot(rgb, ROMM_LUMA), 0.0);
+      let prot = select(1.0, 1.0 - hl_prot * safe_smoothstep(0.5, 1.0, y), amt < 0.0);
+      let g = select(1.0 + amt * vm * 1.5, max(0.0, 1.0 + amt * vm * prot), amt < 0.0);
+      rgb *= g;
+    } else if (style == 1u) {
+      // ColorPriority: attenuate Oklab L preserving hue/chroma.
+      let lab = romm_to_oklab(rgb);
+      let nl = max(0.0, lab.x * (1.0 + amt * vm * 0.75));
+      rgb = soft_gamut_neg(oklab_to_romm(vec3f(nl, lab.yz)), ROMM_LUMA);
+    } else {
+      // PaintOverlay: blend encoded RGB toward 0 or 1.
+      let enc = vec3f(romm_enc1(rgb.r), romm_enc1(rgb.g), romm_enc1(rgb.b));
+      let tgt = select(vec3f(0.0), vec3f(1.0), amt > 0.0);
+      let mix_e = mix(enc, tgt, abs(amt) * vm);
+      rgb = vec3f(romm_dec1(mix_e.r), romm_dec1(mix_e.g), romm_dec1(mix_e.b));
+    }
+  }
+
+  // D16b: Resolution-independent 2-octave Box-Muller Gaussian film grain (anchored to short_edge).
+  if ((flags & 128u) != 0u) {
+    let ga = u.vig1.y;
+    let gs = u.vig1.z;
+    let gr = u.vig1.w;
+    let ref_px = gpx * (2000.0 / max(u.full.z, 1.0));
+    let cell = 0.8 + gs * 4.5;
+    let n0 = smooth_noise(ref_px / cell, u.vig_cfg.y ^ 0x9e3779b9u);
+    let n1 = smooth_noise(ref_px / (cell * 2.15), u.vig_cfg.y ^ 0x85ebca6bu);
+    let g_raw = mix(n0, n1, gr * 0.65);
+    let yp = clamp(romm_enc1(max(dot(rgb, ROMM_LUMA), 0.0)), 0.0, 1.0);
+    let bell = 4.0 * yp * (1.0 - yp) + 0.15;
+    let delta = g_raw * ga * 0.08 * bell;
+    let enc = max(vec3f(romm_enc1(rgb.r), romm_enc1(rgb.g), romm_enc1(rgb.b)) + vec3f(delta), vec3f(0.0));
+    rgb = vec3f(romm_dec1(enc.r), romm_dec1(enc.g), romm_dec1(enc.b));
+  }
+
+  // Optional SdrRendition when previewing SDR of an HDR edit.
+  if ((flags & 256u) != 0u) {
+    let y = max(dot(rgb, ROMM_LUMA), 0.0);
+    let gain = exp2(u.sdr0.x * 1.5);
+    let y1 = y * gain;
+    let w_sh = 1.0 - safe_smoothstep(0.0, 0.35, y1);
+    let w_hi = safe_smoothstep(0.35, 1.5, y1);
+    var y2 = y1 * exp2(u.sdr0.w * 0.75 * w_sh + (u.sdr0.z * 0.75 + u.sdr1.x * 0.5) * w_hi);
+    if (y2 > 0.0 && abs(u.sdr0.y) > 1e-5) {
+      y2 = MID_GRAY * pow(y2 / MID_GRAY, exp2(u.sdr0.y * 0.6));
+    }
+    let sc = select(gain, y2 / max(y, 1e-6), y > 1e-6);
+    let bld = clamp(1.0 - u.sdr1.y * 0.5, 0.0, 1.0);
+    rgb *= 1.0 + (sc - 1.0) * bld;
+  }
+
+  // D17: ROMM -> target gamut + Parametric tone-map + gamut compress + OETF.
+  let lw = u.luma_w.xyz;
+  let dst_lin = soft_gamut_neg(mul_rows(u.m0, u.m1, u.m2, rgb), lw);
+  let tm = tonemap_parametric(dst_lin, u.tm.x, u.tm.y, u.tm.z, u.tm.w);
+  let gc = gamut_compress(tm, lw, u.tm.y);
+
+  var out_rgb = encode_transfer(gc, u.dims.z, u.hdr.x, u.hdr.y, u.hdr.z);
+
+  if ((flags & 8u) != 0u) {
+    // HDR false-color stops above SDR white (1.0).
+    let pk = max(gc.r, max(gc.g, gc.b));
+    if (pk > 1.0) {
+      let stops = clamp(log2(pk) * 0.25, 0.0, 1.0);
+      out_rgb = mix(vec3f(0.1, 0.75, 0.95), vec3f(1.0, 0.25, 0.15), stops);
+    }
+  } else if ((flags & 16u) != 0u) {
+    let pk = max(gc.r, max(gc.g, gc.b));
+    let mn = min(gc.r, min(gc.g, gc.b));
+    if (pk >= u.tm.y * 0.999) { out_rgb = vec3f(1.0, 0.0, 0.0); }
+    else if (mn <= 0.0005) { out_rgb = vec3f(0.0, 0.25, 1.0); }
+  }
+
+  if ((flags & 4u) != 0u) {
+    let d = (ign(gpx) - 0.5) * (1.0 / 255.0);
+    out_rgb = clamp(out_rgb + vec3f(d), vec3f(0.0), vec3f(1.0));
+  }
+  if ((flags & 32u) != 0u) {
+    out_rgb *= a;
+  }
+  textureStore(t_dst, p, san_f16_v4(vec4f(out_rgb, a)));
+}
+"#
+
+priv const WGSL_HIST_REDUCE: str = r#"
+// 256-bin RGBY histogram (mode 0, 1024 u32s) or 256-bin log2-shaper luma (mode 1).
+struct HistReduceUbo {
+  dims: vec4u,
+  params: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> u: HistReduceUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read_write> buf_out: array<atomic<u32>>;
+
+// 4 * 256 * 4 B = 4096 bytes (<= 16384 B core WebGPU limit).
+var<workgroup> wg_hist: array<atomic<u32>, 1024>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lidx: u32
+) {
+  for (var i = lidx; i < 1024u; i += 256u) {
+    atomicStore(&wg_hist[i], 0u);
+  }
+  workgroupBarrier();
+
+  if (gid.x < u.dims.x && gid.y < u.dims.y) {
+    let sd = vec2i(textureDimensions(t_src));
+    let rgb = san_v3(textureLoad(t_src, clamp_coord(vec2i(i32(gid.x), i32(gid.y)), sd), 0).rgb);
+    if (u.dims.z == 1u) {
+      let y = max(dot(rgb, ROMM_LUMA), 0.0);
+      let b = min(u32(floor(shaper_enc(y, u.params.x) * 255.999)), 255u);
+      atomicAdd(&wg_hist[b], 1u);
+    } else {
+      let inv_m = 1.0 / max(u.params.y, 1e-3);
+      let c = clamp(rgb * inv_m, vec3f(0.0), vec3f(1.0));
+      let y = clamp(dot(c, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+      atomicAdd(&wg_hist[min(u32(floor(c.r * 255.999)), 255u)], 1u);
+      atomicAdd(&wg_hist[256u + min(u32(floor(c.g * 255.999)), 255u)], 1u);
+      atomicAdd(&wg_hist[512u + min(u32(floor(c.b * 255.999)), 255u)], 1u);
+      atomicAdd(&wg_hist[768u + min(u32(floor(y * 255.999)), 255u)], 1u);
+    }
+  }
+  workgroupBarrier();
+
+  let n = arrayLength(&buf_out);
+  let limit = select(1024u, 256u, u.dims.z == 1u);
+  for (var i = lidx; i < limit; i += 256u) {
+    let v = atomicLoad(&wg_hist[i]);
+    if (v > 0u && i < n) {
+      atomicAdd(&buf_out[i], v);
+    }
+  }
+}
+"#
+
+// ============================================================================
+// Public WGSL assembly API
+// ============================================================================
+
+priv fn wgsl_join(parts: [str]) -> str {
+    let total: u64 = 0u64
+    for i in 0u64..parts.len() { total += parts[i].len() }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..parts.len() { out.push_str(parts[i]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Entry-point function name for every Develop compute kernel (`"main"`).
+@inline
+pub fn kernel_entry_point(_k: KernelKind) -> str { "main" }
+
+/// Returns the complete, self-contained WGSL module source for `k`.
+pub fn kernel_wgsl(k: KernelKind) -> str {
+    match k {
+        .RawPrep => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_RAW_PREP]),
+        .RawCaNr => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_RAW_CA_NR]),
+        .HlOpposedStats => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_HL_OPPOSED_STATS]),
+        .HlRecon => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_HL_RECON]),
+        .HlInpaintPyr => wgsl_join([WGSL_COMMON, WGSL_HL_INPAINT_PYR]),
+        .DemosaicHalf => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_DEMOSAIC_HALF]),
+        .DemosaicMalvar => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_DEMOSAIC_MALVAR]),
+        .DemosaicGbtfDir => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_DEMOSAIC_GBTF_DIR]),
+        .DemosaicGbtfGreen => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_DEMOSAIC_GBTF_GREEN]),
+        .DemosaicGbtfColor => wgsl_join([WGSL_COMMON, WGSL_CFA, WGSL_DEMOSAIC_GBTF_COLOR]),
+        .InputToRomm => wgsl_join([WGSL_COMMON, WGSL_COLOR, WGSL_INPUT_TO_ROMM]),
+        .DcpColor => wgsl_join([WGSL_COMMON, WGSL_COLOR, WGSL_DCP_COLOR]),
+        .NrDefringe => wgsl_join([WGSL_COMMON, WGSL_COLOR, WGSL_NR_DEFRINGE]),
+        .DehazeDark => wgsl_join([WGSL_COMMON, WGSL_DEHAZE_DARK]),
+        .DehazeAirlight => wgsl_join([WGSL_COMMON, WGSL_DEHAZE_AIRLIGHT]),
+        .DehazeGuided => wgsl_join([WGSL_COMMON, WGSL_DEHAZE_GUIDED]),
+        .DehazeApply => wgsl_join([WGSL_COMMON, WGSL_DEHAZE_APPLY]),
+        .LlfRemap => wgsl_join([WGSL_COMMON, WGSL_LLF_UBO, WGSL_LLF_REMAP]),
+        .LlfDown => wgsl_join([WGSL_COMMON, WGSL_LLF_UBO, WGSL_LLF_DOWN]),
+        .LlfCollapse => wgsl_join([WGSL_COMMON, WGSL_LLF_UBO, WGSL_LLF_COLLAPSE]),
+        .LlfReconstruct => wgsl_join([WGSL_COMMON, WGSL_COLOR, WGSL_LLF_UBO, WGSL_LLF_RECONSTRUCT]),
+        .ColorGrade => wgsl_join([WGSL_COMMON, WGSL_COLOR, WGSL_COLOR_GRADE]),
+        .Sharpen => wgsl_join([WGSL_COMMON, WGSL_SHARPEN]),
+        .WarpGeom => wgsl_join([WGSL_COMMON, WGSL_WARP_GEOM]),
+        .FinishOut => wgsl_join([WGSL_COMMON, WGSL_COLOR, WGSL_FINISH_OUT]),
+        .HistReduce => wgsl_join([WGSL_COMMON, WGSL_HIST_REDUCE]),
+    }
+}
+
+/// Total assembled byte length across all 26 WGSL compute modules.
+pub fn all_kernel_wgsl_bytes() -> u64 {
+    let ks = all_kernels()
+    let total: u64 = 0u64
+    for i in 0u64..26u64 { total += kernel_wgsl(ks[i]).len() }
+    total
+}
+
+test "develop.shaders all 26 WGSL kernels assemble with guards and bitcast sanitizer" {
+    let ks = all_kernels()
+    for i in 0u64..26u64 {
+        let k = ks[i]
+        let src = kernel_wgsl(k)
+        assert src.len() > 500u64
+        assert src.contains("@compute @workgroup_size(16, 16, 1)")
+        assert src.contains("fn main(")
+        assert src.contains("0x7f800000u")
+        assert !src.contains("!(v == v)")
+        assert !src.contains("textureSample(")
+        assert kernel_entry_point(k) == "main"
+        let lay = compute_layout_entries(k.layout_id())
+        assert validate_compute_layout(lay.view_of())
+    }
+    assert all_kernel_wgsl_bytes() > 20000u64
+}

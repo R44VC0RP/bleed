@@ -1,0 +1,1353 @@
+/// File-intake, export, packaging, and chunked-upload RPC shard (`io.*`).
+///
+/// Pure Blood (`caps: []`, zero FFI, zero Layer 4 dependencies).
+/// - Strict `Read` (bytes only) vs `Edit` (`*.save` / `*_file`) split (C-C2).
+/// - Every filesystem path field carries `"x-bleed-path": "read" | "write"` and
+///   is validated by `path_gate.blood` before entering `rio_exec`.
+/// - Heavy or filesystem-backed operations enqueue a `PendingJob` into
+///   `SessionStore.jobs` + `AgentCtx.pending_jobs` (never linking Layer 4).
+/// - RED-18: `rules.json` is never loaded from any import/open/place/upload;
+///   every queued import job carries `ignore_rules_json: true`.
+namespace agent
+
+/// Maximum raw inline `data_base64` payload size (24 MiB; fits 36 MiB HTTP cap).
+pub const IO_MAX_INLINE_BYTES: u64 = 25_165_824u64
+
+/// Maximum base64-encoded string length for a 24 MiB raw payload (plus small whitespace slack).
+priv const IO_MAX_INLINE_B64_CHARS: u64 = 34_000_000u64
+
+/// Maximum concurrent active chunked-upload sessions per `SessionStore`.
+pub const IO_MAX_UPLOAD_SESSIONS: u64 = 8u64
+
+/// Maximum single upload chunk in raw bytes (4 MiB, matches `worker_proto.MAX_IO_CHUNK_BYTES`).
+pub const IO_MAX_UPLOAD_CHUNK_BYTES: u64 = 4_194_304u64
+
+/// Maximum total size of one chunked upload (128 MiB).
+pub const IO_MAX_UPLOAD_TOTAL_BYTES: u64 = 134_217_728u64
+
+/// TTL for an unfinished or recently finished upload session (15 minutes).
+pub const IO_UPLOAD_TTL_MS: u64 = 900_000u64
+
+/// Maximum items accepted in one `io.import` call.
+priv const IO_MAX_IMPORT_ITEMS: u64 = 256u64
+
+/// Metadata for one chunked upload session (keeps only the 4 KiB magic head in
+/// `SessionStore`; chunk bytes flow to the host via `AgentCtx.pending_uploads`).
+@derive(Eq, Show)
+pub struct UploadSession {
+    pub upload_id: str
+    pub owner_sid: str
+    pub doc_gen: u64
+    pub name: str
+    pub mime: str = ""
+    pub total_bytes: u64
+    pub received_bytes: u64 = 0u64
+    pub next_index: u64 = 0u64
+    pub expected_sha256: str = ""
+    pub head: Vec<u8> = []
+    pub finished: bool = false
+    pub created_ms: u64 = 0u64
+    pub expires_ms: u64 = 0u64
+}
+
+/// Outbound chunked-upload operation for the host to persist into scratch/OPFS.
+@derive(Eq, Show)
+pub enum PendingUploadOp {
+    Begin { upload_id: str, name: str, mime: str, total_bytes: u64, expected_sha256: str }
+    Chunk { upload_id: str, index: u64, offset: u64, bytes: Vec<u8> }
+    Finish { upload_id: str, total_bytes: u64, expected_sha256: str }
+    Abort { upload_id: str }
+}
+
+/// Bounded registry of chunked upload sessions (C-M18).
+pub struct UploadStore {
+    pub items: Vec<UploadSession> = []
+    pub seq: u64 = 1u64
+}
+
+pub fn UploadStore.prune_expired(mut us: UploadStore, now_ms: u64) -> u64 {
+    let before = us.items.len()
+    us.items.retain { u => u.expires_ms > now_ms }
+    before - us.items.len()
+}
+
+pub fn UploadStore.purge_owner(mut us: UploadStore, owner_sid: str) -> u64 {
+    if owner_sid.is_empty() { return 0u64 }
+    let before = us.items.len()
+    us.items.retain { u => u.owner_sid != owner_sid }
+    before - us.items.len()
+}
+
+pub fn UploadStore.purge_all(mut us: UploadStore) {
+    us.items.clear()
+}
+
+pub fn UploadStore.find_owned(us: UploadStore, upload_id: str, owner_sid: str, doc_gen: u64) -> Option<u64> {
+    if upload_id.is_empty() { return .None }
+    for i in 0u64..us.items.len() {
+        let u = us.items[i]
+        if u.upload_id == upload_id && u.owner_sid == owner_sid && u.doc_gen == doc_gen {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rio_mint_upload_id(mut us: UploadStore, seed_lo: u64, now_ms: u64, sid: str, name: str) -> str {
+    let s = us.seq
+    us.seq = if us.seq == std.u64.MAX { 1u64 } else { us.seq + 1u64 }
+    let buf = std.bytes.Bytes.with_capacity(40u64 + sid.len() + name.len())
+    buf.push_str("bd-upl-v1:")
+    job_push_u64_le(mut buf, seed_lo)
+    job_push_u64_le(mut buf, s)
+    job_push_u64_le(mut buf, now_ms)
+    buf.push_str(sid)
+    buf.push_byte(0u8)
+    buf.push_str(name)
+    let hex = std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+    "upl_${hex[0u64..16u64]}"
+}
+
+// ============================================================================
+// Routing, flags, and catalog metadata
+// ============================================================================
+
+priv fn rio_required_scope(canon: str) -> Option<Scope> {
+    match canon {
+        // Read-scope commands NEVER write files; they inspect or return bytes/jobs.
+        "io.inspect" | "io.import_notes" | "io.export_dry_run" |
+        "io.export" | "io.package" | "io.save_for_web" => .Some(.Read),
+
+        // Edit-scope intake, chunked upload, and file-writing *.save / *_file variants.
+        "io.import" | "io.open" | "io.place" |
+        "io.export_save" | "io.package_save" | "io.save_for_web_file" |
+        "io.upload_begin" | "io.upload_chunk" | "io.upload_finish" => .Some(.Edit),
+
+        _ => .None,
+    }
+}
+
+priv fn rio_flags(canon: str) -> CmdFlags {
+    match canon {
+        "io.inspect" => CmdFlags { async_capable: true, local_path_param: true, strict_params: true, lane: .Codec, since: 2u16 },
+        "io.import" => CmdFlags { async_capable: true, local_path_param: true, strict_params: true, mutates_doc: true, lane: .Codec, since: 2u16 },
+        "io.open" => CmdFlags { async_capable: true, local_path_param: true, strict_params: true, lane: .HostIo, since: 2u16 },
+        "io.place" => CmdFlags { async_capable: true, local_path_param: true, strict_params: true, mutates_doc: true, lane: .Codec, since: 2u16 },
+        "io.export" => CmdFlags { async_capable: true, strict_params: true, lane: .Codec, since: 2u16 },
+        "io.export_save" => CmdFlags { async_capable: true, local_path_param: true, strict_params: true, lane: .HostIo, since: 2u16 },
+        "io.package" => CmdFlags { async_capable: true, strict_params: true, lane: .Codec, since: 2u16 },
+        "io.package_save" => CmdFlags { async_capable: true, local_path_param: true, strict_params: true, lane: .HostIo, since: 2u16 },
+        "io.save_for_web" => CmdFlags { async_capable: true, strict_params: true, lane: .Codec, since: 2u16 },
+        "io.save_for_web_file" => CmdFlags { async_capable: true, local_path_param: true, strict_params: true, lane: .HostIo, since: 2u16 },
+        _ => CmdFlags { strict_params: true, since: 2u16 },
+    }
+}
+
+priv fn rio_is_non_doc_edit(canon: str) -> bool {
+    match canon {
+        // Deferred jobs mutate the document only at commit time (via `commit_job_doc_mutation`),
+        // not synchronously inside `dispatch_rpc`.
+        "io.import" | "io.open" | "io.place" |
+        "io.export_save" | "io.package_save" | "io.save_for_web_file" |
+        "io.upload_begin" | "io.upload_chunk" | "io.upload_finish" => true,
+        _ => false,
+    }
+}
+
+priv fn rio_append_catalog(mut v: Vec<CmdSpec>) {
+    let fmt_enum = r#"["bleed","psd","psb","pdf","pdfx1a","pdfx3","pdfx4","svg","svgz","eps","ai","dxf","png","jpeg","webp","avif","jxl","tiff","exr","hdr","dng","tga","bmp","ico","qoi"]"#
+    let opts_schema = r#"{"type":"object","properties":{"quality":{"type":"integer","minimum":1,"maximum":100},"bit_depth":{"type":"integer"},"icc_embed":{"type":"boolean"},"meta":{"type":"boolean"},"strip_gps":{"type":"boolean"},"rle":{"type":"boolean"},"compression":{"type":"string"},"pdf_std":{"type":"string","enum":["1.7","2.0","x1a","x3","x4"]}}}"#
+    let conflict_schema = r#"{"type":"string","enum":["fail","rename","skip","overwrite"]}"#
+
+    v.push(spec_v2(
+        "io.inspect", .Read,
+        "Probe a file's magic bytes, format, routing action, and memory estimate without importing it (alias: io.probe). Local path requires an approved local session.",
+        r#"{"type":"object","properties":{"path":{"type":"string","x-bleed-path":"read"},"handle_id":{"type":"integer","minimum":1},"asset_hash":{"type":"string"},"blob_ref":{"type":"string"},"upload_id":{"type":"string"},"data_base64":{"type":"string"},"name":{"type":"string"},"mime":{"type":"string"},"size":{"type":"integer","minimum":0},"zone":{"type":"string","enum":["home","canvas","tab_bar","fill_well","layer_row","preset_panel","library","develop"]},"async":{"type":"boolean"},"sync_budget_ms":{"type":"integer","minimum":0,"maximum":25000}}}"#,
+        rio_flags("io.inspect"),
+    ))
+    v.push(spec_v2(
+        "io.import", .Edit,
+        "Queue one or more files for routed import (rules.json is always ignored). intent='open' is local-only; intent='catalog' requires catalog_grant.",
+        r#"{"type":"object","properties":{"items":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","properties":{"path":{"type":"string","x-bleed-path":"read"},"handle_id":{"type":"integer","minimum":1},"asset_hash":{"type":"string"},"blob_ref":{"type":"string"},"upload_id":{"type":"string"},"data_base64":{"type":"string"},"name":{"type":"string"},"mime":{"type":"string"},"size":{"type":"integer","minimum":0}}}},"intent":{"type":"string","enum":["auto","open","place","source_layer","develop","catalog","install_preset"]},"catalog_id":{"type":"string"},"scope":{"type":"string","enum":["doc","user"]},"x":{"type":"number"},"y":{"type":"number"},"page_range":{"type":"string"},"dpi":{"type":"number"},"secret_id":{"type":"string"},"async":{"type":"boolean"},"sync_budget_ms":{"type":"integer","minimum":0,"maximum":25000}},"required":["items"]}"#,
+        rio_flags("io.import"),
+    ))
+    v.push(spec_v2(
+        "io.open", .Edit,
+        "Queue opening a file as a document (local sessions only; rules.json is always ignored).",
+        r#"{"type":"object","properties":{"path":{"type":"string","x-bleed-path":"read"},"handle_id":{"type":"integer","minimum":1},"asset_hash":{"type":"string"},"blob_ref":{"type":"string"},"upload_id":{"type":"string"},"data_base64":{"type":"string"},"name":{"type":"string"},"mime":{"type":"string"},"secret_id":{"type":"string"},"async":{"type":"boolean"},"sync_budget_ms":{"type":"integer","minimum":0,"maximum":25000}}}"#,
+        rio_flags("io.open"),
+    ))
+    v.push(spec_v2(
+        "io.place", .Edit,
+        "Queue placing a file into the active document as a layer or source layer (rules.json is always ignored).",
+        r#"{"type":"object","properties":{"path":{"type":"string","x-bleed-path":"read"},"handle_id":{"type":"integer","minimum":1},"asset_hash":{"type":"string"},"blob_ref":{"type":"string"},"upload_id":{"type":"string"},"data_base64":{"type":"string"},"name":{"type":"string"},"mime":{"type":"string"},"parent_id":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"as_source":{"type":"boolean"},"linked":{"type":"boolean"},"page_range":{"type":"string"},"dpi":{"type":"number"},"secret_id":{"type":"string"},"async":{"type":"boolean"},"sync_budget_ms":{"type":"integer","minimum":0,"maximum":25000}}}"#,
+        rio_flags("io.place"),
+    ))
+    v.push(spec_v2(
+        "io.import_notes", .Read,
+        "Return structured and formatted import notes for the active document (local paths are omitted on remote sessions).",
+        r#"{"type":"object","properties":{"severity":{"type":"string","enum":["info","approx","warning","skipped","error"]},"group":{"type":"string","enum":["kept","changed","left_out","failed"]},"limit":{"type":"integer","minimum":1,"maximum":256}}}"#,
+        rio_flags("io.import_notes"),
+    ))
+    v.push(spec_v2(
+        "io.export_dry_run", .Read,
+        "Check an export format and options against the active document and return structured ExportIssue items without exporting or mutating state.",
+        "{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\",\"enum\":$fmt_enum},\"id\":{\"type\":\"string\"},\"page_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"opts\":$opts_schema},\"required\":[\"format\"]}",
+        rio_flags("io.export_dry_run"),
+    ))
+    v.push(spec_v2(
+        "io.export", .Read,
+        "Export the document or a node as bytes (or queue an async export job). Never writes to disk; use io.export_save to write a file.",
+        "{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\",\"enum\":$fmt_enum},\"id\":{\"type\":\"string\"},\"page_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"opts\":$opts_schema,\"async\":{\"type\":\"boolean\"},\"sync_budget_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":25000}},\"required\":[\"format\"]}",
+        rio_flags("io.export"),
+    ))
+    v.push(spec_v2(
+        "io.export_save", .Edit,
+        "Export the document or a node to a local file inside an explicitly granted write root (cannot overwrite files not created by this session).",
+        "{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\",\"enum\":$fmt_enum},\"out_path\":{\"type\":\"string\",\"x-bleed-path\":\"write\"},\"conflict\":$conflict_schema,\"id\":{\"type\":\"string\"},\"page_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"opts\":$opts_schema,\"async\":{\"type\":\"boolean\"},\"sync_budget_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":25000}},\"required\":[\"format\",\"out_path\"]}",
+        rio_flags("io.export_save"),
+    ))
+    v.push(spec_v2(
+        "io.package", .Read,
+        "Queue building a portable document package returned as bytes or blob_ref. Fonts, links, and DCP bundling default off remotely; honors EmbedPolicy. Use io.package_save to write to disk.",
+        r#"{"type":"object","properties":{"include_fonts":{"type":"boolean"},"include_links":{"type":"boolean"},"include_icc":{"type":"boolean"},"include_dcp":{"type":"boolean"},"include_report":{"type":"boolean"},"async":{"type":"boolean"},"sync_budget_ms":{"type":"integer","minimum":0,"maximum":25000}}}"#,
+        rio_flags("io.package"),
+    ))
+    v.push(spec_v2(
+        "io.package_save", .Edit,
+        "Queue writing a portable document package to out_path or out_dir inside an explicitly granted write root (honors EmbedPolicy; no overwrite of non-session files).",
+        "{\"type\":\"object\",\"properties\":{\"out_path\":{\"type\":\"string\",\"x-bleed-path\":\"write\"},\"out_dir\":{\"type\":\"string\",\"x-bleed-path\":\"write\"},\"conflict\":$conflict_schema,\"include_fonts\":{\"type\":\"boolean\"},\"include_links\":{\"type\":\"boolean\"},\"include_icc\":{\"type\":\"boolean\"},\"include_dcp\":{\"type\":\"boolean\"},\"include_report\":{\"type\":\"boolean\"},\"async\":{\"type\":\"boolean\"},\"sync_budget_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":25000}}}",
+        rio_flags("io.package_save"),
+    ))
+    v.push(spec_v2(
+        "io.save_for_web", .Read,
+        "Export a web-ready image or SVG as bytes (or queue an async job). Never writes to disk; use io.save_for_web_file to write a file.",
+        r#"{"type":"object","properties":{"id":{"type":"string"},"format":{"type":"string","enum":["png8","png24","jpeg","webp","avif","gif","svg"]},"quality":{"type":"integer","minimum":1,"maximum":100},"colors":{"type":"integer","minimum":2,"maximum":256},"dither":{"type":"boolean"},"progressive":{"type":"boolean"},"convert_srgb":{"type":"boolean"},"strip_meta":{"type":"boolean"},"target_kb":{"type":"integer","minimum":1},"slices":{"type":"boolean"},"async":{"type":"boolean"},"sync_budget_ms":{"type":"integer","minimum":0,"maximum":25000}},"required":["format"]}"#,
+        rio_flags("io.save_for_web"),
+    ))
+    v.push(spec_v2(
+        "io.save_for_web_file", .Edit,
+        "Export a web-ready image or SVG to a local file inside an explicitly granted write root (no overwrite of non-session files).",
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"png8\",\"png24\",\"jpeg\",\"webp\",\"avif\",\"gif\",\"svg\"]},\"out_path\":{\"type\":\"string\",\"x-bleed-path\":\"write\"},\"conflict\":$conflict_schema,\"quality\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"colors\":{\"type\":\"integer\",\"minimum\":2,\"maximum\":256},\"dither\":{\"type\":\"boolean\"},\"progressive\":{\"type\":\"boolean\"},\"convert_srgb\":{\"type\":\"boolean\"},\"strip_meta\":{\"type\":\"boolean\"},\"target_kb\":{\"type\":\"integer\",\"minimum\":1},\"slices\":{\"type\":\"boolean\"},\"async\":{\"type\":\"boolean\"},\"sync_budget_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":25000}},\"required\":[\"format\",\"out_path\"]}",
+        rio_flags("io.save_for_web_file"),
+    ))
+    v.push(spec_v2(
+        "io.upload_begin", .Edit,
+        "Start a chunked upload session for inputs larger than the 24 MiB inline base64 limit (rules.json is rejected).",
+        r#"{"type":"object","properties":{"name":{"type":"string"},"total_bytes":{"type":"integer","minimum":1},"mime":{"type":"string"},"sha256":{"type":"string"}},"required":["name","total_bytes"]}"#,
+        rio_flags("io.upload_begin"),
+    ))
+    v.push(spec_v2(
+        "io.upload_chunk", .Edit,
+        "Append the next sequential chunk (up to 4 MiB raw) to an owned chunked upload session.",
+        r#"{"type":"object","properties":{"upload_id":{"type":"string"},"index":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"data_base64":{"type":"string"},"sha256":{"type":"string"}},"required":["upload_id","index","offset","data_base64"]}"#,
+        rio_flags("io.upload_chunk"),
+    ))
+    v.push(spec_v2(
+        "io.upload_finish", .Edit,
+        "Finalize an owned chunked upload session once all bytes have been received and sniff its header.",
+        r#"{"type":"object","properties":{"upload_id":{"type":"string"}},"required":["upload_id"]}"#,
+        rio_flags("io.upload_finish"),
+    ))
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn rio_is_export_format(fmt: str) -> bool {
+    match fmt {
+        "bleed" | "psd" | "psb" | "pdf" | "pdfx1a" | "pdfx3" | "pdfx4" |
+        "svg" | "svgz" | "eps" | "ai" | "dxf" |
+        "png" | "jpeg" | "webp" | "avif" | "jxl" |
+        "tiff" | "exr" | "hdr" | "dng" | "tga" | "bmp" | "ico" | "qoi" => true,
+        _ => false,
+    }
+}
+
+priv fn rio_is_web_format(fmt: str) -> bool {
+    match fmt {
+        "png8" | "png24" | "jpeg" | "webp" | "avif" | "gif" | "svg" => true,
+        _ => false,
+    }
+}
+
+priv fn rio_export_lane(fmt: str) -> WorkerLane {
+    match fmt {
+        "pdf" | "pdfx1a" | "pdfx3" | "pdfx4" | "svg" | "svgz" | "eps" | "ai" | "dxf" => .Vector,
+        "dng" => .Raw,
+        _ => .Codec,
+    }
+}
+
+priv fn rio_host_supports_format(fmt: str, ctx: AgentCtx) -> bool {
+    if !ctx.has_io_caps { return true }
+    for i in 0u64..ctx.io_export_formats.len() {
+        if std.text.ascii_lower_str(ctx.io_export_formats[i].trim()) == fmt { return true }
+    }
+    false
+}
+
+priv fn rio_check_cmd_cap(canon: str, ctx: AgentCtx) -> Result<(), RpcErr> {
+    if !ctx.has_io_caps { return .Ok(()) }
+    for i in 0u64..ctx.io_supported_cmds.len() {
+        if ctx.io_supported_cmds[i] == canon { return .Ok(()) }
+    }
+    .Err(err_hint("unsupported_on_host", "Command '$canon' is not supported on this host.", "cmd", "Run this command from a host that supports it, such as the local bleed CLI."))
+}
+
+priv fn rio_check_format_cap(fmt: str, ctx: AgentCtx) -> Result<(), RpcErr> {
+    if fmt == "jxl" && !ctx.has_jxl_codec {
+        return .Err(err_hint("unsupported_format", "JPEG XL (jxl) is not available on this host.", "format", "Choose png, webp, tiff, or exr, or run on a host with JPEG XL support."))
+    }
+    if fmt == "avif" && !ctx.has_avif_codec {
+        return .Err(err_hint("unsupported_format", "AVIF is not available on this host.", "format", "Choose webp, png, or jpeg."))
+    }
+    if !rio_host_supports_format(fmt, ctx) {
+        return .Err(err_hint("unsupported_format", "Export format '$fmt' is not supported on this host.", "format", "Call io.export_dry_run or choose a format supported by this host."))
+    }
+    .Ok(())
+}
+
+priv fn rio_parse_zone(s: str) -> Option<codec.DropZone> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "home" => .Some(.Home),
+        "canvas" | "" => .Some(.Canvas),
+        "tab_bar" => .Some(.TabBar),
+        "fill_well" => .Some(.FillWell),
+        "layer_row" => .Some(.LayerRow),
+        "preset_panel" => .Some(.PresetPanel),
+        "library" => .Some(.Library),
+        "develop" => .Some(.Develop),
+        _ => .None,
+    }
+}
+
+priv fn rio_drop_caps(ctx: AgentCtx, trust: HostTrust) -> codec.DropCaps {
+    codec.DropCaps {
+        is_desktop: ctx.is_desktop,
+        has_live_folder: ctx.has_live_folder && trust.is_local_host(),
+        has_fs_handle_drop: trust.is_local_host(),
+        has_heic_codec: ctx.has_heic_codec || ctx.limit_sample.has_heic_codec,
+        has_avif_codec: ctx.has_avif_codec,
+        has_jxl_codec: ctx.has_jxl_codec,
+        allow_global_install: trust.is_local_host() || ctx.human_confirmed_global,
+    }
+}
+
+priv fn rio_intake_kind_for_sniff(sn: codec.SniffResult) -> limits.IntakeKind {
+    if sn.kind.is_raw() { return .Raw }
+    if sn.format == "heic" || sn.format == "heif" { return .Heic }
+    if sn.format == "bleed" { return .Bleed }
+    if sn.format == "svg" || sn.format == "svgz" || sn.format == "pdf" || sn.format == "ai" || sn.format == "eps" || sn.format == "dxf" {
+        return .Vector
+    }
+    if sn.kind.is_layered_or_vector_doc() || sn.is_layered_tiff { return .Layered }
+    if sn.kind.is_image() { return .FlatRaster }
+    .Unknown
+}
+
+priv fn rio_decode_inline_b64(raw: str, max_bytes: u64) -> Result<Vec<u8>, RpcErr> {
+    if raw.len() > IO_MAX_INLINE_B64_CHARS {
+        return .Err(err_hint("payload_too_large", "Inline data_base64 exceeds the 24 MiB limit.", "data_base64", "Use io.upload_begin/io.upload_chunk/io.upload_finish, blob_ref, or a local path."))
+    }
+    let bytes = rp_decode_base64(raw)?
+    if bytes.len() > max_bytes {
+        return .Err(err_hint("payload_too_large", "Decoded payload (${bytes.len()} bytes) exceeds limit of $max_bytes bytes.", "data_base64", "Use chunked upload (io.upload_begin) or a local session."))
+    }
+    .Ok(move bytes)
+}
+
+priv fn rio_has_source(n: std.json.DocNode) -> bool {
+    j_has_non_null(n, "path")
+        || j_has_non_null(n, "handle_id")
+        || j_has_non_null(n, "asset_hash")
+        || j_has_non_null(n, "blob_ref")
+        || j_has_non_null(n, "upload_id")
+        || j_has_non_null(n, "data_base64")
+}
+
+priv fn rio_validate_upload_ref(n: std.json.DocNode, ctx: AgentCtx, sessions: SessionStore) -> Result<(), RpcErr> {
+    let .Some(uid) = j_str(n, "upload_id") else { return .Ok(()) }
+    let t = uid.trim()
+    if t.is_empty() { return .Err(bad_args("'upload_id' must not be empty")) }
+    let .Some(ui) = sessions.uploads.find_owned(t, ctx.agent_sid, sessions.doc_gen) else {
+        return .Err(not_found("Upload session not found: $t"))
+    }
+    if !sessions.uploads.items[ui].finished {
+        return .Err(bad_args("Upload session '$t' is not finished; call io.upload_finish first."))
+    }
+    .Ok(())
+}
+
+priv fn rio_collect_restricted_profiles(d: doc.Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.ext is .Some(db) && !db.is_empty() {
+        let e = db.view()
+        if !e.setup.profile.embed_policy.can_embed_when_used() {
+            let tag = if !e.setup.profile.name.is_empty() { e.setup.profile.name.clone() } else { e.setup.profile.sha256.clone() }
+            if !tag.is_empty() && !out.contains(tag) { out.push(tag) }
+        }
+        if e.setup.output_intent is .Some(oi) && !oi.profile.embed_policy.can_embed_when_used() {
+            let tag = if !oi.profile.name.is_empty() { oi.profile.name.clone() } else { oi.profile.sha256.clone() }
+            if !tag.is_empty() && !out.contains(tag) { out.push(tag) }
+        }
+        let dvals = e.develop.values_view()
+        for i in 0u64..dvals.len() {
+            if !dvals[i].dcp_asset.is_empty() && !dvals[i].dcp_embed_policy.can_embed_when_used() {
+                let h = dvals[i].dcp_asset.clone()
+                if !out.contains(h) { out.push(h) }
+            }
+        }
+        for i in 0u64..e.develop_presets.len() {
+            let dp = e.develop_presets[i]
+            if !dp.dcp_asset.is_empty() && !dp.embed_policy.can_embed_when_used() {
+                let h = dp.dcp_asset.clone()
+                if !out.contains(h) { out.push(h) }
+            }
+        }
+    }
+    out
+}
+
+priv fn rio_target_ids(d: doc.Doc, mut ctx: AgentCtx, p: std.json.DocNode) -> Result<Vec<geom.NodeId>, RpcErr> {
+    let ids: Vec<geom.NodeId> = []
+    if j_opt_id(p, "id")? is .Some(id) {
+        let .Some(ni) = d.idx_of(id) else { return .Err(not_found("Node not found: ${id.to_key()}")) }
+        if d.nodes[ni].deleted { return .Err(not_found("Node not found: ${id.to_key()}")) }
+        ids.push(id)
+        return .Ok(move ids)
+    }
+    if p.get("page_ids") is .Some(pv) && !pv.is_null() {
+        if !pv.is_array() { return .Err(bad_args("'page_ids' must be an array of strings")) }
+        for i in 0u64..pv.len() {
+            let .Some(el) = pv.at(i) else { continue }
+            let .Some(pid) = j_node_id_val(el) else { return .Err(bad_args("Invalid page ID at page_ids[$i]")) }
+            let .Some(pi) = d.idx_of(pid) else { return .Err(not_found("Page not found: ${pid.to_key()}")) }
+            if d.nodes[pi].deleted || !(d.nodes[pi].kind is .Page) {
+                return .Err(not_found("Page not found: ${pid.to_key()}"))
+            }
+            for k in 0u64..d.nodes[pi].children.len() {
+                ids.push(d.nodes[pi].children[k])
+            }
+        }
+        return .Ok(move ids)
+    }
+    let pid = ensure_active_page(d, mut ctx)
+    if d.idx_of(pid) is .Some(pi) {
+        for k in 0u64..d.nodes[pi].children.len() {
+            ids.push(d.nodes[pi].children[k])
+        }
+    }
+    .Ok(move ids)
+}
+
+priv fn rio_eval_export_issues(
+    d: doc.Doc,
+    fmt: str,
+    p: std.json.DocNode,
+    ctx: AgentCtx,
+    sessions: SessionStore,
+    target_ids: [geom.NodeId],
+) -> (Vec<doc.ExportIssue>, bool) {
+    let b = codec.ExportIssueBuilder.new()
+    let opts_opt: Option<std.json.DocNode> = if p.get("opts") is .Some(ov) && ov.is_object() { .Some(ov) } else { .None }
+    let icc_embed = if opts_opt is .Some(ov) { j_bool(ov, "icc_embed") ?? true } else { true }
+    let strip_gps = if opts_opt is .Some(ov) { j_bool(ov, "strip_gps") ?? false } else { false }
+    let pdf_std = if opts_opt is .Some(ov) { std.text.ascii_lower_str((j_str(ov, "pdf_std") ?? "").trim()) } else { "" }
+
+    if (fmt == "jxl" && !ctx.has_jxl_codec) || (fmt == "avif" && !ctx.has_avif_codec) || !rio_host_supports_format(fmt, ctx) {
+        b.push_args(.Error, codec.EXP_FORMAT_UNAVAILABLE, [fmt.clone()])
+    }
+
+    let is_flat_raster = match fmt {
+        "png" | "jpeg" | "webp" | "avif" | "jxl" | "exr" | "hdr" | "tga" | "bmp" | "ico" | "qoi" => true,
+        _ => false,
+    }
+    if is_flat_raster && target_ids.len() > 1u64 {
+        b.push_code(.Info, codec.EXP_LAYERS_FLATTENED)
+    }
+    if fmt == "jpeg" || fmt == "bmp" || fmt == "hdr" {
+        b.push_code(.Warning, codec.EXP_ALPHA_DROPPED)
+    }
+    if (fmt == "exr" || fmt == "hdr") && !d.color_space.is_linear() {
+        b.push_code(.Approx, codec.EXP_COLOR_LINEAR_ONLY)
+    }
+    if fmt == "dxf" {
+        b.push_code(.Approx, codec.EXP_DXF_OUTLINES_ONLY)
+    }
+    if fmt == "ai" {
+        b.push_code(.Info, codec.EXP_AI_OCG_NO_ROUNDTRIP)
+    }
+    if fmt == "psd" && !target_ids.is_empty() {
+        let br = d.bounds_of(target_ids)
+        if br.w > 30_000.0 || br.h > 30_000.0 {
+            b.push_code(.Error, codec.EXP_SIZE_PSD_LIMIT)
+        }
+    }
+    let is_x1a = fmt == "pdfx1a" || (fmt == "pdf" && pdf_std == "x1a")
+    let is_pdfx = is_x1a || fmt == "pdfx3" || fmt == "pdfx4" || (fmt == "pdf" && (pdf_std == "x3" || pdf_std == "x4"))
+    if is_x1a {
+        b.push_code(.Approx, codec.EXP_PDF_X1A_FLATTEN)
+    }
+
+    let has_output_intent = false
+    let has_raw_dev = false
+    if d.ext is .Some(db) && !db.is_empty() {
+        let e = db.view()
+        has_output_intent = e.setup.output_intent is .Some(_)
+        has_raw_dev = !e.develop.is_empty()
+        let rgb_only = match fmt {
+            "png" | "webp" | "avif" | "svg" | "svgz" | "exr" | "hdr" | "bmp" | "ico" | "qoi" | "tga" | "dxf" => true,
+            _ => false,
+        }
+        if e.setup.color_mode is .Cmyk && rgb_only {
+            b.push_code(.Warning, codec.EXP_COLOR_CMYK_UNSUPPORTED)
+        }
+        let supports_spot = fmt == "bleed" || fmt == "psd" || fmt == "psb" || fmt == "pdf" || is_pdfx || fmt == "eps" || fmt == "ai" || fmt == "tiff"
+        if !e.spot_inks.is_empty() && !supports_spot {
+            b.push_code(.Approx, codec.EXP_COLOR_SPOT_CONVERTED)
+        }
+        let is_8bit_only = match fmt {
+            "jpeg" | "webp" | "bmp" | "ico" | "qoi" | "tga" => true,
+            _ => false,
+        }
+        if e.setup.bit_depth.bits() > 8u32 && is_8bit_only {
+            b.push_args(.Warning, codec.EXP_DEPTH_REDUCED, [e.setup.bit_depth.tag(), "u8"])
+        }
+        if icc_embed && !e.setup.profile.embed_policy.can_embed_when_used() {
+            b.push_code(.Warning, codec.EXP_COLOR_PROFILE_RESTRICTED)
+        }
+        let trust = pg_trust_for(ctx, sessions)
+        let grant = pg_grant_for(ctx, sessions)
+        if e.metadata.has_gps && (strip_gps || should_strip_catalog_private(trust, grant)) {
+            b.push_code(.Info, codec.EXP_META_GPS_STRIPPED)
+        }
+    }
+    if is_pdfx && !has_output_intent {
+        b.push_code(.Warning, codec.EXP_PDF_OUTPUT_INTENT_MISSING)
+    }
+    if fmt == "dng" && !has_raw_dev {
+        b.push_code(.Warning, codec.EXP_DNG_RAW_ONLY)
+    }
+    let trunc = b.is_truncated()
+    (b.finish(), trunc)
+}
+
+priv fn rio_encode_export_issues_formatted(issues: [doc.ExportIssue]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + issues.len() * 96u64)
+    out.push_byte('[')
+    for i in 0u64..issues.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let fi = commands.format_export_issue_detail(issues[i])
+        out.push_str("{\"severity\":"); doc.push_json_str(mut out, issues[i].severity.tag())
+        out.push_str(",\"code\":"); doc.push_json_str(mut out, issues[i].code)
+        out.push_str(",\"group\":"); doc.push_json_str(mut out, fi.group.tag())
+        out.push_str(",\"text\":"); doc.push_json_str(mut out, fi.text)
+        if !fi.action.is_empty() {
+            out.push_str(",\"action\":"); doc.push_json_str(mut out, fi.action)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn rio_encode_inline_export(fmt: str, mime: str, bytes: [u8], issues: [doc.ExportIssue], trust: HostTrust) -> Result<str, RpcErr> {
+    if !trust.is_local_host() && bytes.len() > IO_MAX_INLINE_BYTES {
+        return .Err(err_hint(
+            "payload_too_large",
+            "Exported $fmt (${bytes.len()} bytes) exceeds the 24 MiB inline limit.",
+            "format",
+            "Use the local bleed CLI or desktop app with io.export_save for large exports.",
+        ))
+    }
+    if bytes.len() > IO_MAX_INLINE_BYTES {
+        return .Err(err_hint(
+            "payload_too_large",
+            "Exported $fmt (${bytes.len()} bytes) exceeds the 24 MiB inline base64 limit.",
+            "format",
+            "Call io.export_save with out_path to stream directly to disk.",
+        ))
+    }
+    let sha = std.enc.hex_32(std.crypto.sha256(bytes))
+    let b64 = std.enc.base64_str(bytes, .Standard)
+    let warn_json = codec.encode_export_issues_json(issues)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + warn_json.len() + 256u64)
+    out.push_str("{\"format\":"); doc.push_json_str(mut out, fmt)
+    out.push_str(",\"mime\":"); doc.push_json_str(mut out, mime)
+    out.push_str(",\"bytes\":"); out.push_u64(bytes.len())
+    out.push_str(",\"sha256\":"); doc.push_json_str(mut out, sha)
+    out.push_str(",\"data_base64\":"); doc.push_json_str(mut out, b64)
+    out.push_str(",\"warnings\":"); out.push_str(warn_json)
+    out.push_byte('}')
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn rio_encode_probe_result(
+    name: str,
+    mime: str,
+    size: u64,
+    probed: bool,
+    move head: Vec<u8>,
+    zone: codec.DropZone,
+    ctx: AgentCtx,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    sessions: SessionStore,
+    trust: HostTrust,
+) -> str {
+    let safe_name = if name.is_empty() { "unnamed" } else { name.clone() }
+    let entry = codec.DropEntry {
+        handle_id: 1u64,
+        rel_path: safe_name,
+        size,
+        mime: mime.clone(),
+        is_dir: false,
+        probed,
+        head,
+    }
+    let dctx = codec.DropContext {
+        batch_id: 0u64,
+        zone,
+        caps: rio_drop_caps(ctx, trust),
+    }
+    let plan = codec.plan_drop([entry], dctx)
+    let item = if !plan.items.is_empty() { plan.items[0u64].clone() } else { codec.RoutedItem {} }
+    let sn = item.sniff
+    let rules_ignored = pg_is_rules_json_name(name) || (item.block_reason is .RulesIgnored)
+    let s = rs_effective_sample(ctx, d, store)
+    let prof = ctx.limit_profile
+    if ctx.is_desktop { prof.is_desktop = true }
+    let hf = limits.HeadFacts {
+        kind: rio_intake_kind_for_sniff(sn),
+        w: sn.width,
+        h: sn.height,
+        file_bytes: size,
+        can_page: sn.stream,
+    }
+    let est = limits.estimate_open(hf, s)
+    let gd = limits.guard_decision(est, s, prof, sessions.limit_prefs)
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"format\":"); doc.push_json_str(mut out, sn.format)
+    out.push_str(",\"category\":"); doc.push_json_str(mut out, sn.category.tag())
+    out.push_str(",\"ext\":"); doc.push_json_str(mut out, sn.ext)
+    out.push_str(",\"mime\":"); doc.push_json_str(mut out, sn.mime)
+    out.push_str(",\"probed\":"); push_bool_json(mut out, sn.probed)
+    out.push_str(",\"magic_matched\":"); push_bool_json(mut out, sn.magic_matched)
+    out.push_str(",\"ext_mismatch\":"); push_bool_json(mut out, sn.ext_mismatch)
+    out.push_str(",\"w\":"); out.push_u64(sn.width.to_u64())
+    out.push_str(",\"h\":"); out.push_u64(sn.height.to_u64())
+    out.push_str(",\"size\":"); out.push_u64(size)
+    out.push_str(",\"stream\":"); push_bool_json(mut out, item.stream)
+    out.push_str(",\"via_file_handle\":"); push_bool_json(mut out, item.via_file_handle)
+    out.push_str(",\"needs_more_bytes\":"); push_bool_json(mut out, sn.needs_more_bytes)
+    out.push_str(",\"needs_worker_confirm\":"); push_bool_json(mut out, sn.needs_worker_confirm)
+    out.push_str(",\"route\":"); doc.push_json_str(mut out, item.action.tag())
+    out.push_str(",\"prompt\":"); doc.push_json_str(mut out, plan.prompt.tag())
+    out.push_str(",\"block_reason\":"); doc.push_json_str(mut out, item.block_reason.tag())
+    out.push_str(",\"mod_id\":"); out.push_u64(item.mod_id.to_u64())
+    out.push_str(",\"rules_ignored\":"); push_bool_json(mut out, rules_ignored)
+    out.push_str(",\"estimate\":"); rs_push_estimate_json(mut out, est)
+    out.push_str(",\"blocked\":"); push_bool_json(mut out, gd.blocked || (item.action is .Blocked))
+    out.push_str(",\"guard_reason\":"); doc.push_json_str(mut out, rs_reason_tag(gd.reason))
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn rio_validate_web_opts(p: std.json.DocNode, ctx: AgentCtx) -> Result<str, RpcErr> {
+    let .Some(fmt_raw) = j_str(p, "format") else { return .Err(bad_args("Missing required 'format'")) }
+    let fmt = std.text.ascii_lower_str(fmt_raw.trim())
+    if !rio_is_web_format(fmt) {
+        return .Err(bad_args("Invalid save_for_web format: '$fmt'"))
+    }
+    rio_check_format_cap(fmt, ctx)?
+    if j_u32(p, "quality") is .Some(q) && (q == 0u32 || q > 100u32) {
+        return .Err(bad_args("'quality' must be in 1..100"))
+    }
+    if j_u32(p, "colors") is .Some(c) && (c < 2u32 || c > 256u32) {
+        return .Err(bad_args("'colors' must be in 2..256"))
+    }
+    .Ok(fmt)
+}
+
+priv fn rio_build_package_params(p: std.json.DocNode, d: doc.Doc, trust: HostTrust) -> Result<(str, str), RpcErr> {
+    let is_local = trust.is_local_host()
+    // C-C2: include_fonts, include_links, and DCP bundling default OFF remotely.
+    let inc_fonts = j_bool(p, "include_fonts") ?? is_local
+    let inc_links = j_bool(p, "include_links") ?? is_local
+    let inc_dcp = j_bool(p, "include_dcp") ?? is_local
+    let inc_icc = j_bool(p, "include_icc") ?? true
+    let inc_report = j_bool(p, "include_report") ?? true
+    if !is_local && inc_links {
+        return .Err(err_hint("local_only", "Bundling linked local files is not allowed from a remote or browser-local session.", "include_links", "Set include_links: false or run from a local session."))
+    }
+    let skipped = rio_collect_restricted_profiles(d)
+    let sk = std.bytes.Bytes.with_capacity(64u64 + skipped.len() * 48u64)
+    sk.push_byte('[')
+    for i in 0u64..skipped.len() {
+        if i > 0u64 { sk.push_byte(',') }
+        doc.push_json_str(mut sk, skipped[i])
+    }
+    sk.push_byte(']')
+    let sk_json = std.bytes.Bytes.into_str_lossy(move sk)
+
+    let pj = std.bytes.Bytes.with_capacity(256u64 + sk_json.len())
+    pj.push_str("{\"include_fonts\":"); push_bool_json(mut pj, inc_fonts)
+    pj.push_str(",\"open_license_fonts_only\":true")
+    pj.push_str(",\"include_links\":"); push_bool_json(mut pj, inc_links)
+    pj.push_str(",\"include_icc\":"); push_bool_json(mut pj, inc_icc)
+    pj.push_str(",\"include_dcp\":"); push_bool_json(mut pj, inc_dcp)
+    pj.push_str(",\"include_report\":"); push_bool_json(mut pj, inc_report)
+    pj.push_str(",\"enforce_embed_policy\":true")
+    pj.push_str(",\"skipped_profiles\":"); pj.push_str(sk_json)
+    if j_str(p, "out_path") is .Some(op) {
+        pj.push_str(",\"out_path\":"); doc.push_json_str(mut pj, op)
+    }
+    if j_str(p, "out_dir") is .Some(od) {
+        pj.push_str(",\"out_dir\":"); doc.push_json_str(mut pj, od)
+    }
+    if j_str(p, "conflict") is .Some(cf) {
+        pj.push_str(",\"conflict\":"); doc.push_json_str(mut pj, std.text.ascii_lower_str(cf.trim()))
+    }
+    pj.push_byte('}')
+    let f_s = if inc_fonts { "true" } else { "false" }
+    let l_s = if inc_links { "true" } else { "false" }
+    let d_s = if inc_dcp { "true" } else { "false" }
+    let extra = "\"include_fonts\":$f_s,\"include_links\":$l_s,\"include_dcp\":$d_s,\"open_license_fonts_only\":true,\"skipped_profiles\":$sk_json"
+    .Ok((std.bytes.Bytes.into_str_lossy(move pj), extra))
+}
+
+// ============================================================================
+// Dispatcher
+// ============================================================================
+
+priv fn rio_exec(
+    canon: str,
+    p: std.json.DocNode,
+    checked_paths: Vec<CheckedPath>,
+    mut ctx: AgentCtx,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    mut sessions: SessionStore,
+) -> Result<CmdOut, RpcErr> {
+    let trust = pg_trust_for(ctx, sessions)
+    match canon {
+        "io.inspect" => {
+            let zone_s = j_str(p, "zone") ?? "canvas"
+            let .Some(zone) = rio_parse_zone(zone_s) else {
+                return .Err(bad_args("Invalid zone: '$zone_s'"))
+            }
+            let detach = j_bool(p, "async") ?? false
+            let name = (j_str(p, "name") ?? "").trim()
+            let mime = (j_str(p, "mime") ?? "").trim()
+            let has_ext_src = j_has_non_null(p, "path") || j_has_non_null(p, "handle_id")
+                || j_has_non_null(p, "asset_hash") || j_has_non_null(p, "blob_ref")
+                || j_has_non_null(p, "upload_id")
+            if j_has_non_null(p, "upload_id") {
+                rio_validate_upload_ref(p, ctx, sessions)?
+            }
+            if !has_ext_src && !detach && j_str(p, "data_base64") is .Some(b64) {
+                let bytes = rio_decode_inline_b64(b64, IO_MAX_INLINE_BYTES)?
+                let sz = j_u64(p, "size") ?? bytes.len()
+                let head_n = if bytes.len() > codec.DROP_EAGER_HEAD_BYTES { codec.DROP_EAGER_HEAD_BYTES } else { bytes.len() }
+                let head: Vec<u8> = Vec.with_capacity(head_n)
+                for i in 0u64..head_n { head.push(bytes[i]) }
+                let j = rio_encode_probe_result(name, mime, sz, true, move head, zone, ctx, d, store, sessions, trust)
+                return .Ok(out_ro(move j))
+            }
+            if !has_ext_src && !detach && !j_has_non_null(p, "data_base64") {
+                if name.is_empty() {
+                    return .Err(bad_args("io.inspect requires one of path, handle_id, asset_hash, blob_ref, upload_id, data_base64, or name"))
+                }
+                let sz = j_u64(p, "size") ?? 0u64
+                let j = rio_encode_probe_result(name, mime, sz, false, [], zone, ctx, d, store, sessions, trust)
+                return .Ok(out_ro(move j))
+            }
+            if !rio_has_source(p) && name.is_empty() {
+                return .Err(bad_args("io.inspect requires a source (path, handle_id, asset_hash, blob_ref, upload_id, or data_base64)"))
+            }
+            rio_check_cmd_cap("io.inspect", ctx)?
+            let lane: WorkerLane = if j_has_non_null(p, "path") || j_has_non_null(p, "handle_id") { .HostIo } else { .Codec }
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.inspect", lane, .Read, false,
+                "probe", p.encode(), p, "", checked_paths, [], [],
+            )?
+            .Ok(out_ro(encode_queued_job_json(pj, "probe")))
+        }
+        "io.import" => {
+            rio_check_cmd_cap("io.import", ctx)?
+            let .Some(items) = p.get("items") else { return .Err(bad_args("Missing required 'items' array")) }
+            if !items.is_array() || items.len() == 0u64 {
+                return .Err(bad_args("'items' must be a non-empty array"))
+            }
+            if items.len() > IO_MAX_IMPORT_ITEMS {
+                return .Err(bad_args("'items' exceeds maximum of $IO_MAX_IMPORT_ITEMS entries"))
+            }
+            let intent = std.text.ascii_lower_str((j_str(p, "intent") ?? "auto").trim())
+            match intent {
+                "auto" | "open" | "place" | "source_layer" | "develop" | "catalog" | "install_preset" => {}
+                _ => return .Err(bad_args("Invalid import intent: '$intent'")),
+            }
+            if j_str(p, "scope") is .Some(sc_raw) {
+                let sc = std.text.ascii_lower_str(sc_raw.trim())
+                if sc != "doc" && sc != "user" { return .Err(bad_args("'scope' must be 'doc' or 'user'")) }
+            }
+            let rb = codec.ImportReportBuilder.new("batch", "", 0u64)
+            let ignored_rules: u32 = 0u32
+            let accepted: u32 = 0u32
+            for i in 0u64..items.len() {
+                let .Some(el) = items.at(i) else { return .Err(bad_args("Invalid item at items[$i]")) }
+                if !el.is_object() { return .Err(bad_args("'items[$i]' must be an object")) }
+                if !rio_has_source(el) {
+                    return .Err(bad_args("'items[$i]' requires a source (path, handle_id, asset_hash, blob_ref, upload_id, or data_base64)"))
+                }
+                if j_has_non_null(el, "upload_id") {
+                    rio_validate_upload_ref(el, ctx, sessions)?
+                }
+                if j_str(el, "data_base64") is .Some(b64) {
+                    let _ = rio_decode_inline_b64(b64, IO_MAX_INLINE_BYTES)?
+                }
+                let nm = j_str(el, "name") ?? ""
+                let pt = j_str(el, "path") ?? ""
+                if pg_is_rules_json_name(nm) || pg_is_rules_json_name(pt) {
+                    // RED-18: never load rules.json from any imported or untrusted input.
+                    ignored_rules += 1u32
+                    rb.add_skipped(1u32)
+                    rb.push_code(.Warning, codec.IMP_SECURITY_RULES_IGNORED)
+                } else {
+                    accepted += 1u32
+                }
+            }
+            let rep = rb.finish()
+            let rep_json = codec.encode_import_report_json(rep, trust.is_local_host())
+            if accepted == 0u32 {
+                // Every supplied item was rules.json (RED-18); nothing to enqueue.
+                return .Ok(out_ro("{\"queued\":false,\"intent\":${doc.json_escape(intent)},\"item_count\":0,\"ignored_rules\":$ignored_rules,\"report\":$rep_json}"))
+            }
+            let cat_id = if intent == "catalog" {
+                let c = (j_str(p, "catalog_id") ?? ctx.active_catalog_id).trim()
+                if c.is_empty() {
+                    if pg_grant_for(ctx, sessions) is .Some(g) { g.catalog_id } else { "" }
+                } else { c }
+            } else { "" }
+            let lane: WorkerLane = if intent == "catalog" {
+                .Catalog
+            } else if intent == "develop" {
+                .Raw
+            } else if !checked_paths.is_empty() {
+                .HostIo
+            } else {
+                .Codec
+            }
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.import", lane, .Edit,
+                intent != "open", "import", p.encode(), p, cat_id, checked_paths, [], [],
+            )?
+            let extra = "\"intent\":${doc.json_escape(intent)},\"item_count\":$accepted,\"ignored_rules\":$ignored_rules,\"ignore_rules_json\":true,\"report\":$rep_json"
+            .Ok(out_ro(encode_queued_job_json(pj, "import", extra)))
+        }
+        "io.open" => {
+            rio_check_cmd_cap("io.open", ctx)?
+            if !rio_has_source(p) {
+                return .Err(bad_args("io.open requires a source (path, handle_id, asset_hash, blob_ref, upload_id, or data_base64)"))
+            }
+            if j_has_non_null(p, "upload_id") {
+                rio_validate_upload_ref(p, ctx, sessions)?
+            }
+            if j_str(p, "data_base64") is .Some(b64) {
+                let _ = rio_decode_inline_b64(b64, IO_MAX_INLINE_BYTES)?
+            }
+            if pg_is_rules_json_name(j_str(p, "name") ?? "") || pg_is_rules_json_name(j_str(p, "path") ?? "") {
+                return .Err(err_hint("refused", "rules.json cannot be opened or imported by an agent (design rules are human-only).", "name", codec.IMP_SECURITY_RULES_IGNORED))
+            }
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.open", .HostIo, .Edit, false,
+                "open", p.encode(), p, "", checked_paths, [], [],
+            )?
+            .Ok(out_ro(encode_queued_job_json(pj, "open", "\"ignore_rules_json\":true")))
+        }
+        "io.place" => {
+            rio_check_cmd_cap("io.place", ctx)?
+            if !rio_has_source(p) {
+                return .Err(bad_args("io.place requires a source (path, handle_id, asset_hash, blob_ref, upload_id, or data_base64)"))
+            }
+            let linked = j_bool(p, "linked") ?? false
+            if linked && !trust.is_local_host() {
+                return .Err(err_hint("local_only", "Placing a linked local file requires a local desktop or CLI session.", "linked", "Omit linked or set linked: false to embed."))
+            }
+            if linked && !j_has_non_null(p, "path") {
+                return .Err(bad_args("linked: true requires a local 'path'"))
+            }
+            if j_has_non_null(p, "upload_id") {
+                rio_validate_upload_ref(p, ctx, sessions)?
+            }
+            if j_str(p, "data_base64") is .Some(b64) {
+                let _ = rio_decode_inline_b64(b64, IO_MAX_INLINE_BYTES)?
+            }
+            if pg_is_rules_json_name(j_str(p, "name") ?? "") || pg_is_rules_json_name(j_str(p, "path") ?? "") {
+                return .Err(err_hint("refused", "rules.json cannot be placed or imported by an agent (design rules are human-only).", "name", codec.IMP_SECURITY_RULES_IGNORED))
+            }
+            if j_opt_id(p, "parent_id")? is .Some(pid) {
+                let .Some(pi) = d.idx_of(pid) else { return .Err(not_found("Parent node not found: ${pid.to_key()}")) }
+                if d.nodes[pi].deleted { return .Err(not_found("Parent node not found: ${pid.to_key()}")) }
+            }
+            let lane: WorkerLane = if !checked_paths.is_empty() { .HostIo } else { .Codec }
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.place", lane, .Edit, true,
+                "place", p.encode(), p, "", checked_paths, [], [],
+            )?
+            .Ok(out_ro(encode_queued_job_json(pj, "place", "\"ignore_rules_json\":true")))
+        }
+        "io.import_notes" => {
+            let sev_q = std.text.ascii_lower_str((j_str(p, "severity") ?? "").trim())
+            let want_sev: Option<doc.IssueSeverity> = if sev_q.is_empty() {
+                .None
+            } else {
+                let .Some(sv) = doc.IssueSeverity.parse_tag(sev_q) else {
+                    return .Err(bad_args("Invalid severity filter: '$sev_q'"))
+                }
+                .Some(sv)
+            }
+            let grp_q = std.text.ascii_lower_str((j_str(p, "group") ?? "").trim())
+            if !grp_q.is_empty() && grp_q != "kept" && grp_q != "changed" && grp_q != "left_out" && grp_q != "failed" {
+                return .Err(bad_args("Invalid group filter: '$grp_q'"))
+            }
+            let lim_in = j_u64(p, "limit") ?? 256u64
+            let lim = if lim_in == 0u64 { 256u64 } else if lim_in > 256u64 { 256u64 } else { lim_in }
+            let report = if sessions.last_import_report is .Some(r) {
+                r.clone()
+            } else {
+                doc.ImportReport {}
+            }
+            if d.ext is .Some(db) && !db.is_empty() && !db.view().import_notes.is_empty() {
+                report.issues = db.view().import_notes.clone()
+            }
+            let include_path = trust.is_local_host()
+            let pill = commands.format_import_notes_pill(report)
+            let out = std.bytes.Bytes.with_capacity(512u64 + report.issues.len() * 128u64)
+            out.push_str("{\"format\":"); doc.push_json_str(mut out, report.format)
+            out.push_str(",\"source_name\":"); doc.push_json_str(mut out, report.source_name)
+            out.push_str(",\"pill\":"); doc.push_json_str(mut out, pill)
+            out.push_str(",\"truncated\":"); push_bool_json(mut out, report.truncated)
+            out.push_str(",\"has_errors\":"); push_bool_json(mut out, codec.report_has_errors(report))
+            out.push_str(",\"notes\":[")
+            let cnt: u64 = 0u64
+            let matched: u64 = 0u64
+            for i in 0u64..report.issues.len() {
+                let iss = report.issues[i]
+                if want_sev is .Some(ws) && iss.severity != ws { continue }
+                let fi = commands.format_import_issue_detail(iss)
+                if !grp_q.is_empty() && fi.group.tag() != grp_q { continue }
+                matched += 1u64
+                if cnt >= lim { continue }
+                if cnt > 0u64 { out.push_byte(',') }
+                cnt += 1u64
+                out.push_str("{\"issue\":")
+                codec.push_import_issue_json(mut out, iss, include_path)
+                out.push_str(",\"group\":"); doc.push_json_str(mut out, fi.group.tag())
+                out.push_str(",\"group_label\":"); doc.push_json_str(mut out, fi.group.label())
+                out.push_str(",\"text\":"); doc.push_json_str(mut out, fi.text)
+                if !fi.action.is_empty() {
+                    out.push_str(",\"action\":"); doc.push_json_str(mut out, fi.action)
+                }
+                out.push_byte('}')
+            }
+            out.push_str("],\"count\":"); out.push_u64(cnt)
+            out.push_str(",\"matched\":"); out.push_u64(matched)
+            out.push_str(",\"total\":"); out.push_u64(report.issues.len())
+            out.push_byte('}')
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        "io.export_dry_run" => {
+            let .Some(fmt_raw) = j_str(p, "format") else { return .Err(bad_args("Missing required 'format'")) }
+            let fmt = std.text.ascii_lower_str(fmt_raw.trim())
+            if !rio_is_export_format(fmt) { return .Err(bad_args("Unsupported export format: '$fmt'")) }
+            let ids = rio_target_ids(d, mut ctx, p)?
+            let (issues, trunc) = rio_eval_export_issues(d, fmt, p, ctx, sessions, ids.view_of())
+            let has_err = codec.export_issues_has_errors(issues.view_of())
+            let max_sev = codec.export_issues_max_severity(issues.view_of())
+            let raw_json = codec.encode_export_issues_json(issues.view_of())
+            let fmt_json = rio_encode_export_issues_formatted(issues.view_of())
+            let out = std.bytes.Bytes.with_capacity(raw_json.len() + fmt_json.len() + 192u64)
+            out.push_str("{\"format\":"); doc.push_json_str(mut out, fmt)
+            out.push_str(",\"can_export\":"); push_bool_json(mut out, !has_err)
+            out.push_str(",\"has_errors\":"); push_bool_json(mut out, has_err)
+            out.push_str(",\"max_severity\":")
+            match max_sev {
+                .Some(ms) => doc.push_json_str(mut out, ms.tag()),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"count\":"); out.push_u64(issues.len())
+            out.push_str(",\"truncated\":"); push_bool_json(mut out, trunc)
+            out.push_str(",\"issues\":"); out.push_str(raw_json)
+            out.push_str(",\"formatted\":"); out.push_str(fmt_json)
+            out.push_byte('}')
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        "io.export" => {
+            rio_check_cmd_cap("io.export", ctx)?
+            let .Some(fmt_raw) = j_str(p, "format") else { return .Err(bad_args("Missing required 'format'")) }
+            let fmt = std.text.ascii_lower_str(fmt_raw.trim())
+            if !rio_is_export_format(fmt) { return .Err(bad_args("Unsupported export format: '$fmt'")) }
+            rio_check_format_cap(fmt, ctx)?
+            let ids = rio_target_ids(d, mut ctx, p)?
+            let (issues, _) = rio_eval_export_issues(d, fmt, p, ctx, sessions, ids.view_of())
+            let detach = j_bool(p, "async") ?? false
+            let pdf_std = if p.get("opts") is .Some(ov) && ov.is_object() {
+                std.text.ascii_lower_str((j_str(ov, "pdf_std") ?? "").trim())
+            } else { "" }
+            if !detach && fmt == "svg" {
+                let svg = codec.export_svg(d, ids.view_of())
+                let bs = std.bytes.of_str(svg)
+                let j = rio_encode_inline_export("svg", "image/svg+xml", bs.view_of(), issues.view_of(), trust)?
+                return .Ok(out_ro(move j))
+            }
+            if !detach && fmt == "pdf" && (pdf_std.is_empty() || pdf_std == "1.7") {
+                let pdf = codec.export_pdf(d, ids.view_of())
+                let j = rio_encode_inline_export("pdf", "application/pdf", pdf.view_of(), issues.view_of(), trust)?
+                return .Ok(out_ro(move j))
+            }
+            // When the host declares IO capabilities, queue .bleed export as a PendingJob
+            // (even when !detach) so the host bundles embedded assets/, fonts, LUTs, and surfaces.
+            if !detach && fmt == "bleed" && !ctx.has_io_caps {
+                let opts = codec.BleedExportOpts {
+                    rules_json: sessions.rules_cfg.encode_json(),
+                    now_ms: ctx.now_ms,
+                    include_unused_surfaces: false,
+                }
+                let bytes = match codec.export_bleed(d, store, opts) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(refused("Failed to export .bleed: $e")),
+                }
+                let j = rio_encode_inline_export("bleed", codec.BLEED_MIME, bytes.view_of(), issues.view_of(), trust)?
+                return .Ok(out_ro(move j))
+            }
+            let warn_json = codec.encode_export_issues_json(issues.view_of())
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.export", rio_export_lane(fmt), .Read, false,
+                "export", p.encode(), p, "", [], [], [],
+            )?
+            let extra = "\"format\":${doc.json_escape(fmt)},\"warnings\":$warn_json"
+            .Ok(out_ro(encode_queued_job_json(pj, "export", extra)))
+        }
+        "io.export_save" => {
+            rio_check_cmd_cap("io.export_save", ctx)?
+            let .Some(fmt_raw) = j_str(p, "format") else { return .Err(bad_args("Missing required 'format'")) }
+            let fmt = std.text.ascii_lower_str(fmt_raw.trim())
+            if !rio_is_export_format(fmt) { return .Err(bad_args("Unsupported export format: '$fmt'")) }
+            if !j_has_non_null(p, "out_path") { return .Err(bad_args("Missing required 'out_path'")) }
+            rio_check_format_cap(fmt, ctx)?
+            let ids = rio_target_ids(d, mut ctx, p)?
+            let (issues, _) = rio_eval_export_issues(d, fmt, p, ctx, sessions, ids.view_of())
+            let warn_json = codec.encode_export_issues_json(issues.view_of())
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.export_save", .HostIo, .Edit, false,
+                "export_save", p.encode(), p, "", checked_paths, [], [],
+            )?
+            let extra = "\"format\":${doc.json_escape(fmt)},\"warnings\":$warn_json"
+            .Ok(out_ro(encode_queued_job_json(pj, "export_save", extra)))
+        }
+        "io.package" => {
+            rio_check_cmd_cap("io.package", ctx)?
+            let (pkg_params, extra) = rio_build_package_params(p, d, trust)?
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.package", .Codec, .Read, false,
+                "package", pkg_params, p, "", [], [], [],
+            )?
+            .Ok(out_ro(encode_queued_job_json(pj, "package", extra)))
+        }
+        "io.package_save" => {
+            rio_check_cmd_cap("io.package_save", ctx)?
+            let has_path = j_has_non_null(p, "out_path")
+            let has_dir = j_has_non_null(p, "out_dir")
+            if !has_path && !has_dir {
+                return .Err(bad_args("io.package_save requires 'out_path' or 'out_dir'"))
+            }
+            if has_path && has_dir {
+                return .Err(bad_args("Provide either 'out_path' or 'out_dir', not both"))
+            }
+            let (pkg_params, extra) = rio_build_package_params(p, d, trust)?
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.package_save", .HostIo, .Edit, false,
+                "package_save", pkg_params, p, "", checked_paths, [], [],
+            )?
+            .Ok(out_ro(encode_queued_job_json(pj, "package_save", extra)))
+        }
+        "io.save_for_web" => {
+            rio_check_cmd_cap("io.save_for_web", ctx)?
+            let fmt = rio_validate_web_opts(p, ctx)?
+            let ids = rio_target_ids(d, mut ctx, p)?
+            let detach = j_bool(p, "async") ?? false
+            let slices = j_bool(p, "slices") ?? false
+            if !detach && !slices && fmt == "svg" {
+                let svg = codec.export_svg(d, ids.view_of())
+                let bs = std.bytes.of_str(svg)
+                let no_iss: Vec<doc.ExportIssue> = []
+                let j = rio_encode_inline_export("svg", "image/svg+xml", bs.view_of(), no_iss.view_of(), trust)?
+                return .Ok(out_ro(move j))
+            }
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.save_for_web", .Codec, .Read, false,
+                "save_for_web", p.encode(), p, "", [], [], [],
+            )?
+            .Ok(out_ro(encode_queued_job_json(pj, "save_for_web", "\"format\":${doc.json_escape(fmt)}")))
+        }
+        "io.save_for_web_file" => {
+            rio_check_cmd_cap("io.save_for_web_file", ctx)?
+            let fmt = rio_validate_web_opts(p, ctx)?
+            if !j_has_non_null(p, "out_path") { return .Err(bad_args("Missing required 'out_path'")) }
+            let _ = rio_target_ids(d, mut ctx, p)?
+            let pj = job_enqueue_from_rpc(
+                mut ctx, mut sessions, d, "io.save_for_web_file", .HostIo, .Edit, false,
+                "save_for_web_file", p.encode(), p, "", checked_paths, [], [],
+            )?
+            .Ok(out_ro(encode_queued_job_json(pj, "save_for_web_file", "\"format\":${doc.json_escape(fmt)}")))
+        }
+        "io.upload_begin" => {
+            let _ = sessions.uploads.prune_expired(ctx.now_ms)
+            let .Some(name_raw) = j_str(p, "name") else { return .Err(bad_args("Missing required 'name'")) }
+            let name = name_raw.trim()
+            if pg_is_rules_json_name(name) {
+                return .Err(err_hint("refused", "Uploading rules.json is not allowed (design rules are human-only).", "name", codec.IMP_SECURITY_RULES_IGNORED))
+            }
+            if path_safe.validate_leaf(name) is .Err(pe) {
+                return .Err(bad_args("Invalid upload filename: ${pe.message()}"))
+            }
+            let .Some(total) = j_u64(p, "total_bytes") else { return .Err(bad_args("Missing required 'total_bytes'")) }
+            if total == 0u64 || total > IO_MAX_UPLOAD_TOTAL_BYTES {
+                return .Err(err_of("payload_too_large", "'total_bytes' must be in 1..$IO_MAX_UPLOAD_TOTAL_BYTES"))
+            }
+            let exp_sha = std.text.ascii_lower_str((j_str(p, "sha256") ?? "").trim())
+            if !exp_sha.is_empty() && (exp_sha.len() != 64u64 || !std.enc.is_lower_hex(exp_sha)) {
+                return .Err(bad_args("'sha256' must be 64 hex characters"))
+            }
+            if sessions.uploads.items.len() >= IO_MAX_UPLOAD_SESSIONS {
+                return .Err(err_of("upload_limit", "Too many active upload sessions (limit $IO_MAX_UPLOAD_SESSIONS)."))
+            }
+            let mime = truncate_utf8((j_str(p, "mime") ?? "").trim(), 128u64)
+            let uid = rio_mint_upload_id(mut sessions.uploads, sessions.jobs.seed_lo, ctx.now_ms, ctx.agent_sid, name)
+            let exp_ms = sat_add_u64(ctx.now_ms, IO_UPLOAD_TTL_MS)
+            sessions.uploads.items.push(UploadSession {
+                upload_id: uid.clone(),
+                owner_sid: ctx.agent_sid.clone(),
+                doc_gen: sessions.doc_gen,
+                name: name.clone(),
+                mime: mime.clone(),
+                total_bytes: total,
+                expected_sha256: exp_sha.clone(),
+                created_ms: ctx.now_ms,
+                expires_ms: exp_ms,
+            })
+            ctx.pending_uploads.push(.Begin { upload_id: uid.clone(), name, mime, total_bytes: total, expected_sha256: exp_sha })
+            .Ok(out_ro("{\"upload_id\":${doc.json_escape(uid)},\"chunk_max_bytes\":$IO_MAX_UPLOAD_CHUNK_BYTES,\"total_bytes\":$total,\"expires_ms\":$exp_ms}"))
+        }
+        "io.upload_chunk" => {
+            let _ = sessions.uploads.prune_expired(ctx.now_ms)
+            let .Some(uid_raw) = j_str(p, "upload_id") else { return .Err(bad_args("Missing required 'upload_id'")) }
+            let uid = uid_raw.trim()
+            let .Some(ui) = sessions.uploads.find_owned(uid, ctx.agent_sid, sessions.doc_gen) else {
+                return .Err(not_found("Upload session not found: $uid"))
+            }
+            if sessions.uploads.items[ui].finished {
+                return .Err(bad_args("Upload session '$uid' is already finished"))
+            }
+            let .Some(idx) = j_u64(p, "index") else { return .Err(bad_args("Missing required 'index'")) }
+            let .Some(off) = j_u64(p, "offset") else { return .Err(bad_args("Missing required 'offset'")) }
+            if idx != sessions.uploads.items[ui].next_index || off != sessions.uploads.items[ui].received_bytes {
+                return .Err(bad_args("Expected chunk index ${sessions.uploads.items[ui].next_index} at offset ${sessions.uploads.items[ui].received_bytes}"))
+            }
+            let .Some(b64) = j_str(p, "data_base64") else { return .Err(bad_args("Missing required 'data_base64'")) }
+            let bytes = rio_decode_inline_b64(b64, IO_MAX_UPLOAD_CHUNK_BYTES)?
+            if bytes.is_empty() { return .Err(bad_args("Upload chunk must not be empty")) }
+            let total = sessions.uploads.items[ui].total_bytes
+            if bytes.len() > total - off {
+                return .Err(err_of("payload_too_large", "Chunk exceeds declared total_bytes ($total)"))
+            }
+            let csha = std.text.ascii_lower_str((j_str(p, "sha256") ?? "").trim())
+            if !csha.is_empty() {
+                let got = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+                if got != csha { return .Err(bad_args("Chunk SHA-256 mismatch")) }
+            }
+            let cur_head = sessions.uploads.items[ui].head.len()
+            if cur_head < codec.DROP_EAGER_HEAD_BYTES {
+                let need = codec.DROP_EAGER_HEAD_BYTES - cur_head
+                let take = if bytes.len() < need { bytes.len() } else { need }
+                for i in 0u64..take { sessions.uploads.items[ui].head.push(bytes[i]) }
+            }
+            let next_recv = off + bytes.len()
+            let next_idx = idx + 1u64
+            sessions.uploads.items[ui].received_bytes = next_recv
+            sessions.uploads.items[ui].next_index = next_idx
+            sessions.uploads.items[ui].expires_ms = sat_add_u64(ctx.now_ms, IO_UPLOAD_TTL_MS)
+            ctx.pending_uploads.push(.Chunk { upload_id: uid.clone(), index: idx, offset: off, bytes: move bytes })
+            let done_s = if next_recv == total { "true" } else { "false" }
+            .Ok(out_ro("{\"upload_id\":${doc.json_escape(uid)},\"received_bytes\":$next_recv,\"total_bytes\":$total,\"next_index\":$next_idx,\"complete\":$done_s}"))
+        }
+        "io.upload_finish" => {
+            let _ = sessions.uploads.prune_expired(ctx.now_ms)
+            let .Some(uid_raw) = j_str(p, "upload_id") else { return .Err(bad_args("Missing required 'upload_id'")) }
+            let uid = uid_raw.trim()
+            let .Some(ui) = sessions.uploads.find_owned(uid, ctx.agent_sid, sessions.doc_gen) else {
+                return .Err(not_found("Upload session not found: $uid"))
+            }
+            let recv = sessions.uploads.items[ui].received_bytes
+            let total = sessions.uploads.items[ui].total_bytes
+            if recv != total {
+                return .Err(bad_args("Upload incomplete: received $recv of $total bytes"))
+            }
+            let name = sessions.uploads.items[ui].name.clone()
+            let exp_sha = sessions.uploads.items[ui].expected_sha256.clone()
+            let sn = codec.sniff_head(name, total, sessions.uploads.items[ui].head.view_of())
+            sessions.uploads.items[ui].finished = true
+            sessions.uploads.items[ui].expires_ms = sat_add_u64(ctx.now_ms, IO_UPLOAD_TTL_MS)
+            ctx.pending_uploads.push(.Finish { upload_id: uid.clone(), total_bytes: total, expected_sha256: exp_sha })
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"upload_id\":"); doc.push_json_str(mut out, uid)
+            out.push_str(",\"name\":"); doc.push_json_str(mut out, name)
+            out.push_str(",\"bytes\":"); out.push_u64(total)
+            out.push_str(",\"format\":"); doc.push_json_str(mut out, sn.format)
+            out.push_str(",\"category\":"); doc.push_json_str(mut out, sn.category.tag())
+            out.push_str(",\"mime\":"); doc.push_json_str(mut out, sn.mime)
+            out.push_str(",\"ready\":true}")
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        _ => .Err(err_of("unknown_command", "Unknown command: $canon")),
+    }
+}
+
+// ============================================================================
+// Inline tests (io.*, RED-18, EmbedPolicy, capability gating, chunked upload)
+// ============================================================================
+
+test "io: probe, RED-18 rules.json, export_dry_run, inline/async export, package, notes, and uploads" {
+    let d = doc.Doc.new("io1", "IoTest", 1u64)
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let now = 20_000u64
+
+    // Configure DocExt with CMYK, U16, EmbedNever profile, GPS, and an import note containing a path.
+    let ext = doc.DocExt {}
+    ext.setup.color_mode = .Cmyk
+    ext.setup.bit_depth = .U16
+    ext.setup.profile = doc.ProfileRef { name: "RestrictedICC", sha256: "deadbeef", embed_policy: .EmbedNever }
+    ext.metadata.has_gps = true
+    ext.import_notes.push(codec.make_import_issue_path(.Warning, codec.IMP_FONT_MISSING, "/Users/secret/font.ttf", ["MissingSans"]))
+    d.ext = .Some(std.Box.new(move ext))
+
+    assert sessions.register("sid_io_a", "A", .Edit, hash_token_hex("bda_ioa"), 1u64, now, now + 60_000u64)
+    assert sessions.register("sid_io_b", "B", .Edit, hash_token_hex("bda_iob"), 2u64, now, now + 60_000u64)
+    let rctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_io_a", now_ms: now }
+    let bctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_io_b", now_ms: now }
+
+    // 1. RED-18: rules.json ignored/refused everywhere and never modifies rules_cfg.
+    let rules_before = sessions.rules_cfg.encode_json()
+    let p_rules = dispatch_rpc(r#"{"v":1,"id":1,"cmd":"io.inspect","params":{"name":"rules.json","data_base64":"e30="}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert p_rules.contains(r#""rules_ignored":true"#)
+    let imp_rules = dispatch_rpc(r#"{"v":1,"id":2,"cmd":"io.import","params":{"items":[{"name":"RULES.JSON","data_base64":"e30="}]}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert imp_rules.contains(r#""queued":false"#) && imp_rules.contains(r#""ignored_rules":1"#) && imp_rules.contains("security.rules_ignored")
+    assert dispatch_rpc(r#"{"v":1,"id":3,"cmd":"io.place","params":{"name":"rules.json","data_base64":"e30="}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"refused""#)
+    assert dispatch_rpc(r#"{"v":1,"id":4,"cmd":"io.upload_begin","params":{"name":"rules.json","total_bytes":2}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"refused""#)
+    let cli_ctx = AgentCtx { page_id: d.pages[0u64], scope: .Edit, trust: .LocalCli, now_ms: now }
+    assert dispatch_rpc(r#"{"v":1,"id":5,"cmd":"io.open","params":{"name":"rules.json","data_base64":"e30="}}"#, mut cli_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"refused""#)
+    assert sessions.rules_cfg.encode_json() == rules_before
+
+    // 2. io.import_notes strips path on RemoteRelay, includes path on LocalCli.
+    let nr = dispatch_rpc(r#"{"v":1,"id":6,"cmd":"io.import_notes","params":{}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert nr.contains("font.missing") && !nr.contains("/Users/secret/font.ttf")
+    let nl = dispatch_rpc(r#"{"v":1,"id":7,"cmd":"io.import_notes","params":{}}"#, mut cli_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert nl.contains("font.missing") && nl.contains("/Users/secret/font.ttf")
+
+    // 3. io.export_dry_run & capability gating (jxl off by default, avif toggleable).
+    let dr_jxl = dispatch_rpc(r#"{"v":1,"id":8,"cmd":"io.export_dry_run","params":{"format":"jxl"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert dr_jxl.contains(r#""can_export":false"#) && dr_jxl.contains("format.unavailable")
+    assert dispatch_rpc(r#"{"v":1,"id":9,"cmd":"io.export","params":{"format":"jxl"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_format""#)
+    rctx.has_avif_codec = false
+    assert dispatch_rpc(r#"{"v":1,"id":10,"cmd":"io.save_for_web","params":{"format":"avif"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_format""#)
+    rctx.has_avif_codec = true
+
+    let dr_jpg = dispatch_rpc(r#"{"v":1,"id":11,"cmd":"io.export_dry_run","params":{"format":"jpeg"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert dr_jpg.contains("alpha.dropped") && dr_jpg.contains("depth.reduced") && dr_jpg.contains("color.profile_restricted") && dr_jpg.contains("meta.gps_stripped")
+    let dr_png = dispatch_rpc(r#"{"v":1,"id":12,"cmd":"io.export_dry_run","params":{"format":"png"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert dr_png.contains("color.cmyk_unsupported")
+    let dr_pdfx = dispatch_rpc(r#"{"v":1,"id":13,"cmd":"io.export_dry_run","params":{"format":"pdfx3"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert dr_pdfx.contains("pdf.output_intent_missing")
+    let dr_dxf = dispatch_rpc(r#"{"v":1,"id":14,"cmd":"io.export_dry_run","params":{"format":"dxf"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert dr_dxf.contains("dxf.outlines_only")
+
+    // 4. io.export inline SVG (no job_id) vs async: true (returns job_id).
+    let ex_svg = dispatch_rpc(r#"{"v":1,"id":15,"cmd":"io.export","params":{"format":"svg"}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ex_svg.contains(r#""data_base64""#) && ex_svg.contains(r#""sha256""#) && !ex_svg.contains(r#""job_id""#)
+    let ex_async = dispatch_rpc(r#"{"v":1,"id":16,"cmd":"io.export","params":{"format":"svg","async":true}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ex_async.contains(r#""job_id":"job_"#) && ex_async.contains(r#""detached":true"#)
+
+    // 5. io.package remote defaults (fonts/links/dcp OFF), refuses include_links: true, honors EmbedNever.
+    let pkg_r = dispatch_rpc(r#"{"v":1,"id":17,"cmd":"io.package","params":{}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert pkg_r.contains(r#""include_fonts":false"#) && pkg_r.contains(r#""include_links":false"#) && pkg_r.contains(r#""include_dcp":false"#) && pkg_r.contains("RestrictedICC")
+    assert dispatch_rpc(r#"{"v":1,"id":18,"cmd":"io.package","params":{"include_links":true}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"local_only""#)
+
+    // 6. Chunked upload lifecycle + owner isolation + SHA-256 verification + io.place(upload_id).
+    let png_sig: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    let c0 = std.enc.base64_str(png_sig[0u64..4u64], .Standard)
+    let c0_sha = std.enc.hex_32(std.crypto.sha256(png_sig[0u64..4u64]))
+    let c1 = std.enc.base64_str(png_sig[4u64..8u64], .Standard)
+    let ub = dispatch_rpc(r#"{"v":1,"id":19,"cmd":"io.upload_begin","params":{"name":"sample.png","total_bytes":8}}"#, mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    let .Ok(ubd) = (try std.json.Doc.parse(ub)) else { assert false; return }
+    let .Some(ubr) = ubd.root().get("result") else { assert false; return }
+    let .Some(uid) = j_str(ubr, "upload_id") else { assert false; return }
+    // Cross-session upload_chunk rejected.
+    assert dispatch_rpc("{\"v\":1,\"id\":20,\"cmd\":\"io.upload_chunk\",\"params\":{\"upload_id\":\"$uid\",\"index\":0,\"offset\":0,\"data_base64\":\"$c0\"}}", mut bctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"not_found""#)
+    // Bad sha256 and out-of-order index rejected.
+    assert dispatch_rpc("{\"v\":1,\"id\":21,\"cmd\":\"io.upload_chunk\",\"params\":{\"upload_id\":\"$uid\",\"index\":1,\"offset\":0,\"data_base64\":\"$c0\"}}", mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"bad_args""#)
+    assert dispatch_rpc("{\"v\":1,\"id\":22,\"cmd\":\"io.upload_chunk\",\"params\":{\"upload_id\":\"$uid\",\"index\":0,\"offset\":0,\"data_base64\":\"$c0\",\"sha256\":\"0000\"}}", mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"bad_args""#)
+    // Valid sequential chunks + finish + place.
+    assert dispatch_rpc("{\"v\":1,\"id\":23,\"cmd\":\"io.upload_chunk\",\"params\":{\"upload_id\":\"$uid\",\"index\":0,\"offset\":0,\"data_base64\":\"$c0\",\"sha256\":\"$c0_sha\"}}", mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""complete":false"#)
+    assert dispatch_rpc("{\"v\":1,\"id\":24,\"cmd\":\"io.upload_finish\",\"params\":{\"upload_id\":\"$uid\"}}", mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"bad_args""#)
+    assert dispatch_rpc("{\"v\":1,\"id\":25,\"cmd\":\"io.upload_chunk\",\"params\":{\"upload_id\":\"$uid\",\"index\":1,\"offset\":4,\"data_base64\":\"$c1\"}}", mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""complete":true"#)
+    let uf = dispatch_rpc("{\"v\":1,\"id\":26,\"cmd\":\"io.upload_finish\",\"params\":{\"upload_id\":\"$uid\"}}", mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert uf.contains(r#""ready":true"#) && uf.contains(r#""format":"png""#)
+    let pl = dispatch_rpc("{\"v\":1,\"id\":27,\"cmd\":\"io.place\",\"params\":{\"upload_id\":\"$uid\",\"name\":\"sample.png\"}}", mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert pl.contains(r#""ok":true"#) && pl.contains(r#""ignore_rules_json":true"#)
+    // Linked place rejected on RemoteRelay.
+    assert dispatch_rpc("{\"v\":1,\"id\":28,\"cmd\":\"io.place\",\"params\":{\"upload_id\":\"$uid\",\"linked\":true}}", mut rctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"local_only""#)
+
+    // 7. M8: has_io_caps gates dry_run, export/save_for_web formats, unsupported async commands,
+    //    and queues .bleed export as a PendingJob even when !detach.
+    let cap_ctx = AgentCtx {
+        page_id: d.pages[0u64],
+        scope: .Edit,
+        trust: .LocalCli,
+        now_ms: now,
+        has_io_caps: true,
+        io_export_formats: ["bleed", "svg", "png"],
+        io_supported_cmds: ["io.export", "io.export_save", "io.save_for_web"],
+    }
+    let jobs_before = sessions.jobs.len()
+    let dr_tiff = dispatch_rpc(r#"{"v":1,"id":29,"cmd":"io.export_dry_run","params":{"format":"tiff"}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert dr_tiff.contains(r#""can_export":false"#) && dr_tiff.contains(r#""has_errors":true"#) && dr_tiff.contains("format.unavailable")
+    let dr_ok = dispatch_rpc(r#"{"v":1,"id":30,"cmd":"io.export_dry_run","params":{"format":"png"}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert dr_ok.contains(r#""can_export":true"#) && dr_ok.contains(r#""has_errors":false"#)
+    assert dispatch_rpc(r#"{"v":1,"id":31,"cmd":"io.export","params":{"format":"tiff"}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_format""#)
+    assert dispatch_rpc(r#"{"v":1,"id":32,"cmd":"io.export_save","params":{"format":"exr","out_path":"/tmp/x.exr"}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_format""#)
+    assert dispatch_rpc(r#"{"v":1,"id":33,"cmd":"io.save_for_web","params":{"format":"webp"}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_format""#)
+    assert dispatch_rpc(r#"{"v":1,"id":34,"cmd":"io.package","params":{}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_on_host""#)
+    assert dispatch_rpc(r#"{"v":1,"id":35,"cmd":"io.import","params":{"items":[{"name":"a.png","data_base64":"AA=="}]}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_on_host""#)
+    assert dispatch_rpc(r#"{"v":1,"id":36,"cmd":"io.place","params":{"name":"a.png","data_base64":"AA=="}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_on_host""#)
+    assert dispatch_rpc(r#"{"v":1,"id":37,"cmd":"io.open","params":{"name":"a.png","data_base64":"AA=="}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_on_host""#)
+    assert dispatch_rpc(r#"{"v":1,"id":38,"cmd":"io.inspect","params":{"name":"a.png","data_base64":"AA==","async":true}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_on_host""#)
+    assert dispatch_rpc(r#"{"v":1,"id":39,"cmd":"io.save_for_web_file","params":{"format":"svg","out_path":"/tmp/x.svg"}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"unsupported_on_host""#)
+    assert sessions.jobs.len() == jobs_before && cap_ctx.pending_jobs.is_empty()
+    // Inline io.inspect without async/external source still succeeds without queueing a job.
+    let ins_inline = dispatch_rpc(r#"{"v":1,"id":40,"cmd":"io.inspect","params":{"name":"a.png","data_base64":"AA=="}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ins_inline.contains(r#""ok":true"#) && !ins_inline.contains(r#""job_id""#) && sessions.jobs.len() == jobs_before
+    // .bleed export with has_io_caps=true queues a non-detached PendingJob instead of exporting inline without assets.
+    let ex_bleed = dispatch_rpc(r#"{"v":1,"id":41,"cmd":"io.export","params":{"format":"bleed"}}"#, mut cap_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ex_bleed.contains(r#""job_id":"job_"#) && ex_bleed.contains(r#""detached":false"#) && !ex_bleed.contains(r#""data_base64""#)
+    assert cap_ctx.pending_jobs.len() == 1u64 && !cap_ctx.pending_jobs[0u64].detach
+    // Without has_io_caps, .bleed export stays inline for standalone pkg/agent callers.
+    let ex_bleed_inline = dispatch_rpc(r#"{"v":1,"id":42,"cmd":"io.export","params":{"format":"bleed"}}"#, mut cli_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ex_bleed_inline.contains(r#""data_base64""#) && !ex_bleed_inline.contains(r#""job_id""#)
+}

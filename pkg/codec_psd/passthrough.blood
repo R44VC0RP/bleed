@@ -1,0 +1,1058 @@
+/// Bounded, content-addressed `doc.ForeignBlock` passthrough, invalidation
+/// classification, `RED-18` filtering, `for_share` / metadata stripping, and
+/// streaming `BlobSink` / `BlobSource` services for payloads `> 4 KiB`.
+///
+/// Inline payloads (`<= 4096` B) live in `ForeignBlock.inline_bytes` with an
+/// empty `blob_hash`. Larger payloads are streamed in 256 KiB chunks through
+/// `BlobSink` while computing a SHA-256 digest and stored under
+/// `passthrough/<sha256>.bin` (`inline_bytes` empty, `blob_hash` set).
+///
+/// Payloads are treated strictly as opaque bytes: never executed, never parsed
+/// as `rules.json` (`RED-18`), and never re-emitted with stale/mismatched
+/// lengths or duplicate regenerated keys.
+namespace codec_psd
+
+/// Maximum inline `ForeignBlock` payload size (matches `doc.MAX_FOREIGN_INLINE_BYTES`).
+pub const FOREIGN_INLINE_MAX: u64 = 4_096u64
+
+/// Streaming copy/hash chunk size for external `ForeignBlock` payloads (256 KiB).
+pub const FOREIGN_STREAM_CHUNK: u64 = 262_144u64
+
+// ---------------------------------------------------------------------------
+// Streaming `BlobSink` and `BlobSource` services + in-memory/null layers
+// ---------------------------------------------------------------------------
+
+/// Streaming sink for content-addressed foreign/resource blobs (`> 4 KiB`).
+pub service BlobSink {
+    fn begin_blob(kind: u8, total_len: u64) -> Result<u64, str>
+    fn write_blob_chunk(blob_id: u64, offset: u64, data: [u8]) -> Result<(), str>
+    fn commit_blob(blob_id: u64, sha256_hex: str, total_len: u64) -> Result<(), str>
+    fn abort_blob(blob_id: u64)
+}
+
+/// Streaming source for content-addressed foreign/resource blobs on export.
+pub service BlobSource {
+    fn blob_len(sha256_hex: str) -> Result<Option<u64>, str>
+    fn read_blob_at(sha256_hex: str, offset: u64, mut dst: [u8]) -> Result<u64, str>
+}
+
+/// `BlobSink` layer that discards external blob bytes while still permitting
+/// callers to compute SHA-256 digests and validate files (e.g. `inspect_psd`).
+pub layer DiscardBlobSinkLayer: BlobSink {
+    fn begin_blob(_kind: u8, _total_len: u64) -> Result<u64, str> { .Ok(1u64) }
+    fn write_blob_chunk(_blob_id: u64, _offset: u64, _data: [u8]) -> Result<(), str> { .Ok(()) }
+    fn commit_blob(_blob_id: u64, _sha256_hex: str, _total_len: u64) -> Result<(), str> { .Ok(()) }
+    fn abort_blob(_blob_id: u64) {}
+}
+
+/// `BlobSource` layer containing no external blobs.
+pub layer EmptyBlobSourceLayer: BlobSource {
+    fn blob_len(_sha256_hex: str) -> Result<Option<u64>, str> { .Ok(.None) }
+    fn read_blob_at(_sha256_hex: str, _offset: u64, mut _dst: [u8]) -> Result<u64, str> {
+        .Err("blob not found in empty BlobSource")
+    }
+}
+
+priv struct PtPendingBlob {
+    id: u64
+    kind: u8
+    expected: u64
+    data: Vec<u8>
+}
+
+priv struct PtStoredBlob {
+    hash: str
+    kind: u8
+    data: Vec<u8>
+}
+
+priv struct PtMemBlobState {
+    next_id: u64 = 1u64
+    quota_bytes: u64 = 0u64
+    used_bytes: u64 = 0u64
+    pending: Vec<PtPendingBlob> = []
+    blobs: Vec<PtStoredBlob> = []
+}
+
+/// In-memory content-addressed blob store backing `MemBlobSinkLayer` and
+/// `MemBlobSourceLayer` for sans-I/O callers and tests. Call `close()` when done.
+@derive(Copy, Eq, Show)
+pub struct MemBlobStore {
+    priv handle: u64
+}
+
+pub fn MemBlobStore.new(quota_bytes: u64 = 0u64) -> MemBlobStore {
+    MemBlobStore { handle: std.hot.box_new<PtMemBlobState>(PtMemBlobState { quota_bytes }) }
+}
+
+pub fn MemBlobStore.close(s: MemBlobStore) -> bool {
+    std.hot.try_box_drop<PtMemBlobState>(s.handle)
+}
+
+pub fn MemBlobStore.count(s: MemBlobStore) -> u64 {
+    let .Some(st) = std.hot.try_box_take<PtMemBlobState>(s.handle) else { return 0u64 }
+    let n = st.blobs.len()
+    let _ = std.hot.try_box_put<PtMemBlobState>(s.handle, move st)
+    n
+}
+
+pub fn MemBlobStore.used_bytes(s: MemBlobStore) -> u64 {
+    let .Some(st) = std.hot.try_box_take<PtMemBlobState>(s.handle) else { return 0u64 }
+    let n = st.used_bytes
+    let _ = std.hot.try_box_put<PtMemBlobState>(s.handle, move st)
+    n
+}
+
+/// Inserts a blob directly, returning its lowercase 64-char SHA-256 hex key.
+pub fn MemBlobStore.put(s: MemBlobStore, kind: u8, data: [u8]) -> Result<str, str> {
+    let .Some(st) = std.hot.try_box_take<PtMemBlobState>(s.handle) else { return .Err("closed blob store") }
+    let hash = std.enc.hex_32(std.crypto.sha256(data))
+    let i: u64 = 0u64
+    while i < st.blobs.len() {
+        if st.blobs[i].hash == hash {
+            let _ = std.hot.try_box_put<PtMemBlobState>(s.handle, move st)
+            return .Ok(hash)
+        }
+        i += 1u64
+    }
+    if st.quota_bytes > 0u64 {
+        let .Some(next) = codec_io.checked_add_u64(st.used_bytes, data.len()) else {
+            let _ = std.hot.try_box_put<PtMemBlobState>(s.handle, move st)
+            return .Err("blob store quota overflow")
+        }
+        if next > st.quota_bytes {
+            let _ = std.hot.try_box_put<PtMemBlobState>(s.handle, move st)
+            return .Err("blob store quota exceeded")
+        }
+    }
+    let copy = Vec.zeroed_u8(data.len())
+    if !data.is_empty() {
+        copy.copy_from_slice(0u64, data, 0u64, data.len())
+    }
+    st.used_bytes += data.len()
+    st.blobs.push(PtStoredBlob { hash: hash.clone(), kind, data: move copy })
+    let _ = std.hot.try_box_put<PtMemBlobState>(s.handle, move st)
+    .Ok(hash)
+}
+
+/// Returns a copy of the stored blob bytes for `sha256_hex`, if present.
+pub fn MemBlobStore.get(s: MemBlobStore, sha256_hex: str) -> Option<Vec<u8>> {
+    let .Some(st) = std.hot.try_box_take<PtMemBlobState>(s.handle) else { return .None }
+    let res: Option<Vec<u8>> = .None
+    let i: u64 = 0u64
+    while i < st.blobs.len() {
+        if st.blobs[i].hash == sha256_hex {
+            let n = st.blobs[i].data.len()
+            let copy = Vec.zeroed_u8(n)
+            if n > 0u64 {
+                copy.copy_from_slice(0u64, st.blobs[i].data.view_of(), 0u64, n)
+            }
+            res = .Some(move copy)
+            break
+        }
+        i += 1u64
+    }
+    let _ = std.hot.try_box_put<PtMemBlobState>(s.handle, move st)
+    res
+}
+
+/// `BlobSink` layer backed by `MemBlobStore` (deduplicates by SHA-256).
+pub layer MemBlobSinkLayer(store: MemBlobStore): BlobSink {
+    fn begin_blob(kind: u8, total_len: u64) -> Result<u64, str> {
+        let .Some(st) = std.hot.try_box_take<PtMemBlobState>(store.handle) else { return .Err("closed blob store") }
+        if st.quota_bytes > 0u64 {
+            let .Some(next) = codec_io.checked_add_u64(st.used_bytes, total_len) else {
+                let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+                return .Err("blob store quota overflow")
+            }
+            if next > st.quota_bytes {
+                let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+                return .Err("blob store quota exceeded")
+            }
+        }
+        let id = st.next_id
+        st.next_id = id + 1u64
+        let cap = codec_io.capped_reserve(total_len, 1u64)
+        st.pending.push(PtPendingBlob { id, kind, expected: total_len, data: Vec.with_capacity_u8(cap) })
+        let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+        .Ok(id)
+    }
+    fn write_blob_chunk(blob_id: u64, offset: u64, data: [u8]) -> Result<(), str> {
+        let .Some(st) = std.hot.try_box_take<PtMemBlobState>(store.handle) else { return .Err("closed blob store") }
+        let res: Result<(), str> = .Err("unknown pending blob_id")
+        let i: u64 = 0u64
+        while i < st.pending.len() {
+            if st.pending[i].id == blob_id {
+                if offset != st.pending[i].data.len() {
+                    res = .Err("non-sequential blob chunk offset")
+                } else if data.len() > st.pending[i].expected - st.pending[i].data.len() {
+                    res = .Err("blob chunk exceeds declared total_len")
+                } else {
+                    st.pending[i].data.push_bytes(data)
+                    res = .Ok(())
+                }
+                break
+            }
+            i += 1u64
+        }
+        let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+        res
+    }
+    fn commit_blob(blob_id: u64, sha256_hex: str, total_len: u64) -> Result<(), str> {
+        let .Some(st) = std.hot.try_box_take<PtMemBlobState>(store.handle) else { return .Err("closed blob store") }
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.pending.len() {
+            if st.pending[i].id == blob_id { found = .Some(i); break }
+            i += 1u64
+        }
+        let .Some(idx) = found else {
+            let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+            return .Err("unknown pending blob_id on commit")
+        }
+        let .Ok(p) = (try st.pending.swap_remove(idx)) else {
+            let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+            return .Err("unknown pending blob_id on commit")
+        }
+        if p.data.len() != total_len || p.expected != total_len {
+            let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+            return .Err("committed blob length mismatch")
+        }
+        let exists = false
+        let j: u64 = 0u64
+        while j < st.blobs.len() {
+            if st.blobs[j].hash == sha256_hex { exists = true; break }
+            j += 1u64
+        }
+        if !exists {
+            st.used_bytes += p.data.len()
+            st.blobs.push(PtStoredBlob { hash: sha256_hex.clone(), kind: p.kind, data: move p.data })
+        }
+        let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+        .Ok(())
+    }
+    fn abort_blob(blob_id: u64) {
+        let .Some(st) = std.hot.try_box_take<PtMemBlobState>(store.handle) else { return }
+        let i: u64 = 0u64
+        while i < st.pending.len() {
+            if st.pending[i].id == blob_id {
+                match try st.pending.swap_remove(i) { .Ok(_) => {}, .Err(_) => {} }
+                break
+            }
+            i += 1u64
+        }
+        let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+    }
+}
+
+/// `BlobSource` layer backed by `MemBlobStore`.
+pub layer MemBlobSourceLayer(store: MemBlobStore): BlobSource {
+    fn blob_len(sha256_hex: str) -> Result<Option<u64>, str> {
+        let .Some(st) = std.hot.try_box_take<PtMemBlobState>(store.handle) else { return .Err("closed blob store") }
+        let res: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.blobs.len() {
+            if st.blobs[i].hash == sha256_hex {
+                res = .Some(st.blobs[i].data.len())
+                break
+            }
+            i += 1u64
+        }
+        let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+        .Ok(res)
+    }
+    fn read_blob_at(sha256_hex: str, offset: u64, mut dst: [u8]) -> Result<u64, str> {
+        let .Some(st) = std.hot.try_box_take<PtMemBlobState>(store.handle) else { return .Err("closed blob store") }
+        let res: Result<u64, str> = .Err("blob not found")
+        let i: u64 = 0u64
+        while i < st.blobs.len() {
+            if st.blobs[i].hash == sha256_hex {
+                let n = st.blobs[i].data.len()
+                if offset >= n || dst.is_empty() {
+                    res = .Ok(0u64)
+                } else {
+                    let avail = n - offset
+                    let take = if dst.len() < avail { dst.len() } else { avail }
+                    let sv = st.blobs[i].data.view_of()[offset..(offset + take)]
+                    let _ = std.slice.copy_bytes(mut dst[0u64..take], sv)
+                    res = .Ok(take)
+                }
+                break
+            }
+            i += 1u64
+        }
+        let _ = std.hot.try_box_put<PtMemBlobState>(store.handle, move st)
+        res
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256, path safety, and `RED-18` checks
+// ---------------------------------------------------------------------------
+
+/// Returns `true` iff `s` is an exact 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b = std.text.byte(s, i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the canonical `.bleed` v2 relative path `passthrough/<sha256>.bin`,
+/// validated through `path_safe.validate_rel_path`.
+pub fn foreign_blob_rel_path(sha256_hex: str) -> Result<str, PsdError> {
+    if !is_valid_sha256_hex(sha256_hex) {
+        return .Err(PsdError.invalid_foreign("invalid SHA-256 hex digest for foreign blob"))
+    }
+    let rel = "passthrough/$sha256_hex.bin"
+    match path_safe.validate_rel_path(rel) {
+        .Ok(()) => .Ok(rel)
+        .Err(_) => .Err(PsdError.invalid_foreign("foreign blob relative path rejected by path_safe"))
+    }
+}
+
+/// Returns the SHA-256 hex digest of a `ForeignBlock` (computing it for inline
+/// blocks, or returning `blob_hash` for external blocks).
+pub fn foreign_sha256_hex(b: doc.ForeignBlock) -> Result<str, PsdError> {
+    if !b.inline_bytes.is_empty() || b.blob_hash.is_empty() {
+        return .Ok(std.enc.hex_32(std.crypto.sha256(b.inline_bytes.view_of())))
+    }
+    if !is_valid_sha256_hex(b.blob_hash) {
+        return .Err(PsdError.invalid_foreign("invalid foreign block blob_hash"))
+    }
+    .Ok(b.blob_hash.clone())
+}
+
+@inline
+priv fn pt_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Returns `true` when `name` names `rules.json` (case-insensitive, directly or
+/// as a trailing `/` or `\` path segment, ignoring surrounding whitespace/NULs)
+/// to enforce `RED-18` against untrusted foreign containers.
+pub fn is_red18_forbidden_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 { return false }
+    // Trim trailing whitespace/control/NUL/dots.
+    let end = n
+    while end > 0u64 {
+        let b = std.text.byte(name, end - 1u64)
+        if b <= 0x20u8 || b == 0x7Fu8 { end -= 1u64 } else { break }
+    }
+    // Find start of final path segment after '/' or '\'.
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < end {
+        let b = std.text.byte(name, i)
+        if b == '/' || b == '\\' || b == ':' {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    while start < end {
+        let b = std.text.byte(name, start)
+        if b <= 0x20u8 || b == 0x7Fu8 { start += 1u64 } else { break }
+    }
+    let seg_len = end - start
+    if seg_len != 10u64 { return false }
+    let target: [u8; 10] = ['r', 'u', 'l', 'e', 's', '.', 'j', 's', 'o', 'n']
+    let k: u64 = 0u64
+    while k < 10u64 {
+        if pt_ascii_lower(std.text.byte(name, start + k)) != target[k] { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// Sanitizes an image-resource Pascal name (strips NUL/control bytes and
+/// truncates to at most 255 UTF-8 bytes without splitting a code point).
+pub fn sanitize_resource_name(raw: str) -> str {
+    let clean = codec_io.sanitize_display_name(raw)
+    if clean.len() <= 255u64 { return clean }
+    let cut: u64 = 255u64
+    while cut > 0u64 && (std.text.byte(clean, cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    let bytes: [u8] = clean
+    std.text.from_utf8_lossy(bytes[0u64..cut])
+}
+
+/// Encodes a display string into a `<= 255`-byte ASCII/Latin-1-safe Pascal name
+/// byte vector (non-ASCII bytes collapse to `'?'` so length matches wire bytes).
+pub fn to_pascal_ascii_bytes(s: str) -> Vec<u8> {
+    let clean = codec_io.sanitize_display_name(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < clean.len() && out.len() < 255u64 {
+        let b = std.text.byte(clean, i)
+        if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            // Skip UTF-8 continuation bytes of this scalar.
+            out.push_byte('?')
+            i += 1u64
+            while i < clean.len() && (std.text.byte(clean, i) & 0xC0u8) == 0x80u8 {
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Classification & replay policy
+// ---------------------------------------------------------------------------
+
+/// Classifies the invalidation policy for a tagged block (`LayerAli` or `GlobalAli`).
+pub fn classify_ali_policy(scope: doc.ForeignScope, key: [u8; 4]) -> doc.ForeignPolicy {
+    if codec_io.fourcc_eq(key, "Anno")
+        || codec_io.fourcc_eq(key, "Pth ")
+        || codec_io.fourcc_eq(key, "cust")
+        || codec_io.fourcc_eq(key, "md5 ")
+        || codec_io.fourcc_eq(key, "meta")
+        || codec_io.fourcc_eq(key, "xmp ")
+        || codec_io.fourcc_eq(key, "shmd")
+    {
+        return .DropOnStripMeta
+    }
+    if scope is .GlobalAli {
+        if codec_io.fourcc_eq(key, "FEid")
+            || codec_io.fourcc_eq(key, "FXid")
+            || codec_io.fourcc_eq(key, "FELS")
+            || codec_io.fourcc_eq(key, "cinf")
+            || codec_io.fourcc_eq(key, "Txt2")
+            || codec_io.fourcc_eq(key, "artd")
+            || codec_io.fourcc_eq(key, "pths")
+            || codec_io.fourcc_eq(key, "sn2P")
+            || codec_io.fourcc_eq(key, "anFX")
+        {
+            return .DropOnDocGeomEdit
+        }
+        return .KeepAlways
+    }
+    if codec_io.fourcc_eq(key, "TySh")
+        || codec_io.fourcc_eq(key, "tySh")
+        || codec_io.fourcc_eq(key, "lfx2")
+        || codec_io.fourcc_eq(key, "lmfx")
+        || codec_io.fourcc_eq(key, "lrFX")
+        || codec_io.fourcc_eq(key, "lfxs")
+        || codec_io.fourcc_eq(key, "fxrp")
+        || codec_io.fourcc_eq(key, "vmsk")
+        || codec_io.fourcc_eq(key, "vsms")
+        || codec_io.fourcc_eq(key, "vogk")
+        || codec_io.fourcc_eq(key, "vstk")
+        || codec_io.fourcc_eq(key, "vscg")
+        || codec_io.fourcc_eq(key, "SoLd")
+        || codec_io.fourcc_eq(key, "SoLE")
+        || codec_io.fourcc_eq(key, "PlLd")
+        || codec_io.fourcc_eq(key, "SoCo")
+        || codec_io.fourcc_eq(key, "GdFl")
+        || codec_io.fourcc_eq(key, "PtFl")
+        || codec_io.fourcc_eq(key, "levl")
+        || codec_io.fourcc_eq(key, "curv")
+        || codec_io.fourcc_eq(key, "hue ")
+        || codec_io.fourcc_eq(key, "hue2")
+        || codec_io.fourcc_eq(key, "brit")
+        || codec_io.fourcc_eq(key, "CgEd")
+        || codec_io.fourcc_eq(key, "expA")
+        || codec_io.fourcc_eq(key, "vibA")
+        || codec_io.fourcc_eq(key, "blnc")
+        || codec_io.fourcc_eq(key, "blwh")
+        || codec_io.fourcc_eq(key, "nvrt")
+        || codec_io.fourcc_eq(key, "post")
+        || codec_io.fourcc_eq(key, "thrs")
+        || codec_io.fourcc_eq(key, "grdm")
+        || codec_io.fourcc_eq(key, "selc")
+        || codec_io.fourcc_eq(key, "mixr")
+        || codec_io.fourcc_eq(key, "phfl")
+        || codec_io.fourcc_eq(key, "clrL")
+        || codec_io.fourcc_eq(key, "clrd")
+        || codec_io.fourcc_eq(key, "grnA")
+        || codec_io.fourcc_eq(key, "artb")
+        || codec_io.fourcc_eq(key, "artd")
+        || codec_io.fourcc_eq(key, "abdd")
+        || codec_io.fourcc_eq(key, "FMsk")
+        || codec_io.fourcc_eq(key, "brst")
+    {
+        return .DropOnNodeEdit
+    }
+    .KeepAlways
+}
+
+/// Classifies the invalidation policy for a Section 3 image resource ID.
+pub fn classify_resource_policy(id: u16) -> doc.ForeignPolicy {
+    match id {
+        0x03F0u16 | 0x0404u16 | 0x040Au16 | 0x040Bu16 | 0x041Eu16
+        | 0x0422u16 | 0x0423u16 | 0x0424u16 | 0x0425u16
+        | 0x043Au16 | 0x043Bu16 => .DropOnStripMeta
+        0x0402u16 | 0x0408u16 | 0x0409u16 | 0x040Cu16 | 0x041Au16
+        | 0x0421u16 | 0x0428u16 | 0x0429u16 | 0x042Du16 | 0x0430u16 => .DropOnDocGeomEdit
+        _ => .KeepAlways
+    }
+}
+
+/// Thumbnails (`0x0409`, `0x040C`) are never replayed from passthrough.
+@inline
+pub fn is_never_replay_resource(id: u16) -> bool {
+    id == RES_THUMB_V4 || id == RES_THUMB_V5
+}
+
+/// Core ALI keys regenerated by `pkg/codec_psd` that must never be duplicated
+/// from `ForeignBlock` passthrough.
+pub fn is_never_replay_ali(scope: doc.ForeignScope, key: [u8; 4]) -> bool {
+    if scope is .GlobalAli {
+        return codec_io.fourcc_eq(key, "Layr")
+            || codec_io.fourcc_eq(key, "Lr16")
+            || codec_io.fourcc_eq(key, "Lr32")
+            || codec_io.fourcc_eq(key, "Mtrn")
+            || codec_io.fourcc_eq(key, "Mt16")
+            || codec_io.fourcc_eq(key, "Mt32")
+    }
+    if scope is .LayerAli {
+        return codec_io.fourcc_eq(key, "luni")
+            || codec_io.fourcc_eq(key, "lnsr")
+            || codec_io.fourcc_eq(key, "lyid")
+            || codec_io.fourcc_eq(key, "iOpa")
+            || codec_io.fourcc_eq(key, "tsly")
+            || codec_io.fourcc_eq(key, "knko")
+            || codec_io.fourcc_eq(key, "clbl")
+            || codec_io.fourcc_eq(key, "infx")
+            || codec_io.fourcc_eq(key, "lmgm")
+            || codec_io.fourcc_eq(key, "vmgm")
+            || codec_io.fourcc_eq(key, "lclr")
+            || codec_io.fourcc_eq(key, "lspf")
+            || codec_io.fourcc_eq(key, "lsct")
+            || codec_io.fourcc_eq(key, "lsdk")
+    }
+    false
+}
+
+/// Returns `true` for essential color/palette resources retained during
+/// `for_share` export when `keep_icc_on_share` is enabled.
+@inline
+pub fn is_share_safe_resource(id: u16, keep_icc: bool) -> bool {
+    if id == RES_INDEXED_COUNT || id == RES_INDEXED_TRANS || id == RES_RESOLUTION_INFO {
+        return true
+    }
+    keep_icc && (id == RES_ICC_PROFILE || id == RES_ICC_UNTAGGED)
+}
+
+/// Export filter criteria for `should_emit_foreign`.
+@derive(Eq)
+pub struct ForeignFilterOptions {
+    pub version: PsdVersion = .V1
+    pub for_share: bool = false
+    pub keep_icc_on_share: bool = true
+    pub strip_metadata: bool = false
+    pub doc_geom_edited: bool = false
+    pub check_node_rev: bool = true
+    pub current_node_rev: u64 = 0u64
+    pub skip_shmd: bool = false
+    pub skip_ali_keys: Vec<[u8; 4]> = []
+    pub skip_resource_ids: Vec<u16> = []
+}
+
+priv fn pt_has_key(list: [[u8; 4]], key: [u8; 4]) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == key { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pt_has_u16(list: [u16], v: u16) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == v { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Decides whether `block` should be re-emitted under `options`.
+pub fn should_emit_foreign(block: doc.ForeignBlock, options: ForeignFilterOptions) -> bool {
+    if is_red18_forbidden_name(block.name) { return false }
+    if options.for_share {
+        match block.scope {
+            .ColorModeData => {}
+            .DocResource => {
+                if !is_share_safe_resource(block.resource_id, options.keep_icc_on_share) {
+                    return false
+                }
+            }
+            .GlobalAli | .LayerAli => return false
+        }
+    }
+    match block.policy {
+        .KeepAlways => {}
+        .DropOnStripMeta => if options.strip_metadata || options.for_share { return false }
+        .DropOnDocGeomEdit => if options.doc_geom_edited { return false }
+        .DropOnNodeEdit => {
+            if options.check_node_rev && block.scope is .LayerAli && block.captured_rev != options.current_node_rev {
+                return false
+            }
+        }
+    }
+    match block.scope {
+        .DocResource => {
+            if is_never_replay_resource(block.resource_id) { return false }
+            if pt_has_u16(options.skip_resource_ids.view_of(), block.resource_id) { return false }
+        }
+        .GlobalAli | .LayerAli => {
+            let .Ok(key) = codec_io.fourcc_from_str(block.key4) else { return false }
+            if !is_printable_fourcc(key) { return false }
+            if is_never_replay_ali(block.scope, key) { return false }
+            if options.skip_shmd && block.scope is .LayerAli && codec_io.fourcc_eq(key, "shmd") {
+                return false
+            }
+            if pt_has_key(options.skip_ali_keys.view_of(), key) { return false }
+        }
+        .ColorModeData => {}
+    }
+    true
+}
+
+/// Returns a filtered copy of `blocks` suitable for sharing (`for_share = true`).
+pub fn filter_foreign_for_share(blocks: [doc.ForeignBlock], keep_icc: bool = true) -> Vec<doc.ForeignBlock> {
+    let opts = ForeignFilterOptions { for_share: true, keep_icc_on_share: keep_icc, strip_metadata: true }
+    let out: Vec<doc.ForeignBlock> = []
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        if should_emit_foreign(blocks[i], opts) {
+            out.push(clone_foreign_block(blocks[i]))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Explicitly clones a `doc.ForeignBlock`.
+pub fn clone_foreign_block(b: doc.ForeignBlock) -> doc.ForeignBlock {
+    let n = b.inline_bytes.len()
+    let ib = Vec.zeroed_u8(n)
+    if n > 0u64 {
+        ib.copy_from_slice(0u64, b.inline_bytes.view_of(), 0u64, n)
+    }
+    doc.ForeignBlock {
+        scope: b.scope,
+        owner: b.owner,
+        sig4: b.sig4.clone(),
+        resource_id: b.resource_id,
+        key4: b.key4.clone(),
+        name: b.name.clone(),
+        captured_rev: b.captured_rev,
+        policy: b.policy,
+        inline_bytes: move ib,
+        blob_hash: b.blob_hash.clone(),
+        byte_len: b.byte_len,
+    }
+}
+
+/// Collects all document-scoped and per-layer `ForeignBlock`s into one flat list
+/// (with `owner` stamped from each layer's `node_id`) for `DocExt.foreign_blocks`.
+pub fn collect_all_foreign_blocks(d: PsdDocument) -> Vec<doc.ForeignBlock> {
+    let out: Vec<doc.ForeignBlock> = []
+    let i: u64 = 0u64
+    while i < d.foreign_blocks.len() {
+        out.push(clone_foreign_block(d.foreign_blocks[i]))
+        i += 1u64
+    }
+    let li: u64 = 0u64
+    while li < d.layers.len() {
+        let owner = d.layers[li].node_id
+        let fi: u64 = 0u64
+        while fi < d.layers[li].foreign_blocks.len() {
+            let fb = clone_foreign_block(d.layers[li].foreign_blocks[fi])
+            fb.owner = owner
+            out.push(move fb)
+            fi += 1u64
+        }
+        li += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bounded streaming capture & replay validation
+// ---------------------------------------------------------------------------
+
+/// Per-document budget tracking retained `ForeignBlock` counts and bytes.
+@derive(Copy, Eq, Show)
+pub struct ForeignBudget {
+    pub max_bytes: u64 = 67_108_864u64
+    pub max_blocks: u64 = 4_096u64
+    pub used_bytes: u64 = 0u64
+    pub used_blocks: u64 = 0u64
+    pub dropped_blocks: u64 = 0u64
+    pub dropped_bytes: u64 = 0u64
+}
+
+@inline
+pub fn ForeignBudget.new(max_bytes: u64, max_blocks: u64) -> ForeignBudget {
+    let mb = if max_blocks > doc.MAX_FOREIGN_BLOCKS { doc.MAX_FOREIGN_BLOCKS } else { max_blocks }
+    ForeignBudget { max_bytes, max_blocks: mb }
+}
+
+/// Metadata passed to `capture_foreign_from_store`.
+@derive(Eq, Show)
+pub struct ForeignCaptureMeta {
+    pub scope: doc.ForeignScope = .DocResource
+    pub owner: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub is_8b64: bool = false
+    pub resource_id: u16 = 0u16
+    pub key: [u8; 4] = [' ', ' ', ' ', ' ']
+    pub name: str = ""
+    pub captured_rev: u64 = 0u64
+    pub blob_kind: u8 = 2u8 // codec_io.BLOB_FOREIGN
+}
+
+/// Captures a foreign block from `file_id[offset..offset+len]` using bounded
+/// RAM. Blocks `<= 4096` B are stored inline; larger blocks are streamed in
+/// 256 KiB chunks through `BlobSink` with SHA-256 content addressing.
+///
+/// Returns `.Ok(.None)` (and records a `doc.ImportIssue`) when skipped due to
+/// budget exhaustion, thumbnail exclusion, non-ASCII 4CC, or `RED-18`.
+pub fn capture_foreign_from_store(
+    mut budget: ForeignBudget,
+    file_id: u32,
+    offset: u64,
+    len: u64,
+    meta: ForeignCaptureMeta,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<Option<doc.ForeignBlock>, PsdError> needs { worker_proto.ByteStore, BlobSink } {
+    if is_red18_forbidden_name(meta.name) {
+        budget.dropped_blocks = std.u64.saturating_add(budget.dropped_blocks, 1u64)
+        budget.dropped_bytes = std.u64.saturating_add(budget.dropped_bytes, len)
+        push_psd_issue(mut issues, .Warning, "psd.red18_blocked", "rules.json")
+        return .Ok(.None)
+    }
+    let key4 = ""
+    let policy: doc.ForeignPolicy = .KeepAlways
+    match meta.scope {
+        .DocResource => {
+            if is_never_replay_resource(meta.resource_id) {
+                return .Ok(.None)
+            }
+            policy = classify_resource_policy(meta.resource_id)
+        }
+        .GlobalAli | .LayerAli => {
+            if !is_printable_fourcc(meta.key) {
+                budget.dropped_blocks = std.u64.saturating_add(budget.dropped_blocks, 1u64)
+                budget.dropped_bytes = std.u64.saturating_add(budget.dropped_bytes, len)
+                push_psd_issue(mut issues, .Warning, "psd.foreign_non_ascii_key", "")
+                return .Ok(.None)
+            }
+            if is_never_replay_ali(meta.scope, meta.key) {
+                return .Ok(.None)
+            }
+            key4 = codec_io.fourcc_to_str_lossy(meta.key)
+            policy = classify_ali_policy(meta.scope, meta.key)
+        }
+        .ColorModeData => {
+            policy = .KeepAlways
+        }
+    }
+
+    let next_bytes_opt = codec_io.checked_add_u64(budget.used_bytes, len)
+    let fits = budget.used_blocks < budget.max_blocks
+        && match next_bytes_opt { .Some(nb) => nb <= budget.max_bytes, .None => false }
+    if !fits {
+        budget.dropped_blocks = std.u64.saturating_add(budget.dropped_blocks, 1u64)
+        budget.dropped_bytes = std.u64.saturating_add(budget.dropped_bytes, len)
+        let tag = if !key4.is_empty() { key4.clone() } else { "res" }
+        push_psd_issue(mut issues, .Skipped, "psd.foreign_dropped", tag)
+        return .Ok(.None)
+    }
+
+    let sig4 = if meta.is_8b64 { "8B64" } else { "8BIM" }
+    let clean_name = sanitize_resource_name(meta.name)
+    if is_red18_forbidden_name(clean_name) {
+        budget.dropped_blocks = std.u64.saturating_add(budget.dropped_blocks, 1u64)
+        budget.dropped_bytes = std.u64.saturating_add(budget.dropped_bytes, len)
+        push_psd_issue(mut issues, .Warning, "psd.red18_blocked", "rules.json")
+        return .Ok(.None)
+    }
+
+    if len <= FOREIGN_INLINE_MAX {
+        let ib = Vec.zeroed_u8(len)
+        if len > 0u64 {
+            let sl = ib.slice_mut(0u64, len)
+            match worker_proto.read_exact_at(file_id, offset, mut sl) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(PsdError.io(e, "reading inline foreign block"))
+            }
+        }
+        budget.used_bytes += len
+        budget.used_blocks += 1u64
+        return .Ok(.Some(doc.ForeignBlock {
+            scope: meta.scope,
+            owner: meta.owner,
+            sig4,
+            resource_id: meta.resource_id,
+            key4,
+            name: clean_name,
+            captured_rev: meta.captured_rev,
+            policy,
+            inline_bytes: move ib,
+            blob_hash: "",
+            byte_len: len,
+        }))
+    }
+
+    // Stream > 4 KiB payload through BlobSink in bounded 256 KiB chunks.
+    let blob_id = match BlobSink.begin_blob(meta.blob_kind, len) {
+        .Ok(id) => id
+        .Err(msg) => return .Err(PsdError.sink(msg))
+    }
+    let hasher = std.crypto.Sha256.new()
+    let chunk_cap = if len < FOREIGN_STREAM_CHUNK { len } else { FOREIGN_STREAM_CHUNK }
+    let buf = Vec.zeroed_u8(chunk_cap)
+    let done: u64 = 0u64
+    while done < len {
+        let rem = len - done
+        let take = if rem < chunk_cap { rem } else { chunk_cap }
+        let read_off = match codec_io.checked_add_u64(offset, done) {
+            .Some(v) => v
+            .None => {
+                BlobSink.abort_blob(blob_id)
+                return .Err(PsdError.overflow("foreign block read offset overflow"))
+            }
+        }
+        {
+            let sl = buf.slice_mut(0u64, take)
+            match worker_proto.read_exact_at(file_id, read_off, mut sl) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    BlobSink.abort_blob(blob_id)
+                    return .Err(PsdError.io(e, "streaming foreign block"))
+                }
+            }
+        }
+        let view = buf.view_of()[0u64..take]
+        hasher.update(view)
+        match BlobSink.write_blob_chunk(blob_id, done, view) {
+            .Ok(()) => {}
+            .Err(msg) => {
+                BlobSink.abort_blob(blob_id)
+                return .Err(PsdError.sink(msg))
+            }
+        }
+        done += take
+    }
+    let hex = std.enc.hex_32(hasher.finish())
+    match BlobSink.commit_blob(blob_id, hex, len) {
+        .Ok(()) => {}
+        .Err(msg) => {
+            BlobSink.abort_blob(blob_id)
+            return .Err(PsdError.sink(msg))
+        }
+    }
+    budget.used_bytes += len
+    budget.used_blocks += 1u64
+    .Ok(.Some(doc.ForeignBlock {
+        scope: meta.scope,
+        owner: meta.owner,
+        sig4,
+        resource_id: meta.resource_id,
+        key4,
+        name: clean_name,
+        captured_rev: meta.captured_rev,
+        policy,
+        inline_bytes: [],
+        blob_hash: hex,
+        byte_len: len,
+    }))
+}
+
+/// Validates a `ForeignBlock` before writing so stale, mismatched, missing,
+/// oversized, or `RED-18` payloads are never emitted. Returns the verified
+/// exact payload length in bytes.
+pub fn validate_foreign_for_write(
+    block: doc.ForeignBlock,
+    version: PsdVersion,
+) -> Result<u64, PsdError> needs { BlobSource } {
+    if is_red18_forbidden_name(block.name) {
+        return .Err(PsdError.invalid_foreign("RED-18: refusing to emit rules.json foreign block"))
+    }
+    if block.sig4 != "8BIM" && block.sig4 != "8B64" {
+        return .Err(PsdError.invalid_foreign("foreign block sig4 must be 8BIM or 8B64"))
+    }
+    match block.scope {
+        .DocResource => {
+            if block.name.len() > 255u64 {
+                return .Err(PsdError.invalid_foreign("image resource Pascal name exceeds 255 bytes"))
+            }
+            if block.byte_len > codec_io.U32_MAX_U64 {
+                return .Err(PsdError.invalid_foreign("image resource length exceeds u32"))
+            }
+        }
+        .ColorModeData => {
+            if block.byte_len > codec_io.U32_MAX_U64 {
+                return .Err(PsdError.invalid_foreign("color mode data length exceeds u32"))
+            }
+        }
+        .LayerAli => {
+            let .Ok(k) = codec_io.fourcc_from_str(block.key4) else {
+                return .Err(PsdError.invalid_foreign("layer ALI key4 must be 4 bytes"))
+            }
+            if !is_printable_fourcc(k) {
+                return .Err(PsdError.invalid_foreign("layer ALI key4 must be printable ASCII"))
+            }
+            // Per-layer `extra_data_len` is always u32 even in PSB.
+            if block.byte_len > codec_io.U32_MAX_U64 - 64u64 {
+                return .Err(PsdError.invalid_foreign("layer ALI block exceeds u32 extra_data_len"))
+            }
+        }
+        .GlobalAli => {
+            let .Ok(k) = codec_io.fourcc_from_str(block.key4) else {
+                return .Err(PsdError.invalid_foreign("global ALI key4 must be 4 bytes"))
+            }
+            if !is_printable_fourcc(k) {
+                return .Err(PsdError.invalid_foreign("global ALI key4 must be printable ASCII"))
+            }
+        }
+    }
+    if version is .V1 && block.byte_len > PSD_V1_MAX_FILE_BYTES {
+        return .Err(PsdError.invalid_foreign("foreign block exceeds .psd v1 2 GiB limit"))
+    }
+    if block.blob_hash.is_empty() {
+        if block.inline_bytes.len() != block.byte_len {
+            return .Err(PsdError.invalid_foreign("inline foreign block byte_len mismatch"))
+        }
+        return .Ok(block.byte_len)
+    }
+    if !is_valid_sha256_hex(block.blob_hash) {
+        return .Err(PsdError.invalid_foreign("foreign block blob_hash is not valid SHA-256 hex"))
+    }
+    if !block.inline_bytes.is_empty() {
+        if block.inline_bytes.len() != block.byte_len {
+            return .Err(PsdError.invalid_foreign("foreign block inline_bytes/byte_len mismatch"))
+        }
+        let actual = std.enc.hex_32(std.crypto.sha256(block.inline_bytes.view_of()))
+        if actual != block.blob_hash {
+            return .Err(PsdError.invalid_foreign("foreign block inline_bytes SHA-256 mismatch"))
+        }
+        return .Ok(block.byte_len)
+    }
+    let len_opt = match BlobSource.blob_len(block.blob_hash) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(PsdError.source(msg))
+    }
+    let .Some(actual_len) = len_opt else {
+        return .Err(PsdError.invalid_foreign("external foreign blob missing from BlobSource"))
+    }
+    if actual_len != block.byte_len {
+        return .Err(PsdError.invalid_foreign("external foreign blob length does not match byte_len"))
+    }
+    .Ok(actual_len)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "codec_psd.passthrough: inline/external SHA-256, cap, RED-18, for_share, and stale-len guard" {
+    assert is_red18_forbidden_name("rules.json")
+    assert is_red18_forbidden_name("RULES.JSON")
+    assert is_red18_forbidden_name("../dir/Rules.Json ")
+    assert is_red18_forbidden_name("C:\\temp\\rules.json")
+    assert !is_red18_forbidden_name("my-rules.json")
+    assert !is_red18_forbidden_name("Path 1")
+
+    let big = Vec.zeroed_u8(5_000u64)
+    let i: u64 = 0u64
+    while i < 5_000u64 {
+        big[i] = ((i * 31u64 + 7u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let expected_hex = std.enc.hex_32(std.crypto.sha256(big.view_of()))
+    assert foreign_blob_rel_path(expected_hex) == .Ok("passthrough/$expected_hex.bin")
+    assert foreign_blob_rel_path("../etc/passwd") is .Err(_)
+
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_ro(1u32, big.view_of()) is .Ok(())
+    let blobs = MemBlobStore.new()
+    let budget = ForeignBudget.new(6_000u64, 16u64)
+    let issues: Vec<doc.ImportIssue> = []
+
+    provide { worker_proto.MemByteStoreLayer(bs), MemBlobSinkLayer(blobs) } {
+        // Inline (100 B).
+        let m_in = ForeignCaptureMeta {
+            scope: .LayerAli,
+            key: ['x', 'T', 's', 't'],
+            captured_rev: 3u64,
+        }
+        let .Ok(.Some(fb_in)) = capture_foreign_from_store(mut budget, 1u32, 0u64, 100u64, m_in, mut issues) else {
+            assert false; return
+        }
+        assert fb_in.inline_bytes.len() == 100u64 && fb_in.blob_hash.is_empty() && fb_in.byte_len == 100u64
+
+        // External (5000 B > 4096 B) -> streamed + SHA-256.
+        let m_ext = ForeignCaptureMeta {
+            scope: .GlobalAli,
+            is_8b64: true,
+            key: ['x', 'B', 'i', 'g'],
+        }
+        let .Ok(.Some(fb_ext)) = capture_foreign_from_store(mut budget, 1u32, 0u64, 5_000u64, m_ext, mut issues) else {
+            assert false; return
+        }
+        assert fb_ext.inline_bytes.is_empty() && fb_ext.blob_hash == expected_hex && fb_ext.sig4 == "8B64"
+        assert blobs.count() == 1u64
+
+        // Exceeds 6000 B budget -> dropped with issue, no error.
+        let m_over = ForeignCaptureMeta { scope: .GlobalAli, key: ['x', 'O', 'v', 'r'] }
+        let .Ok(over_res) = capture_foreign_from_store(mut budget, 1u32, 0u64, 1_000u64, m_over, mut issues) else {
+            assert false; return
+        }
+        assert over_res is .None
+        assert budget.dropped_blocks == 1u64 && has_psd_issue(issues.view_of(), "psd.foreign_dropped")
+
+        // RED-18 resource name rejected.
+        let m_r18 = ForeignCaptureMeta { scope: .DocResource, resource_id: 0x0500u16, name: "sub/rules.json" }
+        let .Ok(r18_res) = capture_foreign_from_store(mut budget, 1u32, 0u64, 10u64, m_r18, mut issues) else {
+            assert false; return
+        }
+        assert r18_res is .None && has_psd_issue(issues.view_of(), "psd.red18_blocked")
+
+        // Thumbnail 0x040C never captured.
+        let m_th = ForeignCaptureMeta { scope: .DocResource, resource_id: RES_THUMB_V5 }
+        let .Ok(th_res) = capture_foreign_from_store(mut budget, 1u32, 0u64, 10u64, m_th, mut issues) else {
+            assert false; return
+        }
+        assert th_res is .None
+
+        // Validate for write & stale length rejection.
+        provide { MemBlobSourceLayer(blobs) } {
+            assert validate_foreign_for_write(fb_in, .V1) == .Ok(100u64)
+            assert validate_foreign_for_write(fb_ext, .V2) == .Ok(5_000u64)
+            let stale = clone_foreign_block(fb_ext)
+            stale.byte_len = 4_999u64
+            assert validate_foreign_for_write(stale, .V2) is .Err(_)
+            let stale_in = clone_foreign_block(fb_in)
+            stale_in.byte_len = 101u64
+            assert validate_foreign_for_write(stale_in, .V1) is .Err(_)
+        }
+
+        // for_share strips unknown ALI + XMP, keeps ColorModeData and ICC.
+        let list: Vec<doc.ForeignBlock> = []
+        list.push(move fb_in)
+        list.push(move fb_ext)
+        list.push(doc.ForeignBlock { scope: .DocResource, resource_id: RES_XMP, policy: .DropOnStripMeta, inline_bytes: [1u8], byte_len: 1u64 })
+        list.push(doc.ForeignBlock { scope: .DocResource, resource_id: RES_ICC_PROFILE, policy: .KeepAlways, inline_bytes: [2u8], byte_len: 1u64 })
+        list.push(doc.ForeignBlock { scope: .ColorModeData, policy: .KeepAlways, inline_bytes: [3u8], byte_len: 1u64 })
+        let shared = filter_foreign_for_share(list.view_of(), true)
+        assert shared.len() == 2u64
+        let shared_no_icc = filter_foreign_for_share(list.view_of(), false)
+        assert shared_no_icc.len() == 1u64 && shared_no_icc[0u64].scope is .ColorModeData
+    }
+    assert blobs.close()
+    assert bs.close()
+}

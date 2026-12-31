@@ -47,6 +47,7 @@ for app in editor server site_build; do
     mkdir -p "$stage/apps/$app"
     cp apps/"$app"/*.blood "$stage/apps/$app/"
 done
+cp -R apps/workers "$stage/apps/workers"
 cp "$native"/bd_host{.blood,_shim.c,_shim.h} "$stage/apps/editor/"
 cp "$native/editor.package.blood" "$stage/apps/editor/package.blood"
 cd "$stage"

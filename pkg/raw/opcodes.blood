@@ -1,0 +1,1588 @@
+/// Clean-room DNG 1.3-1.7.1 `OpcodeList1/2/3` parser, deterministic encoder,
+/// and bounded iterative evaluator covering all 14 opcodes (`1..=14`).
+///
+/// Wire format is ALWAYS big-endian regardless of TIFF container byte order.
+/// Key spec invariants enforced:
+/// - `flags` bit 0 (`1`) = optional; bit 1 (`2`) = skip-if-preview.
+/// - Unknown or newer-than-1.7.1.0 opcodes are skipped when optional and fail
+///   with `UnknownRequiredOpcode` when required.
+/// - Optional `WarpRectilinear2` (14) immediately followed by `WarpRectilinear`
+///   (1) or `WarpFisheye` (2) causes the fallback opcode to be skipped.
+/// - `GainMap` (9) strictly honors `map_planes` (last map plane repeats when
+///   `area.planes > map_planes`).
+/// - `WarpRectilinear2` (14) carries `[f64; 19]` per coefficient set:
+///   `kr0..kr14, kt0, kt1, min_valid_radius, max_valid_radius`.
+/// - Values are clipped after EACH applied opcode: `[0, stage1_max]` for
+///   `List1`, and `[0.0, 1.0]` for `List2` and `List3` (NaN/Inf -> `0.0`).
+/// - Rejects `planes == 0`, `row_pitch == 0`, `col_pitch == 0`, non-finite
+///   parameters, and any count/byte/work budget violation.
+///
+/// Zero recursion; zero `fma` intrinsics.
+namespace raw
+
+pub const OP_WARP_RECTILINEAR: u32 = 1u32
+pub const OP_WARP_FISHEYE: u32 = 2u32
+pub const OP_FIX_VIGNETTE_RADIAL: u32 = 3u32
+pub const OP_FIX_BAD_PIXELS_CONSTANT: u32 = 4u32
+pub const OP_FIX_BAD_PIXELS_LIST: u32 = 5u32
+pub const OP_TRIM_BOUNDS: u32 = 6u32
+pub const OP_MAP_TABLE: u32 = 7u32
+pub const OP_MAP_POLYNOMIAL: u32 = 8u32
+pub const OP_GAIN_MAP: u32 = 9u32
+pub const OP_DELTA_PER_ROW: u32 = 10u32
+pub const OP_DELTA_PER_COLUMN: u32 = 11u32
+pub const OP_SCALE_PER_ROW: u32 = 12u32
+pub const OP_SCALE_PER_COLUMN: u32 = 13u32
+pub const OP_WARP_RECTILINEAR_2: u32 = 14u32
+
+@derive(Copy, Eq, Show)
+pub struct OpcodeApplyOpts {
+    pub is_preview: bool = false
+    pub max_work: u64 = DEFAULT_MAX_OPCODE_WORK
+    pub stage1_max: f32 = 65535.0f32
+    /// When true, geometric warps (`1`, `2`, `14`) are skipped and counted in
+    /// `OpcodeStats.deferred_warps` so a GPU pass can fuse them with crop/geometry.
+    pub defer_warps: bool = false
+}
+
+pub fn OpcodeApplyOpts.default() -> OpcodeApplyOpts { OpcodeApplyOpts {} }
+
+@derive(Copy, Eq, Show)
+pub struct OpcodeStats {
+    pub applied: u32 = 0u32
+    pub skipped_preview: u32 = 0u32
+    pub skipped_fallback: u32 = 0u32
+    pub deferred_warps: u32 = 0u32
+    pub work_used: u64 = 0u64
+}
+
+@inline
+priv fn op_charge(mut used: u64, max_work: u64, cost: u64) -> Result<(), Error> {
+    let next = checked_add(used, cost)?
+    if next > max_work {
+        return .Err(raw_err(.LimitExceeded, 0u64, "opcode work budget exceeded"))
+    }
+    used = next
+    .Ok(())
+}
+
+@inline
+priv fn op_load_f32_be(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(b, at))
+}
+
+@inline
+priv fn op_load_f64_be(b: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_be(b, at))
+}
+
+/// Number of indices selected by `[start, end)` stepping by `pitch` (`pitch >= 1`).
+@inline
+pub fn opcode_pitched_count(start: u32, end: u32, pitch: u32) -> u64 {
+    if end <= start || pitch == 0u32 { return 0u64 }
+    let span = (end - start).to_u64()
+    let p = pitch.to_u64()
+    (span + p - 1u64) / p
+}
+
+priv fn op_parse_area(p: [u8], at: u64) -> Result<OpcodeArea, Error> {
+    if p.len() < 32u64 {
+        return .Err(raw_err(.Truncated, at, "truncated opcode area"))
+    }
+    let top = std.bytes.load_u32_be(p, 0u64)
+    let left = std.bytes.load_u32_be(p, 4u64)
+    let bottom = std.bytes.load_u32_be(p, 8u64)
+    let right = std.bytes.load_u32_be(p, 12u64)
+    let plane = std.bytes.load_u32_be(p, 16u64)
+    let planes = std.bytes.load_u32_be(p, 20u64)
+    let row_pitch = std.bytes.load_u32_be(p, 24u64)
+    let col_pitch = std.bytes.load_u32_be(p, 28u64)
+    if planes == 0u32 || row_pitch == 0u32 || col_pitch == 0u32 {
+        return .Err(raw_err(.Malformed, at, "opcode area planes/row_pitch/col_pitch must be >= 1"))
+    }
+    if bottom < top || right < left {
+        return .Err(raw_err(.Malformed, at, "opcode area has inverted bounds"))
+    }
+    let _ = checked_add(plane.to_u64(), planes.to_u64())?
+    .Ok(OpcodeArea { top, left, bottom, right, plane, planes, row_pitch, col_pitch })
+}
+
+priv fn op_push_area(mut out: Vec<u8>, a: OpcodeArea) {
+    out.push_u32_be(a.top)
+    out.push_u32_be(a.left)
+    out.push_u32_be(a.bottom)
+    out.push_u32_be(a.right)
+    out.push_u32_be(a.plane)
+    out.push_u32_be(a.planes)
+    out.push_u32_be(a.row_pitch)
+    out.push_u32_be(a.col_pitch)
+}
+
+priv fn op_parse_f32_rowcol(
+    p: [u8],
+    at: u64,
+    is_row: bool,
+    limits: RawLimits,
+) -> Result<(OpcodeArea, Vec<f32>), Error> {
+    if p.len() < 36u64 {
+        return .Err(raw_err(.Truncated, at, "truncated per-row/col opcode"))
+    }
+    let area = op_parse_area(p, at)?
+    let cnt = std.bytes.load_u32_be(p, 32u64).to_u64()
+    let expected_cnt = if is_row {
+        opcode_pitched_count(area.top, area.bottom, area.row_pitch)
+    } else {
+        opcode_pitched_count(area.left, area.right, area.col_pitch)
+    }
+    if cnt != expected_cnt {
+        return .Err(raw_err(.Malformed, at, "per-row/col opcode count does not match area and pitch"))
+    }
+    if cnt > limits.max_dim.to_u64() {
+        return .Err(raw_err(.LimitExceeded, at, "per-row/col opcode count exceeds max_dim"))
+    }
+    let need = checked_add(36u64, checked_mul(cnt, 4u64)?)?
+    if p.len() != need {
+        return .Err(raw_err(.Malformed, at, "per-row/col opcode parameter length mismatch"))
+    }
+    let vals = std.Vec.with_capacity<f32>(cnt)
+    for i in 0u64..cnt {
+        let v = op_load_f32_be(p, 36u64 + i * 4u64)
+        if !std.f32.is_finite(v) {
+            return .Err(raw_err(.Malformed, at, "non-finite float in per-row/col opcode"))
+        }
+        vals.push(v)
+    }
+    .Ok((area, move vals))
+}
+
+/// Parses a big-endian DNG `OpcodeList1/2/3` payload.
+pub fn parse_opcode_list(
+    data: [u8],
+    limits: RawLimits = RawLimits.default(),
+) -> Result<Vec<OpcodeEntry>, Error> {
+    if data.len() == 0u64 {
+        let empty: Vec<OpcodeEntry> = []
+        return .Ok(move empty)
+    }
+    if data.len() > limits.max_opcode_bytes {
+        return .Err(raw_err(.LimitExceeded, 0u64, "opcode list exceeds max_opcode_bytes"))
+    }
+    if data.len() < 4u64 {
+        return .Err(raw_err(.Truncated, 0u64, "truncated opcode list count"))
+    }
+    let count = std.bytes.load_u32_be(data, 0u64)
+    if count > limits.max_opcodes {
+        return .Err(raw_err_code(.LimitExceeded, 0u64, count, "opcode list exceeds max_opcodes"))
+    }
+    let out = std.Vec.with_capacity<OpcodeEntry>(count.to_u64())
+    let pos: u64 = 4u64
+    for _ in 0u32..count {
+        if pos + 16u64 > data.len() {
+            return .Err(raw_err(.Truncated, pos, "truncated opcode header"))
+        }
+        let id = std.bytes.load_u32_be(data, pos)
+        let ver = std.bytes.load_u32_be(data, pos + 4u64)
+        let flags = std.bytes.load_u32_be(data, pos + 8u64)
+        let plen = std.bytes.load_u32_be(data, pos + 12u64).to_u64()
+        let pstart = pos + 16u64
+        let pend = checked_add(pstart, plen)?
+        if pend > data.len() {
+            return .Err(raw_err(.Truncated, pos, "opcode parameters extend past list"))
+        }
+        let optional = (flags & OPCODE_FLAG_OPTIONAL) != 0u32
+        if ver > DNG_VERSION_1_7_1_0 {
+            if optional {
+                pos = pend
+                continue
+            }
+            return .Err(raw_err_code(.UnknownRequiredOpcode, pos, id, "required opcode needs newer DNG version"))
+        }
+        let p = data[pstart..pend]
+        let parsed: Option<DngOpcode> = match id {
+            OP_WARP_RECTILINEAR => {
+                if p.len() < 4u64 { return .Err(raw_err(.Truncated, pstart, "truncated WarpRectilinear")) }
+                let n = std.bytes.load_u32_be(p, 0u64)
+                if n == 0u32 || n > MAX_COLOR_PLANES {
+                    return .Err(raw_err(.Malformed, pstart, "invalid WarpRectilinear plane count"))
+                }
+                let need = checked_add(20u64, checked_mul(n.to_u64(), 48u64)?)?
+                if p.len() != need {
+                    return .Err(raw_err(.Malformed, pstart, "invalid WarpRectilinear length"))
+                }
+                let coeffs = std.Vec.with_capacity<[f64; 6]>(n.to_u64())
+                for i in 0u64..n.to_u64() {
+                    let base = 4u64 + i * 48u64
+                    let c: [f64; 6] = [0.0; 6]
+                    for k in 0u64..6u64 {
+                        let v = op_load_f64_be(p, base + k * 8u64)
+                        if !std.f64.is_finite(v) {
+                            return .Err(raw_err(.Malformed, pstart, "non-finite WarpRectilinear coeff"))
+                        }
+                        c[k] = v
+                    }
+                    coeffs.push(c)
+                }
+                let cbase = 4u64 + n.to_u64() * 48u64
+                let cx = op_load_f64_be(p, cbase)
+                let cy = op_load_f64_be(p, cbase + 8u64)
+                if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) {
+                    return .Err(raw_err(.Malformed, pstart, "non-finite WarpRectilinear center"))
+                }
+                .Some(.WarpRectilinear { planes: n, coeffs: move coeffs, cx, cy })
+            }
+            OP_WARP_FISHEYE => {
+                if p.len() < 4u64 { return .Err(raw_err(.Truncated, pstart, "truncated WarpFisheye")) }
+                let n = std.bytes.load_u32_be(p, 0u64)
+                if n == 0u32 || n > MAX_COLOR_PLANES {
+                    return .Err(raw_err(.Malformed, pstart, "invalid WarpFisheye plane count"))
+                }
+                let need = checked_add(20u64, checked_mul(n.to_u64(), 32u64)?)?
+                if p.len() != need {
+                    return .Err(raw_err(.Malformed, pstart, "invalid WarpFisheye length"))
+                }
+                let coeffs = std.Vec.with_capacity<[f64; 4]>(n.to_u64())
+                for i in 0u64..n.to_u64() {
+                    let base = 4u64 + i * 32u64
+                    let c: [f64; 4] = [0.0; 4]
+                    for k in 0u64..4u64 {
+                        let v = op_load_f64_be(p, base + k * 8u64)
+                        if !std.f64.is_finite(v) {
+                            return .Err(raw_err(.Malformed, pstart, "non-finite WarpFisheye coeff"))
+                        }
+                        c[k] = v
+                    }
+                    coeffs.push(c)
+                }
+                let cbase = 4u64 + n.to_u64() * 32u64
+                let cx = op_load_f64_be(p, cbase)
+                let cy = op_load_f64_be(p, cbase + 8u64)
+                if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) {
+                    return .Err(raw_err(.Malformed, pstart, "non-finite WarpFisheye center"))
+                }
+                .Some(.WarpFisheye { planes: n, coeffs: move coeffs, cx, cy })
+            }
+            OP_FIX_VIGNETTE_RADIAL => {
+                if p.len() != 56u64 {
+                    return .Err(raw_err(.Malformed, pstart, "invalid FixVignetteRadial length"))
+                }
+                let k: [f64; 5] = [0.0; 5]
+                for i in 0u64..5u64 {
+                    let v = op_load_f64_be(p, i * 8u64)
+                    if !std.f64.is_finite(v) {
+                        return .Err(raw_err(.Malformed, pstart, "non-finite FixVignetteRadial coeff"))
+                    }
+                    k[i] = v
+                }
+                let cx = op_load_f64_be(p, 40u64)
+                let cy = op_load_f64_be(p, 48u64)
+                if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) {
+                    return .Err(raw_err(.Malformed, pstart, "non-finite FixVignetteRadial center"))
+                }
+                .Some(.FixVignetteRadial { k, cx, cy })
+            }
+            OP_FIX_BAD_PIXELS_CONSTANT => {
+                if p.len() != 8u64 {
+                    return .Err(raw_err(.Malformed, pstart, "invalid FixBadPixelsConstant length"))
+                }
+                let constant = std.bytes.load_u32_be(p, 0u64)
+                let bayer_phase = std.bytes.load_u32_be(p, 4u64)
+                if bayer_phase > 3u32 {
+                    return .Err(raw_err(.Malformed, pstart, "invalid BayerPhase in FixBadPixelsConstant"))
+                }
+                .Some(.FixBadPixelsConstant { constant, bayer_phase })
+            }
+            OP_FIX_BAD_PIXELS_LIST => {
+                if p.len() < 12u64 {
+                    return .Err(raw_err(.Truncated, pstart, "truncated FixBadPixelsList"))
+                }
+                let bayer_phase = std.bytes.load_u32_be(p, 0u64)
+                let npts = std.bytes.load_u32_be(p, 4u64).to_u64()
+                let nrects = std.bytes.load_u32_be(p, 8u64).to_u64()
+                if bayer_phase > 3u32 {
+                    return .Err(raw_err(.Malformed, pstart, "invalid BayerPhase in FixBadPixelsList"))
+                }
+                let total_items = checked_add(npts, nrects)?
+                if total_items > limits.max_bad_pixels.to_u64() {
+                    return .Err(raw_err(.LimitExceeded, pstart, "FixBadPixelsList exceeds max_bad_pixels"))
+                }
+                let need = checked_add(12u64, checked_add(checked_mul(npts, 8u64)?, checked_mul(nrects, 16u64)?)?)?
+                if p.len() != need {
+                    return .Err(raw_err(.Malformed, pstart, "invalid FixBadPixelsList length"))
+                }
+                let pts = std.Vec.with_capacity<[u32; 2]>(npts)
+                for i in 0u64..npts {
+                    let b = 12u64 + i * 8u64
+                    pts.push([std.bytes.load_u32_be(p, b), std.bytes.load_u32_be(p, b + 4u64)])
+                }
+                let rbase = 12u64 + npts * 8u64
+                let rects = std.Vec.with_capacity<[u32; 4]>(nrects)
+                for i in 0u64..nrects {
+                    let b = rbase + i * 16u64
+                    let rt = std.bytes.load_u32_be(p, b)
+                    let rl = std.bytes.load_u32_be(p, b + 4u64)
+                    let rb = std.bytes.load_u32_be(p, b + 8u64)
+                    let rr = std.bytes.load_u32_be(p, b + 12u64)
+                    if rb < rt || rr < rl {
+                        return .Err(raw_err(.Malformed, pstart, "inverted rect in FixBadPixelsList"))
+                    }
+                    rects.push([rt, rl, rb, rr])
+                }
+                .Some(.FixBadPixelsList { bayer_phase, pts: move pts, rects: move rects })
+            }
+            OP_TRIM_BOUNDS => {
+                if p.len() != 16u64 {
+                    return .Err(raw_err(.Malformed, pstart, "invalid TrimBounds length"))
+                }
+                let top = std.bytes.load_u32_be(p, 0u64)
+                let left = std.bytes.load_u32_be(p, 4u64)
+                let bottom = std.bytes.load_u32_be(p, 8u64)
+                let right = std.bytes.load_u32_be(p, 12u64)
+                if top >= bottom || left >= right {
+                    return .Err(raw_err(.Malformed, pstart, "empty or inverted TrimBounds"))
+                }
+                .Some(.TrimBounds { top, left, bottom, right })
+            }
+            OP_MAP_TABLE => {
+                if p.len() < 36u64 { return .Err(raw_err(.Truncated, pstart, "truncated MapTable")) }
+                let area = op_parse_area(p, pstart)?
+                let sz = std.bytes.load_u32_be(p, 32u64).to_u64()
+                if sz == 0u64 || sz > 65536u64 {
+                    return .Err(raw_err(.Malformed, pstart, "MapTable size must be 1..=65536"))
+                }
+                if p.len() != 36u64 + sz * 2u64 {
+                    return .Err(raw_err(.Malformed, pstart, "invalid MapTable length"))
+                }
+                let lut = std.Vec.with_capacity<u16>(sz)
+                for i in 0u64..sz { lut.push(std.bytes.load_u16_be(p, 36u64 + i * 2u64)) }
+                .Some(.MapTable { area, lut: move lut })
+            }
+            OP_MAP_POLYNOMIAL => {
+                if p.len() < 36u64 { return .Err(raw_err(.Truncated, pstart, "truncated MapPolynomial")) }
+                let area = op_parse_area(p, pstart)?
+                let deg = std.bytes.load_u32_be(p, 32u64)
+                if deg > 8u32 {
+                    return .Err(raw_err(.Malformed, pstart, "MapPolynomial degree must be <= 8"))
+                }
+                let nc = deg.to_u64() + 1u64
+                if p.len() != 36u64 + nc * 8u64 {
+                    return .Err(raw_err(.Malformed, pstart, "invalid MapPolynomial length"))
+                }
+                let coeffs = std.Vec.with_capacity<f64>(nc)
+                for i in 0u64..nc {
+                    let v = op_load_f64_be(p, 36u64 + i * 8u64)
+                    if !std.f64.is_finite(v) {
+                        return .Err(raw_err(.Malformed, pstart, "non-finite MapPolynomial coeff"))
+                    }
+                    coeffs.push(v)
+                }
+                .Some(.MapPolynomial { area, coeffs: move coeffs })
+            }
+            OP_GAIN_MAP => {
+                // area (32) + pv,ph (8) + sv,sh (16) + ov,oh (16) + map_planes (4) = 76 bytes
+                if p.len() < 76u64 { return .Err(raw_err(.Truncated, pstart, "truncated GainMap")) }
+                let area = op_parse_area(p, pstart)?
+                let pv = std.bytes.load_u32_be(p, 32u64)
+                let ph = std.bytes.load_u32_be(p, 36u64)
+                let sv = op_load_f64_be(p, 40u64)
+                let sh = op_load_f64_be(p, 48u64)
+                let ov = op_load_f64_be(p, 56u64)
+                let oh = op_load_f64_be(p, 64u64)
+                let map_planes = std.bytes.load_u32_be(p, 72u64)
+                if pv == 0u32 || ph == 0u32 || map_planes == 0u32 || map_planes > MAX_COLOR_PLANES {
+                    return .Err(raw_err(.Malformed, pstart, "invalid GainMap dimensions or map_planes"))
+                }
+                if !std.f64.is_finite(sv) || !std.f64.is_finite(sh)
+                    || !std.f64.is_finite(ov) || !std.f64.is_finite(oh) {
+                    return .Err(raw_err(.Malformed, pstart, "non-finite GainMap spacing/origin"))
+                }
+                if (pv > 1u32 && !(sv > 0.0)) || (ph > 1u32 && !(sh > 0.0)) || sv < 0.0 || sh < 0.0 {
+                    return .Err(raw_err(.Malformed, pstart, "invalid GainMap spacing"))
+                }
+                let nsamples = checked_mul3(pv.to_u64(), ph.to_u64(), map_planes.to_u64())?
+                if nsamples > limits.max_gainmap_samples {
+                    return .Err(raw_err(.LimitExceeded, pstart, "GainMap exceeds max_gainmap_samples"))
+                }
+                let need = checked_add(76u64, checked_mul(nsamples, 4u64)?)?
+                if p.len() != need {
+                    return .Err(raw_err(.Malformed, pstart, "invalid GainMap parameter length"))
+                }
+                let gains = std.Vec.with_capacity<f32>(nsamples)
+                for i in 0u64..nsamples {
+                    let g = op_load_f32_be(p, 76u64 + i * 4u64)
+                    if !std.f32.is_finite(g) {
+                        return .Err(raw_err(.Malformed, pstart, "non-finite GainMap sample"))
+                    }
+                    gains.push(g)
+                }
+                .Some(.GainMap { area, pv, ph, sv, sh, ov, oh, map_planes, gains: move gains })
+            }
+            OP_DELTA_PER_ROW => {
+                let (area, vals) = op_parse_f32_rowcol(p, pstart, true, limits)?
+                .Some(.DeltaPerRow { area, vals: move vals })
+            }
+            OP_DELTA_PER_COLUMN => {
+                let (area, vals) = op_parse_f32_rowcol(p, pstart, false, limits)?
+                .Some(.DeltaPerColumn { area, vals: move vals })
+            }
+            OP_SCALE_PER_ROW => {
+                let (area, vals) = op_parse_f32_rowcol(p, pstart, true, limits)?
+                .Some(.ScalePerRow { area, vals: move vals })
+            }
+            OP_SCALE_PER_COLUMN => {
+                let (area, vals) = op_parse_f32_rowcol(p, pstart, false, limits)?
+                .Some(.ScalePerColumn { area, vals: move vals })
+            }
+            OP_WARP_RECTILINEAR_2 => {
+                // N (4) + N * 19 * 8 (152) + cx,cy (16) + reciprocalRadial (4)
+                if p.len() < 4u64 { return .Err(raw_err(.Truncated, pstart, "truncated WarpRectilinear2")) }
+                let n = std.bytes.load_u32_be(p, 0u64)
+                if n == 0u32 || n > MAX_COLOR_PLANES {
+                    return .Err(raw_err(.Malformed, pstart, "invalid WarpRectilinear2 plane count"))
+                }
+                let need = checked_add(24u64, checked_mul(n.to_u64(), 152u64)?)?
+                if p.len() != need {
+                    return .Err(raw_err(.Malformed, pstart, "invalid WarpRectilinear2 length"))
+                }
+                let coeffs = std.Vec.with_capacity<[f64; 19]>(n.to_u64())
+                for i in 0u64..n.to_u64() {
+                    let base = 4u64 + i * 152u64
+                    let c: [f64; 19] = [0.0; 19]
+                    for k in 0u64..19u64 {
+                        let v = op_load_f64_be(p, base + k * 8u64)
+                        if !std.f64.is_finite(v) {
+                            return .Err(raw_err(.Malformed, pstart, "non-finite WarpRectilinear2 coeff"))
+                        }
+                        c[k] = v
+                    }
+                    let rmin = c[17u64]
+                    let rmax = c[18u64]
+                    if !(rmin >= 0.0 && rmin < rmax && rmax <= 1.0) {
+                        return .Err(raw_err(.Malformed, pstart, "invalid WarpRectilinear2 valid radius range"))
+                    }
+                    coeffs.push(c)
+                }
+                let cbase = 4u64 + n.to_u64() * 152u64
+                let cx = op_load_f64_be(p, cbase)
+                let cy = op_load_f64_be(p, cbase + 8u64)
+                if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) {
+                    return .Err(raw_err(.Malformed, pstart, "non-finite WarpRectilinear2 center"))
+                }
+                let recip = std.bytes.load_u32_be(p, cbase + 16u64) != 0u32
+                .Some(.WarpRectilinear2 { planes: n, coeffs: move coeffs, cx, cy, reciprocal: recip })
+            }
+            _ => {
+                if optional {
+                    .None
+                } else {
+                    return .Err(raw_err_code(.UnknownRequiredOpcode, pos, id, "unknown required DNG opcode"))
+                }
+            }
+        }
+        match move parsed {
+            .Some(op) => out.push(OpcodeEntry { id, dng_version: ver, flags, op: move op }),
+            .None => {}
+        }
+        pos = pend
+    }
+    if pos != data.len() {
+        return .Err(raw_err(.Malformed, pos, "trailing bytes after opcode list"))
+    }
+    .Ok(move out)
+}
+
+/// Deterministically serializes `ops` to big-endian DNG `OpcodeList` bytes.
+pub fn encode_opcode_list(ops: [OpcodeEntry]) -> Result<Vec<u8>, Error> {
+    if ops.len() > 0xFFFF_FFFFu64 {
+        return .Err(raw_err(.LimitExceeded, 0u64, "too many opcodes to encode"))
+    }
+    let out: Vec<u8> = std.Vec.with_capacity_u8(4u64 + ops.len() * 64u64)
+    out.push_u32_be(ops.len().to_u32())
+    for i in 0u64..ops.len() {
+        let e = ops[i]
+        let body: Vec<u8> = []
+        let canonical_id: u32 = match e.op {
+            .WarpRectilinear { planes, coeffs, cx, cy } => {
+                if coeffs.len() != planes.to_u64() || planes == 0u32 {
+                    return .Err(raw_err(.InvalidInput, i, "WarpRectilinear coeff count mismatch"))
+                }
+                body.push_u32_be(planes)
+                for k in 0u64..coeffs.len() {
+                    for j in 0u64..6u64 { body.push_u64_be(coeffs[k][j].to_bits()) }
+                }
+                body.push_u64_be(cx.to_bits())
+                body.push_u64_be(cy.to_bits())
+                OP_WARP_RECTILINEAR
+            }
+            .WarpFisheye { planes, coeffs, cx, cy } => {
+                if coeffs.len() != planes.to_u64() || planes == 0u32 {
+                    return .Err(raw_err(.InvalidInput, i, "WarpFisheye coeff count mismatch"))
+                }
+                body.push_u32_be(planes)
+                for k in 0u64..coeffs.len() {
+                    for j in 0u64..4u64 { body.push_u64_be(coeffs[k][j].to_bits()) }
+                }
+                body.push_u64_be(cx.to_bits())
+                body.push_u64_be(cy.to_bits())
+                OP_WARP_FISHEYE
+            }
+            .FixVignetteRadial { k, cx, cy } => {
+                for j in 0u64..5u64 { body.push_u64_be(k[j].to_bits()) }
+                body.push_u64_be(cx.to_bits())
+                body.push_u64_be(cy.to_bits())
+                OP_FIX_VIGNETTE_RADIAL
+            }
+            .FixBadPixelsConstant { constant, bayer_phase } => {
+                body.push_u32_be(constant)
+                body.push_u32_be(bayer_phase)
+                OP_FIX_BAD_PIXELS_CONSTANT
+            }
+            .FixBadPixelsList { bayer_phase, pts, rects } => {
+                body.push_u32_be(bayer_phase)
+                body.push_u32_be(pts.len().to_u32())
+                body.push_u32_be(rects.len().to_u32())
+                for k in 0u64..pts.len() {
+                    body.push_u32_be(pts[k][0u64]); body.push_u32_be(pts[k][1u64])
+                }
+                for k in 0u64..rects.len() {
+                    body.push_u32_be(rects[k][0u64]); body.push_u32_be(rects[k][1u64])
+                    body.push_u32_be(rects[k][2u64]); body.push_u32_be(rects[k][3u64])
+                }
+                OP_FIX_BAD_PIXELS_LIST
+            }
+            .TrimBounds { top, left, bottom, right } => {
+                body.push_u32_be(top); body.push_u32_be(left)
+                body.push_u32_be(bottom); body.push_u32_be(right)
+                OP_TRIM_BOUNDS
+            }
+            .MapTable { area, lut } => {
+                op_push_area(mut body, area)
+                body.push_u32_be(lut.len().to_u32())
+                for k in 0u64..lut.len() { body.push_u16_be(lut[k]) }
+                OP_MAP_TABLE
+            }
+            .MapPolynomial { area, coeffs } => {
+                if coeffs.is_empty() || coeffs.len() > 9u64 {
+                    return .Err(raw_err(.InvalidInput, i, "MapPolynomial needs 1..=9 coeffs"))
+                }
+                op_push_area(mut body, area)
+                body.push_u32_be((coeffs.len() - 1u64).to_u32())
+                for k in 0u64..coeffs.len() { body.push_u64_be(coeffs[k].to_bits()) }
+                OP_MAP_POLYNOMIAL
+            }
+            .GainMap { area, pv, ph, sv, sh, ov, oh, map_planes, gains } => {
+                let need = checked_mul3(pv.to_u64(), ph.to_u64(), map_planes.to_u64())?
+                if gains.len() != need || map_planes == 0u32 {
+                    return .Err(raw_err(.InvalidInput, i, "GainMap sample count mismatch"))
+                }
+                op_push_area(mut body, area)
+                body.push_u32_be(pv); body.push_u32_be(ph)
+                body.push_u64_be(sv.to_bits()); body.push_u64_be(sh.to_bits())
+                body.push_u64_be(ov.to_bits()); body.push_u64_be(oh.to_bits())
+                body.push_u32_be(map_planes)
+                for k in 0u64..gains.len() { body.push_u32_be(gains[k].to_bits()) }
+                OP_GAIN_MAP
+            }
+            .DeltaPerRow { area, vals } => {
+                op_push_area(mut body, area)
+                body.push_u32_be(vals.len().to_u32())
+                for k in 0u64..vals.len() { body.push_u32_be(vals[k].to_bits()) }
+                OP_DELTA_PER_ROW
+            }
+            .DeltaPerColumn { area, vals } => {
+                op_push_area(mut body, area)
+                body.push_u32_be(vals.len().to_u32())
+                for k in 0u64..vals.len() { body.push_u32_be(vals[k].to_bits()) }
+                OP_DELTA_PER_COLUMN
+            }
+            .ScalePerRow { area, vals } => {
+                op_push_area(mut body, area)
+                body.push_u32_be(vals.len().to_u32())
+                for k in 0u64..vals.len() { body.push_u32_be(vals[k].to_bits()) }
+                OP_SCALE_PER_ROW
+            }
+            .ScalePerColumn { area, vals } => {
+                op_push_area(mut body, area)
+                body.push_u32_be(vals.len().to_u32())
+                for k in 0u64..vals.len() { body.push_u32_be(vals[k].to_bits()) }
+                OP_SCALE_PER_COLUMN
+            }
+            .WarpRectilinear2 { planes, coeffs, cx, cy, reciprocal } => {
+                if coeffs.len() != planes.to_u64() || planes == 0u32 {
+                    return .Err(raw_err(.InvalidInput, i, "WarpRectilinear2 coeff count mismatch"))
+                }
+                body.push_u32_be(planes)
+                for k in 0u64..coeffs.len() {
+                    for j in 0u64..19u64 { body.push_u64_be(coeffs[k][j].to_bits()) }
+                }
+                body.push_u64_be(cx.to_bits())
+                body.push_u64_be(cy.to_bits())
+                body.push_u32_be(if reciprocal { 1u32 } else { 0u32 })
+                OP_WARP_RECTILINEAR_2
+            }
+        }
+        let ver = if e.dng_version != 0u32 {
+            e.dng_version
+        } else if canonical_id == OP_WARP_RECTILINEAR_2 {
+            DNG_VERSION_1_6_0_0
+        } else {
+            DNG_VERSION_1_3_0_0
+        }
+        out.push_u32_be(canonical_id)
+        out.push_u32_be(ver)
+        out.push_u32_be(e.flags)
+        out.push_u32_be(body.len().to_u32())
+        for b in 0u64..body.len() { out.push_byte(body[b]) }
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pure warp coordinate evaluators (reusable by `pkg/develop` / W3.12)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn op_optical_geom(w: u32, h: u32, cx_hat: f64, cy_hat: f64) -> (f64, f64, f64) {
+    let x1 = if w > 1u32 { (w - 1u32).to_f64() } else { 0.0 }
+    let y1 = if h > 1u32 { (h - 1u32).to_f64() } else { 0.0 }
+    let cx = cx_hat * x1
+    let cy = cy_hat * y1
+    let mx = std.f64.max(cx.abs(), (x1 - cx).abs())
+    let my = std.f64.max(cy.abs(), (y1 - cy).abs())
+    let m = std.f64.sqrt(mx * mx + my * my)
+    (cx, cy, m)
+}
+
+/// Evaluates `WarpRectilinear` (opcode 1) mapping normalized `(dx, dy)` to `(dx', dy')`.
+@inline
+pub fn eval_warp_rectilinear(c: [f64; 6], dx: f64, dy: f64) -> (f64, f64) {
+    let r2 = dx * dx + dy * dy
+    let f = c[0u64] + r2 * (c[1u64] + r2 * (c[2u64] + r2 * c[3u64]))
+    let kt0 = c[4u64]
+    let kt1 = c[5u64]
+    let dxt = kt0 * (2.0 * dx * dy) + kt1 * (r2 + 2.0 * dx * dx)
+    let dyt = kt1 * (2.0 * dx * dy) + kt0 * (r2 + 2.0 * dy * dy)
+    (f * dx + dxt, f * dy + dyt)
+}
+
+/// Evaluates `WarpFisheye` (opcode 2) mapping normalized `(dx, dy)` to `(dx', dy')`.
+@inline
+pub fn eval_warp_fisheye(c: [f64; 4], dx: f64, dy: f64) -> (f64, f64) {
+    let r = std.f64.sqrt(dx * dx + dy * dy)
+    let f = if r < 1.0e-12 {
+        c[0u64]
+    } else {
+        let th = std.f64.atan(r)
+        let th2 = th * th
+        let poly = th * (c[0u64] + th2 * (c[1u64] + th2 * (c[2u64] + th2 * c[3u64])))
+        poly / r
+    }
+    (f * dx, f * dy)
+}
+
+/// Evaluates `WarpRectilinear2` (opcode 14, `[f64; 19]`) mapping normalized `(dx, dy)` to `(dx', dy')`.
+/// `c[0..15]` = `kr0..kr14`, `c[15]` = `kt0`, `c[16]` = `kt1`,
+/// `c[17]` = `min_valid_radius`, `c[18]` = `max_valid_radius`.
+pub fn eval_warp_rectilinear2(c: [f64; 19], reciprocal: bool, dx: f64, dy: f64) -> (f64, f64) {
+    let r2 = dx * dx + dy * dy
+    let r = std.f64.sqrt(r2)
+    let rc = clamp_f64(r, c[17u64], c[18u64])
+    // Horner evaluation of sum_{p=0..14} kr_p * rc^p (no fma).
+    let fr = c[14u64]
+    let k: u64 = 14u64
+    while k > 0u64 {
+        k -= 1u64
+        fr = fr * rc + c[k]
+    }
+    let scale = if reciprocal {
+        if !std.f64.is_finite(fr) || fr.abs() < 1.0e-12 { 1.0 } else { 1.0 / fr }
+    } else {
+        if !std.f64.is_finite(fr) { 1.0 } else { fr }
+    }
+    let kt0 = c[15u64]
+    let kt1 = c[16u64]
+    let dxt = kt0 * (2.0 * dx * dy) + kt1 * (r2 + 2.0 * dx * dx)
+    let dyt = kt1 * (2.0 * dx * dy) + kt0 * (r2 + 2.0 * dy * dy)
+    (scale * dx + dxt, scale * dy + dyt)
+}
+
+@inline
+priv fn op_cubic_w(t: f64) -> [f64; 4] {
+    // Catmull-Rom (a = -0.5) weights for samples at i-1, i, i+1, i+2.
+    let t2 = t * t
+    let t3 = t2 * t
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+         1.0 - 2.5 * t2 + 1.5 * t3,
+         0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+@inline
+priv fn op_fetch_clamped(src: [f32], w: u32, h: u32, planes: u32, x: i64, y: i64, p: u64) -> f64 {
+    let cx: u64 = if x < 0i64 { 0u64 } else if x >= w.to_i64() { (w - 1u32).to_u64() } else { x.to_u64() }
+    let cy: u64 = if y < 0i64 { 0u64 } else if y >= h.to_i64() { (h - 1u32).to_u64() } else { y.to_u64() }
+    src[(cy * w.to_u64() + cx) * planes.to_u64() + p].to_f64()
+}
+
+priv fn op_sample_f32(src: [f32], w: u32, h: u32, planes: u32, sx: f64, sy: f64, p: u64, bilinear: bool) -> f32 {
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) {
+        return 0.0f32
+    }
+    let x = clamp_f64(sx, 0.0, (w - 1u32).to_f64())
+    let y = clamp_f64(sy, 0.0, (h - 1u32).to_f64())
+    let fx = std.f64.floor(x)
+    let fy = std.f64.floor(y)
+    let ix = fx.to_i64()
+    let iy = fy.to_i64()
+    let tx = x - fx
+    let ty = y - fy
+    if bilinear || w < 4u32 || h < 4u32 {
+        let v00 = op_fetch_clamped(src, w, h, planes, ix, iy, p)
+        let v10 = op_fetch_clamped(src, w, h, planes, ix + 1i64, iy, p)
+        let v01 = op_fetch_clamped(src, w, h, planes, ix, iy + 1i64, p)
+        let v11 = op_fetch_clamped(src, w, h, planes, ix + 1i64, iy + 1i64, p)
+        let top = v00 + (v10 - v00) * tx
+        let bot = v01 + (v11 - v01) * tx
+        return sanitize_f32((top + (bot - top) * ty).to_f32())
+    }
+    let wx = op_cubic_w(tx)
+    let wy = op_cubic_w(ty)
+    let acc = 0.0
+    for j in 0u64..4u64 {
+        let ry = iy + j.to_i64() - 1i64
+        let row_sum = wx[0u64] * op_fetch_clamped(src, w, h, planes, ix - 1i64, ry, p)
+            + wx[1u64] * op_fetch_clamped(src, w, h, planes, ix, ry, p)
+            + wx[2u64] * op_fetch_clamped(src, w, h, planes, ix + 1i64, ry, p)
+            + wx[3u64] * op_fetch_clamped(src, w, h, planes, ix + 2i64, ry, p)
+        acc += wy[j] * row_sum
+    }
+    sanitize_f32(acc.to_f32())
+}
+
+// ---------------------------------------------------------------------------
+// Bad-pixel interpolation (single-plane Bayer, iterative & bounded)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn op_bayer_is_green(bayer_phase: u32, y: u32, x: u32) -> bool {
+    // 0=R (top-left), 1=Gr, 2=Gb, 3=B.
+    let parity = (y ^ x) & 1u32
+    if bayer_phase == 1u32 || bayer_phase == 2u32 { parity == 0u32 } else { parity == 1u32 }
+}
+
+priv fn op_repair_bad_mask_f32(
+    mut img: F32Image,
+    mut mask: Vec<u8>,
+    bayer_phase: u32,
+    mut work: u64,
+    max_work: u64,
+) -> Result<(), Error> {
+    let w = img.width
+    let h = img.height
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let n = w64 * h64
+    let g_dy: [i32; 8] = [-1i32, -1i32, 1i32, 1i32, -2i32, 2i32, 0i32, 0i32]
+    let g_dx: [i32; 8] = [-1i32, 1i32, -1i32, 1i32, 0i32, 0i32, -2i32, 2i32]
+    let rb_dy: [i32; 8] = [-2i32, 2i32, 0i32, 0i32, -2i32, -2i32, 2i32, 2i32]
+    let rb_dx: [i32; 8] = [0i32, 0i32, -2i32, 2i32, -2i32, 2i32, -2i32, 2i32]
+
+    // Up to 8 iterative passes to fill contiguous bad rectangles cleanly.
+    for _pass in 0u32..8u32 {
+        let remaining: u64 = 0u64
+        let fixed_any = false
+        let next_vals = img.data.clone()
+        let next_mask = mask.clone()
+        op_charge(mut work, max_work, n)?
+        for y in 0u32..h {
+            let row = y.to_u64() * w64
+            for x in 0u32..w {
+                let idx = row + x.to_u64()
+                if mask[idx] == 0u8 { continue }
+                let is_g = op_bayer_is_green(bayer_phase, y, x)
+                let sum = 0.0
+                let wsum = 0.0
+                // Prefer the 4 nearest same-color neighbors (weight 2), then 4 next (weight 1).
+                for k in 0u64..8u64 {
+                    let dy = if is_g { g_dy[k] } else { rb_dy[k] }
+                    let dx = if is_g { g_dx[k] } else { rb_dx[k] }
+                    let ny = y.to_i32() + dy
+                    let nx = x.to_i32() + dx
+                    if ny >= 0i32 && ny < h.to_i32() && nx >= 0i32 && nx < w.to_i32() {
+                        let ni = ny.to_u64() * w64 + nx.to_u64()
+                        if mask[ni] == 0u8 {
+                            let wt = if k < 4u64 { 2.0 } else { 1.0 }
+                            sum += img.data[ni].to_f64() * wt
+                            wsum += wt
+                        }
+                    }
+                    if k == 3u64 && wsum > 0.0 { break }
+                }
+                if wsum > 0.0 {
+                    next_vals[idx] = sanitize_f32((sum / wsum).to_f32())
+                    next_mask[idx] = 0u8
+                    fixed_any = true
+                } else {
+                    remaining += 1u64
+                }
+            }
+        }
+        img.data = move next_vals
+        mask = move next_mask
+        if remaining == 0u64 || !fixed_any { break }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage clipping and opcode list execution
+// ---------------------------------------------------------------------------
+
+priv fn op_clip_image(mut img: F32Image, lo: f32, hi: f32) {
+    let n = img.data.len()
+    for i in 0u64..n {
+        img.data[i] = clamp_f32(img.data[i], lo, hi)
+    }
+}
+
+priv fn op_check_area_planes(area: OpcodeArea, img_planes: u32) -> Result<(), Error> {
+    if area.planes == 0u32 || area.row_pitch == 0u32 || area.col_pitch == 0u32 {
+        return .Err(raw_err(.Malformed, 0u64, "opcode area planes/pitch must be >= 1"))
+    }
+    let pend = checked_add(area.plane.to_u64(), area.planes.to_u64())?
+    if pend > img_planes.to_u64() {
+        return .Err(raw_err(.Malformed, 0u64, "opcode area plane range exceeds image planes"))
+    }
+    .Ok(())
+}
+
+/// Applies a parsed DNG `OpcodeList` to a chunky `F32Image` in place.
+/// Clips after EACH applied opcode: `[0, opts.stage1_max]` for `List1`,
+/// `[0.0, 1.0]` for `List2` and `List3`.
+pub fn apply_opcode_list_f32(
+    mut img: F32Image,
+    ops: [OpcodeEntry],
+    stage: OpcodeStage,
+    opts: OpcodeApplyOpts = OpcodeApplyOpts.default(),
+) -> Result<OpcodeStats, Error> {
+    let stats = OpcodeStats {}
+    if img.width == 0u32 || img.height == 0u32 || img.planes == 0u32 {
+        return .Err(raw_err(.InvalidInput, 0u64, "empty image in apply_opcode_list_f32"))
+    }
+    let expected = checked_mul3(img.width.to_u64(), img.height.to_u64(), img.planes.to_u64())?
+    if img.data.len() != expected {
+        return .Err(raw_err(.InvalidInput, 0u64, "F32Image data length mismatch"))
+    }
+    let clip_hi: f32 = if stage is .List1 {
+        if std.f32.is_finite(opts.stage1_max) && opts.stage1_max > 0.0f32 { opts.stage1_max } else { 65535.0f32 }
+    } else {
+        1.0f32
+    }
+    let norm_scale: f64 = if stage is .List1 { clip_hi.to_f64() } else { 1.0 }
+    let inv_norm: f64 = 1.0 / norm_scale
+
+    let prev_was_opt_warp2 = false
+    for oi in 0u64..ops.len() {
+        let e = ops[oi]
+        let is_warp12 = e.op is .WarpRectilinear { .. } | .WarpFisheye { .. }
+        let is_warp2 = e.op is .WarpRectilinear2 { .. }
+        if prev_was_opt_warp2 && is_warp12 {
+            stats.skipped_fallback += 1u32
+            prev_was_opt_warp2 = false
+            continue
+        }
+        prev_was_opt_warp2 = is_warp2 && e.is_optional()
+
+        if opts.is_preview && e.skip_if_preview() {
+            stats.skipped_preview += 1u32
+            continue
+        }
+        if opts.defer_warps && (is_warp12 || is_warp2) {
+            stats.deferred_warps += 1u32
+            continue
+        }
+
+        let w = img.width
+        let h = img.height
+        let pl = img.planes
+        let w64 = w.to_u64()
+        let h64 = h.to_u64()
+        let pl64 = pl.to_u64()
+        let total = w64 * h64 * pl64
+
+        match e.op {
+            .WarpRectilinear { planes, coeffs, cx, cy } => {
+                if planes != 1u32 && planes != pl {
+                    return .Err(raw_err(.Malformed, oi, "WarpRectilinear plane count mismatch"))
+                }
+                let unit: u64 = if opts.is_preview { 4u64 } else { 16u64 }
+                op_charge(mut stats.work_used, opts.max_work, checked_mul(total, unit)?)?
+                let (cpx, cpy, m) = op_optical_geom(w, h, cx, cy)
+                if m > 1.0e-12 && std.f64.is_finite(m) {
+                    let dst = zeroed_f32(total)
+                    let sv = img.data.view_of()
+                    for y in 0u32..h {
+                        let dy = (y.to_f64() - cpy) / m
+                        let row = y.to_u64() * w64
+                        for x in 0u32..w {
+                            let dx = (x.to_f64() - cpx) / m
+                            let base = (row + x.to_u64()) * pl64
+                            for p in 0u64..pl64 {
+                                let ci = if planes == 1u32 { 0u64 } else { p }
+                                let (ux, uy) = eval_warp_rectilinear(coeffs[ci], dx, dy)
+                                dst[base + p] = op_sample_f32(sv, w, h, pl, cpx + m * ux, cpy + m * uy, p, opts.is_preview)
+                            }
+                        }
+                    }
+                    img.data = move dst
+                }
+            }
+            .WarpFisheye { planes, coeffs, cx, cy } => {
+                if planes != 1u32 && planes != pl {
+                    return .Err(raw_err(.Malformed, oi, "WarpFisheye plane count mismatch"))
+                }
+                let unit: u64 = if opts.is_preview { 4u64 } else { 16u64 }
+                op_charge(mut stats.work_used, opts.max_work, checked_mul(total, unit)?)?
+                let (cpx, cpy, m) = op_optical_geom(w, h, cx, cy)
+                if m > 1.0e-12 && std.f64.is_finite(m) {
+                    let dst = zeroed_f32(total)
+                    let sv = img.data.view_of()
+                    for y in 0u32..h {
+                        let dy = (y.to_f64() - cpy) / m
+                        let row = y.to_u64() * w64
+                        for x in 0u32..w {
+                            let dx = (x.to_f64() - cpx) / m
+                            let base = (row + x.to_u64()) * pl64
+                            for p in 0u64..pl64 {
+                                let ci = if planes == 1u32 { 0u64 } else { p }
+                                let (ux, uy) = eval_warp_fisheye(coeffs[ci], dx, dy)
+                                dst[base + p] = op_sample_f32(sv, w, h, pl, cpx + m * ux, cpy + m * uy, p, opts.is_preview)
+                            }
+                        }
+                    }
+                    img.data = move dst
+                }
+            }
+            .WarpRectilinear2 { planes, coeffs, cx, cy, reciprocal } => {
+                if planes != 1u32 && planes != pl {
+                    return .Err(raw_err(.Malformed, oi, "WarpRectilinear2 plane count mismatch"))
+                }
+                let unit: u64 = if opts.is_preview { 6u64 } else { 20u64 }
+                op_charge(mut stats.work_used, opts.max_work, checked_mul(total, unit)?)?
+                let (cpx, cpy, m) = op_optical_geom(w, h, cx, cy)
+                if m > 1.0e-12 && std.f64.is_finite(m) {
+                    let dst = zeroed_f32(total)
+                    let sv = img.data.view_of()
+                    for y in 0u32..h {
+                        let dy = (y.to_f64() - cpy) / m
+                        let row = y.to_u64() * w64
+                        for x in 0u32..w {
+                            let dx = (x.to_f64() - cpx) / m
+                            let base = (row + x.to_u64()) * pl64
+                            for p in 0u64..pl64 {
+                                let ci = if planes == 1u32 { 0u64 } else { p }
+                                let (ux, uy) = eval_warp_rectilinear2(coeffs[ci], reciprocal, dx, dy)
+                                dst[base + p] = op_sample_f32(sv, w, h, pl, cpx + m * ux, cpy + m * uy, p, opts.is_preview)
+                            }
+                        }
+                    }
+                    img.data = move dst
+                }
+            }
+            .FixVignetteRadial { k, cx, cy } => {
+                op_charge(mut stats.work_used, opts.max_work, total)?
+                let (cpx, cpy, m) = op_optical_geom(w, h, cx, cy)
+                if m > 1.0e-12 && std.f64.is_finite(m) {
+                    let inv_m2 = 1.0 / (m * m)
+                    for y in 0u32..h {
+                        let dy = y.to_f64() - cpy
+                        let dy2 = dy * dy
+                        let row = y.to_u64() * w64
+                        for x in 0u32..w {
+                            let dx = x.to_f64() - cpx
+                            let r2 = (dx * dx + dy2) * inv_m2
+                            let g = 1.0 + r2 * (k[0u64] + r2 * (k[1u64] + r2 * (k[2u64] + r2 * (k[3u64] + r2 * k[4u64]))))
+                            let gf = sanitize_f64(g)
+                            let base = (row + x.to_u64()) * pl64
+                            for p in 0u64..pl64 {
+                                img.data[base + p] = sanitize_f32((img.data[base + p].to_f64() * gf).to_f32())
+                            }
+                        }
+                    }
+                }
+            }
+            .FixBadPixelsConstant { constant, bayer_phase } => {
+                if pl != 1u32 {
+                    if e.is_optional() { continue }
+                    return .Err(raw_err(.Malformed, oi, "FixBadPixelsConstant requires single-plane image"))
+                }
+                op_charge(mut stats.work_used, opts.max_work, total)?
+                let target = constant.to_f32()
+                let mask = zeroed_u8(total)
+                let any_bad = false
+                for i in 0u64..total {
+                    if img.data[i] == target {
+                        mask[i] = 1u8
+                        any_bad = true
+                    }
+                }
+                if any_bad {
+                    op_repair_bad_mask_f32(mut img, mut mask, bayer_phase, mut stats.work_used, opts.max_work)?
+                }
+            }
+            .FixBadPixelsList { bayer_phase, pts, rects } => {
+                if pl != 1u32 {
+                    if e.is_optional() { continue }
+                    return .Err(raw_err(.Malformed, oi, "FixBadPixelsList requires single-plane image"))
+                }
+                op_charge(mut stats.work_used, opts.max_work, total)?
+                let mask = zeroed_u8(total)
+                let any_bad = false
+                for i in 0u64..pts.len() {
+                    let py = pts[i][0u64]
+                    let px = pts[i][1u64]
+                    if py < h && px < w {
+                        mask[py.to_u64() * w64 + px.to_u64()] = 1u8
+                        any_bad = true
+                    }
+                }
+                for i in 0u64..rects.len() {
+                    let rt = rects[i][0u64]
+                    let rl = rects[i][1u64]
+                    let rb = if rects[i][2u64] < h { rects[i][2u64] } else { h }
+                    let rr = if rects[i][3u64] < w { rects[i][3u64] } else { w }
+                    if rt < rb && rl < rr {
+                        let rcost = checked_mul((rb - rt).to_u64(), (rr - rl).to_u64())?
+                        op_charge(mut stats.work_used, opts.max_work, rcost)?
+                        for y in rt..rb {
+                            let row = y.to_u64() * w64
+                            for x in rl..rr {
+                                mask[row + x.to_u64()] = 1u8
+                                any_bad = true
+                            }
+                        }
+                    }
+                }
+                if any_bad {
+                    op_repair_bad_mask_f32(mut img, mut mask, bayer_phase, mut stats.work_used, opts.max_work)?
+                }
+            }
+            .TrimBounds { top, left, bottom, right } => {
+                if top >= bottom || left >= right || bottom > h || right > w {
+                    return .Err(raw_err(.Malformed, oi, "TrimBounds outside image dimensions"))
+                }
+                let nw = right - left
+                let nh = bottom - top
+                let ntotal = checked_mul3(nw.to_u64(), nh.to_u64(), pl64)?
+                op_charge(mut stats.work_used, opts.max_work, ntotal)?
+                let dst = std.Vec.with_capacity<f32>(ntotal)
+                for y in top..bottom {
+                    let srow = (y.to_u64() * w64 + left.to_u64()) * pl64
+                    let cnt = nw.to_u64() * pl64
+                    for k in 0u64..cnt { dst.push(img.data[srow + k]) }
+                }
+                img.width = nw
+                img.height = nh
+                img.data = move dst
+            }
+            .MapTable { area, lut } => {
+                op_check_area_planes(area, pl)?
+                if lut.is_empty() { return .Err(raw_err(.Malformed, oi, "empty MapTable")) }
+                let eb = if area.bottom < h { area.bottom } else { h }
+                let er = if area.right < w { area.right } else { w }
+                let rc = opcode_pitched_count(area.top, eb, area.row_pitch)
+                let cc = opcode_pitched_count(area.left, er, area.col_pitch)
+                op_charge(mut stats.work_used, opts.max_work, checked_mul3(rc, cc, area.planes.to_u64())?)?
+                let last = lut.len() - 1u64
+                let is_s1 = stage is .List1
+                let y = area.top
+                while y < eb {
+                    let row = y.to_u64() * w64
+                    let x = area.left
+                    while x < er {
+                        let base = (row + x.to_u64()) * pl64 + area.plane.to_u64()
+                        for pi in 0u64..area.planes.to_u64() {
+                            let cur = img.data[base + pi].to_f64()
+                            let scaled = if is_s1 {
+                                clamp_f64(cur, 0.0, 65535.0)
+                            } else {
+                                clamp01_f64(cur) * 65535.0
+                            }
+                            let idx = std.f64.round(scaled).to_u64()
+                            let ci = if idx > last { last } else { idx }
+                            let mapped = lut[ci].to_f64()
+                            img.data[base + pi] = if is_s1 { mapped.to_f32() } else { (mapped / 65535.0).to_f32() }
+                        }
+                        let nx = x.to_u64() + area.col_pitch.to_u64()
+                        if nx >= er.to_u64() { break }
+                        x = nx.to_u32()
+                    }
+                    let ny = y.to_u64() + area.row_pitch.to_u64()
+                    if ny >= eb.to_u64() { break }
+                    y = ny.to_u32()
+                }
+            }
+            .MapPolynomial { area, coeffs } => {
+                op_check_area_planes(area, pl)?
+                if coeffs.is_empty() { return .Err(raw_err(.Malformed, oi, "empty MapPolynomial")) }
+                let eb = if area.bottom < h { area.bottom } else { h }
+                let er = if area.right < w { area.right } else { w }
+                let rc = opcode_pitched_count(area.top, eb, area.row_pitch)
+                let cc = opcode_pitched_count(area.left, er, area.col_pitch)
+                op_charge(mut stats.work_used, opts.max_work, checked_mul3(rc, cc, area.planes.to_u64())?)?
+                let nc = coeffs.len()
+                let y = area.top
+                while y < eb {
+                    let row = y.to_u64() * w64
+                    let x = area.left
+                    while x < er {
+                        let base = (row + x.to_u64()) * pl64 + area.plane.to_u64()
+                        for pi in 0u64..area.planes.to_u64() {
+                            let t = sanitize_f64(img.data[base + pi].to_f64()) * inv_norm
+                            let acc = coeffs[nc - 1u64]
+                            let k = nc - 1u64
+                            while k > 0u64 {
+                                k -= 1u64
+                                acc = acc * t + coeffs[k]
+                            }
+                            img.data[base + pi] = sanitize_f32((acc * norm_scale).to_f32())
+                        }
+                        let nx = x.to_u64() + area.col_pitch.to_u64()
+                        if nx >= er.to_u64() { break }
+                        x = nx.to_u32()
+                    }
+                    let ny = y.to_u64() + area.row_pitch.to_u64()
+                    if ny >= eb.to_u64() { break }
+                    y = ny.to_u32()
+                }
+            }
+            .GainMap { area, pv, ph, sv, sh, ov, oh, map_planes, gains } => {
+                op_check_area_planes(area, pl)?
+                let need_g = checked_mul3(pv.to_u64(), ph.to_u64(), map_planes.to_u64())?
+                if pv == 0u32 || ph == 0u32 || map_planes == 0u32 || gains.len() != need_g {
+                    return .Err(raw_err(.Malformed, oi, "invalid GainMap parameters"))
+                }
+                let eb = if area.bottom < h { area.bottom } else { h }
+                let er = if area.right < w { area.right } else { w }
+                let rc = opcode_pitched_count(area.top, eb, area.row_pitch)
+                let cc = opcode_pitched_count(area.left, er, area.col_pitch)
+                op_charge(mut stats.work_used, opts.max_work, checked_mul4(rc, cc, area.planes.to_u64(), 4u64)?)?
+                let hf = h.to_f64()
+                let wf = w.to_f64()
+                let ph64 = ph.to_u64()
+                let mp64 = map_planes.to_u64()
+                let y = area.top
+                while y < eb {
+                    let (v0, v1, fv) = if pv == 1u32 || !(sv > 0.0) {
+                        (0u64, 0u64, 0.0f64)
+                    } else {
+                        let gv = clamp_f64((y.to_f64() / hf - ov) / sv, 0.0, (pv - 1u32).to_f64())
+                        let iv = std.f64.floor(gv).to_u64()
+                        let iv1 = if iv + 1u64 < pv.to_u64() { iv + 1u64 } else { iv }
+                        (iv, iv1, gv - iv.to_f64())
+                    }
+                    let row = y.to_u64() * w64
+                    let x = area.left
+                    while x < er {
+                        let (h0, h1, fh) = if ph == 1u32 || !(sh > 0.0) {
+                            (0u64, 0u64, 0.0f64)
+                        } else {
+                            let gh = clamp_f64((x.to_f64() / wf - oh) / sh, 0.0, (ph - 1u32).to_f64())
+                            let ih = std.f64.floor(gh).to_u64()
+                            let ih1 = if ih + 1u64 < ph64 { ih + 1u64 } else { ih }
+                            (ih, ih1, gh - ih.to_f64())
+                        }
+                        let i00 = (v0 * ph64 + h0) * mp64
+                        let i01 = (v0 * ph64 + h1) * mp64
+                        let i10 = (v1 * ph64 + h0) * mp64
+                        let i11 = (v1 * ph64 + h1) * mp64
+                        let base = (row + x.to_u64()) * pl64 + area.plane.to_u64()
+                        for pi in 0u64..area.planes.to_u64() {
+                            // Last map plane serves remaining planes when area.planes > map_planes.
+                            let mp = if pi < mp64 { pi } else { mp64 - 1u64 }
+                            let g00 = gains[i00 + mp].to_f64()
+                            let g01 = gains[i01 + mp].to_f64()
+                            let g10 = gains[i10 + mp].to_f64()
+                            let g11 = gains[i11 + mp].to_f64()
+                            let gt = g00 + (g01 - g00) * fh
+                            let gb = g10 + (g11 - g10) * fh
+                            let g = gt + (gb - gt) * fv
+                            img.data[base + pi] = sanitize_f32((img.data[base + pi].to_f64() * g).to_f32())
+                        }
+                        let nx = x.to_u64() + area.col_pitch.to_u64()
+                        if nx >= er.to_u64() { break }
+                        x = nx.to_u32()
+                    }
+                    let ny = y.to_u64() + area.row_pitch.to_u64()
+                    if ny >= eb.to_u64() { break }
+                    y = ny.to_u32()
+                }
+            }
+            .DeltaPerRow { area, vals } => {
+                op_check_area_planes(area, pl)?
+                let eb = if area.bottom < h { area.bottom } else { h }
+                let er = if area.right < w { area.right } else { w }
+                let rc = opcode_pitched_count(area.top, eb, area.row_pitch)
+                let cc = opcode_pitched_count(area.left, er, area.col_pitch)
+                if vals.len() < rc { return .Err(raw_err(.Malformed, oi, "DeltaPerRow values too short")) }
+                op_charge(mut stats.work_used, opts.max_work, checked_mul3(rc, cc, area.planes.to_u64())?)?
+                let ri: u64 = 0u64
+                let y = area.top
+                while y < eb {
+                    let d = vals[ri].to_f64() * norm_scale
+                    let row = y.to_u64() * w64
+                    let x = area.left
+                    while x < er {
+                        let base = (row + x.to_u64()) * pl64 + area.plane.to_u64()
+                        for pi in 0u64..area.planes.to_u64() {
+                            img.data[base + pi] = sanitize_f32((img.data[base + pi].to_f64() + d).to_f32())
+                        }
+                        let nx = x.to_u64() + area.col_pitch.to_u64()
+                        if nx >= er.to_u64() { break }
+                        x = nx.to_u32()
+                    }
+                    ri += 1u64
+                    let ny = y.to_u64() + area.row_pitch.to_u64()
+                    if ny >= eb.to_u64() { break }
+                    y = ny.to_u32()
+                }
+            }
+            .DeltaPerColumn { area, vals } => {
+                op_check_area_planes(area, pl)?
+                let eb = if area.bottom < h { area.bottom } else { h }
+                let er = if area.right < w { area.right } else { w }
+                let rc = opcode_pitched_count(area.top, eb, area.row_pitch)
+                let cc = opcode_pitched_count(area.left, er, area.col_pitch)
+                if vals.len() < cc { return .Err(raw_err(.Malformed, oi, "DeltaPerColumn values too short")) }
+                op_charge(mut stats.work_used, opts.max_work, checked_mul3(rc, cc, area.planes.to_u64())?)?
+                let y = area.top
+                while y < eb {
+                    let row = y.to_u64() * w64
+                    let ci: u64 = 0u64
+                    let x = area.left
+                    while x < er {
+                        let d = vals[ci].to_f64() * norm_scale
+                        let base = (row + x.to_u64()) * pl64 + area.plane.to_u64()
+                        for pi in 0u64..area.planes.to_u64() {
+                            img.data[base + pi] = sanitize_f32((img.data[base + pi].to_f64() + d).to_f32())
+                        }
+                        ci += 1u64
+                        let nx = x.to_u64() + area.col_pitch.to_u64()
+                        if nx >= er.to_u64() { break }
+                        x = nx.to_u32()
+                    }
+                    let ny = y.to_u64() + area.row_pitch.to_u64()
+                    if ny >= eb.to_u64() { break }
+                    y = ny.to_u32()
+                }
+            }
+            .ScalePerRow { area, vals } => {
+                op_check_area_planes(area, pl)?
+                let eb = if area.bottom < h { area.bottom } else { h }
+                let er = if area.right < w { area.right } else { w }
+                let rc = opcode_pitched_count(area.top, eb, area.row_pitch)
+                let cc = opcode_pitched_count(area.left, er, area.col_pitch)
+                if vals.len() < rc { return .Err(raw_err(.Malformed, oi, "ScalePerRow values too short")) }
+                op_charge(mut stats.work_used, opts.max_work, checked_mul3(rc, cc, area.planes.to_u64())?)?
+                let ri: u64 = 0u64
+                let y = area.top
+                while y < eb {
+                    let s = vals[ri].to_f64()
+                    let row = y.to_u64() * w64
+                    let x = area.left
+                    while x < er {
+                        let base = (row + x.to_u64()) * pl64 + area.plane.to_u64()
+                        for pi in 0u64..area.planes.to_u64() {
+                            img.data[base + pi] = sanitize_f32((img.data[base + pi].to_f64() * s).to_f32())
+                        }
+                        let nx = x.to_u64() + area.col_pitch.to_u64()
+                        if nx >= er.to_u64() { break }
+                        x = nx.to_u32()
+                    }
+                    ri += 1u64
+                    let ny = y.to_u64() + area.row_pitch.to_u64()
+                    if ny >= eb.to_u64() { break }
+                    y = ny.to_u32()
+                }
+            }
+            .ScalePerColumn { area, vals } => {
+                op_check_area_planes(area, pl)?
+                let eb = if area.bottom < h { area.bottom } else { h }
+                let er = if area.right < w { area.right } else { w }
+                let rc = opcode_pitched_count(area.top, eb, area.row_pitch)
+                let cc = opcode_pitched_count(area.left, er, area.col_pitch)
+                if vals.len() < cc { return .Err(raw_err(.Malformed, oi, "ScalePerColumn values too short")) }
+                op_charge(mut stats.work_used, opts.max_work, checked_mul3(rc, cc, area.planes.to_u64())?)?
+                let y = area.top
+                while y < eb {
+                    let row = y.to_u64() * w64
+                    let ci: u64 = 0u64
+                    let x = area.left
+                    while x < er {
+                        let s = vals[ci].to_f64()
+                        let base = (row + x.to_u64()) * pl64 + area.plane.to_u64()
+                        for pi in 0u64..area.planes.to_u64() {
+                            img.data[base + pi] = sanitize_f32((img.data[base + pi].to_f64() * s).to_f32())
+                        }
+                        ci += 1u64
+                        let nx = x.to_u64() + area.col_pitch.to_u64()
+                        if nx >= er.to_u64() { break }
+                        x = nx.to_u32()
+                    }
+                    let ny = y.to_u64() + area.row_pitch.to_u64()
+                    if ny >= eb.to_u64() { break }
+                    y = ny.to_u32()
+                }
+            }
+        }
+
+        // Mandatory DNG spec clip after EACH applied opcode.
+        op_clip_image(mut img, 0.0f32, clip_hi)
+        stats.applied += 1u32
+    }
+    .Ok(stats)
+}
+
+/// Applies `OpcodeList1` to a 16-bit raw image (exact `u16` values are lossless in `f32`).
+pub fn apply_opcode_list1_u16(
+    mut img: U16Image,
+    ops: [OpcodeEntry],
+    opts: OpcodeApplyOpts = OpcodeApplyOpts.default(),
+) -> Result<OpcodeStats, Error> {
+    if ops.is_empty() { return .Ok(OpcodeStats {}) }
+    let n = checked_mul3(img.width.to_u64(), img.height.to_u64(), img.planes.to_u64())?
+    if img.data.len() != n {
+        return .Err(raw_err(.InvalidInput, 0u64, "U16Image data length mismatch"))
+    }
+    let fd = std.Vec.with_capacity<f32>(n)
+    for i in 0u64..n { fd.push(img.data[i].to_f32()) }
+    let fi = F32Image { width: img.width, height: img.height, planes: img.planes, data: move fd }
+    let o = opts
+    o.stage1_max = 65535.0f32
+    let st = apply_opcode_list_f32(mut fi, ops, .List1, o)?
+    let out = std.Vec.with_capacity<u16>(fi.data.len())
+    for i in 0u64..fi.data.len() {
+        let v = clamp_f32(fi.data[i], 0.0f32, 65535.0f32)
+        out.push(std.f32.round(v).to_u16())
+    }
+    img.width = fi.width
+    img.height = fi.height
+    img.planes = fi.planes
+    img.data = move out
+    .Ok(st)
+}
+
+test "raw.opcodes all 14 parse/encode/apply, GainMap.map_planes, WarpRectilinear2 [f64;19], clip Op2/3, flags, fuzz" {
+    let area4 = OpcodeArea { top: 0u32, left: 0u32, bottom: 4u32, right: 4u32, plane: 0u32, planes: 1u32, row_pitch: 1u32, col_pitch: 1u32 }
+    let wr2_c: [f64; 19] = [
+        1.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.02, 0.001, -0.001, 0.1, 0.8,
+    ]
+    let all: Vec<OpcodeEntry> = [
+        OpcodeEntry { id: 1u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .WarpRectilinear { planes: 1u32, coeffs: [[1.0, 0.05, 0.0, 0.0, 0.0, 0.0]], cx: 0.5, cy: 0.5 } },
+        OpcodeEntry { id: 2u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .WarpFisheye { planes: 1u32, coeffs: [[1.0, 0.0, 0.0, 0.0]], cx: 0.5, cy: 0.5 } },
+        OpcodeEntry { id: 3u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .FixVignetteRadial { k: [0.5, 0.0, 0.0, 0.0, 0.0], cx: 0.5, cy: 0.5 } },
+        OpcodeEntry { id: 4u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .FixBadPixelsConstant { constant: 0u32, bayer_phase: 0u32 } },
+        OpcodeEntry { id: 5u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .FixBadPixelsList { bayer_phase: 0u32, pts: [[2u32, 2u32]], rects: [[0u32, 0u32, 1u32, 1u32]] } },
+        OpcodeEntry { id: 6u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .TrimBounds { top: 0u32, left: 0u32, bottom: 4u32, right: 4u32 } },
+        OpcodeEntry { id: 7u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .MapTable { area: area4, lut: [100u16, 200u16, 300u16] } },
+        OpcodeEntry { id: 8u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .MapPolynomial { area: area4, coeffs: [0.1, 0.5, 0.2] } },
+        OpcodeEntry { id: 9u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .GainMap { area: area4, pv: 2u32, ph: 2u32, sv: 1.0, sh: 1.0, ov: 0.0, oh: 0.0, map_planes: 1u32, gains: [1.0f32, 2.0f32, 1.0f32, 2.0f32] } },
+        OpcodeEntry { id: 10u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .DeltaPerRow { area: area4, vals: [0.0f32, 0.1f32, 0.2f32, 0.3f32] } },
+        OpcodeEntry { id: 11u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .DeltaPerColumn { area: area4, vals: [0.0f32, 0.05f32, 0.1f32, 0.15f32] } },
+        OpcodeEntry { id: 12u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .ScalePerRow { area: area4, vals: [1.0f32, 0.5f32, 1.0f32, 0.5f32] } },
+        OpcodeEntry { id: 13u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .ScalePerColumn { area: area4, vals: [1.0f32, 1.0f32, 0.5f32, 0.5f32] } },
+        OpcodeEntry { id: 14u32, dng_version: DNG_VERSION_1_6_0_0, flags: OPCODE_FLAG_OPTIONAL, op: .WarpRectilinear2 { planes: 1u32, coeffs: [wr2_c], cx: 0.5, cy: 0.5, reciprocal: true } },
+    ]
+    let .Ok(wire) = encode_opcode_list(all.view_of()) else { assert false; return }
+    let .Ok(parsed) = parse_opcode_list(wire.view_of()) else { assert false; return }
+    assert parsed.len() == 14u64
+    for i in 0u64..14u64 { assert parsed[i].id == (i + 1u64).to_u32() }
+    let .Ok(wire2) = encode_opcode_list(parsed.view_of()) else { assert false; return }
+    assert wire == wire2
+
+    // Execute all 14 on a 5x5 single-plane image (TrimBounds crops to 4x4).
+    let d5 = std.Vec.with_capacity<f32>(25u64)
+    for i in 0u64..25u64 { d5.push(if i == 12u64 { 0.0f32 } else { 0.4f32 }) }
+    let img5 = F32Image { width: 5u32, height: 5u32, planes: 1u32, data: move d5 }
+    let .Ok(st_all) = apply_opcode_list_f32(mut img5, parsed.view_of(), .List3) else { assert false; return }
+    assert st_all.applied == 14u32 && img5.width == 4u32 && img5.height == 4u32
+    for i in 0u64..img5.data.len() {
+        assert img5.data[i] >= 0.0f32 && img5.data[i] <= 1.0f32
+    }
+
+    // FixBadPixelsConstant (4) on 5x5 RGGB u16: (2,2) is R, surrounded by R=1000 at (0,2),(4,2),(2,0),(2,4), G=5000.
+    let u5 = std.Vec.with_capacity<u16>(25u64)
+    for y in 0u32..5u32 {
+        for x in 0u32..5u32 {
+            if y == 2u32 && x == 2u32 { u5.push(9999u16) }
+            else if (y & 1u32) == 0u32 && (x & 1u32) == 0u32 { u5.push(1000u16) }
+            else { u5.push(5000u16) }
+        }
+    }
+    let ui = U16Image { width: 5u32, height: 5u32, planes: 1u32, data: move u5 }
+    let bp_ops: [OpcodeEntry; 1] = [
+        OpcodeEntry { id: 4u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .FixBadPixelsConstant { constant: 9999u32, bayer_phase: 0u32 } },
+    ]
+    assert apply_opcode_list1_u16(mut ui, bp_ops) is .Ok(_)
+    assert ui.data[12u64] == 1000u16
+
+    // GainMap.map_planes: 3-plane image with map_planes=2 -> plane 0 * 0.5, plane 1 * 2.0, plane 2 * 2.0 (repeats last!).
+    let gm_area = OpcodeArea { top: 0u32, left: 0u32, bottom: 1u32, right: 2u32, plane: 0u32, planes: 3u32, row_pitch: 1u32, col_pitch: 1u32 }
+    let gm_ops: [OpcodeEntry; 1] = [
+        OpcodeEntry { id: 9u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .GainMap {
+            area: gm_area, pv: 1u32, ph: 1u32, sv: 0.0, sh: 0.0, ov: 0.0, oh: 0.0,
+            map_planes: 2u32, gains: [0.5f32, 2.0f32],
+        } },
+    ]
+    let gi = F32Image { width: 2u32, height: 1u32, planes: 3u32, data: [0.4f32, 0.25f32, 0.3f32, 0.4f32, 0.25f32, 0.3f32] }
+    assert apply_opcode_list_f32(mut gi, gm_ops, .List2) is .Ok(_)
+    assert (gi.data[0u64] - 0.2f32).abs() < 1.0e-6f32
+    assert (gi.data[1u64] - 0.5f32).abs() < 1.0e-6f32
+    assert (gi.data[2u64] - 0.6f32).abs() < 1.0e-6f32
+
+    // Clipping after EACH opcode in List2 and List3: 0.8 + 0.5 -> clip 1.0 -> -0.5 = 0.5 (not 0.8!).
+    // Also negative: -0.2 + 0.0 -> clip 0.0 -> +0.3 = 0.3.
+    let a1 = OpcodeArea { top: 0u32, left: 0u32, bottom: 1u32, right: 2u32, plane: 0u32, planes: 1u32, row_pitch: 1u32, col_pitch: 1u32 }
+    let clip_ops: [OpcodeEntry; 2] = [
+        OpcodeEntry { id: 10u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .DeltaPerRow { area: a1, vals: [0.5f32] } },
+        OpcodeEntry { id: 10u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .DeltaPerRow { area: a1, vals: [-0.5f32] } },
+    ]
+    let ci2 = F32Image { width: 2u32, height: 1u32, planes: 1u32, data: [0.8f32, -1.0f32] }
+    assert apply_opcode_list_f32(mut ci2, clip_ops, .List2) is .Ok(_)
+    assert (ci2.data[0u64] - 0.5f32).abs() < 1.0e-6f32
+    assert ci2.data[1u64] == 0.0f32
+    let ci3 = F32Image { width: 2u32, height: 1u32, planes: 1u32, data: [0.8f32, 0.2f32] }
+    assert apply_opcode_list_f32(mut ci3, clip_ops, .List3) is .Ok(_)
+    assert (ci3.data[0u64] - 0.5f32).abs() < 1.0e-6f32
+    assert (ci3.data[1u64] - 0.2f32).abs() < 1.0e-6f32
+
+    // WarpRectilinear2 [f64;19] clamping to [min_valid_radius, max_valid_radius] + reciprocal + skip-next rule.
+    let c_id: [f64; 19] = [
+        2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.5,
+    ]
+    // At r=0.1, rc clamps to 0.2 -> f(0.2)=2.2; reciprocal -> dx/2.2.
+    let (ux_lo, _) = eval_warp_rectilinear2(c_id, true, 0.1, 0.0)
+    assert (ux_lo - 0.1 / 2.2).abs() < 1.0e-12
+    // At r=0.9, rc clamps to 0.5 -> f(0.5)=2.5; direct -> 0.9*2.5.
+    let (ux_hi, _) = eval_warp_rectilinear2(c_id, false, 0.9, 0.0)
+    assert (ux_hi - 0.9 * 2.5).abs() < 1.0e-12
+
+    let skip_ops: [OpcodeEntry; 3] = [
+        OpcodeEntry { id: 14u32, dng_version: DNG_VERSION_1_6_0_0, flags: OPCODE_FLAG_OPTIONAL, op: .WarpRectilinear2 { planes: 1u32, coeffs: [wr2_c], cx: 0.5, cy: 0.5, reciprocal: false } },
+        OpcodeEntry { id: 1u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .WarpRectilinear { planes: 1u32, coeffs: [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], cx: 0.5, cy: 0.5 } },
+        OpcodeEntry { id: 3u32, dng_version: DNG_VERSION_1_3_0_0, flags: OPCODE_FLAG_SKIP_IF_PREVIEW, op: .FixVignetteRadial { k: [0.0; 5], cx: 0.5, cy: 0.5 } },
+    ]
+    let si = F32Image { width: 2u32, height: 2u32, planes: 1u32, data: [0.5f32, 0.5f32, 0.5f32, 0.5f32] }
+    let .Ok(sst) = apply_opcode_list_f32(mut si, skip_ops, .List3, OpcodeApplyOpts { is_preview: true }) else {
+        assert false; return
+    }
+    assert sst.applied == 1u32 && sst.skipped_fallback == 1u32 && sst.skipped_preview == 1u32
+
+    // Unknown opcode: optional skipped, required rejected.
+    let unk_opt: Vec<u8> = []
+    unk_opt.push_u32_be(1u32); unk_opt.push_u32_be(99u32); unk_opt.push_u32_be(DNG_VERSION_1_3_0_0)
+    unk_opt.push_u32_be(OPCODE_FLAG_OPTIONAL); unk_opt.push_u32_be(4u32); unk_opt.push_u32_be(0u32)
+    let .Ok(uo) = parse_opcode_list(unk_opt.view_of()) else { assert false; return }
+    assert uo.is_empty()
+    let unk_req = unk_opt.clone()
+    unk_req[15u64] = 0u8 // clear optional flag
+    match parse_opcode_list(unk_req.view_of()) {
+        .Err(e) => assert e.kind is .UnknownRequiredOpcode,
+        .Ok(_) => assert false,
+    }
+
+    // Exact numeric checks for remaining opcodes (2, 3, 5, 7, 8, 11, 12, 13) + zero-pitch & version guards.
+    let (fx0, fy0) = eval_warp_fisheye([1.2, 0.1, 0.0, 0.0], 0.0, 0.0)
+    assert fx0 == 0.0 && fy0 == 0.0
+    let (fx1, _) = eval_warp_fisheye([1.0, 0.0, 0.0, 0.0], 1.0, 0.0)
+    assert (fx1 - std.f64.atan(1.0)).abs() < 1.0e-12
+
+    // FixVignetteRadial on 3x3: center (1,1) r=0 -> g=1.0; corner (0,0) r=1 -> g=1+0.5=1.5.
+    let vi = F32Image { width: 3u32, height: 3u32, planes: 1u32, data: [0.4f32, 0.4f32, 0.4f32, 0.4f32, 0.4f32, 0.4f32, 0.4f32, 0.4f32, 0.4f32] }
+    let vops: [OpcodeEntry; 1] = [
+        OpcodeEntry { id: 3u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .FixVignetteRadial { k: [0.5, 0.0, 0.0, 0.0, 0.0], cx: 0.5, cy: 0.5 } },
+    ]
+    assert apply_opcode_list_f32(mut vi, vops, .List3) is .Ok(_)
+    assert (vi.data[4u64] - 0.4f32).abs() < 1.0e-6f32
+    assert (vi.data[0u64] - 0.6f32).abs() < 1.0e-6f32
+
+    // FixBadPixelsList (5): point + rect on 5x5 RGGB.
+    let bl5 = std.Vec.with_capacity<u16>(25u64)
+    for y in 0u32..5u32 {
+        for x in 0u32..5u32 {
+            if (y & 1u32) == 0u32 && (x & 1u32) == 0u32 { bl5.push(800u16) } else { bl5.push(2000u16) }
+        }
+    }
+    bl5[12u64] = 0u16 // (2,2) R
+    let bli = U16Image { width: 5u32, height: 5u32, planes: 1u32, data: move bl5 }
+    let blops: [OpcodeEntry; 1] = [
+        OpcodeEntry { id: 5u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .FixBadPixelsList { bayer_phase: 0u32, pts: [[2u32, 2u32]], rects: [] } },
+    ]
+    assert apply_opcode_list1_u16(mut bli, blops) is .Ok(_)
+    assert bli.data[12u64] == 800u16
+
+    // MapTable (7) tail-repeat in List1 + MapPolynomial (8) + DeltaPerCol (11) + ScalePerRow (12) + ScalePerCol (13).
+    let mt_img = U16Image { width: 2u32, height: 1u32, planes: 1u32, data: [1u16, 500u16] }
+    let mt_ops: [OpcodeEntry; 1] = [
+        OpcodeEntry { id: 7u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .MapTable { area: a1, lut: [10u16, 20u16, 30u16] } },
+    ]
+    assert apply_opcode_list1_u16(mut mt_img, mt_ops) is .Ok(_)
+    assert mt_img.data[0u64] == 20u16 && mt_img.data[1u64] == 30u16
+
+    let a22 = OpcodeArea { top: 0u32, left: 0u32, bottom: 2u32, right: 2u32, plane: 0u32, planes: 1u32, row_pitch: 1u32, col_pitch: 1u32 }
+    let rci = F32Image { width: 2u32, height: 2u32, planes: 1u32, data: [0.5f32, 0.5f32, 0.5f32, 0.5f32] }
+    let rc_ops: [OpcodeEntry; 4] = [
+        OpcodeEntry { id: 8u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .MapPolynomial { area: a22, coeffs: [0.1, 0.2, 0.4] } }, // 0.1+0.1+0.1=0.3
+        OpcodeEntry { id: 11u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .DeltaPerColumn { area: a22, vals: [0.1f32, 0.2f32] } }, // [0.4, 0.5]
+        OpcodeEntry { id: 12u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .ScalePerRow { area: a22, vals: [1.0f32, 0.5f32] } },    // [0.4,0.5; 0.2,0.25]
+        OpcodeEntry { id: 13u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .ScalePerColumn { area: a22, vals: [2.0f32, 1.0f32] } }, // [0.8,0.5; 0.4,0.25]
+    ]
+    assert apply_opcode_list_f32(mut rci, rc_ops, .List2) is .Ok(_)
+    assert (rci.data[0u64] - 0.8f32).abs() < 1.0e-5f32 && (rci.data[1u64] - 0.5f32).abs() < 1.0e-5f32
+    assert (rci.data[2u64] - 0.4f32).abs() < 1.0e-5f32 && (rci.data[3u64] - 0.25f32).abs() < 1.0e-5f32
+
+    // Zero row_pitch / col_pitch / planes rejected on parse.
+    let bad_area = OpcodeArea { top: 0u32, left: 0u32, bottom: 1u32, right: 1u32, plane: 0u32, planes: 1u32, row_pitch: 0u32, col_pitch: 1u32 }
+    let .Ok(ba_wire) = encode_opcode_list([
+        OpcodeEntry { id: 7u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32, op: .MapTable { area: bad_area, lut: [1u16] } },
+    ]) else { assert false; return }
+    assert parse_opcode_list(ba_wire.view_of()) is .Err(_)
+
+    // Newer DNG version (1.9.0.0): optional skipped, required rejected.
+    let nv = unk_opt.clone()
+    nv[7u64] = 6u8 // known id 6
+    nv[9u64] = 9u8 // version 1.9.0.0
+    let .Ok(nvo) = parse_opcode_list(nv.view_of()) else { assert false; return }
+    assert nvo.is_empty()
+    nv[15u64] = 0u8
+    match parse_opcode_list(nv.view_of()) {
+        .Err(e) => assert e.kind is .UnknownRequiredOpcode,
+        .Ok(_) => assert false,
+    }
+    // Work budget rejection.
+    let wi = F32Image { width: 2u32, height: 1u32, planes: 1u32, data: [0.5f32, 0.5f32] }
+    match apply_opcode_list_f32(mut wi, clip_ops, .List2, OpcodeApplyOpts { max_work: 1u64 }) {
+        .Err(e) => assert e.kind is .LimitExceeded,
+        .Ok(_) => assert false,
+    }
+
+    // Deterministic mutation fuzz on opcode list (0 traps).
+    let flim = RawLimits.compact(256u64, 4096u64)
+    let rng: u64 = 0xCAFE_BABE_0001_0002u64
+    for iter in 0u64..200u64 {
+        let m = wire.clone()
+        let edits = 1u64 + (ty_xorshift64(mut rng) % 4u64)
+        for _ in 0u64..edits {
+            let idx = ty_xorshift64(mut rng) % m.len()
+            m[idx] = (ty_xorshift64(mut rng) & 0xFFu64).to_u8()
+        }
+        let cut = if (iter & 7u64) == 0u64 { ty_xorshift64(mut rng) % (m.len() + 1u64) } else { m.len() }
+        if parse_opcode_list(m.view_of()[0u64..cut], flim) is .Ok(fops) {
+            let fi = F32Image { width: 4u32, height: 4u32, planes: 1u32, data: zeroed_f32(16u64) }
+            let _ = apply_opcode_list_f32(mut fi, fops.view_of(), .List2, OpcodeApplyOpts { max_work: 10_000u64 })
+        }
+    }
+}

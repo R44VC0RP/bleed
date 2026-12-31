@@ -1,4 +1,4 @@
-// Flat C11 bridge over Dawn (webgpu.h) for Bleed's pure-Blood BDGP v1 executor.
+// Flat C11 bridge over Dawn (webgpu.h) for Bleed's pure-Blood BDGP v1/v2 executor.
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -91,9 +92,20 @@ typedef struct BdDawn {
     WGPUQueue       queue;
     int             owns_device;
     uint32_t        present_mode;
+    uint32_t        features;
+    int             is_fallback_adapter;
     uint32_t        max_tex_dim;
+    uint32_t        max_tex_dim_3d;
+    uint32_t        max_array_layers;
     uint64_t        max_buf_size;
     uint64_t        max_storage_size;
+    uint32_t        max_wg_per_dim;
+    uint32_t        max_wg_storage;
+    uint32_t        max_wg_invoc;
+    uint32_t        max_stor_bufs;
+    uint32_t        max_stor_texs;
+    uint32_t        min_ubo_align;
+    uint32_t        min_stor_align;
     atomic_uint     lost;
     atomic_uint     err_count;
     char            adapter_name[128];
@@ -120,9 +132,43 @@ static void bd_pipe_pool_destroy(struct BdPipePool *pool);
 
 static WGPUTextureFormat map_fmt(uint32_t fmt) {
     switch (fmt) {
-        case BD_DAWN_FMT_R8:    return WGPUTextureFormat_R8Unorm;
-        case BD_DAWN_FMT_BGRA8: return WGPUTextureFormat_BGRA8Unorm;
-        default:                return WGPUTextureFormat_RGBA8Unorm;
+        case BD_DAWN_FMT_RGBA8:       return WGPUTextureFormat_RGBA8Unorm;
+        case BD_DAWN_FMT_R8:          return WGPUTextureFormat_R8Unorm;
+        case BD_DAWN_FMT_BGRA8:       return WGPUTextureFormat_BGRA8Unorm;
+        case BD_DAWN_FMT_RGBA16F:     return WGPUTextureFormat_RGBA16Float;
+        case BD_DAWN_FMT_RGBA32F:     return WGPUTextureFormat_RGBA32Float;
+        case BD_DAWN_FMT_R16F:        return WGPUTextureFormat_R16Float;
+        case BD_DAWN_FMT_R16U:        return WGPUTextureFormat_R16Uint;
+        case BD_DAWN_FMT_RGBA16U:     return WGPUTextureFormat_RGBA16Uint;
+        case BD_DAWN_FMT_R32F:        return WGPUTextureFormat_R32Float;
+        case BD_DAWN_FMT_RG11B10F:    return WGPUTextureFormat_RG11B10Ufloat;
+        case BD_DAWN_FMT_R32U:        return WGPUTextureFormat_R32Uint;
+        case BD_DAWN_FMT_RG16F:       return WGPUTextureFormat_RG16Float;
+        case BD_DAWN_FMT_RG16S:       return WGPUTextureFormat_RG16Sint;
+        case BD_DAWN_FMT_RG32F:       return WGPUTextureFormat_RG32Float;
+        case BD_DAWN_FMT_RGBA16UNORM: return WGPUTextureFormat_RGBA16Unorm;
+        case BD_DAWN_FMT_DEPTH24PLUS: return WGPUTextureFormat_Depth24Plus;
+        default:                      return WGPUTextureFormat_Undefined;
+    }
+}
+
+static WGPUTextureViewDimension map_view_dim(uint32_t dim) {
+    switch (dim) {
+        case BD_DAWN_DIM_2D:       return WGPUTextureViewDimension_2D;
+        case BD_DAWN_DIM_3D:       return WGPUTextureViewDimension_3D;
+        case BD_DAWN_DIM_2D_ARRAY: return WGPUTextureViewDimension_2DArray;
+        default:                   return WGPUTextureViewDimension_Undefined;
+    }
+}
+
+static WGPUTextureSampleType map_sample_type(uint32_t st) {
+    switch (st) {
+        case BD_DAWN_ST_FLOAT:  return WGPUTextureSampleType_Float;
+        case BD_DAWN_ST_UNFILT: return WGPUTextureSampleType_UnfilterableFloat;
+        case BD_DAWN_ST_UINT:   return WGPUTextureSampleType_Uint;
+        case BD_DAWN_ST_SINT:   return WGPUTextureSampleType_Sint;
+        case BD_DAWN_ST_DEPTH:  return WGPUTextureSampleType_Depth;
+        default:                return WGPUTextureSampleType_Undefined;
     }
 }
 
@@ -214,14 +260,49 @@ static void fill_limits(BdDawn *g) {
     WGPULimits lim = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(g->device, &lim) == WGPUStatus_Success) {
         g->max_tex_dim = lim.maxTextureDimension2D ? lim.maxTextureDimension2D : 8192u;
+        g->max_tex_dim_3d = lim.maxTextureDimension3D ? lim.maxTextureDimension3D : 2048u;
+        g->max_array_layers = lim.maxTextureArrayLayers ? lim.maxTextureArrayLayers : 256u;
         g->max_buf_size = lim.maxBufferSize ? lim.maxBufferSize : 268435456uLL;
         uint64_t ms = lim.maxStorageBufferBindingSize ? lim.maxStorageBufferBindingSize : 134217728uLL;
         g->max_storage_size = ms < g->max_buf_size ? ms : g->max_buf_size;
+        g->max_wg_per_dim = lim.maxComputeWorkgroupsPerDimension ? lim.maxComputeWorkgroupsPerDimension : 65535u;
+        g->max_wg_storage = lim.maxComputeWorkgroupStorageSize ? lim.maxComputeWorkgroupStorageSize : 16384u;
+        g->max_wg_invoc = lim.maxComputeInvocationsPerWorkgroup ? lim.maxComputeInvocationsPerWorkgroup : 256u;
+        g->max_stor_bufs = lim.maxStorageBuffersPerShaderStage ? lim.maxStorageBuffersPerShaderStage : 8u;
+        g->max_stor_texs = lim.maxStorageTexturesPerShaderStage ? lim.maxStorageTexturesPerShaderStage : 4u;
+        g->min_ubo_align = lim.minUniformBufferOffsetAlignment ? lim.minUniformBufferOffsetAlignment : 256u;
+        g->min_stor_align = lim.minStorageBufferOffsetAlignment ? lim.minStorageBufferOffsetAlignment : 256u;
     } else {
         g->max_tex_dim = 8192u;
+        g->max_tex_dim_3d = 2048u;
+        g->max_array_layers = 256u;
         g->max_buf_size = 268435456uLL;
         g->max_storage_size = 134217728uLL;
+        g->max_wg_per_dim = 65535u;
+        g->max_wg_storage = 16384u;
+        g->max_wg_invoc = 256u;
+        g->max_stor_bufs = 8u;
+        g->max_stor_texs = 4u;
+        g->min_ubo_align = 256u;
+        g->min_stor_align = 256u;
     }
+    // Desktop pkg/ui is 8-bit SDR on Blood v0.0.25, so HDR_SWAPCHAIN and DESKTOP_EDR stay 0.
+    uint32_t feats = BD_DAWN_CAP_HAS_COMPUTE;
+    if (wgpuDeviceHasFeature(g->device, WGPUFeatureName_ShaderF16))
+        feats |= BD_DAWN_CAP_SHADER_F16;
+    if (wgpuDeviceHasFeature(g->device, WGPUFeatureName_Subgroups))
+        feats |= BD_DAWN_CAP_SUBGROUPS;
+    if (wgpuDeviceHasFeature(g->device, WGPUFeatureName_Float32Filterable))
+        feats |= BD_DAWN_CAP_FLOAT32_FILTERABLE;
+    if (wgpuDeviceHasFeature(g->device, WGPUFeatureName_Float32Blendable))
+        feats |= BD_DAWN_CAP_FLOAT32_BLENDABLE;
+    if (wgpuDeviceHasFeature(g->device, WGPUFeatureName_RG11B10UfloatRenderable))
+        feats |= BD_DAWN_CAP_RG11B10UFLOAT_RENDERABLE;
+    if (wgpuDeviceHasFeature(g->device, WGPUFeatureName_TextureFormatsTier1))
+        feats |= BD_DAWN_CAP_TEXTURE_FORMATS_TIER1;
+    if (g->is_fallback_adapter)
+        feats |= BD_DAWN_CAP_IS_FALLBACK_ADAPTER;
+    g->features = feats;
 }
 
 // ---- Persistent Dawn BlobCache ----------------------------------------------
@@ -815,6 +896,149 @@ int bd_dawn_fill_cache_desc(void *out_cache_desc) {
     return 1;
 }
 
+static void bd_dawn_try_request_device(BdDawn *g, const WGPUDeviceDescriptor *dd, int quiet) {
+    int qflag = 1;
+    WGPURequestDeviceCallbackInfo dcb = {
+        .mode = WGPUCallbackMode_WaitAnyOnly,
+        .callback = on_device,
+        .userdata1 = &g->device,
+        .userdata2 = quiet ? &qflag : NULL,
+    };
+    (void)wait_future(g->instance, wgpuAdapterRequestDevice(g->adapter, dd, dcb));
+}
+
+static int bd_dawn_open_device_on_adapter(BdDawn *g, int want_dxgi, int quiet_final) {
+#if !defined(_WIN32)
+    (void)want_dxgi;
+#endif
+    g->adapter_name[0] = '\0';
+    g->is_fallback_adapter = 0;
+    {
+        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+        if (wgpuAdapterGetInfo(g->adapter, &info) == WGPUStatus_Success) {
+            WGPUStringView nm = info.device.length ? info.device : info.description;
+            if (nm.data && nm.length > 0) {
+                size_t n = nm.length < sizeof(g->adapter_name) - 1 ? nm.length : sizeof(g->adapter_name) - 1;
+                memcpy(g->adapter_name, nm.data, n);
+                g->adapter_name[n] = '\0';
+            }
+            g->is_fallback_adapter = (info.adapterType == WGPUAdapterType_CPU) ? 1 : 0;
+            wgpuAdapterInfoFreeMembers(info);
+        }
+    }
+
+    WGPUFeatureName req_feats[12];
+    size_t base_feat_count = 0;
+    g->present_mode = BD_DAWN_PRESENT_READBACK;
+#if defined(__APPLE__)
+    if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedTextureMemoryIOSurface) &&
+        wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedFenceMTLSharedEvent)) {
+        req_feats[base_feat_count++] = WGPUFeatureName_SharedTextureMemoryIOSurface;
+        req_feats[base_feat_count++] = WGPUFeatureName_SharedFenceMTLSharedEvent;
+        g->present_mode = BD_DAWN_PRESENT_IOSURFACE;
+    }
+#elif defined(_WIN32)
+    if (want_dxgi &&
+        wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedTextureMemoryDXGISharedHandle) &&
+        wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedFenceDXGISharedHandle)) {
+        req_feats[base_feat_count++] = WGPUFeatureName_SharedTextureMemoryDXGISharedHandle;
+        req_feats[base_feat_count++] = WGPUFeatureName_SharedFenceDXGISharedHandle;
+        g->present_mode = BD_DAWN_PRESENT_DXGI;
+    }
+#endif
+    if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_ImplicitDeviceSynchronization)) {
+        req_feats[base_feat_count++] = WGPUFeatureName_ImplicitDeviceSynchronization;
+    }
+
+    static const WGPUFeatureName k_opt_feats[6] = {
+        WGPUFeatureName_ShaderF16,
+        WGPUFeatureName_Subgroups,
+        WGPUFeatureName_Float32Filterable,
+        WGPUFeatureName_Float32Blendable,
+        WGPUFeatureName_RG11B10UfloatRenderable,
+        WGPUFeatureName_TextureFormatsTier1,
+    };
+    size_t all_feat_count = base_feat_count;
+    for (size_t i = 0; i < 6u; i++) {
+        if (wgpuAdapterHasFeature(g->adapter, k_opt_feats[i])) {
+            req_feats[all_feat_count++] = k_opt_feats[i];
+        }
+    }
+    int have_opt = all_feat_count > base_feat_count;
+
+    WGPULimits alim = WGPU_LIMITS_INIT;
+    WGPULimits rlim = WGPU_LIMITS_INIT;
+    int have_limits = 0;
+    if (wgpuAdapterGetLimits(g->adapter, &alim) == WGPUStatus_Success) {
+        if (alim.maxTextureDimension2D > 0)
+            rlim.maxTextureDimension2D = alim.maxTextureDimension2D < 16384u ? alim.maxTextureDimension2D : 16384u;
+        if (alim.maxTextureDimension3D > 0)
+            rlim.maxTextureDimension3D = alim.maxTextureDimension3D < 2048u ? alim.maxTextureDimension3D : 2048u;
+        if (alim.maxTextureArrayLayers > 0)
+            rlim.maxTextureArrayLayers = alim.maxTextureArrayLayers < 2048u ? alim.maxTextureArrayLayers : 2048u;
+        if (alim.maxBufferSize > 0)
+            rlim.maxBufferSize = alim.maxBufferSize < 1073741824uLL ? alim.maxBufferSize : 1073741824uLL;
+        if (alim.maxStorageBufferBindingSize > 0)
+            rlim.maxStorageBufferBindingSize = alim.maxStorageBufferBindingSize < 536870912uLL ? alim.maxStorageBufferBindingSize : 536870912uLL;
+        if (alim.maxComputeWorkgroupStorageSize > 0)
+            rlim.maxComputeWorkgroupStorageSize = alim.maxComputeWorkgroupStorageSize < 32768u ? alim.maxComputeWorkgroupStorageSize : 32768u;
+        if (alim.maxComputeInvocationsPerWorkgroup > 0)
+            rlim.maxComputeInvocationsPerWorkgroup = alim.maxComputeInvocationsPerWorkgroup < 1024u ? alim.maxComputeInvocationsPerWorkgroup : 1024u;
+        if (alim.maxStorageBuffersPerShaderStage > 0)
+            rlim.maxStorageBuffersPerShaderStage = alim.maxStorageBuffersPerShaderStage < 10u ? alim.maxStorageBuffersPerShaderStage : 10u;
+        if (alim.maxStorageTexturesPerShaderStage > 0)
+            rlim.maxStorageTexturesPerShaderStage = alim.maxStorageTexturesPerShaderStage < 8u ? alim.maxStorageTexturesPerShaderStage : 8u;
+        have_limits = 1;
+    }
+
+    static const char *const k_cache_toggles[1] = { "blob_cache_hash_validation" };
+    WGPUDawnTogglesDescriptor dev_toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
+    dev_toggles.enabledToggleCount = 1;
+    dev_toggles.enabledToggles = k_cache_toggles;
+    WGPUDawnCacheDeviceDescriptor cache_desc = WGPU_DAWN_CACHE_DEVICE_DESCRIPTOR_INIT;
+    WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
+    if (bd_dawn_fill_cache_desc(&cache_desc)) {
+        cache_desc.chain.next = &dev_toggles.chain;
+        dd.nextInChain = &cache_desc.chain;
+    }
+    dd.label = SV("bleed-dawn");
+    dd.deviceLostCallbackInfo = (WGPUDeviceLostCallbackInfo){
+        .mode = WGPUCallbackMode_AllowSpontaneous,
+        .callback = on_lost,
+        .userdata1 = g,
+    };
+    dd.uncapturedErrorCallbackInfo = (WGPUUncapturedErrorCallbackInfo){
+        .callback = on_error,
+        .userdata1 = g,
+    };
+
+    // Fallback order mirrors bd-rhi-webgpu.js while preserving base sharing/sync features.
+    dd.requiredFeatureCount = all_feat_count;
+    dd.requiredFeatures = all_feat_count ? req_feats : NULL;
+    dd.requiredLimits = have_limits ? &rlim : NULL;
+    bd_dawn_try_request_device(g, &dd, (have_opt || have_limits) ? 1 : quiet_final);
+
+    if (!g->device && have_opt) {
+        dd.requiredFeatureCount = base_feat_count;
+        dd.requiredFeatures = base_feat_count ? req_feats : NULL;
+        dd.requiredLimits = have_limits ? &rlim : NULL;
+        bd_dawn_try_request_device(g, &dd, have_limits ? 1 : quiet_final);
+    }
+    if (!g->device && have_limits) {
+        dd.requiredFeatureCount = all_feat_count;
+        dd.requiredFeatures = all_feat_count ? req_feats : NULL;
+        dd.requiredLimits = NULL;
+        bd_dawn_try_request_device(g, &dd, have_opt ? 1 : quiet_final);
+    }
+    if (!g->device && have_opt && have_limits) {
+        dd.requiredFeatureCount = base_feat_count;
+        dd.requiredFeatures = base_feat_count ? req_feats : NULL;
+        dd.requiredLimits = NULL;
+        bd_dawn_try_request_device(g, &dd, quiet_final);
+    }
+    return g->device != NULL;
+}
+
 static uint64_t bd_dawn_create_impl(uint64_t ui_host, int want_dxgi,
                                     int have_luid, uint32_t luid_low, int32_t luid_high) {
 #if !defined(_WIN32)
@@ -848,6 +1072,7 @@ static uint64_t bd_dawn_create_impl(uint64_t ui_host, int want_dxgi,
                     memcpy(g->adapter_name, name.data, n);
                     g->adapter_name[n] = '\0';
                 }
+                g->is_fallback_adapter = (info.adapterType == WGPUAdapterType_CPU) ? 1 : 0;
                 wgpuAdapterInfoFreeMembers(info);
             }
             fill_limits(g);
@@ -886,6 +1111,7 @@ static uint64_t bd_dawn_create_impl(uint64_t ui_host, int want_dxgi,
         .disabledToggles = disabled_toggles,
     };
     int use_dxc = bd_dawn_has_valid_local_dxc_win();
+    int used_luid_adapter = 0;
     if (want_dxgi && have_luid) {
         int quiet = 1;
         ao.backendType = WGPUBackendType_D3D12;
@@ -901,6 +1127,7 @@ static uint64_t bd_dawn_create_impl(uint64_t ui_host, int want_dxgi,
             g->has_luid = 1;
             g->luid_low = luid_low;
             g->luid_high = luid_high;
+            used_luid_adapter = 1;
         }
     }
     if (!g->adapter && want_dxgi) {
@@ -937,97 +1164,32 @@ static uint64_t bd_dawn_create_impl(uint64_t ui_host, int want_dxgi,
 #endif
     if (!g->adapter) goto fail;
 
-    {
-        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-        if (wgpuAdapterGetInfo(g->adapter, &info) == WGPUStatus_Success) {
-            WGPUStringView nm = info.device.length ? info.device : info.description;
-            if (nm.data && nm.length > 0) {
-                size_t n = nm.length < sizeof(g->adapter_name) - 1 ? nm.length : sizeof(g->adapter_name) - 1;
-                memcpy(g->adapter_name, nm.data, n);
-                g->adapter_name[n] = '\0';
-            }
-            wgpuAdapterInfoFreeMembers(info);
+#if defined(_WIN32)
+    if (!bd_dawn_open_device_on_adapter(g, want_dxgi, used_luid_adapter) && used_luid_adapter) {
+        // Retry once with the default adapter (readback present, since LUID no longer matches).
+        wgpuAdapterRelease(g->adapter);
+        g->adapter = NULL;
+        g->has_luid = 0;
+        g->luid_low = 0;
+        g->luid_high = 0;
+        g->adapter_name[0] = '\0';
+        g->is_fallback_adapter = 0;
+        g->present_mode = BD_DAWN_PRESENT_READBACK;
+        ao.backendType = WGPUBackendType_Undefined;
+        ao.nextInChain = use_dxc ? NULL : &toggles.chain;
+        WGPURequestAdapterCallbackInfo rcb = {
+            .mode = WGPUCallbackMode_WaitAnyOnly,
+            .callback = on_adapter,
+            .userdata1 = &g->adapter,
+        };
+        wait_future(g->instance, wgpuInstanceRequestAdapter(g->instance, &ao, rcb));
+        if (g->adapter) {
+            (void)bd_dawn_open_device_on_adapter(g, 0, 0);
         }
     }
-
-    WGPUFeatureName req_feats[4];
-    size_t req_feat_count = 0;
-    g->present_mode = BD_DAWN_PRESENT_READBACK;
-#if defined(__APPLE__)
-    if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedTextureMemoryIOSurface) &&
-        wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedFenceMTLSharedEvent)) {
-        req_feats[req_feat_count++] = WGPUFeatureName_SharedTextureMemoryIOSurface;
-        req_feats[req_feat_count++] = WGPUFeatureName_SharedFenceMTLSharedEvent;
-        g->present_mode = BD_DAWN_PRESENT_IOSURFACE;
-    }
-#elif defined(_WIN32)
-    if (want_dxgi &&
-        wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedTextureMemoryDXGISharedHandle) &&
-        wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_SharedFenceDXGISharedHandle)) {
-        req_feats[req_feat_count++] = WGPUFeatureName_SharedTextureMemoryDXGISharedHandle;
-        req_feats[req_feat_count++] = WGPUFeatureName_SharedFenceDXGISharedHandle;
-        g->present_mode = BD_DAWN_PRESENT_DXGI;
-    }
+#else
+    (void)bd_dawn_open_device_on_adapter(g, 0, 0);
 #endif
-    if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_ImplicitDeviceSynchronization)) {
-        req_feats[req_feat_count++] = WGPUFeatureName_ImplicitDeviceSynchronization;
-    }
-
-    WGPULimits alim = WGPU_LIMITS_INIT;
-    WGPULimits rlim = WGPU_LIMITS_INIT;
-    int have_limits = 0;
-    if (wgpuAdapterGetLimits(g->adapter, &alim) == WGPUStatus_Success) {
-        if (alim.maxTextureDimension2D > 0)
-            rlim.maxTextureDimension2D = alim.maxTextureDimension2D < 16384u ? alim.maxTextureDimension2D : 16384u;
-        if (alim.maxBufferSize > 0)
-            rlim.maxBufferSize = alim.maxBufferSize < 1073741824uLL ? alim.maxBufferSize : 1073741824uLL;
-        if (alim.maxStorageBufferBindingSize > 0)
-            rlim.maxStorageBufferBindingSize = alim.maxStorageBufferBindingSize < 536870912uLL ? alim.maxStorageBufferBindingSize : 536870912uLL;
-        have_limits = 1;
-    }
-
-    static const char *const k_cache_toggles[1] = { "blob_cache_hash_validation" };
-    WGPUDawnTogglesDescriptor dev_toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
-    dev_toggles.enabledToggleCount = 1;
-    dev_toggles.enabledToggles = k_cache_toggles;
-    WGPUDawnCacheDeviceDescriptor cache_desc = WGPU_DAWN_CACHE_DEVICE_DESCRIPTOR_INIT;
-    WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
-    if (bd_dawn_fill_cache_desc(&cache_desc)) {
-        cache_desc.chain.next = &dev_toggles.chain;
-        dd.nextInChain = &cache_desc.chain;
-    }
-    dd.label = SV("bleed-dawn");
-    dd.requiredFeatureCount = req_feat_count;
-    dd.requiredFeatures = req_feat_count ? req_feats : NULL;
-    dd.requiredLimits = have_limits ? &rlim : NULL;
-    dd.deviceLostCallbackInfo = (WGPUDeviceLostCallbackInfo){
-        .mode = WGPUCallbackMode_AllowSpontaneous,
-        .callback = on_lost,
-        .userdata1 = g,
-    };
-    dd.uncapturedErrorCallbackInfo = (WGPUUncapturedErrorCallbackInfo){
-        .callback = on_error,
-        .userdata1 = g,
-    };
-    {
-        int quiet = 1;
-        WGPURequestDeviceCallbackInfo dcb = {
-            .mode = WGPUCallbackMode_WaitAnyOnly,
-            .callback = on_device,
-            .userdata1 = &g->device,
-            .userdata2 = &quiet,
-        };
-        wait_future(g->instance, wgpuAdapterRequestDevice(g->adapter, &dd, dcb));
-    }
-    if (!g->device && have_limits) {
-        dd.requiredLimits = NULL;
-        WGPURequestDeviceCallbackInfo dcb = {
-            .mode = WGPUCallbackMode_WaitAnyOnly,
-            .callback = on_device,
-            .userdata1 = &g->device,
-        };
-        wait_future(g->instance, wgpuAdapterRequestDevice(g->adapter, &dd, dcb));
-    }
     if (!g->device) goto fail;
 
     g->queue = wgpuDeviceGetQueue(g->device);
@@ -1098,6 +1260,12 @@ void bd_dawn_prewarm(void) {
 #endif
 }
 
+void bd_dawn_prewarm_cancel(void) {
+#if defined(_WIN32)
+    bd_dawn_prewarm_cleanup();
+#endif
+}
+
 uint64_t bd_dawn_create(uint64_t ui_host) {
 #if defined(_WIN32)
     uint32_t low = 0;
@@ -1136,11 +1304,29 @@ void bd_dawn_destroy(uint64_t ctx) {
     if (g->queue) wgpuQueueRelease(g->queue);
     if (g->device) {
         if (g->owns_device) wgpuDeviceDestroy(g->device);
+        if (g->instance) wgpuInstanceProcessEvents(g->instance);
         wgpuDeviceRelease(g->device);
     }
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->instance) wgpuInstanceRelease(g->instance);
     free(g);
+}
+
+uint32_t bd_dawn_features(uint64_t ctx) { return ctx ? P(BdDawn *, ctx)->features : 0u; }
+
+uint32_t bd_dawn_limits_ex(uint64_t ctx, uint32_t *out, size_t cap) {
+    BdDawn *g = P(BdDawn *, ctx);
+    if (!g || !out || cap < 9u) return 0u;
+    out[0] = g->max_tex_dim_3d;
+    out[1] = g->max_array_layers;
+    out[2] = g->max_wg_per_dim;
+    out[3] = g->max_wg_storage;
+    out[4] = g->max_wg_invoc;
+    out[5] = g->max_stor_bufs;
+    out[6] = g->max_stor_texs;
+    out[7] = g->min_ubo_align;
+    out[8] = g->min_stor_align;
+    return 1u;
 }
 
 uint32_t bd_dawn_max_tex_dim(uint64_t ctx) { return ctx ? P(BdDawn *, ctx)->max_tex_dim : 0u; }
@@ -1199,11 +1385,17 @@ void bd_dawn_tick(uint64_t ctx) {
     if (g->instance) wgpuInstanceProcessEvents(g->instance);
 }
 
+void bd_dawn_log_error(const uint8_t *msg, size_t len) {
+    if (!msg || len == 0u) return;
+    size_t n = len > 4096u ? 4096u : len;
+    fprintf(stderr, "bleed-bdgp: %.*s\n", (int)n, (const char *)msg);
+}
+
 // ---- Buffers ----------------------------------------------------------------
 
 uint64_t bd_dawn_buf_create(uint64_t ctx, uint64_t size, uint32_t usage) {
     BdDawn *g = P(BdDawn *, ctx);
-    if (!g || !g->device || size == 0) return 0;
+    if (!g || !g->device || size == 0u || size > UINT64_MAX - 3uLL) return 0;
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.size = (size + 3uLL) & ~3uLL;
     bd.usage = (WGPUBufferUsage)usage;
@@ -1212,7 +1404,7 @@ uint64_t bd_dawn_buf_create(uint64_t ctx, uint64_t size, uint32_t usage) {
 
 void bd_dawn_buf_write(uint64_t ctx, uint64_t buf, uint64_t offset, const uint8_t *data, size_t len) {
     BdDawn *g = P(BdDawn *, ctx);
-    if (!g || !g->queue || !buf || !data || len == 0) return;
+    if (!g || !g->queue || !buf || !data || len == 0u || (offset & 3uLL) != 0u) return;
     WGPUBuffer b = P(WGPUBuffer, buf);
     size_t aligned = len & ~(size_t)3u;
     if (aligned > 0) wgpuQueueWriteBuffer(g->queue, b, offset, data, aligned);
@@ -1227,9 +1419,16 @@ void bd_dawn_buf_release(uint64_t buf) {
     if (buf) wgpuBufferRelease(P(WGPUBuffer, buf));
 }
 
+void bd_dawn_buf_destroy(uint64_t buf) {
+    if (!buf) return;
+    WGPUBuffer b = P(WGPUBuffer, buf);
+    wgpuBufferDestroy(b);
+    wgpuBufferRelease(b);
+}
+
 uint32_t bd_dawn_buf_read_sync(uint64_t ctx, uint64_t buf, uint8_t *out, size_t out_len) {
     BdDawn *g = P(BdDawn *, ctx);
-    if (!g || !g->instance || !buf || !out || out_len == 0) return 0u;
+    if (!g || !g->instance || !buf || !out || out_len == 0u || out_len > SIZE_MAX - 3u) return 0u;
     WGPUBuffer b = P(WGPUBuffer, buf);
     uint64_t bsz = wgpuBufferGetSize(b);
     size_t map_len = (out_len + 3u) & ~(size_t)3u;
@@ -1253,6 +1452,148 @@ uint32_t bd_dawn_buf_read_sync(uint64_t ctx, uint64_t buf, uint8_t *out, size_t 
     return 1u;
 }
 
+#define BD_MAP_FLAG_DONE      1u
+#define BD_MAP_FLAG_ABANDONED 2u
+
+typedef struct BdMapReq {
+    WGPUBuffer  buf;
+    size_t      map_len;
+    WGPUFuture  fut;
+    atomic_uint state;
+    atomic_uint flags; // bit 0 = callback ran, bit 1 = caller released; last setter frees
+    int         mapped;
+} BdMapReq;
+
+static void on_map_async(WGPUMapAsyncStatus status, WGPUStringView msg, void *u1, void *u2) {
+    (void)msg; (void)u2;
+    BdMapReq *r = (BdMapReq *)u1;
+    if (!r) return;
+    uint32_t st = BD_DAWN_MAP_ERROR;
+    if (status == WGPUMapAsyncStatus_Success) {
+        st = BD_DAWN_MAP_OK;
+        r->mapped = 1;
+    } else if (status == WGPUMapAsyncStatus_CallbackCancelled ||
+               status == WGPUMapAsyncStatus_Aborted) {
+        st = BD_DAWN_MAP_CANCELED;
+    }
+    atomic_store_explicit(&r->state, st, memory_order_release);
+    unsigned prev = atomic_fetch_or_explicit(&r->flags, BD_MAP_FLAG_DONE, memory_order_acq_rel);
+    if ((prev & BD_MAP_FLAG_ABANDONED) != 0u) {
+        if (r->mapped && r->buf) { wgpuBufferUnmap(r->buf); r->mapped = 0; }
+        if (r->buf) { wgpuBufferRelease(r->buf); r->buf = NULL; }
+        free(r);
+    }
+}
+
+uint64_t bd_dawn_buf_map_read_async(uint64_t ctx, uint64_t buf, uint64_t len) {
+    BdDawn *g = P(BdDawn *, ctx);
+    if (!g || !g->instance || !g->device || !buf || len == 0u) return 0u;
+    if (len > (uint64_t)(SIZE_MAX - 3u) || bd_dawn_is_lost(ctx)) return 0u;
+    WGPUBuffer b = P(WGPUBuffer, buf);
+    size_t map_len = ((size_t)len + 3u) & ~(size_t)3u;
+    if ((uint64_t)map_len > wgpuBufferGetSize(b)) return 0u;
+
+    BdMapReq *r = (BdMapReq *)calloc(1, sizeof(BdMapReq));
+    if (!r) return 0u;
+    wgpuBufferAddRef(b);
+    r->buf = b;
+    r->map_len = map_len;
+    atomic_init(&r->state, BD_DAWN_MAP_PENDING);
+    atomic_init(&r->flags, 0u);
+
+    WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_AllowProcessEvents;
+    cb.callback = on_map_async;
+    cb.userdata1 = r;
+    r->fut = wgpuBufferMapAsync(b, WGPUMapMode_Read, 0u, map_len, cb);
+    if (r->fut.id == 0u && (atomic_load_explicit(&r->flags, memory_order_acquire) & BD_MAP_FLAG_DONE) == 0u) {
+        wgpuBufferRelease(r->buf);
+        free(r);
+        return 0u;
+    }
+    return H(r);
+}
+
+uint32_t bd_dawn_buf_map_poll(uint64_t ctx, uint64_t req) {
+    BdMapReq *r = P(BdMapReq *, req);
+    if (!r) return BD_DAWN_MAP_ERROR;
+    if ((atomic_load_explicit(&r->flags, memory_order_acquire) & BD_MAP_FLAG_DONE) != 0u) {
+        return atomic_load_explicit(&r->state, memory_order_acquire);
+    }
+    BdDawn *g = P(BdDawn *, ctx);
+    if (g && g->instance && r->fut.id != 0u) {
+        WGPUFutureWaitInfo info = { .future = r->fut, .completed = 0 };
+        WGPUWaitStatus ws = wgpuInstanceWaitAny(g->instance, 1u, &info, 0u);
+        if ((atomic_load_explicit(&r->flags, memory_order_acquire) & BD_MAP_FLAG_DONE) != 0u) {
+            return atomic_load_explicit(&r->state, memory_order_acquire);
+        }
+        if (ws == WGPUWaitStatus_Error) {
+            return bd_dawn_is_lost(ctx) ? BD_DAWN_MAP_LOST : BD_DAWN_MAP_ERROR;
+        }
+    }
+    if (bd_dawn_is_lost(ctx)) return BD_DAWN_MAP_LOST;
+    return BD_DAWN_MAP_PENDING;
+}
+
+uint32_t bd_dawn_buf_map_copy(uint64_t req, uint64_t src_off, uint8_t *out, size_t out_len) {
+    BdMapReq *r = P(BdMapReq *, req);
+    if (!r || !out || !r->buf) return 0u;
+    if ((atomic_load_explicit(&r->flags, memory_order_acquire) & BD_MAP_FLAG_DONE) == 0u) return 0u;
+    if (atomic_load_explicit(&r->state, memory_order_acquire) != BD_DAWN_MAP_OK || !r->mapped) return 0u;
+    if (src_off > (uint64_t)r->map_len || (uint64_t)out_len > (uint64_t)r->map_len - src_off) return 0u;
+    if (out_len == 0u) return 1u;
+    const uint8_t *ptr = (const uint8_t *)wgpuBufferGetConstMappedRange(r->buf, 0u, r->map_len);
+    if (!ptr) return 0u;
+    memcpy(out, ptr + (size_t)src_off, out_len);
+    return 1u;
+}
+
+uint32_t bd_dawn_buf_map_copy_rows(uint64_t req, uint32_t src_bpr, uint32_t row_bytes,
+                                   uint32_t rows, uint8_t *out, size_t out_len) {
+    BdMapReq *r = P(BdMapReq *, req);
+    if (!r || !out || !r->buf || rows == 0u || row_bytes == 0u || row_bytes > src_bpr) return 0u;
+    if ((atomic_load_explicit(&r->flags, memory_order_acquire) & BD_MAP_FLAG_DONE) == 0u) return 0u;
+    if (atomic_load_explicit(&r->state, memory_order_acquire) != BD_DAWN_MAP_OK || !r->mapped) return 0u;
+    uint64_t src_need = (uint64_t)(rows - 1u) * (uint64_t)src_bpr + (uint64_t)row_bytes;
+    uint64_t dst_need = (uint64_t)rows * (uint64_t)row_bytes;
+    if (src_need > (uint64_t)r->map_len || dst_need > (uint64_t)out_len) return 0u;
+    const uint8_t *ptr = (const uint8_t *)wgpuBufferGetConstMappedRange(r->buf, 0u, r->map_len);
+    if (!ptr) return 0u;
+    if (src_bpr == row_bytes) {
+        memcpy(out, ptr, (size_t)dst_need);
+    } else {
+        for (uint32_t y = 0u; y < rows; y++) {
+            memcpy(out + (size_t)y * row_bytes, ptr + (size_t)y * src_bpr, (size_t)row_bytes);
+        }
+    }
+    return 1u;
+}
+
+void bd_dawn_buf_map_release(uint64_t ctx, uint64_t req) {
+    BdMapReq *r = P(BdMapReq *, req);
+    if (!r) return;
+    BdDawn *g = P(BdDawn *, ctx);
+    int destroyed_buf = 0;
+    if ((atomic_load_explicit(&r->flags, memory_order_acquire) & BD_MAP_FLAG_DONE) == 0u && r->buf) {
+        // Abort an in-flight map before relinquishing ownership so the callback fires promptly.
+        wgpuBufferDestroy(r->buf);
+        destroyed_buf = 1;
+        if (g && g->instance) wgpuInstanceProcessEvents(g->instance);
+    }
+    unsigned prev = atomic_fetch_or_explicit(&r->flags, BD_MAP_FLAG_ABANDONED, memory_order_acq_rel);
+    if ((prev & BD_MAP_FLAG_DONE) != 0u) {
+        if (r->mapped && !destroyed_buf && r->buf) {
+            wgpuBufferUnmap(r->buf);
+            r->mapped = 0;
+        }
+        if (r->buf) {
+            wgpuBufferRelease(r->buf);
+            r->buf = NULL;
+        }
+        free(r);
+    }
+}
+
 // ---- Samplers & Textures ----------------------------------------------------
 
 uint64_t bd_dawn_sampler_create(uint64_t ctx, uint32_t linear, uint32_t repeat) {
@@ -1271,25 +1612,66 @@ uint64_t bd_dawn_sampler_create(uint64_t ctx, uint32_t linear, uint32_t repeat) 
     return H(wgpuDeviceCreateSampler(g->device, &sd));
 }
 
+uint64_t bd_dawn_sampler_create_compare(uint64_t ctx) {
+    BdDawn *g = P(BdDawn *, ctx);
+    if (!g || !g->device) return 0;
+    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sd.minFilter = WGPUFilterMode_Nearest;
+    sd.magFilter = WGPUFilterMode_Nearest;
+    sd.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+    sd.addressModeU = WGPUAddressMode_ClampToEdge;
+    sd.addressModeV = WGPUAddressMode_ClampToEdge;
+    sd.addressModeW = WGPUAddressMode_ClampToEdge;
+    sd.compare = WGPUCompareFunction_Less;
+    sd.maxAnisotropy = 1;
+    return H(wgpuDeviceCreateSampler(g->device, &sd));
+}
+
 void bd_dawn_sampler_release(uint64_t samp) {
     if (samp) wgpuSamplerRelease(P(WGPUSampler, samp));
 }
 
-uint64_t bd_dawn_tex_create(uint64_t ctx, uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage) {
+uint64_t bd_dawn_tex_create_ex(uint64_t ctx, uint32_t w, uint32_t h, uint32_t d,
+                               uint32_t fmt, uint32_t dim, uint32_t mips, uint32_t usage) {
     BdDawn *g = P(BdDawn *, ctx);
-    if (!g || !g->device || w == 0 || h == 0) return 0;
+    if (!g || !g->device || w == 0u || h == 0u || d == 0u || mips == 0u || dim > BD_DAWN_DIM_2D_ARRAY) {
+        return 0;
+    }
+    WGPUTextureFormat wf = map_fmt(fmt);
+    if (wf == WGPUTextureFormat_Undefined) return 0;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = (WGPUTextureUsage)usage;
-    td.dimension = WGPUTextureDimension_2D;
-    td.size = (WGPUExtent3D){ w, h, 1 };
-    td.format = map_fmt(fmt);
-    td.mipLevelCount = 1;
+    td.dimension = (dim == BD_DAWN_DIM_3D) ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
+    td.size = (WGPUExtent3D){ w, h, d };
+    td.format = wf;
+    td.mipLevelCount = mips;
     td.sampleCount = 1;
     return H(wgpuDeviceCreateTexture(g->device, &td));
 }
 
+uint64_t bd_dawn_tex_create(uint64_t ctx, uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage) {
+    return bd_dawn_tex_create_ex(ctx, w, h, 1u, fmt, BD_DAWN_DIM_2D, 1u, usage);
+}
+
 uint64_t bd_dawn_tex_view_create(uint64_t tex) {
     return tex ? H(wgpuTextureCreateView(P(WGPUTexture, tex), NULL)) : 0;
+}
+
+uint64_t bd_dawn_tex_view_create_ex(uint64_t tex, uint32_t view_dim,
+                                    uint32_t base_mip, uint32_t mip_count,
+                                    uint32_t base_layer, uint32_t layer_count) {
+    if (!tex || mip_count == 0u) return 0;
+    WGPUTextureViewDimension vd_dim = map_view_dim(view_dim);
+    if (vd_dim == WGPUTextureViewDimension_Undefined) return 0;
+    if (view_dim != BD_DAWN_DIM_3D && layer_count == 0u) return 0;
+    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    vd.dimension = vd_dim;
+    vd.baseMipLevel = base_mip;
+    vd.mipLevelCount = mip_count;
+    vd.baseArrayLayer = (view_dim == BD_DAWN_DIM_3D) ? 0u : base_layer;
+    vd.arrayLayerCount = (view_dim == BD_DAWN_DIM_3D) ? 1u : layer_count;
+    vd.aspect = WGPUTextureAspect_All;
+    return H(wgpuTextureCreateView(P(WGPUTexture, tex), &vd));
 }
 
 void bd_dawn_tex_view_release(uint64_t view) {
@@ -1300,19 +1682,28 @@ void bd_dawn_tex_release(uint64_t tex) {
     if (tex) wgpuTextureRelease(P(WGPUTexture, tex));
 }
 
-void bd_dawn_tex_write(uint64_t ctx, uint64_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                       uint32_t bytes_per_row, const uint8_t *data, size_t len) {
+void bd_dawn_tex_write_3d(uint64_t ctx, uint64_t tex, uint32_t mip,
+                          uint32_t x, uint32_t y, uint32_t z,
+                          uint32_t w, uint32_t h, uint32_t d,
+                          uint32_t bytes_per_row, uint32_t rows_per_image,
+                          const uint8_t *data, size_t len) {
     BdDawn *g = P(BdDawn *, ctx);
-    if (!g || !g->queue || !tex || !data || w == 0 || h == 0 || len == 0) return;
+    if (!g || !g->queue || !tex || !data || w == 0u || h == 0u || d == 0u || len == 0u) return;
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = P(WGPUTexture, tex);
-    dst.origin = (WGPUOrigin3D){ x, y, 0 };
+    dst.mipLevel = mip;
+    dst.origin = (WGPUOrigin3D){ x, y, z };
     dst.aspect = WGPUTextureAspect_All;
     WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
     lay.bytesPerRow = bytes_per_row;
-    lay.rowsPerImage = h;
-    WGPUExtent3D ext = { w, h, 1 };
+    lay.rowsPerImage = rows_per_image ? rows_per_image : h;
+    WGPUExtent3D ext = { w, h, d };
     wgpuQueueWriteTexture(g->queue, &dst, data, len, &lay, &ext);
+}
+
+void bd_dawn_tex_write(uint64_t ctx, uint64_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                       uint32_t bytes_per_row, const uint8_t *data, size_t len) {
+    bd_dawn_tex_write_3d(ctx, tex, 0u, x, y, 0u, w, h, 1u, bytes_per_row, h, data, len);
 }
 
 void bd_dawn_tex_write_ptr(uint64_t ctx, uint64_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -1386,6 +1777,50 @@ uint64_t bd_dawn_draw_bgl_create(uint64_t ctx, uint32_t ubo_size, uint32_t vert_
     return H(wgpuDeviceCreateBindGroupLayout(g->device, &d));
 }
 
+uint64_t bd_dawn_draw_bgl_create_ex(uint64_t ctx, uint32_t ubo_size, uint32_t vert_vis,
+                                    const uint8_t *slots, size_t slots_len, int32_t samp_bind) {
+    BdDawn *g = P(BdDawn *, ctx);
+    if (!g || !g->device || (slots_len % 3u) != 0u || (slots_len > 0u && !slots)) return 0;
+    size_t tex_count = slots_len / 3u;
+    if (tex_count > 6u) return 0;
+    WGPUBindGroupLayoutEntry e[8];
+    memset(e, 0, sizeof(e));
+    size_t n = 0;
+    if (ubo_size > 0u) {
+        e[n].binding = 0u;
+        e[n].visibility = vert_vis ? (WGPUShaderStage_Vertex | WGPUShaderStage_Fragment) : WGPUShaderStage_Fragment;
+        e[n].buffer.type = WGPUBufferBindingType_Uniform;
+        e[n].buffer.hasDynamicOffset = 1;
+        e[n].buffer.minBindingSize = ubo_size;
+        n++;
+    }
+    for (size_t i = 0; i < tex_count; i++) {
+        uint32_t binding = slots[i * 3u];
+        WGPUTextureViewDimension vd = map_view_dim(slots[i * 3u + 1u]);
+        WGPUTextureSampleType st = map_sample_type(slots[i * 3u + 2u]);
+        if (vd == WGPUTextureViewDimension_Undefined || st == WGPUTextureSampleType_Undefined) return 0;
+        e[n].binding = binding;
+        e[n].visibility = WGPUShaderStage_Fragment;
+        e[n].texture.sampleType = st;
+        e[n].texture.viewDimension = vd;
+        n++;
+    }
+    if (samp_bind >= 0) {
+        e[n].binding = (uint32_t)samp_bind;
+        e[n].visibility = WGPUShaderStage_Fragment;
+        e[n].sampler.type = WGPUSamplerBindingType_Filtering;
+        n++;
+    }
+    WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    d.entryCount = n;
+    d.entries = n > 0u ? e : NULL;
+    return H(wgpuDeviceCreateBindGroupLayout(g->device, &d));
+}
+
+void bd_dawn_bgl_add_ref(uint64_t bgl) {
+    if (bgl) wgpuBindGroupLayoutAddRef(P(WGPUBindGroupLayout, bgl));
+}
+
 void bd_dawn_bgl_release(uint64_t bgl) {
     if (bgl) wgpuBindGroupLayoutRelease(P(WGPUBindGroupLayout, bgl));
 }
@@ -1456,6 +1891,41 @@ uint64_t bd_dawn_draw_bg_create(uint64_t ctx, uint64_t bgl, uint64_t ubo_buf, ui
     d.layout = P(WGPUBindGroupLayout, bgl);
     d.entryCount = n;
     d.entries = e;
+    return H(wgpuDeviceCreateBindGroup(g->device, &d));
+}
+
+uint64_t bd_dawn_draw_bg_create_ex(uint64_t ctx, uint64_t bgl, uint64_t ubo_buf, uint32_t ubo_size,
+                                   const uint32_t *bindings, size_t bindings_len,
+                                   const uint64_t *views, size_t views_len,
+                                   int32_t samp_bind, uint64_t samp) {
+    BdDawn *g = P(BdDawn *, ctx);
+    if (!g || !g->device || !bgl || bindings_len != views_len || bindings_len > 6u) return 0;
+    if (bindings_len > 0u && (!bindings || !views)) return 0;
+    WGPUBindGroupEntry e[8];
+    memset(e, 0, sizeof(e));
+    size_t n = 0;
+    if (ubo_size > 0u && ubo_buf) {
+        e[n].binding = 0u;
+        e[n].buffer = P(WGPUBuffer, ubo_buf);
+        e[n].offset = 0u;
+        e[n].size = ubo_size;
+        n++;
+    }
+    for (size_t i = 0; i < bindings_len; i++) {
+        if (!views[i]) return 0;
+        e[n].binding = bindings[i];
+        e[n].textureView = P(WGPUTextureView, views[i]);
+        n++;
+    }
+    if (samp_bind >= 0 && samp) {
+        e[n].binding = (uint32_t)samp_bind;
+        e[n].sampler = P(WGPUSampler, samp);
+        n++;
+    }
+    WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    d.layout = P(WGPUBindGroupLayout, bgl);
+    d.entryCount = n;
+    d.entries = n > 0u ? e : NULL;
     return H(wgpuDeviceCreateBindGroup(g->device, &d));
 }
 
@@ -1571,13 +2041,22 @@ typedef struct BdPipeDesc {
     WGPUVertexAttribute          attrs[4];
     WGPUVertexBufferLayout       vbl;
     WGPUBlendState               blend;
-    WGPUColorTargetState         target;
+    WGPUColorTargetState         targets[2];
+    WGPUDepthStencilState        ds;
     WGPUFragmentState            fs;
     WGPURenderPipelineDescriptor pd;
 } BdPipeDesc;
 
-static void fill_pipe_desc(BdPipeDesc *d, uint64_t pl, uint64_t mod,
-                           uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt) {
+static int fill_pipe_desc(BdPipeDesc *d, uint64_t pl, uint64_t mod,
+                          uint32_t has_tris_vb, uint32_t premul_blend,
+                          uint32_t fmt0, uint32_t fmt1, uint32_t has_depth) {
+    WGPUTextureFormat wf0 = map_fmt(fmt0);
+    if (wf0 == WGPUTextureFormat_Undefined || wf0 == WGPUTextureFormat_Depth24Plus) return 0;
+    WGPUTextureFormat wf1 = WGPUTextureFormat_Undefined;
+    if (fmt1 != BD_DAWN_FMT_NONE) {
+        wf1 = map_fmt(fmt1);
+        if (wf1 == WGPUTextureFormat_Undefined || wf1 == WGPUTextureFormat_Depth24Plus) return 0;
+    }
     memset(d, 0, sizeof(*d));
     d->attrs[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0,  .shaderLocation = 0 };
     d->attrs[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8,  .shaderLocation = 1 };
@@ -1596,17 +2075,25 @@ static void fill_pipe_desc(BdPipeDesc *d, uint64_t pl, uint64_t mod,
     };
     d->blend = (WGPUBlendState){ .color = premul, .alpha = premul };
     WGPUColorTargetState target_init = WGPU_COLOR_TARGET_STATE_INIT;
-    d->target = target_init;
-    d->target.format = map_fmt(fmt);
-    d->target.blend = premul_blend ? &d->blend : NULL;
-    d->target.writeMask = WGPUColorWriteMask_All;
+    d->targets[0] = target_init;
+    d->targets[0].format = wf0;
+    d->targets[0].blend = premul_blend ? &d->blend : NULL;
+    d->targets[0].writeMask = WGPUColorWriteMask_All;
+    size_t target_count = 1u;
+    if (fmt1 != BD_DAWN_FMT_NONE) {
+        d->targets[1] = target_init;
+        d->targets[1].format = wf1;
+        d->targets[1].blend = premul_blend ? &d->blend : NULL;
+        d->targets[1].writeMask = WGPUColorWriteMask_All;
+        target_count = 2u;
+    }
 
     WGPUFragmentState fs_init = WGPU_FRAGMENT_STATE_INIT;
     d->fs = fs_init;
     d->fs.module = P(WGPUShaderModule, mod);
     d->fs.entryPoint = SV("fs_main");
-    d->fs.targetCount = 1;
-    d->fs.targets = &d->target;
+    d->fs.targetCount = target_count;
+    d->fs.targets = d->targets;
 
     WGPURenderPipelineDescriptor pd_init = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     d->pd = pd_init;
@@ -1620,6 +2107,15 @@ static void fill_pipe_desc(BdPipeDesc *d, uint64_t pl, uint64_t mod,
     d->pd.multisample.count = 1;
     d->pd.multisample.mask = 0xFFFFFFFFu;
     d->pd.fragment = &d->fs;
+    if (has_depth) {
+        WGPUDepthStencilState ds_init = WGPU_DEPTH_STENCIL_STATE_INIT;
+        d->ds = ds_init;
+        d->ds.format = WGPUTextureFormat_Depth24Plus;
+        d->ds.depthWriteEnabled = WGPUOptionalBool_True;
+        d->ds.depthCompare = WGPUCompareFunction_Less;
+        d->pd.depthStencil = &d->ds;
+    }
+    return 1;
 }
 
 // Dawn's default AsyncWorkerThreadPool is fixed at 2 threads and sleeps up to
@@ -1631,19 +2127,22 @@ static void fill_pipe_desc(BdPipeDesc *d, uint64_t pl, uint64_t mod,
 
 typedef struct AsyncPipeReq {
     struct AsyncPipeReq          *next;
-    struct BdPipePool            *pool;
+    atomic_uintptr_t              pool; // cleared (0) before done=1 so post-destroy wait never locks freed pool
+    int                           used_pool;
     WGPUInstance                  inst;
     WGPUDevice                    dev;
     WGPUPipelineLayout            pl;
     WGPUShaderModule              mod;
     uint32_t                      has_tris_vb;
     uint32_t                      premul_blend;
-    uint32_t                      fmt;
+    uint32_t                      fmt0;
+    uint32_t                      fmt1;
+    uint32_t                      has_depth;
     WGPUFuture                    fut;
     WGPURenderPipeline            pipe;
     WGPUCreatePipelineAsyncStatus status;
     ErrBuf                        err;
-    int                           done;
+    atomic_int                    done;
 } AsyncPipeReq;
 
 typedef struct BdPipePool {
@@ -1685,7 +2184,20 @@ static void bd_pool_unlock(BdPipePool *p) {
 
 static void bd_pool_run_req(AsyncPipeReq *r) {
     BdPipeDesc d;
-    fill_pipe_desc(&d, H(r->pl), H(r->mod), r->has_tris_vb, r->premul_blend, r->fmt);
+    if (!fill_pipe_desc(&d, H(r->pl), H(r->mod), r->has_tris_vb, r->premul_blend,
+                        r->fmt0, r->fmt1, r->has_depth)) {
+        wgpuShaderModuleRelease(r->mod);
+        wgpuPipelineLayoutRelease(r->pl);
+        r->mod = NULL;
+        r->pl = NULL;
+        r->pipe = NULL;
+        r->status = WGPUCreatePipelineAsyncStatus_ValidationError;
+        r->err.has_err = 1;
+        static const char k_bad_fmt[] = "invalid render pipeline target format";
+        memcpy(r->err.buf, k_bad_fmt, sizeof(k_bad_fmt));
+        r->err.len = sizeof(k_bad_fmt) - 1u;
+        return;
+    }
     wgpuDevicePushErrorScope(r->dev, WGPUErrorFilter_Internal);
     wgpuDevicePushErrorScope(r->dev, WGPUErrorFilter_Validation);
     WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(r->dev, &d.pd);
@@ -1739,7 +2251,7 @@ static void bd_pool_worker_loop(BdPipePool *p) {
 #endif
             p->idle--;
         }
-        if (!p->head && p->stop) break;
+        if (p->stop) break;
         AsyncPipeReq *r = p->head;
         p->head = r->next;
         if (!p->head) p->tail = NULL;
@@ -1750,7 +2262,9 @@ static void bd_pool_worker_loop(BdPipePool *p) {
         bd_pool_run_req(r);
 
         bd_pool_lock(p);
-        r->done = 1;
+        // Clear pool before publishing done=1; never touch `r` after done=1.
+        atomic_store_explicit(&r->pool, 0u, memory_order_release);
+        atomic_store_explicit(&r->done, 1, memory_order_release);
 #if defined(_WIN32)
         WakeAllConditionVariable(&p->done_cv);
 #else
@@ -1830,7 +2344,9 @@ static int bd_pipe_pool_submit(BdPipePool *p, AsyncPipeReq *r) {
         bd_pool_unlock(p);
         return 0;
     }
-    r->pool = p;
+    r->used_pool = 1;
+    atomic_store_explicit(&r->pool, (uintptr_t)p, memory_order_relaxed);
+    atomic_store_explicit(&r->done, 0, memory_order_relaxed);
     r->next = NULL;
     if (p->tail) p->tail->next = r; else p->head = r;
     p->tail = r;
@@ -1848,6 +2364,11 @@ static void bd_pipe_pool_destroy(BdPipePool *p) {
     if (!p) return;
     bd_pool_lock(p);
     p->stop = 1;
+    // Detach queued unstarted requests so shutdown does not compile the backlog.
+    AsyncPipeReq *canceled = p->head;
+    p->head = NULL;
+    p->tail = NULL;
+    p->queued = 0u;
     uint32_t n = p->nthreads;
 #if defined(_WIN32)
     WakeAllConditionVariable(&p->work_cv);
@@ -1855,6 +2376,31 @@ static void bd_pipe_pool_destroy(BdPipePool *p) {
     pthread_cond_broadcast(&p->work_cv);
 #endif
     bd_pool_unlock(p);
+
+    static const char k_cancel_msg[] = "pipeline compile canceled on shutdown";
+    while (canceled) {
+        AsyncPipeReq *next = canceled->next;
+        canceled->next = NULL;
+        if (canceled->mod) { wgpuShaderModuleRelease(canceled->mod); canceled->mod = NULL; }
+        if (canceled->pl)  { wgpuPipelineLayoutRelease(canceled->pl); canceled->pl = NULL; }
+        canceled->pipe = NULL;
+        canceled->status = WGPUCreatePipelineAsyncStatus_CallbackCancelled;
+        canceled->err.has_err = 1;
+        memcpy(canceled->err.buf, k_cancel_msg, sizeof(k_cancel_msg));
+        canceled->err.len = sizeof(k_cancel_msg) - 1u;
+        bd_pool_lock(p);
+        atomic_store_explicit(&canceled->pool, 0u, memory_order_release);
+        atomic_store_explicit(&canceled->done, 1, memory_order_release);
+#if defined(_WIN32)
+        WakeAllConditionVariable(&p->done_cv);
+#else
+        pthread_cond_broadcast(&p->done_cv);
+#endif
+        bd_pool_unlock(p);
+        canceled = next;
+    }
+
+    // Drain active in-flight workers; each clears r->pool and sets r->done = 1.
     for (uint32_t i = 0; i < n; i++) {
 #if defined(_WIN32)
         (void)WaitForSingleObject(p->threads[i], INFINITE);
@@ -1888,15 +2434,24 @@ static void on_pipe_async(WGPUCreatePipelineAsyncStatus st, WGPURenderPipeline p
             r->err.len = n;
         }
     }
-    r->done = 1;
+    atomic_store_explicit(&r->done, 1, memory_order_release);
 }
 
-uint64_t bd_dawn_pipeline_create_async(uint64_t ctx, uint64_t pl, uint64_t mod,
-                                       uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt) {
+uint64_t bd_dawn_pipeline_create_async_ex(uint64_t ctx, uint64_t pl, uint64_t mod,
+                                          uint32_t has_tris_vb, uint32_t premul_blend,
+                                          uint32_t fmt0, uint32_t fmt1, uint32_t has_depth) {
     BdDawn *g = P(BdDawn *, ctx);
     if (!g || !g->device || !pl || !mod) return 0;
+    WGPUTextureFormat wf0 = map_fmt(fmt0);
+    if (wf0 == WGPUTextureFormat_Undefined || wf0 == WGPUTextureFormat_Depth24Plus) return 0;
+    if (fmt1 != BD_DAWN_FMT_NONE) {
+        WGPUTextureFormat wf1 = map_fmt(fmt1);
+        if (wf1 == WGPUTextureFormat_Undefined || wf1 == WGPUTextureFormat_Depth24Plus) return 0;
+    }
     AsyncPipeReq *r = (AsyncPipeReq *)calloc(1, sizeof(AsyncPipeReq));
     if (!r) return 0;
+    atomic_init(&r->pool, 0u);
+    atomic_init(&r->done, 0);
     if (g->thread_safe && g->instance) {
         BdPipePool *pool = bd_pipe_pool_get(g);
         if (pool) {
@@ -1906,10 +2461,14 @@ uint64_t bd_dawn_pipeline_create_async(uint64_t ctx, uint64_t pl, uint64_t mod,
             r->mod = P(WGPUShaderModule, mod);
             r->has_tris_vb = has_tris_vb;
             r->premul_blend = premul_blend;
-            r->fmt = fmt;
+            r->fmt0 = fmt0;
+            r->fmt1 = fmt1;
+            r->has_depth = has_depth;
             wgpuPipelineLayoutAddRef(r->pl);
             wgpuShaderModuleAddRef(r->mod);
             if (bd_pipe_pool_submit(pool, r)) return H(r);
+            r->used_pool = 0;
+            atomic_store_explicit(&r->pool, 0u, memory_order_relaxed);
             wgpuShaderModuleRelease(r->mod);
             wgpuPipelineLayoutRelease(r->pl);
             r->pl = NULL;
@@ -1917,7 +2476,10 @@ uint64_t bd_dawn_pipeline_create_async(uint64_t ctx, uint64_t pl, uint64_t mod,
         }
     }
     BdPipeDesc d;
-    fill_pipe_desc(&d, pl, mod, has_tris_vb, premul_blend, fmt);
+    if (!fill_pipe_desc(&d, pl, mod, has_tris_vb, premul_blend, fmt0, fmt1, has_depth)) {
+        free(r);
+        return 0;
+    }
     WGPUCreateRenderPipelineAsyncCallbackInfo cb = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_WaitAnyOnly;
     cb.callback = on_pipe_async;
@@ -1930,49 +2492,86 @@ uint64_t bd_dawn_pipeline_create_async(uint64_t ctx, uint64_t pl, uint64_t mod,
     return H(r);
 }
 
+uint64_t bd_dawn_pipeline_create_async(uint64_t ctx, uint64_t pl, uint64_t mod,
+                                       uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt) {
+    return bd_dawn_pipeline_create_async_ex(ctx, pl, mod, has_tris_vb, premul_blend,
+                                            fmt, BD_DAWN_FMT_NONE, 0u);
+}
+
 uint64_t bd_dawn_pipeline_wait_async(uint64_t ctx, uint64_t req,
                                      uint8_t *err_out, size_t err_cap, uint32_t *err_len_out) {
     if (err_len_out) *err_len_out = 0;
     AsyncPipeReq *r = P(AsyncPipeReq *, req);
     if (!r) return 0;
     BdDawn *g = P(BdDawn *, ctx);
-    if (r->pool) {
-        BdPipePool *p = r->pool;
-        bd_pool_lock(p);
-        while (!r->done) {
+    if (!atomic_load_explicit(&r->done, memory_order_acquire)) {
+        if (r->used_pool) {
+            BdPipePool *p = (BdPipePool *)atomic_load_explicit(&r->pool, memory_order_acquire);
+            if (p) {
+                bd_pool_lock(p);
+                while (!atomic_load_explicit(&r->done, memory_order_acquire)) {
 #if defined(_WIN32)
-            SleepConditionVariableSRW(&p->done_cv, &p->mu, INFINITE, 0);
+                    SleepConditionVariableSRW(&p->done_cv, &p->mu, INFINITE, 0);
 #else
-            pthread_cond_wait(&p->done_cv, &p->mu);
+                    pthread_cond_wait(&p->done_cv, &p->mu);
 #endif
+                }
+                bd_pool_unlock(p);
+            } else {
+                // Worker or pool shutdown cleared r->pool right before publishing r->done = 1.
+                while (!atomic_load_explicit(&r->done, memory_order_acquire)) {
+#if defined(_WIN32)
+                    Sleep(0);
+#else
+                    sched_yield();
+#endif
+                }
+            }
+        } else if (g && g->instance && r->fut.id != 0u) {
+            (void)wait_future(g->instance, r->fut);
         }
-        bd_pool_unlock(p);
-    } else if (g && g->instance && !r->done) {
-        (void)wait_future(g->instance, r->fut);
     }
+    int is_done = atomic_load_explicit(&r->done, memory_order_acquire);
     WGPURenderPipeline pipe = r->pipe;
     if (!pipe || r->err.has_err) {
-        if (!r->done || r->status == WGPUCreatePipelineAsyncStatus_InternalError) {
+        if (!is_done || r->status == WGPUCreatePipelineAsyncStatus_InternalError) {
             if (g) atomic_fetch_add_explicit(&g->err_count, 1u, memory_order_relaxed);
             fprintf(stderr, "bleed: dawn async pipeline compile failed (%s)\n",
-                    r->err.len > 0 ? r->err.buf : (!r->done ? "wait incomplete" : "internal error"));
+                    r->err.len > 0 ? r->err.buf : (!is_done ? "wait incomplete" : "internal error"));
         }
         copy_err(&r->err, NULL, err_out, err_cap, err_len_out);
         if (pipe) { wgpuRenderPipelineRelease(pipe); pipe = NULL; }
     }
     // Only free once the worker or Dawn has finished so teardown cannot touch freed memory.
-    if (r->done) free(r);
+    if (is_done) free(r);
     return H(pipe);
 }
 
-uint64_t bd_dawn_pipeline_create(uint64_t ctx, uint64_t pl, uint64_t mod,
-                                 uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt,
-                                 uint32_t validate, uint8_t *err_out, size_t err_cap, uint32_t *err_len_out) {
+void bd_dawn_pipeline_cancel_queued(uint64_t ctx) {
+    BdDawn *g = P(BdDawn *, ctx);
+    if (!g || !g->pipe_pool) return;
+    BdPipePool *p = g->pipe_pool;
+    g->pipe_pool = NULL;
+    bd_pipe_pool_destroy(p);
+}
+
+uint64_t bd_dawn_pipeline_create_ex(uint64_t ctx, uint64_t pl, uint64_t mod,
+                                    uint32_t has_tris_vb, uint32_t premul_blend,
+                                    uint32_t fmt0, uint32_t fmt1, uint32_t has_depth,
+                                    uint32_t validate, uint8_t *err_out, size_t err_cap, uint32_t *err_len_out) {
     if (err_len_out) *err_len_out = 0;
     BdDawn *g = P(BdDawn *, ctx);
     if (!g || !g->device || !pl || !mod) return 0;
     BdPipeDesc d;
-    fill_pipe_desc(&d, pl, mod, has_tris_vb, premul_blend, fmt);
+    if (!fill_pipe_desc(&d, pl, mod, has_tris_vb, premul_blend, fmt0, fmt1, has_depth)) {
+        ErrBuf bad = { 0 };
+        static const char k_bad_fmt[] = "invalid render pipeline target format";
+        bad.has_err = 1;
+        memcpy(bad.buf, k_bad_fmt, sizeof(k_bad_fmt));
+        bad.len = sizeof(k_bad_fmt) - 1u;
+        copy_err(&bad, NULL, err_out, err_cap, err_len_out);
+        return 0;
+    }
 
     if (validate) wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
     WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(g->device, &d.pd);
@@ -1993,6 +2592,14 @@ uint64_t bd_dawn_pipeline_create(uint64_t ctx, uint64_t pl, uint64_t mod,
     return H(pipe);
 }
 
+uint64_t bd_dawn_pipeline_create(uint64_t ctx, uint64_t pl, uint64_t mod,
+                                 uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt,
+                                 uint32_t validate, uint8_t *err_out, size_t err_cap, uint32_t *err_len_out) {
+    return bd_dawn_pipeline_create_ex(ctx, pl, mod, has_tris_vb, premul_blend,
+                                      fmt, BD_DAWN_FMT_NONE, 0u,
+                                      validate, err_out, err_cap, err_len_out);
+}
+
 void bd_dawn_pipeline_release(uint64_t pipe) {
     if (pipe) wgpuRenderPipelineRelease(P(WGPURenderPipeline, pipe));
 }
@@ -2005,22 +2612,39 @@ uint64_t bd_dawn_enc_create(uint64_t ctx) {
     return H(wgpuDeviceCreateCommandEncoder(g->device, NULL));
 }
 
-void bd_dawn_enc_submit(uint64_t ctx, uint64_t enc) {
+uint32_t bd_dawn_enc_submit_checked(uint64_t ctx, uint64_t enc) {
     BdDawn *g = P(BdDawn *, ctx);
-    if (!enc) return;
+    if (!enc) return 0u;
     WGPUCommandEncoder e = P(WGPUCommandEncoder, enc);
-    if (g && g->queue) {
+    uint32_t ok = 0u;
+    if (g && g->queue && !bd_dawn_is_lost(ctx)) {
         WGPUCommandBuffer cb = wgpuCommandEncoderFinish(e, NULL);
         if (cb) {
             wgpuQueueSubmit(g->queue, 1, &cb);
             wgpuCommandBufferRelease(cb);
+            ok = bd_dawn_is_lost(ctx) ? 0u : 1u;
         }
     }
     wgpuCommandEncoderRelease(e);
+    return ok;
+}
+
+void bd_dawn_enc_submit(uint64_t ctx, uint64_t enc) {
+    (void)bd_dawn_enc_submit_checked(ctx, enc);
 }
 
 void bd_dawn_enc_discard(uint64_t enc) {
     if (enc) wgpuCommandEncoderRelease(P(WGPUCommandEncoder, enc));
+}
+
+void bd_dawn_enc_copy_buf(uint64_t enc, uint64_t src, uint64_t src_off,
+                          uint64_t dst, uint64_t dst_off, uint64_t size) {
+    if (!enc || !src || !dst || size == 0u) return;
+    wgpuCommandEncoderCopyBufferToBuffer(
+        P(WGPUCommandEncoder, enc),
+        P(WGPUBuffer, src), src_off,
+        P(WGPUBuffer, dst), dst_off,
+        size);
 }
 
 void bd_dawn_enc_copy_tex(uint64_t enc, uint64_t src, uint32_t sx, uint32_t sy,
@@ -2038,19 +2662,48 @@ void bd_dawn_enc_copy_tex(uint64_t enc, uint64_t src, uint32_t sx, uint32_t sy,
     wgpuCommandEncoderCopyTextureToTexture(P(WGPUCommandEncoder, enc), &s, &d, &ext);
 }
 
-void bd_dawn_enc_copy_tex_to_buf(uint64_t enc, uint64_t src, uint32_t sx, uint32_t sy,
-                                 uint64_t buf, uint32_t bpr, uint32_t rows, uint32_t w, uint32_t h) {
-    if (!enc || !src || !buf || w == 0 || h == 0) return;
+void bd_dawn_enc_copy_tex_to_buf_ex(uint64_t enc, uint64_t src, uint32_t mip,
+                                    uint32_t sx, uint32_t sy, uint32_t sz,
+                                    uint64_t buf, uint64_t buf_off,
+                                    uint32_t bpr, uint32_t rows, uint32_t w, uint32_t h) {
+    if (!enc || !src || !buf || w == 0u || h == 0u) return;
     WGPUTexelCopyTextureInfo s = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     s.texture = P(WGPUTexture, src);
-    s.origin = (WGPUOrigin3D){ sx, sy, 0 };
+    s.mipLevel = mip;
+    s.origin = (WGPUOrigin3D){ sx, sy, sz };
     s.aspect = WGPUTextureAspect_All;
     WGPUTexelCopyBufferInfo d = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
     d.buffer = P(WGPUBuffer, buf);
+    d.layout.offset = buf_off;
     d.layout.bytesPerRow = bpr;
     d.layout.rowsPerImage = rows;
-    WGPUExtent3D ext = { w, h, 1 };
+    WGPUExtent3D ext = { w, h, 1u };
     wgpuCommandEncoderCopyTextureToBuffer(P(WGPUCommandEncoder, enc), &s, &d, &ext);
+}
+
+void bd_dawn_enc_copy_tex_to_buf(uint64_t enc, uint64_t src, uint32_t sx, uint32_t sy,
+                                 uint64_t buf, uint32_t bpr, uint32_t rows, uint32_t w, uint32_t h) {
+    bd_dawn_enc_copy_tex_to_buf_ex(enc, src, 0u, sx, sy, 0u, buf, 0u, bpr, rows, w, h);
+}
+
+void bd_dawn_enc_copy_buf_to_tex(uint64_t enc, uint64_t buf, uint64_t buf_off,
+                                 uint32_t bpr, uint32_t rows,
+                                 uint64_t dst, uint32_t mip,
+                                 uint32_t dx, uint32_t dy, uint32_t dz,
+                                 uint32_t w, uint32_t h) {
+    if (!enc || !buf || !dst || w == 0u || h == 0u) return;
+    WGPUTexelCopyBufferInfo s = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    s.buffer = P(WGPUBuffer, buf);
+    s.layout.offset = buf_off;
+    s.layout.bytesPerRow = bpr;
+    s.layout.rowsPerImage = rows;
+    WGPUTexelCopyTextureInfo d = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    d.texture = P(WGPUTexture, dst);
+    d.mipLevel = mip;
+    d.origin = (WGPUOrigin3D){ dx, dy, dz };
+    d.aspect = WGPUTextureAspect_All;
+    WGPUExtent3D ext = { w, h, 1u };
+    wgpuCommandEncoderCopyBufferToTexture(P(WGPUCommandEncoder, enc), &s, &d, &ext);
 }
 
 uint64_t bd_dawn_pass_begin(uint64_t enc, uint64_t view, uint32_t do_clear,
@@ -2064,6 +2717,43 @@ uint64_t bd_dawn_pass_begin(uint64_t enc, uint64_t view, uint32_t do_clear,
     WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rd.colorAttachmentCount = 1;
     rd.colorAttachments = &ca;
+    return H(wgpuCommandEncoderBeginRenderPass(P(WGPUCommandEncoder, enc), &rd));
+}
+
+uint64_t bd_dawn_pass_begin_mrt(uint64_t enc, uint64_t c0_view, uint64_t c1_view, uint64_t depth_view,
+                                uint32_t clear_mask,
+                                float c0r, float c0g, float c0b, float c0a,
+                                float c1r, float c1g, float c1b, float c1a,
+                                float depth_clear) {
+    if (!enc || !c0_view) return 0;
+    WGPURenderPassColorAttachment ca_init = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    WGPURenderPassColorAttachment cas[2];
+    cas[0] = ca_init;
+    cas[0].view = P(WGPUTextureView, c0_view);
+    cas[0].loadOp = (clear_mask & 1u) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    cas[0].storeOp = WGPUStoreOp_Store;
+    cas[0].clearValue = (WGPUColor){ (double)c0r, (double)c0g, (double)c0b, (double)c0a };
+    size_t ca_count = 1u;
+    if (c1_view) {
+        cas[1] = ca_init;
+        cas[1].view = P(WGPUTextureView, c1_view);
+        cas[1].loadOp = (clear_mask & 2u) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        cas[1].storeOp = WGPUStoreOp_Store;
+        cas[1].clearValue = (WGPUColor){ (double)c1r, (double)c1g, (double)c1b, (double)c1a };
+        ca_count = 2u;
+    }
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rd.colorAttachmentCount = ca_count;
+    rd.colorAttachments = cas;
+    if (depth_view) {
+        dsa.view = P(WGPUTextureView, depth_view);
+        dsa.depthLoadOp = (clear_mask & 4u) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        dsa.depthStoreOp = WGPUStoreOp_Store;
+        dsa.depthClearValue = depth_clear;
+        dsa.depthReadOnly = 0;
+        rd.depthStencilAttachment = &dsa;
+    }
     return H(wgpuCommandEncoderBeginRenderPass(P(WGPUCommandEncoder, enc), &rd));
 }
 

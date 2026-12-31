@@ -6,8 +6,75 @@ import { createImgHost } from "./bd-img.js";
 import { createTextShim } from "./bd-text-shim.js";
 import { createNetShim } from "./bd-net-shim.js";
 import { createStorageShim } from "./bd-storage-shim.js";
+import {
+  createWorkerPool, MOD_ID, HI_WORKER_MSG, WORKER_STATUS,
+  decodeWorkerSubmit, decodeWorkerCancel, encodeWorkerMsg,
+} from "./bd-worker-pool.js";
+import { createScratchClient, SCRATCH_KIND, SCRATCH_OP, SCRATCH_STATUS } from "./bd-scratch-worker.js";
+import {
+  createFileHost, INLINE_READ_LIMIT, FILE_HANDLE_FLAG, FILE_STATUS,
+  encodeFileHandle, decodeFileRead, encodeFileChunk, decodeStreamSave, encodeStreamSaveRes,
+} from "./bd-files.js";
 
 const HOST_FONTS_READY = 12, HOST_EXT = 21, HOST_EXT_BIN = 22, CMD_EXT = 28, CMD_EXT_BIN = 29;
+const MAX_V2_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_HOST_BUF_BYTES = 64 * 1024 * 1024;
+// Legacy v1 inline frames (file drops, RGBA decodes, linked-folder reads, BDSP v2 bundles)
+// can exceed blood-dom.js's 4 MiB default; blood-dom shrinks buffers back to 4 MiB when idle.
+const LEGACY_MAX_IN_BYTES = 257 * 1024 * 1024;
+// 256 MiB max legacy payload (.bleed export, linked-folder write, BDSP bundle) + 4 MiB headroom
+// for framing headers (up to 20,480 paths), companion doc.json, and DOM diffs in the same batch.
+const LEGACY_MAX_OUT_BYTES = 260 * 1024 * 1024;
+const STO_READ_HEADROOM = 64 * 1024;
+const LEGACY_INLINE_FILE_MAX_BYTES = LEGACY_MAX_IN_BYTES - 1024 * 1024;
+const DIR_READ_MAX_FILE_BYTES = 64 * 1024 * 1024;
+// Preserved v2 companion directories are not yet loaded by the editor on linked-folder open;
+// skipping their bytes avoids failing dir.read on large RAW/source files while keeping them on disk.
+const DIR_READ_SKIP_DIRS = Object.freeze(["icc", "patterns", "brushes", "sources", "raw", "passthrough"]);
+const CAT_EVENT_CODE = Object.freeze({ checkpoint: 1, trapped: 2, reopened: 3 });
+const HANDOFF_HEX32_RE = /^[0-9a-f]{32}$/;
+const DOWNLOAD_TARGETS = new Set(["/download/macos-arm64", "/download/windows-x86_64", "/download/linux-x86_64"]);
+// Exact allowlist matching cms.bundled_icc_profiles() in pkg/cms/writer.blood (lazy-fetched on first use only).
+const BUNDLED_ICC_ALLOWLIST = Object.freeze({
+  "/profiles/isocoated-v2-300-bas.b424c77f.icc": Object.freeze({ sha256: "b424c77f40c3423c925536f8ae08634985ccd0fe80eb253d5d229197ded7e886", bytes: 1052612 }),
+  "/profiles/pso-uncoated-iso12647-bas.fb66b8ca.icc": Object.freeze({ sha256: "fb66b8ca8cb795575628e6fee8eee7b26e71084db882ef2b0b17329fa5127b49", bytes: 1879756 }),
+  "/profiles/isonewspaper-v4-26-bas.208dcda9.icc": Object.freeze({ sha256: "208dcda9d4b35ba6c20733f19e6eeeeab657ab557474f46b17c9bd932869ba7e", bytes: 1018366 }),
+  "/profiles/cgats001compat-v2-micro.73e1ba37.icc": Object.freeze({ sha256: "73e1ba37d2bad5bab2a964f40a9eed96209666efc067c3322626214bbef234a0", bytes: 8464 }),
+});
+const WASM_SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]);
+const hasWasmSimd = () => { try { return typeof WebAssembly?.validate === "function" && WebAssembly.validate(WASM_SIMD_PROBE); } catch { return false; } };
+const detectHostOsArch = (nav) => {
+  const ua = String(nav?.userAgent || "");
+  const plat = String(nav?.platform || "");
+  const uaArch = String(nav?.userAgentData?.architecture || "").toLowerCase();
+  const mtp = Number(nav?.maxTouchPoints || 0);
+  let os = 0, arch = 0, isMobile = false;
+  if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && mtp > 1)) { os = 6; arch = 1; isMobile = true; }
+  else if (/iPhone|iPod/i.test(ua)) { os = 5; arch = 1; isMobile = true; }
+  else if (/Android/i.test(ua)) { os = 7; arch = uaArch.includes("x86") ? 2 : 1; isMobile = true; }
+  else if (/CrOS/i.test(ua)) { os = 8; arch = uaArch.includes("arm") ? 1 : uaArch.includes("x86") ? 2 : 0; }
+  else if (/Mac/i.test(plat) || /Macintosh/i.test(ua)) {
+    const isArm = uaArch === "arm" || uaArch === "arm64" || /arm64|aarch64/i.test(ua);
+    const isX86 = uaArch === "x86" || uaArch === "x86_64";
+    os = isX86 ? 2 : 1;
+    arch = isX86 ? 2 : (isArm ? 1 : 0);
+  } else if (/Win/i.test(plat) || /Windows/i.test(ua)) {
+    os = 3; arch = /arm64|aarch64/i.test(ua) || uaArch.includes("arm") ? 1 : 2;
+  } else if (/Linux/i.test(plat) || /Linux/i.test(ua)) {
+    os = 4; arch = /arm64|aarch64/i.test(ua) || uaArch.includes("arm") ? 1 : (/x86_64|amd64/i.test(ua) ? 2 : 0);
+  }
+  return { os, arch, isMobile };
+};
+const fileErrStatus = (err) => {
+  const c = err?.code || "";
+  if (c === "BAD_FD") return FILE_STATUS.BAD_FD;
+  if (c === "RANGE") return FILE_STATUS.RANGE;
+  if (c === "QUOTA" || err?.name === "QuotaExceededError") return FILE_STATUS.QUOTA;
+  if (c === "CANCELLED" || err?.name === "AbortError") return FILE_STATUS.CANCELLED;
+  if (c === "TOO_LARGE" || c === "FILE_TOO_LARGE") return FILE_STATUS.TOO_LARGE;
+  if (c === "UNSUPPORTED") return FILE_STATUS.UNSUPPORTED;
+  return FILE_STATUS.IO;
+};
 const te = new TextEncoder(), td = new TextDecoder("utf-8");
 const ROTATE_CUR = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M6.5 14.5a6.5 6.5 0 0 1 6.5-6.5h2.5M13.5 5l3.5 3-3.5 3M3.5 12.5l3 3.5 3-3.5' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M6.5 14.5a6.5 6.5 0 0 1 6.5-6.5h2.5M13.5 5l3.5 3-3.5 3M3.5 12.5l3 3.5 3-3.5' fill='none' stroke='%23111' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") 12 12, alias";
 const COMMENT_CUR = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M2.75 11.5A8.75 8.75 0 1 1 11.5 20.25H4.25A1.5 1.5 0 0 1 2.75 18.75Z' fill='%23fff' stroke='%23fff' stroke-width='3.5' stroke-linejoin='round'/%3E%3Cpath d='M2.75 11.5A8.75 8.75 0 1 1 11.5 20.25H4.25A1.5 1.5 0 0 1 2.75 18.75Z' fill='%2318181a'/%3E%3Cpath d='M11.5 8v7M8 11.5h7' stroke='%23fff' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E\") 2 21, crosshair";
@@ -17,6 +84,29 @@ const CURSORS = [
 ];
 const modsOf = (e) => (e?.shiftKey ? 1 : 0) | (e?.ctrlKey ? 2 : 0) | (e?.altKey ? 4 : 0) | (e?.metaKey ? 8 : 0);
 const ptypeOf = (t) => (t === "pen" ? 1 : t === "touch" ? 2 : 0);
+// Matches std.f64.round (ties away from zero) and pkg/scene/abi.blood pack_stylus_ptype / pack_pointer_mods.
+const roundAway = (x) => (x < 0 ? -Math.floor(-x + 0.5) : Math.floor(x + 0.5));
+const packTilt = (deg) => {
+  const d = Number.isFinite(deg) ? deg : 0;
+  return Math.max(0, Math.min(180, roundAway(d) + 90)) >>> 0;
+};
+const packPtrPtype = (ev) => {
+  if (ev.pointerType !== "pen") return ptypeOf(ev.pointerType);
+  const tx = packTilt(ev.tiltX), ty = packTilt(ev.tiltY);
+  const twIn = Number.isFinite(ev.twist) ? roundAway(ev.twist) : 0;
+  const twMod = ((twIn % 360) + 360) % 360;
+  const tw = twMod >= 360 || twMod < 0 ? 0 : (twMod >>> 0);
+  const isEraser = ((ev.buttons >>> 0) & 32) !== 0 || ev.button === 5;
+  return (1 | (1 << 2) | (tx << 3) | (ty << 11) | (tw << 19) | (isEraser ? (1 << 28) : 0)) >>> 0;
+};
+const packPtrMods = (ev) => {
+  const m = modsOf(ev);
+  if (ev.pointerType !== "pen") return m;
+  const tp = Number.isFinite(ev.tangentialPressure) ? Math.max(-1, Math.min(1, ev.tangentialPressure)) : 0;
+  const q = roundAway(tp * 32767);
+  const bits = (q >= 0 ? q : 65536 + q) & 0xffff;
+  return ((m & 0xff) | (bits << 16)) >>> 0;
+};
 const isEditable = (el) => !!(el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable));
 const waitRafs = (n = 1) => new Promise((ok) => { const s = () => (--n <= 0 ? ok() : requestAnimationFrame(s)); requestAnimationFrame(s); });
 const noop = () => {};
@@ -61,13 +151,32 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const on = (el, ev, fn, o) => { el.addEventListener(ev, fn, o); cleanups.push(() => el.removeEventListener(ev, fn, o)); };
   const withWasm = (fn) => { inWasm = true; try { return fn(); } finally { inWasm = false; } };
 
+  let telemId = 0, memGrowFailed = false, quotaExceeded = false, gpuLost = false, persistedStorage = false;
+  let scratchBytes = 0, scratchKind = (win.isSecureContext && navigator.storage?.getDirectory && typeof Worker !== "undefined")
+    ? SCRATCH_KIND.OPFS_SYNC
+    : (typeof indexedDB !== "undefined" ? SCRATCH_KIND.IDB : SCRATCH_KIND.RAM_ONLY);
+  const frameSamples = [];
+  const wasmAlive = () => !destroyed && !!app && !app.retired;
+  function onWasmRetired() {
+    pendingIn.length = 0;
+    if (tickId) { win.clearInterval(tickId); tickId = 0; }
+    if (telemId) { win.clearInterval(telemId); telemId = 0; }
+    if (rafId) { win.cancelAnimationFrame(rafId); rafId = 0; }
+  }
+
   function flushIn() {
-    while (!destroyed && app && !inWasm && pendingIn.length) {
+    if (app?.retired) { onWasmRetired(); return; }
+    while (wasmAlive() && !inWasm && pendingIn.length) {
       const [kind, payload] = pendingIn.shift();
       withWasm(() => app.notify(kind, 0, payload));
+      if (app?.retired) { onWasmRetired(); break; }
     }
   }
-  const enqueue = (kind, payload) => { if (!destroyed) { pendingIn.push([kind, payload]); if (app && !inWasm) flushIn(); } };
+  const enqueue = (kind, payload) => {
+    if (destroyed || app?.retired) return;
+    pendingIn.push([kind, payload]);
+    if (app && !inWasm) flushIn();
+  };
   const sendExt = (obj) => enqueue(HOST_EXT, JSON.stringify(obj)), sendBin = (u8) => enqueue(HOST_EXT_BIN, u8);
 
   // Tabs of one paired browser share its policy and its end. Only the public pairing ID is sent.
@@ -76,21 +185,33 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   if (pairBc) pairBc.onmessage = (e) => { const d = e?.data; if (d && typeof d === "object" && typeof d.kind === "string") sendExt({ op: "pair.sync", kind: d.kind, bid: String(d.bid || ""), value: Boolean(d.value) }); };
 
   function callOutStr(invoke, flush) {
+    if (!wasmAlive()) throw new Error("bd-boot: WASM instance unavailable");
     const ex = app.ex;
     let cap = 4096, ptr = ex.blood_alloc(cap, 16) >>> 0;
+    if (!ptr) { memGrowFailed = true; throw new Error("bd-boot: WASM allocation failed (OOM)"); }
     try {
       let need = invoke(ptr, cap) >>> 0;
       if (need > cap) {
-        ex.blood_free(ptr, cap); cap = need; ptr = ex.blood_alloc(cap, 16) >>> 0;
+        if (need > LEGACY_MAX_OUT_BYTES) throw new RangeError(`bd-boot: outbound string exceeds ${LEGACY_MAX_OUT_BYTES} bytes`);
+        ex.blood_free(ptr, cap);
+        ptr = 0;
+        cap = need;
+        ptr = ex.blood_alloc(cap, 16) >>> 0;
+        if (!ptr) { memGrowFailed = true; throw new Error("bd-boot: WASM allocation failed (OOM)"); }
         need = (flush || invoke)(ptr, cap) >>> 0;
       }
-      return td.decode(new Uint8Array(ex.memory.buffer, ptr, need));
-    } finally { ex.blood_free(ptr, cap); }
+      const memLen = ex.memory.buffer.byteLength;
+      if (ptr + need > memLen) throw new RangeError("bd-boot: outbound slice out of bounds");
+      return td.decode(new Uint8Array(ex.memory.buffer, ptr, Math.min(need, cap)));
+    } finally {
+      if (ptr && !app?.retired) ex.blood_free(ptr, cap);
+    }
   }
 
   function syncChrome() {
-    if (destroyed || !app || inWasm) return;
+    if (!wasmAlive() || inWasm) return;
     const frame = withWasm(() => app.callOut((p, c) => app.ex.bd_sync_chrome(app.handle, p, c)));
+    if (app?.retired) { onWasmRetired(); return; }
     if (frame?.byteLength) app.applyFrame(frame);
     flushIn();
   }
@@ -130,7 +251,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   on(doc, "visibilitychange", () => { if (doc.hidden && rafId) armBgFrame(); else if (!doc.hidden) clearBgFrame(); });
 
   function scheduleFrame(force = false) {
-    if (destroyed) return;
+    if (destroyed || app?.retired) return;
     if (force) forceNext = true;
     if (!rafId) {
       schedAt = performance.now();
@@ -156,19 +277,20 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   }
 
   function runFrame(force, dtMs) {
-    if (destroyed || !app || inWasm) return 0;
+    if (!wasmAlive() || inWasm) return 0;
     if (needStageSync) syncResize(true);
     if (settleTimer) { win.clearTimeout(settleTimer); settleTimer = 0; }
     const flags = typeof force === "number" ? (force >>> 0) : (force ? 1 : 0);
     const t0 = performance.now();
     const bits = withWasm(() => app.ex.bd_frame(app.handle, Date.now(), dtMs, flags) >>> 0);
     lastFrameMs = performance.now() - t0; frameCount++;
+    frameSamples.push(lastFrameMs); if (frameSamples.length > 120) frameSamples.shift();
     wantCoalesce = !!(bits & 16); handleRet(bits, null, true); flushIn();
     return bits;
   }
 
   function syncResize(force = false) {
-    if (destroyed || !app || inWasm) return;
+    if (!wasmAlive() || inWasm) return;
     if (force) needStageSync = false;
     const ww = win.innerWidth || 1, wh = win.innerHeight || 1, dpr = win.devicePixelRatio || 1;
     const r = stageEl?.getBoundingClientRect?.() || { left: 0, top: 0, width: ww, height: wh };
@@ -221,7 +343,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     const prevRx = rxEl, prevRy = ryEl, prevStage = stageEl;
     if (!canvasEl?.isConnected) canvasEl = root.querySelector("canvas.bd-canvas");
     if (!overlayEl?.isConnected) overlayEl = root.querySelector("canvas.bd-overlay-canvas");
-    if (!stageEl?.isConnected) stageEl = root.querySelector(".bd-stage");
+    if (!stageEl?.isConnected) stageEl = root.querySelector(".bd-stage, .bd-dev-stage");
     if (!rxEl?.isConnected || !ryEl?.isConnected) {
       const hasR = !!root.querySelector(".bd-ruler");
       if (!rxEl?.isConnected) rxEl = hasR ? root.querySelector('.bd-ruler[data-axis="x"] > canvas') : null;
@@ -255,25 +377,140 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     dv.setUint32(1, reqId >>> 0, true); dv.setUint32(5, w >>> 0, true); dv.setUint32(9, h >>> 0, true);
   }, u8));
 
-  async function sendFiles(files, sx = 0, sy = 0) {
-    for (const f of files || []) {
-      if (!f) continue;
-      const nb = te.encode(f.name || "file"), mb = te.encode(f.type || ""), bytes = new Uint8Array(await f.arrayBuffer());
+  async function sendFileHandleEntry(item, sx = 0, sy = 0, probeHead = true) {
+    const isDir = item?.kind === "directory";
+    const file = item?.file || (typeof item?.slice === "function" ? item : null);
+    const handle = item?.handle || null;
+    const regDesc = (file && handle) ? { file, handle, kind: isDir ? "directory" : "file", name: item?.name || file.name, mime: file.type || item?.mime || "" } : (handle || file || item);
+    const reg = fileHost.register(regDesc, { kind: isDir ? "directory" : "file" });
+    const fid = typeof reg === "number" ? reg : (reg?.fileId ?? 0);
+    if (!fid) return;
+    let head = new Uint8Array(0);
+    let flags = (isDir ? FILE_HANDLE_FLAG.IS_DIR : 0) | (handle ? FILE_HANDLE_FLAG.HAS_FS_HANDLE : 0);
+    const size = isDir ? 0 : Math.max(0, Number(file?.size ?? reg?.size ?? 0));
+    if (!isDir && size > INLINE_READ_LIMIT) flags |= FILE_HANDLE_FLAG.STREAMING;
+    if (!isDir && probeHead && file && size > 0) {
+      try {
+        head = new Uint8Array(await file.slice(0, Math.min(4096, size)).arrayBuffer());
+        flags |= FILE_HANDLE_FLAG.PROBED;
+      } catch {}
+    }
+    sendBin(encodeFileHandle({
+      fileId: fid, sx, sy, size, flags,
+      name: item?.name || file?.name || handle?.name || "file",
+      mime: isDir ? "" : (file?.type || item?.mime || ""),
+      head,
+    }, true));
+  }
+
+  function reportFileError(err, fallbackMsg) {
+    const msg = String(fallbackMsg || err?.message || "Could not read file").slice(0, 240);
+    console.error("Bleed file:", msg, err || "");
+    if (!destroyed && !app?.retired) sendExt({ op: "file.err", msg });
+  }
+
+  const WORKER_ROUTED_EXT_RE = /\.(?:psd|psb|tif|tiff|exr|hdr|abr|pat|asl|grd|aco|act|acv|alv|ahu|blw|cha|asv|axt|atn|csh|shc|cube|3dl|look|gpl|ase|acb|icc|icm|dng|cr2|cr3|nef|nrw|arw|srf|sr2|raf|orf|ori|rw2|pef|srw|3fr|fff|iiq|rwl|dcr|kdc|erf|mef|mos|mrw|x3f|heic|heif|xmp)$/i;
+
+  // Routes 16-bit PNG, CMYK/YCCK JPEG (4-component SOF), and confirmed gain-map UltraHDR JPEG
+  // (hdrgm: / ISO 21496 / jhgm — NOT bare MPF, which ordinary camera/phone JPEGs carry)
+  // through HI_IB_FILE_HANDLE so codecs.wasm decodes them with OP_CODECS_RASTER_OPEN.
+  function needsWorkerRasterDecode(u8) {
+    if (!u8 || u8.byteLength < 26) return false;
+    // PNG signature + IHDR bit depth byte at offset 24.
+    if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47
+        && u8[4] === 0x0d && u8[5] === 0x0a && u8[6] === 0x1a && u8[7] === 0x0a
+        && u8[12] === 0x49 && u8[13] === 0x48 && u8[14] === 0x44 && u8[15] === 0x52) {
+      return u8[24] === 16;
+    }
+    // JPEG marker scan (bounded to first 256 KiB of header segments).
+    if (u8[0] === 0xff && u8[1] === 0xd8) {
+      const lim = Math.min(u8.byteLength, 262144);
+      let p = 2;
+      while (p + 4 <= lim) {
+        if (u8[p] !== 0xff) break;
+        while (p < lim && u8[p] === 0xff) p++;
+        if (p >= lim) break;
+        const mk = u8[p++];
+        if (mk === 0xda || mk === 0xd9) break;
+        if (mk === 0x01 || (mk >= 0xd0 && mk <= 0xd7)) continue;
+        if (p + 2 > lim) break;
+        const slen = (u8[p] << 8) | u8[p + 1];
+        if (slen < 2 || p + slen > u8.byteLength) break;
+        if ((mk >= 0xc0 && mk <= 0xc3) || (mk >= 0xc5 && mk <= 0xc7) || (mk >= 0xc9 && mk <= 0xcb) || (mk >= 0xcd && mk <= 0xcf)) {
+          if (slen >= 8 && u8[p + 7] === 4) return true;
+        } else if (mk === 0xe2 && slen >= 6) {
+          const txt = td.decode(u8.subarray(p + 2, Math.min(p + slen, p + 256)));
+          if (txt.includes("21496") || txt.includes("jhgm")) return true;
+        } else if (mk === 0xe1 && slen >= 16) {
+          const end = Math.min(p + slen, p + 8192);
+          const txt = td.decode(u8.subarray(p + 2, end));
+          if (txt.includes("hdrgm:") || txt.includes("21496") || txt.includes("jhgm")) return true;
+        }
+        p += slen;
+      }
+    }
+    return false;
+  }
+
+  async function sendFiles(files, sx = 0, sy = 0, mods = 0) {
+    let probed = 0;
+    let handleCount = 0;
+    for (const item of files || []) {
+      if (!item || destroyed) continue;
+      const isDir = item.kind === "directory";
+      const f = item.file || (typeof item.slice === "function" ? item : null);
+      const itemName = f?.name || item.name || item.handle?.name || "";
+      const itemSize = isDir ? 0 : Math.max(0, Number(f?.size ?? item.size ?? 0) || 0);
+      const useHandle = isDir || !f || itemSize > INLINE_READ_LIMIT || WORKER_ROUTED_EXT_RE.test(itemName);
+      if (useHandle) {
+        const doProbe = !isDir && probed < 64;
+        if (doProbe) probed++;
+        await sendFileHandleEntry(item, sx, sy, doProbe).then(() => { handleCount++; }).catch((err) => reportFileError(err, "Could not open dropped item"));
+        continue;
+      }
+      const name = f.name || item.name || "file";
+      const nb = te.encode(name), mb = te.encode(f.type || item.mime || "");
+      const size = Math.max(0, Number(f.size) || 0);
+      const headBytes = 13 + nb.length + mb.length;
+      if (nb.length > 65535 || mb.length > 65535 || size > LEGACY_INLINE_FILE_MAX_BYTES || headBytes + size > LEGACY_MAX_IN_BYTES) {
+        reportFileError(new RangeError(`file exceeds inline limit (${size} bytes)`), `Could not open ${name}: exceeds 256 MiB browser limit`);
+        continue;
+      }
+      let bytes;
+      try {
+        bytes = new Uint8Array(await f.arrayBuffer());
+      } catch (err) {
+        reportFileError(err, `Could not read ${name}`);
+        continue;
+      }
+      if (bytes.byteLength > LEGACY_INLINE_FILE_MAX_BYTES || headBytes + bytes.byteLength > LEGACY_MAX_IN_BYTES) {
+        reportFileError(new RangeError(`file exceeds inline limit (${bytes.byteLength} bytes)`), `Could not open ${name}: exceeds 256 MiB browser limit`);
+        continue;
+      }
+      if (needsWorkerRasterDecode(bytes)) {
+        const doProbe = probed < 64;
+        if (doProbe) probed++;
+        await sendFileHandleEntry(item, sx, sy, doProbe).then(() => { handleCount++; }).catch((err) => reportFileError(err, "Could not open dropped item"));
+        continue;
+      }
       sendBin(packTag(9, 12 + nb.length + mb.length, (dv, out) => {
         dv.setFloat32(1, sx, true); dv.setFloat32(5, sy, true);
         dv.setUint16(9, nb.length, true); dv.setUint16(11, mb.length, true);
         out.set(nb, 13); out.set(mb, 13 + nb.length);
       }, bytes));
     }
+    if (handleCount > 0 && !destroyed && !app?.retired) {
+      sendExt({ op: "drop.batch", sx, sy, mods: mods >>> 0, count: handleCount });
+    }
   }
 
   const fetchWasmData = (url) => fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
   const applyWasmData = async (abP, getFn) => {
     const ab = await abP;
-    if (!ab || destroyed || !app) return;
+    if (!ab || !wasmAlive()) return;
     await new Promise((r) => setTimeout(r, 0));
     const fn = getFn();
-    if (destroyed || !app || typeof fn !== "function") return;
+    if (!wasmAlive() || typeof fn !== "function") return;
     const len = app.writeIn(new Uint8Array(ab));
     handleRet(withWasm(() => fn(app.handle, app.inPtr, len) >>> 0));
   };
@@ -325,15 +562,15 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   };
 
   async function runAgentEnv(env) {
-    if (destroyed || !app) return { ok: false, error: { code: "unavailable", message: "Editor closed" } };
+    if (!wasmAlive()) return { ok: false, error: { code: "unavailable", message: "Editor closed" } };
     const b = env?.body, cmd = String(b?.cmd || ""), tool = String(b?.params?.name || ""), sub = String(b?.params?.arguments?.cmd || "");
     if (cmd.startsWith("fonts.") || sub.startsWith("fonts.") || /font/i.test(tool)) {
       await ensureFonts();
-      if (destroyed || !app) return { ok: false, error: { code: "unavailable", message: "Editor closed" } };
+      if (!wasmAlive()) return { ok: false, error: { code: "unavailable", message: "Editor closed" } };
     }
     if (cmd.startsWith("render.") || sub.startsWith("render.") || tool.startsWith("render_")) {
       await waitPendingFonts(6000);
-      if (destroyed || !app) return { ok: false, error: { code: "unavailable", message: "Editor closed" } };
+      if (!wasmAlive()) return { ok: false, error: { code: "unavailable", message: "Editor closed" } };
     }
     const len = app.writeIn(JSON.stringify(env));
     const raw = withWasm(() => callOutStr(
@@ -346,6 +583,353 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   }
 
   const storage = createStorageShim({ onDirChanged: (id) => sendExt({ op: "dir.changed", id }) });
+  const hostBufs = new Map();
+  let nextHostBufId = 1;
+  const allocHostBuf = (u8) => {
+    if (!(u8 instanceof Uint8Array) || u8.byteLength > MAX_HOST_BUF_BYTES) return 0;
+    let id = nextHostBufId;
+    for (let tries = 0; tries < 1024 && (id === 0 || hostBufs.has(id)); tries++) {
+      id = (id + 1) >>> 0 || 1;
+    }
+    if (id === 0 || hostBufs.has(id)) return 0;
+    nextHostBufId = (id + 1) >>> 0 || 1;
+    hostBufs.set(id, u8);
+    rhi?.setHostBuf?.(id, u8);
+    return id;
+  };
+  const freeHostBuf = (id) => {
+    const k = id >>> 0;
+    if (!k) return;
+    hostBufs.delete(k);
+    rhi?.freeHostBuf?.(k);
+  };
+  const secrets = new Map();
+  let nextSecretId = 1;
+  let scratch = null, workerPool = null, catalogShim = null, catalogShimP = null;
+  const iccInflight = new Set();
+  const catalogJobs = new Set();
+  const downloadIdsByFile = new Map(); // fileId -> downloadId[]
+  const pendingStoWrites = new Map();  // path -> Promise<boolean>
+  const failedStoWrites = new Set();   // paths whose latest sto.write failed
+  const stoWriteSeq = new Map();       // path -> monotonic write count (guards delayed sto.remove)
+  const waitStoWrites = (paths) => {
+    // Snapshot in-flight promises synchronously before awaiting so a barrier
+    // waits on the exact preceding writes and cannot miss an earlier failure.
+    const snaps = [];
+    for (const rawP of paths) {
+      const k = String(rawP || "");
+      if (!k) continue;
+      const cur = pendingStoWrites.get(k);
+      if (cur) snaps.push(cur);
+      else if (failedStoWrites.has(k)) return Promise.resolve(false);
+    }
+    if (!snaps.length) return Promise.resolve(true);
+    return Promise.all(snaps).then((rs) => rs.every(Boolean));
+  };
+  const enqueueStoWrite = (path, data, after = null, ackTag = null) => {
+    const seq = (stoWriteSeq.get(path) || 0) + 1;
+    stoWriteSeq.set(path, seq);
+    failedStoWrites.delete(path);
+    const prev = pendingStoWrites.get(path) || null;
+    const depsP = after && after.length ? waitStoWrites(after) : Promise.resolve(true);
+    const wp = (async () => {
+      const depsOk = await depsP;
+      if (prev) await prev.catch(() => false);
+      if ((stoWriteSeq.get(path) || 0) !== seq) {
+        // Superseded by a newer write to the same path; skip stale write.
+        return false;
+      }
+      if (!depsOk) {
+        if (pendingStoWrites.get(path) === wp) failedStoWrites.add(path);
+        sendExt({ op: "sto.write_err", path, code: "DEP_FAILED", tag: ackTag || "" });
+        return false;
+      }
+      try {
+        await storage.write(path, data);
+        if (ackTag !== null) sendExt({ op: "sto.write_ok", path, tag: ackTag });
+        return true;
+      } catch (err) {
+        if (pendingStoWrites.get(path) === wp) failedStoWrites.add(path);
+        if (err?.name === "QuotaExceededError") { quotaExceeded = true; void sendTelemetry(); }
+        sendExt({ op: "sto.write_err", path, code: err?.name === "QuotaExceededError" ? "QUOTA" : String(err?.code || "IO"), tag: ackTag || "" });
+        return false;
+      }
+    })().finally(() => {
+      if (pendingStoWrites.get(path) === wp) pendingStoWrites.delete(path);
+    });
+    pendingStoWrites.set(path, wp);
+    return wp;
+  };
+  const manifestUrl = opts.wasmManifestUrl || root.dataset.wasmManifest || "/wasm/manifest.json";
+  const fileHost = createFileHost({ win, doc, closeWorkerFile: (fid) => workerPool?.closeFile?.(fid) });
+  void fileHost.sweepDeadExports?.().catch(noop);
+  if (navigator.storage?.persisted) {
+    void navigator.storage.persisted().then((ok) => { persistedStorage = !!ok; }).catch(noop);
+  }
+
+  function encodeHostCapsFrame(gpuCaps = null) {
+    const c = gpuCaps || rhi?.getCaps?.() || {};
+    const { os, arch, isMobile } = detectHostOsArch(navigator);
+    const isGl2 = rhi?.backendName === "webgl2";
+    const gamut = win.matchMedia?.("(color-gamut: rec2020)").matches ? 2
+      : (win.matchMedia?.("(color-gamut: p3)").matches ? 1 : 0);
+    const hdrDisp = !!win.matchMedia?.("(dynamic-range: high)").matches;
+    const dmRaw = Number(navigator.deviceMemory || 0);
+    const dm = Number.isFinite(dmRaw) && dmRaw > 0 ? Math.min(255, Math.max(1, Math.round(dmRaw))) : 0;
+    const hcRaw = Number(navigator.hardwareConcurrency || 0);
+    const hc = Number.isFinite(hcRaw) && hcRaw > 0 ? Math.min(255, Math.max(1, Math.trunc(hcRaw))) : 1;
+    let flags = 0;
+    if (win.__bdDesktop) flags |= 1;
+    if (isMobile) flags |= 2;
+    if (scratchKind === SCRATCH_KIND.OPFS_SYNC) flags |= 4;
+    if (storage.supportsFsaa()) flags |= 8;
+    if (typeof win.showSaveFilePicker === "function") flags |= 16;
+    if (hdrDisp) flags |= 64;
+    if (persistedStorage) flags |= 128;
+    if (typeof win.DataTransferItem !== "undefined" && typeof win.DataTransferItem.prototype?.getAsFileSystemHandle === "function") flags |= 256;
+    if (hasWasmSimd()) flags |= 512;
+    const out = new Uint8Array(65);
+    const dv = new DataView(out.buffer);
+    dv.setUint8(0, 20); // HI_IB_HOST_CAPS
+    dv.setUint8(1, 1);  // HOST_CAPS_VERSION
+    dv.setUint8(2, os);
+    dv.setUint8(3, arch);
+    dv.setUint8(4, isGl2 ? 1 : 0);
+    dv.setUint8(5, scratchKind & 0xff);
+    dv.setUint8(6, gamut);
+    dv.setUint8(7, dm);
+    dv.setUint8(8, hc);
+    dv.setUint16(9, flags & 1023, true);
+    dv.setUint16(11, hdrDisp ? 512 : 256, true); // Q8.8: 2.0 or 1.0
+    dv.setUint32(13, (Number(c.features) >>> 0) & 0x3fff, true);
+    dv.setUint32(17, Math.min(0xffffffff, Math.max(0, Number(c.maxTexDim ?? rhi?.maxTexDim ?? 8192))) >>> 0, true);
+    dv.setUint16(21, Math.min(0xffff, Math.max(0, Number(c.maxTexDim3D ?? 2048))), true);
+    dv.setUint16(23, Math.min(0xffff, Math.max(0, Number(c.maxArrayLayers ?? 256))), true);
+    dv.setUint32(25, Math.min(0xffffffff, Math.max(0, Number(c.maxComputeWorkgroupsPerDimension ?? 0))) >>> 0, true);
+    dv.setUint32(29, Math.min(0xffffffff, Math.max(0, Number(c.maxComputeWorkgroupStorageSize ?? 0))) >>> 0, true);
+    dv.setUint16(33, Math.min(0xffff, Math.max(0, Number(c.maxComputeInvocationsPerWorkgroup ?? 0))), true);
+    dv.setUint8(35, Math.min(255, Math.max(0, Number(c.maxStorageBuffersPerShaderStage ?? 0))));
+    dv.setUint8(36, Math.min(255, Math.max(0, Number(c.maxStorageTexturesPerShaderStage ?? 0))));
+    dv.setUint32(37, Math.min(0xffffffff, Math.max(0, Number(c.maxStorage ?? 0))) >>> 0, true);
+    dv.setBigUint64(41, BigInt(Math.max(0, Math.trunc(Number(c.maxBufSize ?? 0)))), true);
+    dv.setBigUint64(49, 0n, true);
+    dv.setBigUint64(57, 0n, true);
+    return out;
+  }
+
+  function applyCanvasHdrCss(extended) {
+    if (!canvasEl) return;
+    const want = extended ? "no-limit" : "standard";
+    if (canvasEl.style.dynamicRangeLimit !== want) canvasEl.style.dynamicRangeLimit = want;
+  }
+
+  function sendHostCaps(gpuCaps = null) {
+    if (!wasmAlive() || !rhi) return;
+    const c = gpuCaps || rhi.getCaps?.() || null;
+    sendBin(encodeHostCapsFrame(c));
+    if (c && (c.canvasCs || c.swapFormat || c.toneMapping)) {
+      const csMap = { "srgb": 0, "display-p3": 1, "srgb-linear": 2, "display-p3-linear": 3 };
+      const cs = csMap[String(c.canvasCs || "srgb")] ?? 0;
+      const swapFmt = c.swapFormat === "rgba16float" ? 1 : 0;
+      const toneMap = c.toneMapping === "extended" ? 1 : 0;
+      applyCanvasHdrCss(toneMap === 1);
+      sendExt({ op: "gpu.swap", cs, swapFmt, toneMap });
+    }
+  }
+
+  async function sendTelemetry() {
+    if (!wasmAlive()) return;
+    let usage = 0, quota = 0;
+    if (navigator.storage?.estimate) {
+      try {
+        const est = await navigator.storage.estimate();
+        usage = Math.max(0, Math.trunc(Number(est?.usage || 0)));
+        quota = Math.max(0, Math.trunc(Number(est?.quota || 0)));
+      } catch {}
+    }
+    if (!wasmAlive()) return;
+    const wt = workerPool?.getTelemetry?.() || null;
+    let maxWCommit = 0;
+    if (wt?.workers) {
+      for (const w of wt.workers) {
+        const cb = Number(w?.committedBytes || 0);
+        if (cb > maxWCommit) maxWCommit = cb;
+      }
+    }
+    let p95 = 0;
+    if (frameSamples.length) {
+      const sorted = frameSamples.slice().sort((a, b) => a - b);
+      p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+    }
+    let flags = 0;
+    if (memGrowFailed) flags |= 1;
+    if (quotaExceeded) flags |= 2;
+    if (gpuLost) flags |= 4;
+    if ((wt?.pausedWorkers || 0) > 0) flags |= 8;
+    if (persistedStorage) flags |= 16;
+    const out = new Uint8Array(65);
+    const dv = new DataView(out.buffer);
+    dv.setUint8(0, 21); // HI_IB_TELEMETRY
+    dv.setUint8(1, 1);  // TELEMETRY_VERSION
+    dv.setUint8(2, scratchKind & 0xff);
+    dv.setUint8(3, flags & 31);
+    dv.setUint8(4, Math.min(255, (wt?.activeWorkers || 0) + (catalogShim?.workerReady ? 1 : 0)));
+    dv.setFloat32(5, Number.isFinite(p95) && p95 >= 0 ? p95 : 0, true);
+    dv.setBigUint64(9, BigInt(Math.max(0, memoryRef.memory?.buffer?.byteLength || 0)), true);
+    dv.setBigUint64(17, BigInt(Math.max(0, Math.trunc(Number(wt?.totalLiveBytes || 0)))), true);
+    dv.setBigUint64(25, BigInt(Math.max(0, Math.trunc(maxWCommit))), true);
+    dv.setBigUint64(33, BigInt(Math.max(0, Math.trunc(Number(rhi?.getGpuBytes?.() || 0)))), true);
+    dv.setBigUint64(41, BigInt(Math.max(0, Math.trunc(scratchBytes))), true);
+    dv.setBigUint64(49, BigInt(usage), true);
+    dv.setBigUint64(57, BigInt(quota), true);
+    sendBin(out);
+  }
+
+  function getScratch() {
+    if (destroyed) return null;
+    if (!scratch) {
+      scratch = createScratchClient({
+        win,
+        onTileRefs: (jobId, count, payload) => { workerPool?.notifyTileRefs(jobId, count, payload); },
+        onPersistHint: () => { void fileHost.requestPersist().then((ok) => { if (ok) persistedStorage = true; }).catch(noop); },
+        onQuotaError: () => { quotaExceeded = true; void sendTelemetry(); },
+      });
+      void scratch.ready.then((info) => {
+        if (destroyed || !info) return;
+        const next = Number(info.scratchKind ?? scratchKind);
+        if (next !== scratchKind) { scratchKind = next; sendHostCaps(); }
+      }).catch(noop);
+    }
+    return scratch;
+  }
+
+  function getWorkerPool() {
+    if (destroyed) return null;
+    if (!workerPool) {
+      workerPool = createWorkerPool({
+        manifestUrl,
+        registerHostBuf: (bytes) => allocHostBuf(bytes),
+        createScratchPort: (slotId) => getScratch()?.openWorkerPort(slotId),
+        releaseScratchPort: (slotId) => scratch?.closeWorkerPort(slotId),
+        onMessage: ({ jobId, kind, status, payload }) => {
+          if (destroyed || app?.retired) return;
+          const u8 = payload instanceof Uint8Array ? payload : new Uint8Array(0);
+          if (u8.byteLength + 8 > MAX_V2_FRAME_BYTES) {
+            sendBin(encodeWorkerMsg(jobId, HI_WORKER_MSG.ERR, WORKER_STATUS.TOO_LARGE, te.encode("worker message exceeds 4 MiB frame cap"), true));
+            return;
+          }
+          sendBin(encodeWorkerMsg(jobId, kind, status, u8, true));
+        },
+        onLog: (ev) => { if (ev?.text) console.debug(`[bleed-worker ${ev.modId}]`, ev.text); },
+      });
+    }
+    return workerPool;
+  }
+
+  function getCatalogShim() {
+    if (destroyed) return Promise.resolve(null);
+    if (catalogShim) return Promise.resolve(catalogShim);
+    if (!catalogShimP) {
+      catalogShimP = (async () => {
+        const [{ createCatalogShim }, mf] = await Promise.all([
+          import("./bd-catalog-shim.js"),
+          getWorkerPool()?.loadManifest?.().catch(() => null),
+        ]);
+        if (destroyed) return null;
+        const entry = mf?.modules?.catalog ?? mf?.catalog;
+        const catUrl = typeof entry === "string" ? entry : (entry?.url || "/wasm/catalog.wasm");
+        catalogShim = createCatalogShim({
+          wasmUrl: catUrl,
+          document: doc,
+          onEvent: (kind, data) => {
+            if (destroyed || app?.retired) return;
+            const code = (typeof kind === "number" ? kind : (CAT_EVENT_CODE[String(kind || "")] ?? 0)) & 0xffff;
+            const pl = data instanceof Uint8Array
+              ? data
+              : (data?.payload instanceof Uint8Array
+                ? data.payload
+                : te.encode(JSON.stringify({ kind: String(kind ?? ""), data: data ?? null })));
+            if (pl.byteLength + 8 <= MAX_V2_FRAME_BYTES) {
+              sendBin(encodeWorkerMsg(0, HI_WORKER_MSG.EVENT, code, pl, true));
+            }
+          },
+          onError: (err) => console.warn("Bleed catalog:", err?.message || err),
+        });
+        return catalogShim;
+      })().catch((err) => { catalogShimP = null; throw err; });
+    }
+    return catalogShimP;
+  }
+
+  const sendScratchRes = (reqId, op, status, payload = null) => {
+    sendBin(packTag(17, 6, (dv) => {
+      dv.setUint32(1, reqId >>> 0, true);
+      dv.setUint8(5, op & 0xff);
+      dv.setUint8(6, status & 0xff);
+    }, payload));
+  };
+
+  async function runScratchItem(reqId, op, payload) {
+    const sc = getScratch();
+    if (!sc) return sendScratchRes(reqId, op, SCRATCH_STATUS.CLOSED);
+    try {
+      await sc.ready;
+      if (op === SCRATCH_OP.PUT) {
+        const r = await sc.put(payload);
+        const st = r?.status ?? SCRATCH_STATUS.ERR;
+        if (st === SCRATCH_STATUS.QUOTA) quotaExceeded = true;
+        if (st !== SCRATCH_STATUS.OK) return sendScratchRes(reqId, op, st);
+        const out = new Uint8Array(12), odv = new DataView(out.buffer);
+        odv.setBigUint64(0, BigInt(r.scratchId ?? 0n), true);
+        odv.setUint32(8, (r.compBytes ?? payload.byteLength) >>> 0, true);
+        return sendScratchRes(reqId, op, SCRATCH_STATUS.OK, out);
+      }
+      if (op === SCRATCH_OP.GET) {
+        if (payload.byteLength !== 8) return sendScratchRes(reqId, op, SCRATCH_STATUS.BAD_ARG);
+        const sid = new DataView(payload.buffer, payload.byteOffset, 8).getBigUint64(0, true);
+        const r = await sc.get(sid);
+        const st = r?.status ?? SCRATCH_STATUS.ERR;
+        if (st !== SCRATCH_STATUS.OK || !r?.data) return sendScratchRes(reqId, op, st);
+        const data = r.data instanceof Uint8Array ? r.data : new Uint8Array(r.data);
+        if (data.byteLength + 7 > MAX_V2_FRAME_BYTES) return sendScratchRes(reqId, op, SCRATCH_STATUS.TOO_LARGE);
+        return sendScratchRes(reqId, op, SCRATCH_STATUS.OK, data);
+      }
+      if (op === SCRATCH_OP.DEL) {
+        if (payload.byteLength % 8 !== 0) return sendScratchRes(reqId, op, SCRATCH_STATUS.BAD_ARG);
+        const pdv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const ids = [];
+        for (let o = 0; o < payload.byteLength; o += 8) ids.push(pdv.getBigUint64(o, true));
+        const r = await sc.del(ids);
+        const out = new Uint8Array(4);
+        new DataView(out.buffer).setUint32(0, (r?.removed ?? 0) >>> 0, true);
+        return sendScratchRes(reqId, op, r?.status ?? SCRATCH_STATUS.OK, out);
+      }
+      if (op === SCRATCH_OP.TRIM) {
+        const r = await sc.trim();
+        if (r?.stats) scratchBytes = Math.max(0, Number(r.stats.usedBytes ?? r.stats.liveBytes ?? scratchBytes));
+        const out = new Uint8Array(8);
+        new DataView(out.buffer).setBigUint64(0, BigInt(Math.max(0, Math.trunc(Number(r?.freedBytes ?? 0)))), true);
+        return sendScratchRes(reqId, op, r?.status ?? SCRATCH_STATUS.OK, out);
+      }
+      if (op === SCRATCH_OP.STAT) {
+        const r = await sc.stat();
+        const s = r?.stats || {};
+        const used = Math.max(0, Math.trunc(Number(s.usedBytes ?? s.liveBytes ?? 0)));
+        const cap = Math.max(0, Math.trunc(Number(s.fileBytes ?? s.capacityBytes ?? s.maxBytes ?? 0)));
+        const recs = Math.max(0, Math.trunc(Number(s.entries ?? s.records ?? s.count ?? 0)));
+        scratchBytes = used;
+        const out = new Uint8Array(24), odv = new DataView(out.buffer);
+        odv.setUint8(0, sc.scratchKind & 0xff);
+        odv.setUint32(4, recs >>> 0, true);
+        odv.setBigUint64(8, BigInt(used), true);
+        odv.setBigUint64(16, BigInt(cap), true);
+        return sendScratchRes(reqId, op, r?.status ?? SCRATCH_STATUS.OK, out);
+      }
+      sendScratchRes(reqId, op, SCRATCH_STATUS.BAD_ARG);
+    } catch {
+      sendScratchRes(reqId, op, SCRATCH_STATUS.IO);
+    }
+  }
   const peerP = storage.getPeerSlot();
   const img = createImgHost({
     onHeader: (hash, hdr, mime) => {
@@ -355,8 +939,8 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       }, hdr));
     },
     onDecoded: (reqId, bmpId, w, h) => {
-      if (destroyed || !app) { if (bmpId) img.freeBitmap(bmpId); return; }
-      const go = () => { if (!destroyed && app) handleRet(withWasm(() => app.ex.bd_img_decoded(app.handle, reqId >>> 0, bmpId >>> 0, w >>> 0, h >>> 0) >>> 0)); };
+      if (!wasmAlive()) { if (bmpId) img.freeBitmap(bmpId); return; }
+      const go = () => { if (wasmAlive()) handleRet(withWasm(() => app.ex.bd_img_decoded(app.handle, reqId >>> 0, bmpId >>> 0, w >>> 0, h >>> 0) >>> 0)); else if (bmpId) img.freeBitmap(bmpId); };
       if (inWasm) queueMicrotask(go); else go();
     },
     onRgba: (reqId, _h, w, h, u8) => sendRgba(reqId, w, h, u8), onMissing: (hash) => sendExt({ op: "img.missing", hash }),
@@ -411,7 +995,11 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       const fn = tag === 5 ? net.aesEncrypt : net.aesDecrypt;
       return void fn(kid, raw.subarray(13, 25), raw.subarray(25, 25 + al), raw.subarray(25 + al)).then((o) => sendBin(packId(tag - 1, rid, o))).catch(() => sendExt({ op: "aes.err", reqId: rid }));
     }
-    if (tag === 7) { const pl = dv.getUint16(1, true); return void storage.write(rd(3, pl), raw.subarray(3 + pl).slice()).catch(noop); }
+    if (tag === 7) {
+      const pl = dv.getUint16(1, true), path = rd(3, pl), data = raw.subarray(3 + pl).slice();
+      enqueueStoWrite(path, data);
+      return;
+    }
     if (tag === 8 || tag === 10) {
       const al = dv.getUint16(1, true), bl = dv.getUint16(3, true), a = rd(5, al), b = rd(5 + al, bl), bytes = raw.subarray(5 + al + bl).slice();
       return tag === 8 ? img.putBlob(a, new Blob([bytes], { type: b })) : storage.download(a, bytes, b);
@@ -424,7 +1012,11 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       for (let i = 0; i < wc; i++) { const path = rs(); p++; const dl = dv.getUint32(p, true); p += 4; writes.push({ path, is_bin: true, bytes: raw.subarray(p, p + dl).slice() }); p += dl; }
       const dc = dv.getUint32(p, true); p += 4;
       for (let i = 0; i < dc; i++) deletes.push(rs());
-      storage.dirWrite(pid, writes, deletes).catch(noop);
+      storage.dirWrite(pid, writes, deletes).catch((err) => {
+        if (err?.name === "QuotaExceededError") quotaExceeded = true;
+        sendExt({ op: "dir.write_err", id: pid, code: String(err?.code || "IO"), msg: String(err?.message || err || "Folder write failed").slice(0, 240) });
+      });
+      return;
     }
     if (tag === 12) return net.rtcSendCursor(dv.getUint32(1, true), raw.subarray(5));
     if (tag === 13) {
@@ -444,18 +1036,191 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (tag === 15) {
       if (raw.byteLength < 14) return;
       const rid = dv.getUint32(1, true), mc = raw[5], w = dv.getUint32(6, true), h = dv.getUint32(10, true), rgba = raw.subarray(14).slice();
-      const model = ML_MODELS[mc] || "auto", fail = () => sendBin(packTag(15, 14, (d) => d.setUint32(1, rid, true)));
-      if (!w || !h || rgba.byteLength < w * h * 4) return fail();
+      const model = ML_MODELS[mc] || "auto", fail = (err) => {
+        const msg = err ? String(err?.message || err).slice(0, 240) : "";
+        sendBin(packTag(15, 14, (d) => d.setUint32(1, rid, true), msg ? new TextEncoder().encode(msg) : undefined));
+      };
+      if (!w || !h || rgba.byteLength < w * h * 4) return fail("invalid segmentation input");
       return void (async () => {
         const ml = await getMl();
-        if (!ml || destroyed) return fail();
-        const run = (m) => ml.segment({ model: m, rgba, w, h, box: null }).catch(() => null);
+        if (!ml || destroyed) return fail("WebGPU ML runtime unavailable");
+        let lastErr = "";
+        const run = (m) => ml.segment({ model: m, rgba, w, h, box: null }).catch((e) => { lastErr = String(e?.message || e || ""); return null; });
         let r = await run(model);
         if ((!r?.ok || !r.mask) && model !== "fast") r = await run("fast");
-        if (!r?.ok || !r.mask || r.maskW > 65535 || r.maskH > 65535 || r.mask.byteLength !== r.maskW * r.maskH) return fail();
+        if (!r?.ok || !r.mask || r.maskW > 65535 || r.maskH > 65535 || r.mask.byteLength !== r.maskW * r.maskH) return fail(lastErr || "segmentation failed");
         const uc = Math.max(1, ML_MODELS.indexOf(r.model));
         sendBin(packTag(15, 14, (d) => { d.setUint32(1, rid, true); d.setUint8(5, 1); d.setUint8(6, uc); d.setUint16(7, r.maskW, true); d.setUint16(9, r.maskH, true); d.setUint32(11, Math.max(0, Math.round(r.ms || 0)) >>> 0, true); }, r.mask));
       })().catch(fail);
+    }
+    if (tag === 16) {
+      // HI_OB_WORKER_SUBMIT: route MOD_ID.CATALOG (4) through createCatalogShim singleton.
+      const body = raw.subarray(1).slice();
+      let req;
+      try { req = decodeWorkerSubmit(body); } catch { return; }
+      if (req.modId === MOD_ID.CATALOG) {
+        const jid = req.jobId >>> 0;
+        catalogJobs.add(jid);
+        return void getCatalogShim().then(async (shim) => {
+          if (!shim || !catalogJobs.has(jid)) return;
+          const res = await shim.call(req.op, req.payload, { flags: req.flags });
+          if (!catalogJobs.delete(jid)) return;
+          const u8 = res instanceof Uint8Array ? res : new Uint8Array(res || 0);
+          if (u8.byteLength + 8 > MAX_V2_FRAME_BYTES) {
+            sendBin(encodeWorkerMsg(jid, HI_WORKER_MSG.ERR, WORKER_STATUS.TOO_LARGE, te.encode("catalog reply exceeds 4 MiB"), true));
+          } else {
+            sendBin(encodeWorkerMsg(jid, HI_WORKER_MSG.DONE, WORKER_STATUS.OK, u8, true));
+          }
+        }).catch((err) => {
+          if (!catalogJobs.delete(jid)) return;
+          const st = (Number(err?.status) >>> 0) || WORKER_STATUS.ERR;
+          if (st === WORKER_STATUS.QUOTA) quotaExceeded = true;
+          const msg = te.encode(String(err?.message || err || "catalog error").slice(0, 240));
+          sendBin(encodeWorkerMsg(jid, HI_WORKER_MSG.ERR, st & 0xffff, msg, true));
+        });
+      }
+      const pool = getWorkerPool();
+      if (!pool) return;
+      try {
+        pool.submitRaw(body, (fid) => fileHost.getWorkerDescriptor(fid));
+      } catch (err) {
+        sendBin(encodeWorkerMsg(req.jobId, HI_WORKER_MSG.ERR, WORKER_STATUS.BAD_ARG, te.encode(String(err?.message || err).slice(0, 240)), true));
+      }
+      return;
+    }
+    if (tag === 17) {
+      // HI_OB_WORKER_CANCEL
+      let c;
+      try { c = decodeWorkerCancel(raw.subarray(1)); } catch { return; }
+      if (catalogJobs.delete(c.jobId >>> 0)) {
+        sendBin(encodeWorkerMsg(c.jobId, HI_WORKER_MSG.ERR, WORKER_STATUS.CANCELLED, te.encode("cancelled"), true));
+        return;
+      }
+      workerPool?.cancel(c.jobId, c.hard);
+      return;
+    }
+    if (tag === 18) {
+      // HI_OB_SCRATCH_OP: [count:u16]([req_id:u32][op:u8][len:u32][payload])*
+      if (raw.byteLength < 3) return;
+      const count = dv.getUint16(1, true);
+      let p = 3;
+      const items = [];
+      for (let i = 0; i < count; i++) {
+        if (p + 9 > raw.byteLength) return;
+        const reqId = dv.getUint32(p, true);
+        const op = dv.getUint8(p + 4);
+        const len = dv.getUint32(p + 5, true);
+        p += 9;
+        if (p + len > raw.byteLength) return;
+        items.push([reqId, op, raw.subarray(p, p + len).slice()]);
+        p += len;
+      }
+      if (p !== raw.byteLength) return;
+      for (const [reqId, op, payload] of items) void runScratchItem(reqId, op, payload);
+      return;
+    }
+    if (tag === 19) {
+      // HI_OB_FILE_READ
+      let r;
+      try { r = decodeFileRead(raw.subarray(1)); } catch { return; }
+      return void fileHost.readSlice(r.fileId, r.offset, r.len)
+        .then((u8) => sendBin(encodeFileChunk(r.reqId, FILE_STATUS.OK, u8, true)))
+        .catch((err) => sendBin(encodeFileChunk(r.reqId, fileErrStatus(err), undefined, true)));
+    }
+    if (tag === 20) {
+      // HI_OB_FILE_CLOSE
+      if (raw.byteLength < 5) return;
+      return void fileHost.close(dv.getUint32(1, true)).catch(noop);
+    }
+    if (tag === 21) {
+      // HI_OB_STREAM_SAVE
+      let s;
+      try { s = decodeStreamSave(raw.subarray(1)); } catch { return; }
+      if (s.op === 1) {
+        const dids = downloadIdsByFile.get(s.fileId) || [];
+        downloadIdsByFile.delete(s.fileId);
+        return void Promise.all(dids.map((did) => Promise.resolve(fileHost.dismissDownload(did))))
+          .then(() => sendBin(encodeStreamSaveRes(s.reqId, FILE_STATUS.OK, undefined, true)))
+          .catch((err) => sendBin(encodeStreamSaveRes(s.reqId, fileErrStatus(err), undefined, true)));
+      }
+      if (s.op !== 0) return sendBin(encodeStreamSaveRes(s.reqId, FILE_STATUS.UNSUPPORTED, undefined, true));
+      return void fileHost.commitStreamSave({
+        fileId: s.fileId,
+        name: s.name,
+        mime: s.mime || "application/octet-stream",
+        closeSah: () => workerPool?.closeFile?.(s.fileId),
+      }).then((res) => {
+        if (res?.downloadId !== undefined && res?.downloadId !== null) {
+          const list = downloadIdsByFile.get(s.fileId) || [];
+          list.push(res.downloadId);
+          downloadIdsByFile.set(s.fileId, list);
+        }
+        sendBin(encodeStreamSaveRes(s.reqId, res?.status ?? FILE_STATUS.OK, res?.sha256, true));
+      })
+        .catch((err) => {
+          const st = fileErrStatus(err);
+          if (st === FILE_STATUS.QUOTA) quotaExceeded = true;
+          sendBin(encodeStreamSaveRes(s.reqId, st, undefined, true));
+        });
+    }
+    if (tag === 22) {
+      // HI_OB_HANDOFF_OPEN: [kind:u8][len:u16][url_or_leaf]
+      if (raw.byteLength < 4) return;
+      const kind = raw[1], tlen = dv.getUint16(2, true);
+      if (4 + tlen > raw.byteLength) return;
+      const target = rd(4, tlen).trim();
+      if (/[\x00-\x20\x7f]/.test(target)) return;
+      let href = "";
+      if (kind === 0) href = "bleed://open";
+      else if (kind === 1) href = HANDOFF_HEX32_RE.test(target) ? `bleed://open#file=${target}` : (/^bleed:\/\/open#file=[0-9a-f]{32}$/.test(target) ? target : "");
+      else if (kind === 2) href = HANDOFF_HEX32_RE.test(target) ? `bleed://open#catalog=${target}` : (/^bleed:\/\/open#catalog=[0-9a-f]{32}$/.test(target) ? target : "");
+      else if (kind === 3 && /^bleed:\/\/open#room=[A-Za-z0-9._~-]+&key=[A-Za-z0-9_-]+(?:&relay=[^\s#]+)?$/.test(target)) href = target;
+      else if (kind === 4 && DOWNLOAD_TARGETS.has(target)) { win.open(target, "_blank", "noopener,noreferrer"); return; }
+      if (href) {
+        const a = doc.createElement("a");
+        a.href = href; a.rel = "noopener"; a.style.display = "none";
+        doc.body?.appendChild(a); a.click(); a.remove();
+      }
+      return;
+    }
+    if (tag === 23) {
+      // HI_OB_HOST_BUF_FREE
+      if (raw.byteLength < 5) return;
+      return freeHostBuf(dv.getUint32(1, true));
+    }
+    if (tag === 24) {
+      // HI_OB_SECRET_PROMPT: [req_id:u32][kind:u8][label_len:u16][label]
+      if (raw.byteLength < 8) return;
+      const reqId = dv.getUint32(1, true), kind = raw[5], llen = dv.getUint16(6, true);
+      if (8 + llen > raw.byteLength) return;
+      const reply = (status, sid) => sendBin(packTag(24, 9, (d) => {
+        d.setUint32(1, reqId, true); d.setUint8(5, status & 0xff); d.setUint32(6, sid >>> 0, true);
+      }));
+      if (kind !== 1 || typeof doc.createElement !== "function" || !doc.body) return reply(FILE_STATUS.UNSUPPORTED, 0);
+      const label = rd(8, llen) || "Enter password";
+      const dlg = doc.createElement("dialog");
+      if (typeof dlg.showModal !== "function") return reply(FILE_STATUS.UNSUPPORTED, 0);
+      const form = doc.createElement("form"); form.method = "dialog";
+      const lbl = doc.createElement("label"); lbl.textContent = label;
+      const inp = doc.createElement("input"); inp.type = "password"; inp.autocomplete = "off";
+      const okBtn = doc.createElement("button"); okBtn.type = "submit"; okBtn.value = "ok"; okBtn.textContent = "Unlock";
+      const cancelBtn = doc.createElement("button"); cancelBtn.type = "button"; cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", () => dlg.close("cancel"));
+      form.append(lbl, inp, cancelBtn, okBtn);
+      dlg.appendChild(form);
+      dlg.addEventListener("close", () => {
+        const val = dlg.returnValue === "ok" ? inp.value : "";
+        inp.value = "";
+        dlg.remove();
+        if (!val || destroyed) return reply(FILE_STATUS.CANCELLED, 0);
+        const sid = nextSecretId; nextSecretId = (nextSecretId + 1) >>> 0 || 1;
+        secrets.set(sid, te.encode(val));
+        reply(FILE_STATUS.OK, sid);
+      }, { once: true });
+      doc.body.appendChild(dlg);
+      dlg.showModal();
+      inp.focus();
+      return;
     }
   }
 
@@ -521,18 +1286,43 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     "rtc.offer": (m) => net.rtcCreateOffer(m.id, { stun: !!m.stun, room: !!m.room }).then((sdp) => sendExt({ op: "rtc.offer", id: m.id, sdp })).catch(noop),
     "rtc.accept_offer": (m) => net.rtcAcceptOffer(m.id, m.sdp, { stun: !!m.stun, room: !!m.room }).then((sdp) => sendExt({ op: "rtc.answer", id: m.id, sdp })).catch(noop),
     "rtc.accept_answer": (m) => net.rtcAcceptAnswer(m.id, m.sdp).catch(noop), "rtc.close": (m) => net.rtcClose(m.id),
-    "sto.read": (m) => (async () => {
-      let out = null;
-      if (m.path) {
-        const mem = m.hash ? img.getBlob(m.hash) : null;
-        if (mem && mem.size > 0) out = new Uint8Array(await mem.arrayBuffer());
-        if (!out?.byteLength) { const u8 = await storage.read(m.path).catch(() => null); if (u8?.byteLength) out = u8; }
-      } else if (m.url) {
-        const r = await fetch(m.url, { credentials: "omit" }).catch(() => null);
-        if (r?.ok) out = new Uint8Array(await r.arrayBuffer());
-      }
-      sendBin(packTag(6, 5, (dv) => { dv.setUint32(1, m.reqId >>> 0, true); dv.setUint8(5, out ? 1 : 0); }, out));
-    })().catch(() => sendBin(packTag(6, 5, (dv) => dv.setUint32(1, m.reqId >>> 0, true)))),
+    "sto.read": (m) => {
+      const maxB = LEGACY_MAX_IN_BYTES - STO_READ_HEADROOM;
+      // Status byte at offset 5: 0 = not found, 1 = found, 2 = too large, 3 = I/O error.
+      const reply = (status, data = null) => sendBin(packTag(6, 5, (dv) => {
+        dv.setUint32(1, m.reqId >>> 0, true);
+        dv.setUint8(5, status & 0xff);
+      }, data));
+      (async () => {
+        let out = null;
+        if (m.path) {
+          const mem = m.hash ? img.getBlob(m.hash) : null;
+          if (mem && mem.size > 0) {
+            if (mem.size > maxB) return reply(2);
+            out = new Uint8Array(await mem.arrayBuffer());
+          }
+          if (!out?.byteLength) {
+            const u8 = await storage.read(m.path, { maxBytes: maxB });
+            if (u8?.byteLength) out = u8;
+          }
+        } else if (m.url) {
+          const r = await fetch(m.url, { credentials: "omit" });
+          if (r?.ok) {
+            const ab = await r.arrayBuffer();
+            if (ab.byteLength > maxB) return reply(2);
+            out = new Uint8Array(ab);
+          } else if (r && r.status !== 404) {
+            return reply(3);
+          }
+        }
+        if (out && out.byteLength > maxB) return reply(2);
+        reply(out ? 1 : 0, out);
+      })().catch((err) => {
+        const st = (err?.code === "FILE_TOO_LARGE" || err?.code === "TOO_LARGE") ? 2 : 3;
+        console.warn("Bleed storage read failed:", m.path || m.url || "", err?.message || err);
+        reply(st);
+      });
+    },
     "blob.get": (m) => fetch(m.url, { headers: { Authorization: "Bearer " + m.cap } }).then(async (r) => {
       if (!r.ok) return sendExt({ op: "blob.status", action: "get", hash: m.hash, status: r.status, ok: false, uploading: r.headers.get("X-Uploading") === "1" });
       const hb = te.encode(m.hash), u8 = new Uint8Array(await r.arrayBuffer());
@@ -562,7 +1352,25 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       cx.drawImage(bmp, 0, 0, w, h); bmp.close();
       sendBin(packTag(14, 8, (dv) => { dv.setUint32(1, w, true); dv.setUint32(5, h, true); }, new Uint8Array(cx.getImageData(0, 0, w, h).data.buffer)));
     }).catch(noop),
-    "sto.remove": (m) => storage.remove(m.path).catch(noop),
+    "sto.allowlist": (m) => { if (m?.table && typeof m.table === "object") storage.setAllowlist(m.table); },
+    "sto.write_after": (m) => {
+      const path = String(m?.path || "");
+      if (!path) return;
+      const after = Array.isArray(m?.after) ? m.after.filter(Boolean) : [];
+      const data = te.encode(String(m?.text ?? ""));
+      const ackTag = m?.ack ? String(m?.tag ?? "") : null;
+      enqueueStoWrite(path, data, after, ackTag);
+    },
+    "sto.remove": (m) => {
+      const path = String(m?.path || "");
+      if (!path) return;
+      const after = Array.isArray(m?.after) ? m.after.filter(Boolean) : [];
+      if (!after.length) return void storage.remove(path).catch(noop);
+      const seq = stoWriteSeq.get(path) || 0;
+      void waitStoWrites(after).then((ok) => {
+        if (ok && (stoWriteSeq.get(path) || 0) === seq) return storage.remove(path);
+      }).catch(noop);
+    },
     "dir.pick": (m) => { const reqId = (m.reqId || 0) >>> 0; storage.pickDir(m.id, reqId).then((r) => sendExt(r ? { op: "dir.picked", id: m.id, reqId, ...r } : { op: "dir.pick_cancel", reqId })).catch(() => sendExt({ op: "dir.pick_cancel", reqId })); },
     "dir.commit": (m) => { const reqId = (m.reqId || 0) >>> 0, replace = Boolean(m.replace); storage.commitDir(reqId, m.id, replace).then((r) => sendExt(r ? { op: "dir.committed", id: m.id, name: r.name, reqId, replace, stale: r.stale || [] } : { op: "dir.pick_cancel", reqId })).catch(() => sendExt({ op: "dir.pick_cancel", reqId })); },
     "dir.discard": (m) => storage.discardDir((m.reqId || 0) >>> 0),
@@ -570,9 +1378,12 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     "dir.detach_all": () => storage.detachAllDirs(),
     "dir.read": (m) => {
       const reqId = (m.reqId || 0) >>> 0;
-      storage.dirReadAll(m.id).then((fs) => {
+      storage.dirReadAll(m.id, { maxFileBytes: DIR_READ_MAX_FILE_BYTES, skipDirs: DIR_READ_SKIP_DIRS }).then((fs) => {
         const pb = te.encode(m.id), parts = fs.map((f) => [te.encode(f.path), f.bytes]);
         const total = 10 + pb.length + parts.reduce((s, [p, b]) => s + 6 + p.length + b.length, 0);
+        if (1 + total > LEGACY_MAX_IN_BYTES) {
+          throw new RangeError(`dir.read frame (${1 + total} bytes) exceeds ${LEGACY_MAX_IN_BYTES}-byte cap`);
+        }
         sendBin(packTag(11, total, (dv, out) => {
           let o = 1; dv.setUint32(o, reqId, true); o += 4;
           dv.setUint16(o, pb.length, true); out.set(pb, o + 2); o += 2 + pb.length; dv.setUint32(o, parts.length, true); o += 4;
@@ -580,7 +1391,16 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
         }));
       }).catch(() => sendExt({ op: "dir.read_err", reqId }));
     },
-    "pick.files": (m) => storage.pickFiles(m.accept, m.multiple).then((fs) => sendFiles(fs)).catch(noop), "download.text": (m) => storage.download(m.name, m.text, m.mime),
+    "pick.files": (m) => {
+      const reqId = (m.reqId || 0) >>> 0;
+      return storage.pickFiles(m.accept, m.multiple).then((fs) => {
+        if ((!fs || fs.length === 0) && reqId) { sendExt({ op: "pick.cancel", reqId }); return; }
+        return sendFiles(fs);
+      }).catch((err) => {
+        if (reqId) sendExt({ op: "pick.cancel", reqId });
+        reportFileError(err, "Could not open selected file");
+      });
+    }, "download.text": (m) => storage.download(m.name, m.text, m.mime),
     "clip.rich": (m) => {
       const items = {}, cp = navigator.clipboard, fail = () => queueMicrotask(() => sendExt({ op: "clip.err" }));
       const fb = () => {
@@ -607,6 +1427,77 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     "text_edit.wake": text.wakeTextEdit,
     "text_edit.close": (m) => { if (text.closeTextEdit(m)) focusCanvasPtr(); },
     "stage.sync": () => { needStageSync = true; if (!inWasm) afterApply(); },
+    "display.hdr": (m) => applyCanvasHdrCss(!!m.on),
+    "icc.load": (m) => {
+      const uid = (m?.id || 0) >>> 0;
+      const url = String(m?.url || "");
+      const spec = BUNDLED_ICC_ALLOWLIST[url];
+      if (!uid || !spec || (m?.sha256 && String(m.sha256).toLowerCase() !== spec.sha256)) {
+        sendExt({ op: "icc.err", id: uid, error: "not_allowed" });
+        return;
+      }
+      if (iccInflight.has(uid)) return;
+      iccInflight.add(uid);
+      void (async () => {
+        try {
+          const res = await fetch(url, { credentials: "same-origin" });
+          if (!res.ok) throw new Error(`http_${res.status}`);
+          const buf = await res.arrayBuffer();
+          const u8 = new Uint8Array(buf);
+          if (u8.byteLength !== spec.bytes || u8.byteLength > 16 * 1024 * 1024) throw new Error("size_mismatch");
+          let hex = spec.sha256;
+          if (crypto?.subtle?.digest) {
+            const dig = new Uint8Array(await crypto.subtle.digest("SHA-256", u8));
+            hex = Array.from(dig, (b) => b.toString(16).padStart(2, "0")).join("");
+            if (hex !== spec.sha256) throw new Error("sha256_mismatch");
+          }
+          if (destroyed || app?.retired) return;
+          const sb = te.encode(hex);
+          sendBin(packTag(25, 68, (dv, out) => {
+            dv.setUint32(1, uid, true);
+            out.set(sb, 5);
+          }, u8));
+          sendExt({ op: "icc.loaded", id: uid, sha256: hex, bytes_len: u8.byteLength, bundled: true });
+        } catch (err) {
+          if (!destroyed && !app?.retired) {
+            sendExt({ op: "icc.err", id: uid, error: String(err?.message || "fetch_failed").slice(0, 120) });
+          }
+        } finally {
+          iccInflight.delete(uid);
+        }
+      })();
+    },
+    "file.create_temp": (m) => {
+      const reqId = (m.reqId || 0) >>> 0;
+      const name = String(m.name || "export.bin");
+      const mime = String(m.mime || "application/octet-stream");
+      if (typeof m.dataBase64 === "string" && m.dataBase64.length > 0) {
+        try {
+          if (m.dataBase64.length > 24 * 1024 * 1024) throw new RangeError("inline file exceeds 16 MiB limit");
+          const bin = atob(m.dataBase64);
+          const u8 = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+          const blob = typeof File === "function" ? new File([u8], name, { type: mime }) : new Blob([u8], { type: mime });
+          const reg = fileHost.register(blob, { kind: "file", name, mime });
+          const fid = typeof reg === "number" ? reg : (reg?.fileId ?? 0);
+          sendExt({ op: "file.temp_ready", reqId, ok: fid > 0, fileId: fid >>> 0 });
+        } catch (err) {
+          sendExt({ op: "file.temp_ready", reqId, ok: false, fileId: 0, msg: String(err?.message || err || "temp file failed").slice(0, 180) });
+        }
+        return;
+      }
+      void fileHost.createTempSaveFile({
+        name,
+        mime,
+        expectedBytes: Math.max(0, Number(m.expectedBytes || 0)),
+      }).then((res) => {
+        const fid = typeof res === "number" ? res : (res?.fileId ?? 0);
+        sendExt({ op: "file.temp_ready", reqId, ok: fid > 0, fileId: fid >>> 0 });
+      }).catch((err) => {
+        if (err?.name === "QuotaExceededError") quotaExceeded = true;
+        sendExt({ op: "file.temp_ready", reqId, ok: false, fileId: 0, msg: String(err?.message || err || "temp file failed").slice(0, 180) });
+      });
+    },
     "drag.start": (m) => startDrag(m.cursor, m.x, m.y), "drag.stop": () => dragCleanup?.(),
     "eyedrop.open": () => typeof win.EyeDropper === "function" ? new win.EyeDropper().open().then((r) => sendExt({ op: "eyedrop.color", hex: r.sRGBHex })).catch(noop) : sendExt({ op: "eyedrop.fallback" }),
     "shader.validate": (m) => { const reqId = (m.reqId || 0) >>> 0; void Promise.resolve().then(() => (rhi?.validateShader ? rhi.validateShader(m.code) : { ok: true, skipped: true, msg: "" })).then((r) => sendExt({ op: "shader.validate", reqId, ok: !!r?.ok, msg: String(r?.msg || "") })).catch(() => sendExt({ op: "shader.validate", reqId, ok: true, msg: "" })); },
@@ -641,7 +1532,29 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     onShaderError: (pipeId, msg) => { if (pipeId < 100) console.error(`Bleed shader ${pipeId}:`, msg); sendExt({ op: "shader.err", pipeId, msg: String(msg || "") }); },
     onPipelineReady: (pipeId) => sendExt({ op: "pipe.ready", pipeId }),
     onReadPixel: (reqId, r, g, b, a) => sendExt({ op: "pixel.read", reqId, r, g, b, a }),
-    onLost: () => sendExt({ op: "gpu.lost" }), onRestored: () => sendExt({ op: "gpu.restored" }),
+    onCapsChange: (caps) => sendHostCaps(caps),
+    onReadback: (res) => {
+      if (!res || destroyed || app?.retired) return;
+      const bytes = res.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(0);
+      const toWorker = !!(res.flags & 2) && (res.jobId >>> 0) !== 0;
+      if (toWorker && res.status === 0) {
+        const fed = workerPool?.feed(res.jobId >>> 0, 2, bytes);
+        const st = fed ? 0 : 1;
+        sendBin(packTag(22, 15, (dv) => {
+          dv.setUint32(1, res.reqId >>> 0, true); dv.setUint8(5, res.kind & 0xff); dv.setUint8(6, res.fmt & 0xff);
+          dv.setUint8(7, st); dv.setUint32(8, st === 0 ? (res.w >>> 0) : 0, true); dv.setUint32(12, st === 0 ? (res.h >>> 0) : 0, true);
+        }));
+        return;
+      }
+      const tooBig = bytes.byteLength + 16 > MAX_V2_FRAME_BYTES;
+      const st = tooBig ? 1 : (res.status & 0xff);
+      sendBin(packTag(22, 15, (dv) => {
+        dv.setUint32(1, res.reqId >>> 0, true); dv.setUint8(5, res.kind & 0xff); dv.setUint8(6, res.fmt & 0xff);
+        dv.setUint8(7, st); dv.setUint32(8, st === 0 ? (res.w >>> 0) : 0, true); dv.setUint32(12, st === 0 ? (res.h >>> 0) : 0, true);
+      }, st === 0 ? bytes : undefined));
+    },
+    onLost: () => { gpuLost = true; sendExt({ op: "gpu.lost" }); void sendTelemetry(); },
+    onRestored: () => { gpuLost = false; sendExt({ op: "gpu.restored" }); sendHostCaps(); },
     onError: (err) => console.error("Bleed GPU:", err?.message || err),
     onExportError: (reqId) => { exportMeta.delete(reqId); sendExt({ op: "export.done", reqId, ok: false }); },
     async onExport(reqId, blob, w, h, mime) {
@@ -684,6 +1597,12 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   try {
     app = await mountWasm(wasmUrl, root, {
       state: JSON.stringify(init), initialOutCap: 131072, imports: { env }, memoryRef, onExtCmd,
+      maxInBytes: LEGACY_MAX_IN_BYTES, maxOutBytes: LEGACY_MAX_OUT_BYTES,
+      onError: (err) => {
+        if (err?.code === "OOM") { memGrowFailed = true; void sendTelemetry(); }
+        if (err?.code === "WASM_RETIRED" || app?.retired) onWasmRetired();
+        console.error("Bleed WASM:", err?.message || err);
+      },
       onAfterApply: afterApply,
       onClipboardError: () => sendExt({ op: "clip.err" }),
     });
@@ -698,7 +1617,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const want = wantGl2 ? "webgl2" : (root.querySelector(".bd-app")?.dataset.backend || "webgpu");
   if (want !== "webgl2" && navigator.gpu) {
     const gm = (await gpuModP) || await import("./bd-rhi-webgpu.js").then((m) => ({ m, pre: null })).catch(() => null);
-    if (gm) rhi = await gm.m.createWebGpuRhi(canvasEl, { ...rhiOpts, preloaded: gm.pre }).catch(() => null);
+    if (gm) rhi = await gm.m.createWebGpuRhi(canvasEl, { ...rhiOpts, hostBuffers: hostBufs, preloaded: gm.pre }).catch(() => null);
     if (!rhi) destroyPre();
   } else destroyPre();
   if (!rhi) {
@@ -714,13 +1633,15 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   if (!rhi) { cleanups.forEach((fn) => fn()); text.destroy(); showFatal(root, "Graphics unavailable", "Bleed requires WebGPU or WebGL2 to render the canvas."); app.close(); return null; }
 
   const sendPtr = (kind, e) => {
-    if (destroyed || !app || inWasm) return;
+    if (!wasmAlive() || inWasm) return;
     const list = kind === 2 && e.buttons !== 0 && (wantCoalesce || e.pointerType === "pen") && e.getCoalescedEvents?.(), evs = list?.length ? list : [e];
     let flags = 0, cur = 0xff;
     withWasm(() => {
       for (const ev of evs) {
-        const pr = ev.pointerType === "pen" ? ev.pressure : (ev.buttons ? 0.5 : 0);
-        const r = app.ex.bd_pointer(app.handle, kind, ev.clientX, ev.clientY, pr, ev.button >>> 0, ev.buttons >>> 0, modsOf(ev), ev.pointerId >>> 0, ptypeOf(ev.pointerType)) >>> 0;
+        const pr = ev.pointerType === "pen"
+          ? (kind === 3 || !Number.isFinite(ev.pressure) ? 0 : Math.max(0, Math.min(1, ev.pressure)))
+          : (ev.buttons ? 0.5 : 0);
+        const r = app.ex.bd_pointer(app.handle, kind, ev.clientX, ev.clientY, pr, ev.button >>> 0, ev.buttons >>> 0, packPtrMods(ev), ev.pointerId >>> 0, packPtrPtype(ev)) >>> 0;
         flags |= r & 0xffff; cur = (r >>> 16) & 0xff;
       }
     });
@@ -790,7 +1711,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     return { mx: (a.x + b.x) * 0.5, my: (a.y + b.y) * 0.5, dist: Math.hypot(b.x - a.x, b.y - a.y) };
   };
   const sendWheel = (x, y, dx, dy, mods, e) => {
-    if (!destroyed && app && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, x, y, dx, dy, 0, mods) >>> 0), e);
+    if (wasmAlive() && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, x, y, dx, dy, 0, mods) >>> 0), e);
   };
   on(canvasEl, "pointerdown", (e) => {
     if (e.button !== 2) { try { canvasEl.setPointerCapture(e.pointerId); } catch {} }
@@ -865,7 +1786,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (!isEditable(e.target) && e.target?.closest?.(".bd-menu, .bd-scrim-hit")) e.preventDefault();
   });
   const onWheel = (e) => {
-    if (!destroyed && app && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, e.clientX, e.clientY, e.deltaX, e.deltaY, e.deltaMode >>> 0, modsOf(e)) >>> 0), e);
+    if (wasmAlive() && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, e.clientX, e.clientY, e.deltaX, e.deltaY, e.deltaMode >>> 0, modsOf(e)) >>> 0), e);
   };
   on(canvasEl, "wheel", onWheel, { passive: false });
   // Comment bubbles ride on the canvas, so panning and pinching keep going when one slides under the pointer.
@@ -892,13 +1813,45 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   on(win, "paste", (e) => {
     const cd = !text.isTextEditFocused() && !isEditable(e.target) && e.clipboardData;
     if (!cd) return;
-    if (cd.files?.length) { e.preventDefault(); void sendFiles([...cd.files]); return; }
+    if (cd.files?.length) { e.preventDefault(); void sendFiles([...cd.files]).catch((err) => reportFileError(err, "Could not read pasted file")); return; }
     sendExt({ op: "paste", text: cd.getData("text/plain") || "", html: cd.getData("text/html") || "" });
   });
-  on(win, "dragenter", (e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); if (++dropDepth === 1) sendExt({ op: "drop.hover", on: true }); } });
-  on(win, "dragover", (e) => { if (e.dataTransfer?.types?.includes("Files")) e.preventDefault(); });
-  on(win, "dragleave", () => { if (dropDepth > 0 && --dropDepth === 0) sendExt({ op: "drop.hover", on: false }); });
-  on(win, "drop", (e) => { if (e.dataTransfer?.files?.length) { e.preventDefault(); dropDepth = 0; void sendFiles([...e.dataTransfer.files], e.clientX, e.clientY); } });
+  let lastDropAlt = false;
+  on(win, "dragenter", (e) => {
+    if (e.dataTransfer?.types?.includes("Files")) {
+      e.preventDefault();
+      if (++dropDepth === 1) {
+        lastDropAlt = !!e.altKey;
+        sendExt({ op: "drop.hover", on: true, alt: lastDropAlt, count: e.dataTransfer.items?.length || 0 });
+      }
+    }
+  });
+  on(win, "dragover", (e) => {
+    if (e.dataTransfer?.types?.includes("Files")) {
+      e.preventDefault();
+      const alt = !!e.altKey;
+      if (alt !== lastDropAlt) {
+        lastDropAlt = alt;
+        sendExt({ op: "drop.hover", on: true, alt, count: e.dataTransfer.items?.length || 0 });
+      }
+    }
+  });
+  on(win, "dragleave", () => { if (dropDepth > 0 && --dropDepth === 0) { lastDropAlt = false; sendExt({ op: "drop.hover", on: false, alt: false }); } });
+  on(win, "drop", (e) => {
+    const dt = e.dataTransfer;
+    if (!dt || (!dt.files?.length && !dt.items?.length)) return;
+    e.preventDefault(); dropDepth = 0; lastDropAlt = false;
+    // Capture FileSystemHandles synchronously inside the drop event before the first await.
+    const captured = fileHost.captureDropSync(dt);
+    const sx = e.clientX, sy = e.clientY, mods = modsOf(e);
+    void Promise.resolve().then(() => captured.resolve()).then(async (items) => {
+      if (!items?.length) { sendExt({ op: "drop.hover", on: false, alt: false }); return; }
+      await sendFiles(items, sx, sy, mods);
+    }).catch((err) => {
+      sendExt({ op: "drop.hover", on: false, alt: false });
+      reportFileError(err, "Could not read dropped file");
+    });
+  });
 
   const qaReq = (op, extra, ms = 8000) => new Promise((ok) => {
     const reqId = `qa_${reqSeq++}`, t = setTimeout(() => { pendingQa.delete(reqId); ok(null); }, ms);
@@ -906,7 +1859,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   });
   const qaCmd = async (action, value = "") => { sendExt({ op: "qa.cmd", action, value: String(value ?? ""), reqId: "" }); scheduleFrame(false); await waitRafs(1); return true; };
   const ready = Object.assign(() => readyPromise, { then: (a, b) => readyPromise.then(a, b), catch: (a) => readyPromise.catch(a), finally: (a) => readyPromise.finally(a) });
-  const readStats = () => (!app || inWasm ? {} : withWasm(() => JSON.parse(callOutStr((p, c) => app.ex.bd_stats_json(app.handle, p, c)) || "{}")));
+  const readStats = () => (!wasmAlive() || inWasm ? {} : withWasm(() => JSON.parse(callOutStr((p, c) => app.ex.bd_stats_json(app.handle, p, c)) || "{}")));
   const debugApi = {
     ready, get isReady() { return isReady; },
     backend: () => rhi?.backendName ?? null,
@@ -939,6 +1892,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     waitFonts: (ms = 6000) => waitPendingFonts(Math.max(0, Math.min(15000, Number(ms) || 6000))),
     measureText: () => qaReq("qa.text_metrics", {}),
     renderNow: (force = true) => { runFrame(force ? 1 : 2, 16.67); return frameCount; },
+    flushTelemetry: () => sendTelemetry(),
   };
   for (const [k, a] of Object.entries({ setMode: "set_mode", setTool: "set_tool", setRail: "set_rail", setTab: "set_tab", setView: "set_view", setPanels: "set_panels", setUi: "set_ui", setState: "set_state", loadSample: "load_sample", selectKind: "select_kind", openOverlay: "open_overlay", openAdjustment: "open_adjustment", createNamedNode: "create_named_node" })) debugApi[k] = (v) => qaCmd(a, v);
   const dbgHost = (win.location?.hostname || "").toLowerCase();
@@ -948,7 +1902,14 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   if (isLoopback) win.__bdDebug = debugApi;
 
   await Promise.race([Promise.all([fontP, doc.fonts?.ready ?? Promise.resolve()]), new Promise((r) => setTimeout(r, 160))]);
-  withWasm(() => app.ex.bd_init_gpu(app.handle, rhi.backend, rhi.maxTexDim));
+  for (const [hbid, u8] of hostBufs) rhi.setHostBuf?.(hbid, u8);
+  const hdrMql = win.matchMedia?.("(dynamic-range: high)") || null;
+  const onHdrMqlChange = () => { if (!destroyed && !app?.retired) sendHostCaps(); };
+  hdrMql?.addEventListener?.("change", onHdrMqlChange);
+  // Deliver HI_IB_HOST_CAPS (20) strictly before bd_init_gpu so caps are visible on frame 0.
+  if (wasmAlive()) withWasm(() => app.notify(HOST_EXT_BIN, 0, encodeHostCapsFrame()));
+  if (wasmAlive()) withWasm(() => app.ex.bd_init_gpu(app.handle, rhi.backend, rhi.maxTexDim));
+  telemId = win.setInterval(() => { void sendTelemetry(); }, 5000);
   if (doc.fonts?.status === "loaded" && doc.fonts?.check?.('400 12px "Inter"') !== false) enqueue(HOST_FONTS_READY, "1");
   if (win.__bdDesktop) sendExt({ op: "host.env", desktop: true });
   if (doc.hasFocus?.()) sendExt({ op: "win.focus" });
@@ -968,11 +1929,19 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     clearBgFrame();
     if (settleTimer) win.clearTimeout(settleTimer);
     if (tickId) win.clearInterval(tickId);
+    if (telemId) win.clearInterval(telemId);
     if (fontsTimer) win.clearTimeout(fontsTimer);
     if (swTimer) win.clearTimeout(swTimer);
     dragCleanup?.(); ro?.disconnect(); talksObs?.disconnect(); cleanups.forEach((fn) => fn());
     mlP?.then((m) => m?.dispose?.()).catch(noop);
-    for (const s of [rhi, img, text, net, storage]) s?.destroy();
+    catalogJobs.clear();
+    for (const buf of secrets.values()) buf.fill(0);
+    secrets.clear();
+    hostBufs.clear();
+    void catalogShim?.destroy?.();
+    void fileHost?.destroy?.();
+    hdrMql?.removeEventListener?.("change", onHdrMqlChange);
+    for (const s of [workerPool, scratch, rhi, img, text, net, storage]) s?.destroy?.();
     pairBc?.close();
     app?.close();
   } };

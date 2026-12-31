@@ -2,6 +2,14 @@
 // All probing, hashing, mip pyramids, UV math, and LRU eviction live in pkg/render/images.blood.
 import { createImgWorkerCore } from "./bd-img-worker.js";
 
+function isLocalBlobOrDataUrl(raw) {
+  if (typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return false;
+  const lo = s.toLowerCase();
+  return lo.startsWith("blob:") || lo.startsWith("data:image/");
+}
+
 function toBlob(raw) {
   if (!raw) return null;
   if (typeof Blob !== "undefined" && raw instanceof Blob) return raw;
@@ -133,7 +141,29 @@ export function createImgHost({ onHeader, onDecoded, onRgba, onMissing, loadBlob
         if (destroyed || (p && pending.get(hash) !== p)) return false;
         if (blobs.has(hash)) return true;
         if (b) { blobs.set(hash, b); const d = waitFor(hash); post({ type: "put", hash, blob: b }); return await d; }
-        if (url) { const d = waitFor(hash); post({ type: "fetch", hash, url }); return await d; }
+        if (url) {
+          // WORKER_CSP restricts dedicated workers to connect-src 'self', so resolve
+          // blob: and data:image/ URLs on the main thread and post the Blob instead.
+          if (isLocalBlobOrDataUrl(url)) {
+            let fb = null;
+            try {
+              const res = await fetch(url.trim());
+              if (res.ok) fb = await res.blob();
+            } catch { fb = null; }
+            if (destroyed || (p && pending.get(hash) !== p)) return false;
+            if (blobs.has(hash)) return true;
+            if (fb) {
+              blobs.set(hash, fb);
+              persist(hash, fb);
+              const d = waitFor(hash);
+              post({ type: "put", hash, blob: fb });
+              return await d;
+            }
+            onMissing?.(hash);
+            return false;
+          }
+          const d = waitFor(hash); post({ type: "fetch", hash, url }); return await d;
+        }
         onMissing?.(hash);
         return false;
       } finally { done = true; if (p && pending.get(hash) === p) pending.delete(hash); }

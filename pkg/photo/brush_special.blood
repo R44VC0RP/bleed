@@ -1,0 +1,2631 @@
+/// Specialized paint and retouch brushes (W4.4):
+/// - Mixer brush with 2D pickup well and fixed `mix(well, C, wet * mix_rate)` (B-M11)
+/// - 5-slot Clone Source bank and `CloneSessionV2` (aligned/non-aligned, angle/scale/flip, `sample_all`)
+/// - History brush (from CoW snapshot `TileSurface` / `TileSurfaceV2`, incl. stylized modes)
+/// - Pattern stamp (aligned/non-aligned, impressionist, `TileSurface` / `TileSurfaceV2`)
+/// - Eraser, Background eraser (contiguous/discontiguous/find-edges + `protect_fg` + unmix), Magic eraser
+/// - Color-replacement / Recolor brush (Hue/Saturation/Color/Luminosity, Oklab gating)
+/// - Selection brush and Adjustment brush (mask painting, optional edge-aware `auto_mask`)
+namespace photo
+
+/// Number of independent Clone Source slots.
+pub const CLONE_SLOT_COUNT: u64 = 5u64
+/// Maximum side length of the 2D Mixer Brush reservoir well (`256x256` RGBA f32 = 1 MiB).
+pub const MAX_MIXER_WELL_DIM: u32 = 256u32
+/// Maximum pixels in a single contiguous/find-edges dab BFS (512x512).
+pub const MAX_SPECIAL_BFS_PX: u64 = 262_144u64
+/// Maximum pixels processed by a single `magic_erase` call (16 MP).
+pub const MAX_MAGIC_ERASE_PX: u64 = 16_777_216u64
+
+/// Layer-stack sampling scope shared by Mixer, Clone, Magic Eraser, and Heal.
+@derive(Copy, Eq, Show)
+pub enum SampleScope {
+    Current
+    CurrentAndBelow
+    All
+    AllNoAdjust
+}
+
+/// Target-color sampling mode for Background Eraser and Recolor Brush.
+@derive(Copy, Eq, Show)
+pub enum SampleMode {
+    Continuous
+    Once
+    BgSwatch
+}
+
+/// Spatial connectivity gate for Background Eraser and Recolor Brush.
+@derive(Copy, Eq, Show)
+pub enum EraseLimits {
+    Discontiguous
+    Contiguous
+    FindEdges
+}
+
+// ============================================================================
+// Shared internal helpers (sparse f32 stroke alpha, Oklab, BFS limit mask)
+// ============================================================================
+
+priv struct BsAlphaBuf {
+    slots: Vec<Vec<f32>>
+    map: Map<u64, u64>
+}
+
+priv fn bs_alpha_new() -> BsAlphaBuf {
+    BsAlphaBuf { slots: [], map: Map.new<u64, u64>() }
+}
+
+priv fn bs_alpha_clear(mut b: BsAlphaBuf) {
+    b.slots.clear()
+    b.map.clear()
+}
+
+priv fn bs_alpha_slot(mut b: BsAlphaBuf, k: u64) -> u64 {
+    if b.map.lookup(k) is .Some(i) { return i }
+    let i = b.slots.len()
+    b.slots.push(Vec.filled(TILE_PIXELS, 0.0f32))
+    b.map.insert(k, i)
+    i
+}
+
+priv fn bs_alpha_accum(mut b: BsAlphaBuf, si: u64, mo: u64, w: f32, has_op_dyn: bool, cap: f32) -> (bool, f32) {
+    let old = b.slots[si][mo]
+    let grown = clamp01_f32(old + (1.0f32 - old) * clamp01_f32(w))
+    let nw = if has_op_dyn {
+        let c = clamp01_f32(cap)
+        let cand = if grown < c { grown } else { c }
+        if cand > old { cand } else { old }
+    } else {
+        grown
+    }
+    if nw <= old + 1.0e-6f32 { return (false, old) }
+    b.slots[si][mo] = nw
+    (true, nw)
+}
+
+priv fn bs_oklab_dist(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+    let dl = a.0 - b.0
+    let da = a.1 - b.1
+    let db = a.2 - b.2
+    std.f32.sqrt(dl * dl + da * da + db * db)
+}
+
+priv fn bs_color_to_oklab(c: geom.Color) -> (f32, f32, f32) {
+    rgb_to_oklab_f32(c.r8(), c.g8(), c.b8())
+}
+
+priv fn bs_luma_u8(rgba: [u8], w: u64, h: u64, x: i32, y: i32) -> f32 {
+    let cx = if x < 0i32 { 0u64 } else if x.to_u64() >= w { w - 1u64 } else { x.to_u64() }
+    let cy = if y < 0i32 { 0u64 } else if y.to_u64() >= h { h - 1u64 } else { y.to_u64() }
+    let o = (cy * w + cx) * 4u64
+    (0.299f32 * rgba[o].to_f32() + 0.587f32 * rgba[o + 1u64].to_f32() + 0.114f32 * rgba[o + 2u64].to_f32()) * INV_255_F32
+}
+
+priv fn bs_sobel_luma(rgba: [u8], w: u64, h: u64, x: i32, y: i32) -> f32 {
+    let tl = bs_luma_u8(rgba, w, h, x - 1i32, y - 1i32)
+    let tc = bs_luma_u8(rgba, w, h, x, y - 1i32)
+    let tr = bs_luma_u8(rgba, w, h, x + 1i32, y - 1i32)
+    let ml = bs_luma_u8(rgba, w, h, x - 1i32, y)
+    let mr = bs_luma_u8(rgba, w, h, x + 1i32, y)
+    let bl = bs_luma_u8(rgba, w, h, x - 1i32, y + 1i32)
+    let bc = bs_luma_u8(rgba, w, h, x, y + 1i32)
+    let br = bs_luma_u8(rgba, w, h, x + 1i32, y + 1i32)
+    let gx = (tr + 2.0f32 * mr + br) - (tl + 2.0f32 * ml + bl)
+    let gy = (bl + 2.0f32 * bc + br) - (tl + 2.0f32 * tc + tr)
+    std.f32.hypot(gx, gy) * 0.25f32
+}
+
+/// Iterative 4-neighbor BFS reachability mask inside a dab ROI for `Contiguous`
+/// and `FindEdges` (returns empty `Vec` for `Discontiguous`).
+priv fn bs_build_limit_mask(
+    rgba: [u8],
+    w: u32,
+    h: u32,
+    seed_x: i32,
+    seed_y: i32,
+    target_lab: (f32, f32, f32),
+    tol: f32,
+    limits: EraseLimits,
+    edge_thresh: f32,
+) -> Result<Vec<u8>, BrushError> {
+    if limits is .Discontiguous { return .Ok([]) }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n > MAX_SPECIAL_BFS_PX { return .Err(.BudgetExceeded) }
+    let vis = Vec.zeroed_u8(n)
+    if seed_x < 0i32 || seed_y < 0i32 || seed_x >= w.to_i32() || seed_y >= h.to_i32() {
+        return .Ok(move vis)
+    }
+    let si = seed_y.to_u64() * wu + seed_x.to_u64()
+    let so = si * 4u64
+    let sd = bs_oklab_dist(rgb_to_oklab_f32(rgba[so], rgba[so + 1u64], rgba[so + 2u64]), target_lab)
+    if sd > tol { return .Ok(move vis) }
+    let check_edge = limits is .FindEdges
+    let eth = safe_clamp_f32(edge_thresh, 0.01f32, 2.0f32, 0.25f32)
+    let q: Vec<u32> = Vec.with_capacity(if n < 4096u64 { n } else { 4096u64 })
+    vis[si] = 1u8
+    q.push(si.to_u32())
+    let head: u64 = 0u64
+    while head < q.len() {
+        let cur = q[head].to_u64()
+        head += 1u64
+        let cx = (cur % wu).to_i32()
+        let cy = (cur / wu).to_i32()
+        let dxs: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
+        let dys: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let nx = cx + dxs[k]
+            let ny = cy + dys[k]
+            if nx >= 0i32 && ny >= 0i32 && nx < w.to_i32() && ny < h.to_i32() {
+                let ni = ny.to_u64() * wu + nx.to_u64()
+                if vis[ni] == 0u8 {
+                    let no = ni * 4u64
+                    let dist = bs_oklab_dist(rgb_to_oklab_f32(rgba[no], rgba[no + 1u64], rgba[no + 2u64]), target_lab)
+                    let ok_edge = !check_edge || bs_sobel_luma(rgba, wu, hu, nx, ny) <= eth
+                    if dist <= tol && ok_edge {
+                        vis[ni] = 1u8
+                        q.push(ni.to_u32())
+                    } else {
+                        vis[ni] = 2u8 // visited & rejected
+                    }
+                }
+            }
+            k += 1u64
+        }
+    }
+    .Ok(move vis)
+}
+
+
+priv fn bs_v1_sample_clamped(s: TileSurface, arena: TileArena, x: f64, y: f64) -> (f32, f32, f32, f32) {
+    if s.width == 0u32 || s.height == 0u32 || !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let fx = x - 0.5f64
+    let fy = y - 0.5f64
+    let x0f = std.f64.floor(fx)
+    let y0f = std.f64.floor(fy)
+    let tx = (fx - x0f).to_f32()
+    let ty = (fy - y0f).to_f32()
+    let wm = s.width.to_i32() - 1i32
+    let hm = s.height.to_i32() - 1i32
+    let ix0 = if x0f < 0.0f64 { 0i32 } else if x0f > wm.to_f64() { wm } else { x0f.to_i32() }
+    let iy0 = if y0f < 0.0f64 { 0i32 } else if y0f > hm.to_f64() { hm } else { y0f.to_i32() }
+    let ix1 = if ix0 < wm { ix0 + 1i32 } else { wm }
+    let iy1 = if iy0 < hm { iy0 + 1i32 } else { hm }
+    let p00 = s.get_px(arena, ix0, iy0)
+    let p10 = s.get_px(arena, ix1, iy0)
+    let p01 = s.get_px(arena, ix0, iy1)
+    let p11 = s.get_px(arena, ix1, iy1)
+    let w00 = (1.0f32 - tx) * (1.0f32 - ty)
+    let w10 = tx * (1.0f32 - ty)
+    let w01 = (1.0f32 - tx) * ty
+    let w11 = tx * ty
+    let a00 = u8_to_f32(p00.3); let a10 = u8_to_f32(p10.3)
+    let a01 = u8_to_f32(p01.3); let a11 = u8_to_f32(p11.3)
+    let a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11
+    if a <= ALPHA_EPS_F32 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let pr = u8_to_f32(p00.0) * a00 * w00 + u8_to_f32(p10.0) * a10 * w10 + u8_to_f32(p01.0) * a01 * w01 + u8_to_f32(p11.0) * a11 * w11
+    let pg = u8_to_f32(p00.1) * a00 * w00 + u8_to_f32(p10.1) * a10 * w10 + u8_to_f32(p01.1) * a01 * w01 + u8_to_f32(p11.1) * a11 * w11
+    let pb = u8_to_f32(p00.2) * a00 * w00 + u8_to_f32(p10.2) * a10 * w10 + u8_to_f32(p01.2) * a01 * w01 + u8_to_f32(p11.2) * a11 * w11
+    let inv = 1.0f32 / a
+    (clamp01_f32(pr * inv), clamp01_f32(pg * inv), clamp01_f32(pb * inv), clamp01_f32(a))
+}
+
+priv fn bs_capture_v1(mut undo: TileUndo, mut saved_map: Map<u64, u64>, s: TileSurface, mut arena: TileArena, tx: i32, ty: i32) -> TileHandle {
+    let k = tile_key(tx, ty)
+    if saved_map.lookup(k) is .Some(i) { return undo.saved[i].handle }
+    let i = undo.saved.len()
+    undo.capture_tile(s, mut arena, tx, ty)
+    saved_map.insert(k, i)
+    undo.saved[i].handle
+}
+
+priv fn bs_capture_v2(mut tx_v2: TileTxV2, mut saved_map: Map<u64, u64>, s: TileSurfaceV2, mut arena: TileArena, tx: i32, ty: i32) -> TileHandle {
+    let k = tile_key(tx, ty)
+    if saved_map.lookup(k) is .Some(i) { return tx_v2.saved[i].handle }
+    let i = tx_v2.saved.len()
+    tx_v2.capture_tile(s, mut arena, tx, ty)
+    saved_map.insert(k, i)
+    tx_v2.saved[i].handle
+}
+
+// ============================================================================
+// 1. Mixer Brush (B-M11: D = mix(well, C, wet * mix_rate))
+// ============================================================================
+
+/// Computes the Mixer Brush deposit color `D = mix(well, C, wet * mix_rate)` (B-M11).
+/// - `wet == 0` or `mix_rate == 0` returns `well` (100% reservoir).
+/// - `wet == 1` and `mix_rate == 1` returns `canvas` (100% canvas).
+/// Uses premultiplied-alpha interpolation so mixing over transparent pixels
+/// never introduces dark fringes; identical to linear RGB lerp when both are opaque.
+pub fn mixer_deposit_rgba(
+    well: (f32, f32, f32, f32),
+    canvas: (f32, f32, f32, f32),
+    wet: f32,
+    mix_rate: f32,
+) -> (f32, f32, f32, f32) {
+    let t = clamp01_f32(clamp01_f32(wet) * clamp01_f32(mix_rate))
+    let wr = f32_sanitize(well.0); let wg = f32_sanitize(well.1); let wb = f32_sanitize(well.2); let wa = clamp01_f32(well.3)
+    let cr = f32_sanitize(canvas.0); let cg = f32_sanitize(canvas.1); let cb = f32_sanitize(canvas.2); let ca = clamp01_f32(canvas.3)
+    if t <= 0.0f32 { return (wr, wg, wb, wa) }
+    if t >= 1.0f32 { return (cr, cg, cb, ca) }
+    let it = 1.0f32 - t
+    let oa = wa * it + ca * t
+    if oa <= ALPHA_EPS_F32 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let inv = 1.0f32 / oa
+    (
+        f32_sanitize((wr * wa * it + cr * ca * t) * inv),
+        f32_sanitize((wg * wa * it + cg * ca * t) * inv),
+        f32_sanitize((wb * wa * it + cb * ca * t) * inv),
+        clamp01_f32(oa),
+    )
+}
+
+@derive(Copy, Eq, Show)
+pub struct MixerSettings {
+    /// Canvas wetness / pickup in `[0, 1]`.
+    pub wet: f32 = 0.5f32
+    /// Reservoir load amount in `[0, 1]` (`1.0` = no per-dab decay).
+    pub load: f32 = 0.5f32
+    /// Ratio of canvas paint to reservoir paint in `[0, 1]` (`1.0` = all canvas at `wet=1`).
+    pub mix_rate: f32 = 0.5f32
+    /// Additional Mixer flow multiplier in `[0, 1]`.
+    pub flow: f32 = 1.0f32
+    pub auto_load: bool = true
+    pub auto_clean: bool = false
+    pub load_solid_only: bool = false
+    pub sample_all: bool = false
+    pub scope: SampleScope = .Current
+}
+
+/// 2D straight-alpha RGBA `f32` paint reservoir well (`1..=256` px square).
+@derive(Eq, Show)
+pub struct MixerWell {
+    pub dim: u32
+    pub data: Vec<f32>
+    pub loaded: bool
+    pub load_rem: f32
+}
+
+priv fn bs_well_dim_for_size(size: f32) -> u32 {
+    let s = safe_clamp_f32(std.f32.round(size), 1.0f32, MAX_MIXER_WELL_DIM.to_f32(), 24.0f32).to_u32()
+    if s < 1u32 { 1u32 } else if s > MAX_MIXER_WELL_DIM { MAX_MIXER_WELL_DIM } else { s }
+}
+
+pub fn MixerWell.new(dim: u32) -> MixerWell {
+    let d = if dim < 1u32 { 1u32 } else if dim > MAX_MIXER_WELL_DIM { MAX_MIXER_WELL_DIM } else { dim }
+    MixerWell { dim: d, data: Vec.filled(d.to_u64() * d.to_u64() * 4u64, 0.0f32), loaded: false, load_rem: 0.0f32 }
+}
+
+pub fn MixerWell.for_brush_size(size: f32) -> MixerWell {
+    MixerWell.new(bs_well_dim_for_size(size))
+}
+
+pub fn MixerWell.clean(mut w: MixerWell) {
+    for i in 0u64..w.data.len() { w.data[i] = 0.0f32 }
+    w.loaded = false
+    w.load_rem = 0.0f32
+}
+
+pub fn MixerWell.is_clean(w: MixerWell) -> bool { !w.loaded }
+
+pub fn MixerWell.load_solid(mut w: MixerWell, c: geom.Color, load: f32 = 1.0f32) {
+    let r = f32_sanitize(c.r); let g = f32_sanitize(c.g); let b = f32_sanitize(c.b); let a = clamp01_f32(c.a)
+    let n = w.dim.to_u64() * w.dim.to_u64()
+    for i in 0u64..n {
+        let o = i * 4u64
+        w.data[o] = r; w.data[o + 1u64] = g; w.data[o + 2u64] = b; w.data[o + 3u64] = a
+    }
+    w.loaded = true
+    w.load_rem = clamp01_f32(load)
+}
+
+/// Loads the 2D reservoir well by sampling a `TileSurface` around `(cx, cy)`.
+pub fn MixerWell.load_from_surface(
+    mut w: MixerWell,
+    mut arena: TileArena,
+    s: TileSurface,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    solid_only: bool = false,
+    load: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    if !br_coord_ok(cx, cy) || s.width == 0u32 || s.height == 0u32 { return .Err(.InvalidInput) }
+    let r = geom.clamp_f64(geom.finite_or(radius, 12.0f64), 0.5f64, 2500.0f64)
+    let bb = br_clip_surface(br_dab_bounds(cx, cy, r), s.width, s.height)
+    if !bb.is_empty() { bv_check_res(s.ensure_resident(mut arena, bb, 0u8))? }
+    if solid_only {
+        let c = bs_v1_sample_clamped(s, arena, cx, cy)
+        w.load_solid(geom.Color { r: c.0, g: c.1, b: c.2, a: c.3 }, load)
+        return .Ok(())
+    }
+    let du = w.dim.to_u64()
+    let df = w.dim.to_f64()
+    for y in 0u64..du {
+        let ny = ((y.to_f64() + 0.5f64) / df) * 2.0f64 - 1.0f64
+        for x in 0u64..du {
+            let nx = ((x.to_f64() + 0.5f64) / df) * 2.0f64 - 1.0f64
+            let c = bs_v1_sample_clamped(s, arena, cx + nx * r, cy + ny * r)
+            let o = (y * du + x) * 4u64
+            w.data[o] = c.0; w.data[o + 1u64] = c.1; w.data[o + 2u64] = c.2; w.data[o + 3u64] = c.3
+        }
+    }
+    w.loaded = true
+    w.load_rem = clamp01_f32(load)
+    .Ok(())
+}
+
+/// Bilinearly samples the 2D well at UV `(u, v)` in `[0, 1]^2`.
+pub fn MixerWell.sample(w: MixerWell, u: f32, v: f32) -> (f32, f32, f32, f32) {
+    if !w.loaded || w.dim == 0u32 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let du = w.dim.to_u64()
+    let df = w.dim.to_f32()
+    let fx = clamp01_f32(u) * df - 0.5f32
+    let fy = clamp01_f32(v) * df - 0.5f32
+    let x0f = std.f32.floor(fx); let y0f = std.f32.floor(fy)
+    let tx = fx - x0f; let ty = fy - y0f
+    let dm = (du - 1u64).to_i32()
+    let x0 = (if x0f < 0.0f32 { 0i32 } else if x0f.to_i32() > dm { dm } else { x0f.to_i32() }).to_u64()
+    let y0 = (if y0f < 0.0f32 { 0i32 } else if y0f.to_i32() > dm { dm } else { y0f.to_i32() }).to_u64()
+    let x1 = if x0 + 1u64 < du { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < du { y0 + 1u64 } else { y0 }
+    let o00 = (y0 * du + x0) * 4u64; let o10 = (y0 * du + x1) * 4u64
+    let o01 = (y1 * du + x0) * 4u64; let o11 = (y1 * du + x1) * 4u64
+    let w00 = (1.0f32 - tx) * (1.0f32 - ty); let w10 = tx * (1.0f32 - ty)
+    let w01 = (1.0f32 - tx) * ty; let w11 = tx * ty
+    (
+        w.data[o00] * w00 + w.data[o10] * w10 + w.data[o01] * w01 + w.data[o11] * w11,
+        w.data[o00 + 1u64] * w00 + w.data[o10 + 1u64] * w10 + w.data[o01 + 1u64] * w01 + w.data[o11 + 1u64] * w11,
+        w.data[o00 + 2u64] * w00 + w.data[o10 + 2u64] * w10 + w.data[o01 + 2u64] * w01 + w.data[o11 + 2u64] * w11,
+        w.data[o00 + 3u64] * w00 + w.data[o10 + 3u64] * w10 + w.data[o01 + 3u64] * w01 + w.data[o11 + 3u64] * w11,
+    )
+}
+
+priv fn bs_well_update(mut w: MixerWell, pickup: [f32], wet_eff: f32, load_setting: f32) {
+    let n = w.dim.to_u64() * w.dim.to_u64()
+    if wet_eff > 0.0f32 && pickup.len() >= n * 4u64 {
+        if !w.loaded {
+            for i in 0u64..(n * 4u64) { w.data[i] = pickup[i] }
+            w.loaded = true
+            w.load_rem = if load_setting > 0.0f32 { clamp01_f32(load_setting) } else { clamp01_f32(wet_eff) }
+            return
+        }
+        for i in 0u64..n {
+            let o = i * 4u64
+            let wc = (w.data[o], w.data[o + 1u64], w.data[o + 2u64], w.data[o + 3u64])
+            let cc = (pickup[o], pickup[o + 1u64], pickup[o + 2u64], pickup[o + 3u64])
+            let nw = mixer_deposit_rgba(wc, cc, wet_eff, 0.5f32)
+            w.data[o] = nw.0; w.data[o + 1u64] = nw.1; w.data[o + 2u64] = nw.2; w.data[o + 3u64] = nw.3
+        }
+    }
+    let ld = clamp01_f32(load_setting)
+    if ld < 1.0f32 {
+        w.load_rem = clamp01_f32(w.load_rem * (1.0f32 - (1.0f32 - ld) * 0.02f32))
+    }
+}
+
+/// Interactive Mixer Brush session (`TileSurface` and `TileSurfaceV2`).
+pub struct MixerSession {
+    pub spec: BrushSpec
+    pub settings: MixerSettings
+    pub fg: geom.Color
+    pub well: MixerWell
+    pub stream: DabStream
+    priv kind: u8 // 0=idle, 1=v1, 2=v2
+    priv undo: TileUndo
+}
+
+pub fn MixerSession.new(spec: BrushSpec, settings: MixerSettings, fg: geom.Color, seed: u32 = 0x3141_5926u32) -> MixerSession {
+    let well = MixerWell.for_brush_size(spec.size)
+    if settings.auto_load { well.load_solid(fg, settings.load) }
+    MixerSession {
+        spec: spec.clone_spec(),
+        settings,
+        fg,
+        well: move well,
+        stream: DabStream.new(seed),
+        kind: 0u8,
+        undo: TileUndo.empty(false),
+    }
+}
+
+pub fn MixerSession.release(mut ms: MixerSession, mut arena: TileArena) {
+    ms.undo.release(mut arena)
+    ms.stream.active = false
+    ms.kind = 0u8
+}
+
+priv fn bs_mixer_stamp_v1(
+    mut ms: MixerSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sample_src: Option<TileSurface>,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    dabs: [DabDesc],
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    let use_ext = ms.settings.sample_all && sample_src is .Some
+    let du = ms.well.dim.to_u64()
+    let df = ms.well.dim.to_f64()
+    let pickup: Vec<f32> = []
+    for di in 0u64..dabs.len() {
+        let dab = dabs[di]
+        if (dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(ms.spec, dab, lib, s.width, s.height)
+        if bounds.is_empty() { continue }
+        bv_check_res(s.ensure_resident(mut arena, bounds, 0u8))?
+        if use_ext && sample_src is .Some(es) {
+            let eb = br_clip_surface(bounds, es.width, es.height)
+            if !eb.is_empty() { bv_check_res(es.ensure_resident(mut arena, eb, 0u8))? }
+        }
+        if sel is .Some(sm) { bv_check_res(sm.ensure_resident(mut arena, bounds, 0u8))? }
+        let (wet_eff, mix_eff) = eval_mixer_dynamics(
+            ms.spec, sample, ms.stream.seed, dab.pad,
+            ms.stream.dir_rad, ms.stream.init_dir_rad,
+            ms.settings.wet, ms.settings.mix_rate,
+        )
+        // Snapshot pre-dab canvas into pickup grid for order-independent well update.
+        if wet_eff > 0.0f32 {
+            if pickup.len() != du * du * 4u64 { pickup = Vec.filled(du * du * 4u64, 0.0f32) }
+            for wy in 0u64..du {
+                let ny = (((wy.to_f64() + 0.5f64) / df) * 2.0f64 - 1.0f64) * dab.ry.to_f64()
+                for wx in 0u64..du {
+                    let nx = (((wx.to_f64() + 0.5f64) / df) * 2.0f64 - 1.0f64) * dab.rx.to_f64()
+                    let sx = dab.x.to_f64() + nx * dab.cos_a.to_f64() - ny * dab.sin_a.to_f64()
+                    let sy = dab.y.to_f64() + nx * dab.sin_a.to_f64() + ny * dab.cos_a.to_f64()
+                    let c = if use_ext && sample_src is .Some(es) {
+                        bs_v1_sample_clamped(es, arena, sx, sy)
+                    } else {
+                        bs_v1_sample_clamped(s, arena, sx, sy)
+                    }
+                    let o = (wy * du + wx) * 4u64
+                    pickup[o] = c.0; pickup[o + 1u64] = c.1; pickup[o + 2u64] = c.2; pickup[o + 3u64] = c.3
+                }
+            }
+        }
+        let flow_w = clamp01_f32(dab.flow) * clamp01_f32(ms.settings.flow) * clamp01_f32(ms.spec.opacity) * ms.well.load_rem
+        if ms.well.loaded && flow_w > 1.0e-6f32 {
+            let (tx0, ty0, tx1, ty1) = tl_rect_tile_span(bounds)
+            let rx0 = bounds.x.to_i64(); let ry0 = bounds.y.to_i64()
+            let rx1 = rx0 + bounds.w.to_i64(); let ry1 = ry0 + bounds.h.to_i64()
+            let ty = ty0
+            while ty <= ty1 {
+                let t_y0 = ty.to_i64() * 256i64
+                let iy0 = if ry0 > t_y0 { ry0 } else { t_y0 }
+                let iy1 = if ry1 < t_y0 + 256i64 { ry1 } else { t_y0 + 256i64 }
+                let tx = tx0
+                while tx <= tx1 {
+                    let k = tile_key(tx, ty)
+                    let (sel_rl, skip) = bv_sel_read_loc(arena, sel, k)
+                    if !skip {
+                        let t_x0 = tx.to_i64() * 256i64
+                        let ix0 = if rx0 > t_x0 { rx0 } else { t_x0 }
+                        let ix1 = if rx1 < t_x0 + 256i64 { rx1 } else { t_x0 + 256i64 }
+                        ms.undo.capture_tile(s, mut arena, tx, ty)
+                        let tidx = match s.try_ensure_tile(mut arena, tx, ty) { .Ok(i) => i, .Err(f) => return .Err(.Tile(f)) }
+                        let wl = s.make_tile_writable(mut arena, tidx)
+                        if !wl.is_valid() { return .Err(.Tile(.NotLiveRef)) }
+                        let wrote = false
+                        let py = iy0
+                        while py < iy1 {
+                            let py_i = py.to_i32(); let ly = (py - t_y0).to_u64()
+                            let px = ix0
+                            while px < ix1 {
+                                let mo = ly * 256u64 + (px - t_x0).to_u64()
+                                let sv = arena.get_u8(sel_rl, mo)
+                                if sv > 0u8 {
+                                    let px_i = px.to_i32()
+                                    let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px_i, py_i, pix_cx, pix_cy)
+                                    let ea = clamp01_f32(ta * flow_w * u8_to_f32(sv))
+                                    if ea > 1.0e-6f32 {
+                                        let dx = px_i.to_f32() + 0.5f32 - dab.x
+                                        let dy = py_i.to_f32() + 0.5f32 - dab.y
+                                        let u = (dx * dab.cos_a + dy * dab.sin_a) / dab.rx * 0.5f32 + 0.5f32
+                                        let v = (-dx * dab.sin_a + dy * dab.cos_a) / dab.ry * 0.5f32 + 0.5f32
+                                        let wc = ms.well.sample(u, v)
+                                        let off = mo * 4u64
+                                        let (dr, dg, db, da) = arena.get_rgba8_w(wl, off)
+                                        let dst_f = (u8_to_f32(dr), u8_to_f32(dg), u8_to_f32(db), u8_to_f32(da))
+                                        let cc = if use_ext && sample_src is .Some(es) {
+                                            let ep = es.get_px(arena, px_i, py_i)
+                                            (u8_to_f32(ep.0), u8_to_f32(ep.1), u8_to_f32(ep.2), u8_to_f32(ep.3))
+                                        } else {
+                                            dst_f
+                                        }
+                                        let dep = mixer_deposit_rgba(wc, cc, wet_eff, mix_eff)
+                                        let (or_, og_, ob_, oa_) = composite_paint_f32(
+                                            ms.spec.blend, dst_f.0, dst_f.1, dst_f.2, dst_f.3,
+                                            dep.0, dep.1, dep.2, dep.3, ea, dab.seed,
+                                            ms.spec.lock_transparent, ms.spec.chan_mask, ms.spec.blend_math, .U8,
+                                        )
+                                        arena.set_rgba8(wl, off, f32_to_u8(or_), f32_to_u8(og_), f32_to_u8(ob_), f32_to_u8(oa_))
+                                        wrote = true
+                                    }
+                                }
+                                px += 1i64
+                            }
+                            py += 1i64
+                        }
+                        if wrote { s.mark_dirty(tx, ty) }
+                    }
+                    if tx == std.i32.MAX { break }
+                    tx += 1i32
+                }
+                if ty == std.i32.MAX { break }
+                ty += 1i32
+            }
+        }
+        bs_well_update(mut ms.well, pickup.view_of(), wet_eff, ms.settings.load)
+    }
+    .Ok(())
+}
+
+pub fn MixerSession.start(
+    mut ms: MixerSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sample_src: Option<TileSurface>,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    ms.release(mut arena)
+    if ms.settings.auto_clean { ms.well.clean() }
+    if ms.settings.auto_load { ms.well.load_solid(ms.fg, ms.settings.load) }
+    ms.kind = 1u8
+    ms.undo = TileUndo.begin(s)
+    let dabs = ms.stream.start(ms.spec, ms.fg, ms.fg, sample)
+    bs_mixer_stamp_v1(mut ms, mut arena, mut s, sample_src, sel, lib, dabs.view_of(), sample)
+}
+
+pub fn MixerSession.move_to(
+    mut ms: MixerSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sample_src: Option<TileSurface>,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    if ms.kind != 1u8 { return .Err(.Inactive) }
+    let dabs = ms.stream.push(ms.spec, ms.fg, ms.fg, sample, zoom)
+    bs_mixer_stamp_v1(mut ms, mut arena, mut s, sample_src, sel, lib, dabs.view_of(), sample)
+}
+
+pub fn MixerSession.finish(
+    mut ms: MixerSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sample_src: Option<TileSurface>,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+) -> Result<TileUndo, BrushError> {
+    if ms.kind != 1u8 { return .Err(.Inactive) }
+    let dabs = ms.stream.flush(ms.spec, ms.fg, ms.fg, ms.spec.smooth_catchup_end)
+    let last = ms.stream.raw
+    bs_mixer_stamp_v1(mut ms, mut arena, mut s, sample_src, sel, lib, dabs.view_of(), last)?
+    ms.kind = 0u8
+    ms.stream.active = false
+    let u = std.mem.replace(mut ms.undo, TileUndo.empty(false))
+    u.commit_diff(s, mut arena)
+    .Ok(move u)
+}
+
+pub fn MixerSession.cancel(mut ms: MixerSession, mut arena: TileArena, mut s: TileSurface) {
+    if ms.kind == 1u8 {
+        let r = ms.undo.apply_swap(mut s, mut arena)
+        r.release(mut arena)
+    }
+    ms.release(mut arena)
+}
+
+// ============================================================================
+// 2. 5-Slot Clone Source Bank & CloneSessionV2
+// ============================================================================
+
+/// Scale, rotation, and flip transform for a `CloneSource` slot.
+@derive(Copy, Eq, Show)
+pub struct CloneTransform {
+    pub scale_x: f32 = 1.0f32
+    pub scale_y: f32 = 1.0f32
+    pub angle_deg: f32 = 0.0f32
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+}
+
+/// One of the 5 Clone Source slots (shared by Clone Stamp and Healing Brush v2).
+@derive(Eq, Show)
+pub struct CloneSource {
+    pub doc_id: u64 = 0u64
+    pub node_id: u64 = 0u64
+    pub surface_id: u64 = 0u64
+    pub x: f64 = 0.0f64
+    pub y: f64 = 0.0f64
+    pub scale_x: f32 = 1.0f32
+    pub scale_y: f32 = 1.0f32
+    pub angle_deg: f32 = 0.0f32
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    pub aligned: bool = true
+    pub set: bool = false
+    /// Saved destination anchor for `aligned == true` across strokes.
+    pub has_anchor: bool = false
+    pub anchor_x: f64 = 0.0f64
+    pub anchor_y: f64 = 0.0f64
+}
+
+pub fn CloneSource.copy_of(cs: CloneSource) -> CloneSource {
+    CloneSource {
+        doc_id: cs.doc_id, node_id: cs.node_id, surface_id: cs.surface_id,
+        x: cs.x, y: cs.y, scale_x: cs.scale_x, scale_y: cs.scale_y,
+        angle_deg: cs.angle_deg, flip_x: cs.flip_x, flip_y: cs.flip_y,
+        aligned: cs.aligned, set: cs.set, has_anchor: cs.has_anchor,
+        anchor_x: cs.anchor_x, anchor_y: cs.anchor_y,
+    }
+}
+
+/// Maps a destination canvas coordinate `(dst_x, dst_y)` to its transformed
+/// source coordinate relative to stroke anchor `(origin_x, origin_y)`.
+pub fn CloneSource.map_dst_to_src(
+    cs: CloneSource,
+    dst_x: f64,
+    dst_y: f64,
+    origin_x: f64,
+    origin_y: f64,
+) -> (f64, f64) {
+    let dx = dst_x - origin_x
+    let dy = dst_y - origin_y
+    let ang = safe_clamp_f32(cs.angle_deg, -36000.0f32, 36000.0f32, 0.0f32).to_f64() * geom.DEG_TO_RAD
+    let (sn, co) = std.f64.sin_cos(ang)
+    let rx = dx * co + dy * sn
+    let ry = -dx * sn + dy * co
+    let sx_abs = safe_clamp_f32(std.f32.abs(cs.scale_x), 0.01f32, 100.0f32, 1.0f32).to_f64()
+    let sy_abs = safe_clamp_f32(std.f32.abs(cs.scale_y), 0.01f32, 100.0f32, 1.0f32).to_f64()
+    let sx = if cs.flip_x { -sx_abs } else { sx_abs }
+    let sy = if cs.flip_y { -sy_abs } else { sy_abs }
+    (cs.x + rx / sx, cs.y + ry / sy)
+}
+
+/// Computes the source-space AABB covering all 4 corners of `dst_rect` (padded by 2 px).
+pub fn CloneSource.src_bounds_for_dst(cs: CloneSource, dst_rect: IRect, origin_x: f64, origin_y: f64) -> IRect {
+    if dst_rect.is_empty() { return IRect.empty() }
+    let x0 = dst_rect.x.to_f64(); let y0 = dst_rect.y.to_f64()
+    let x1 = x0 + dst_rect.w.to_f64(); let y1 = y0 + dst_rect.h.to_f64()
+    let c0 = cs.map_dst_to_src(x0, y0, origin_x, origin_y)
+    let c1 = cs.map_dst_to_src(x1, y0, origin_x, origin_y)
+    let c2 = cs.map_dst_to_src(x0, y1, origin_x, origin_y)
+    let c3 = cs.map_dst_to_src(x1, y1, origin_x, origin_y)
+    let mnx = std.f64.min(std.f64.min(c0.0, c1.0), std.f64.min(c2.0, c3.0)) - 2.0f64
+    let mny = std.f64.min(std.f64.min(c0.1, c1.1), std.f64.min(c2.1, c3.1)) - 2.0f64
+    let mxx = std.f64.max(std.f64.max(c0.0, c1.0), std.f64.max(c2.0, c3.0)) + 2.0f64
+    let mxy = std.f64.max(std.f64.max(c0.1, c1.1), std.f64.max(c2.1, c3.1)) + 2.0f64
+    if !br_coord_ok(mnx, mny) || !br_coord_ok(mxx, mxy) { return IRect.empty() }
+    let ix0 = br_f64_floor_i32(mnx); let iy0 = br_f64_floor_i32(mny)
+    let ix1 = br_f64_ceil_i32(mxx); let iy1 = br_f64_ceil_i32(mxy)
+    IRect.new(ix0, iy0, tl_clamp_i64_to_i32(ix1.to_i64() - ix0.to_i64()), tl_clamp_i64_to_i32(iy1.to_i64() - iy0.to_i64()))
+}
+
+/// Cursor overlay preview options for the Clone Source panel.
+@derive(Copy, Eq, Show)
+pub struct CloneOverlayOptions {
+    pub show: bool = true
+    pub opacity: f32 = 0.5f32
+    pub blend: doc.BlendMode = .Normal
+    pub clipped: bool = true
+    pub auto_hide: bool = false
+    pub invert: bool = false
+}
+
+/// 5-slot Clone Source bank (`0..=4`).
+@derive(Eq, Show)
+pub struct CloneSourceBank {
+    pub slots: [CloneSource; 5]
+    pub active: u8
+    pub overlay: CloneOverlayOptions
+}
+
+pub fn CloneSourceBank.new() -> CloneSourceBank {
+    CloneSourceBank {
+        slots: [CloneSource {}, CloneSource {}, CloneSource {}, CloneSource {}, CloneSource {}],
+        active: 0u8,
+        overlay: CloneOverlayOptions {},
+    }
+}
+
+pub fn CloneSourceBank.select(mut b: CloneSourceBank, slot: u8) -> bool {
+    if slot.to_u64() >= CLONE_SLOT_COUNT { return false }
+    b.active = slot
+    true
+}
+
+pub fn CloneSourceBank.get(b: CloneSourceBank, slot: u8) -> Option<CloneSource> {
+    if slot.to_u64() >= CLONE_SLOT_COUNT { .None } else { .Some(b.slots[slot.to_u64()].copy_of()) }
+}
+
+pub fn CloneSourceBank.active_source(b: CloneSourceBank) -> CloneSource {
+    let i = if b.active.to_u64() < CLONE_SLOT_COUNT { b.active.to_u64() } else { 0u64 }
+    b.slots[i].copy_of()
+}
+
+pub fn CloneSourceBank.set_source(
+    mut b: CloneSourceBank,
+    slot: u8,
+    x: f64,
+    y: f64,
+    surface_id: u64 = 0u64,
+    node_id: u64 = 0u64,
+    doc_id: u64 = 0u64,
+) -> bool {
+    if slot.to_u64() >= CLONE_SLOT_COUNT || !br_coord_ok(x, y) { return false }
+    let i = slot.to_u64()
+    b.slots[i].x = x
+    b.slots[i].y = y
+    b.slots[i].surface_id = surface_id
+    b.slots[i].node_id = node_id
+    b.slots[i].doc_id = doc_id
+    b.slots[i].set = true
+    b.slots[i].has_anchor = false
+    true
+}
+
+pub fn CloneSourceBank.set_transform(
+    mut b: CloneSourceBank,
+    slot: u8,
+    xform: CloneTransform,
+) -> bool {
+    if slot.to_u64() >= CLONE_SLOT_COUNT { return false }
+    let i = slot.to_u64()
+    b.slots[i].scale_x = safe_clamp_f32(std.f32.abs(xform.scale_x), 0.01f32, 100.0f32, 1.0f32)
+    b.slots[i].scale_y = safe_clamp_f32(std.f32.abs(xform.scale_y), 0.01f32, 100.0f32, 1.0f32)
+    b.slots[i].angle_deg = safe_clamp_f32(xform.angle_deg, -360.0f32, 360.0f32, 0.0f32)
+    b.slots[i].flip_x = xform.flip_x
+    b.slots[i].flip_y = xform.flip_y
+    true
+}
+
+pub fn CloneSourceBank.set_aligned(mut b: CloneSourceBank, slot: u8, aligned: bool) -> bool {
+    if slot.to_u64() >= CLONE_SLOT_COUNT { return false }
+    b.slots[slot.to_u64()].aligned = aligned
+    if !aligned { b.slots[slot.to_u64()].has_anchor = false }
+    true
+}
+
+pub fn CloneSourceBank.set_offset(mut b: CloneSourceBank, slot: u8, dx: f64, dy: f64) -> bool {
+    if slot.to_u64() >= CLONE_SLOT_COUNT || !br_coord_ok(dx, dy) { return false }
+    let i = slot.to_u64()
+    b.slots[i].anchor_x = b.slots[i].x + dx
+    b.slots[i].anchor_y = b.slots[i].y + dy
+    b.slots[i].has_anchor = true
+    true
+}
+
+pub fn CloneSourceBank.reset_offset(mut b: CloneSourceBank, slot: u8) -> bool {
+    if slot.to_u64() >= CLONE_SLOT_COUNT { return false }
+    b.slots[slot.to_u64()].has_anchor = false
+    true
+}
+
+/// Resolves and locks the destination anchor for a stroke starting at `(x, y)`.
+pub fn CloneSourceBank.begin_stroke_anchor(mut b: CloneSourceBank, x: f64, y: f64) -> Result<(CloneSource, f64, f64), BrushError> {
+    let i = if b.active.to_u64() < CLONE_SLOT_COUNT { b.active.to_u64() } else { 0u64 }
+    if !b.slots[i].set { return .Err(.MissingSource) }
+    if !b.slots[i].aligned || !b.slots[i].has_anchor {
+        b.slots[i].anchor_x = x
+        b.slots[i].anchor_y = y
+        b.slots[i].has_anchor = b.slots[i].aligned
+    }
+    let cs = b.slots[i].copy_of()
+    let ax = cs.anchor_x
+    let ay = cs.anchor_y
+    .Ok((move cs, ax, ay))
+}
+
+/// 5-slot Clone Stamp session with frozen CoW source snapshot, rotation/scale/flip,
+/// `sample_all`, opacity-vs-flow separation, and `TileSurface` + `TileSurfaceV2` support.
+pub struct CloneSessionV2 {
+    pub spec: BrushSpec
+    pub sample_all: bool
+    pub scope: SampleScope
+    pub stream: DabStream
+    priv src_cfg: CloneSource
+    priv origin_x: f64
+    priv origin_y: f64
+    priv kind: u8
+    priv snap_v1: Option<TileSurface>
+    priv alpha: BsAlphaBuf
+    priv saved_map: Map<u64, u64>
+    priv undo: TileUndo
+}
+
+pub fn CloneSessionV2.new(spec: BrushSpec, sample_all: bool = false, seed: u32 = 0x2718_2818u32) -> CloneSessionV2 {
+    CloneSessionV2 {
+        spec: spec.clone_spec(),
+        sample_all,
+        scope: if sample_all { .All } else { .Current },
+        stream: DabStream.new(seed),
+        src_cfg: CloneSource {},
+        origin_x: 0.0f64,
+        origin_y: 0.0f64,
+        kind: 0u8,
+        snap_v1: .None,
+        alpha: bs_alpha_new(),
+        saved_map: Map.new<u64, u64>(),
+        undo: TileUndo.empty(false),
+    }
+}
+
+pub fn CloneSessionV2.release(mut cs: CloneSessionV2, mut arena: TileArena) {
+    release_opt_surface(mut cs.snap_v1, mut arena)
+    cs.undo.release(mut arena)
+    bs_alpha_clear(mut cs.alpha)
+    cs.saved_map.clear()
+    cs.stream.active = false
+    cs.kind = 0u8
+}
+
+priv fn bs_clone_stamp_v1(
+    mut cs: CloneSessionV2,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    dabs: [DabDesc],
+) -> Result<(), BrushError> {
+    let .Some(src) = cs.snap_v1 else { return .Err(.MissingSource) }
+    let has_op = cs.spec.opacity_dyn.is_active()
+    let op = clamp01_f32(cs.spec.opacity)
+    for di in 0u64..dabs.len() {
+        let dab = dabs[di]
+        if (dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(cs.spec, dab, lib, dst.width, dst.height)
+        if bounds.is_empty() { continue }
+        bv_check_res(dst.ensure_resident(mut arena, bounds, 0u8))?
+        let sb = br_clip_surface(cs.src_cfg.src_bounds_for_dst(bounds, cs.origin_x, cs.origin_y), src.width, src.height)
+        if !sb.is_empty() { bv_check_res(src.ensure_resident(mut arena, sb, 0u8))? }
+        if sel is .Some(sm) { bv_check_res(sm.ensure_resident(mut arena, bounds, 0u8))? }
+        let (tx0, ty0, tx1, ty1) = tl_rect_tile_span(bounds)
+        let rx0 = bounds.x.to_i64(); let ry0 = bounds.y.to_i64()
+        let rx1 = rx0 + bounds.w.to_i64(); let ry1 = ry0 + bounds.h.to_i64()
+        let ty = ty0
+        while ty <= ty1 {
+            let t_y0 = ty.to_i64() * 256i64
+            let iy0 = if ry0 > t_y0 { ry0 } else { t_y0 }
+            let iy1 = if ry1 < t_y0 + 256i64 { ry1 } else { t_y0 + 256i64 }
+            let tx = tx0
+            while tx <= tx1 {
+                let k = tile_key(tx, ty)
+                let (sel_rl, skip) = bv_sel_read_loc(arena, sel, k)
+                if !skip {
+                    let t_x0 = tx.to_i64() * 256i64
+                    let ix0 = if rx0 > t_x0 { rx0 } else { t_x0 }
+                    let ix1 = if rx1 < t_x0 + 256i64 { rx1 } else { t_x0 + 256i64 }
+                    let bh = bs_capture_v1(mut cs.undo, mut cs.saved_map, dst, mut arena, tx, ty)
+                    let base_rl = if !bh.is_none() { arena.read_loc(bh) } else { TileReadLoc.solid_u8(0u8) }
+                    let tidx = match dst.try_ensure_tile(mut arena, tx, ty) { .Ok(i) => i, .Err(f) => return .Err(.Tile(f)) }
+                    let wl = dst.make_tile_writable(mut arena, tidx)
+                    if !wl.is_valid() { return .Err(.Tile(.NotLiveRef)) }
+                    let si = bs_alpha_slot(mut cs.alpha, k)
+                    let wrote = false
+                    let py = iy0
+                    while py < iy1 {
+                        let py_i = py.to_i32(); let ly = (py - t_y0).to_u64()
+                        let px = ix0
+                        while px < ix1 {
+                            let mo = ly * 256u64 + (px - t_x0).to_u64()
+                            let sv = arena.get_u8(sel_rl, mo)
+                            if sv > 0u8 {
+                                let px_i = px.to_i32()
+                                let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px_i, py_i, pix_cx, pix_cy)
+                                if ta > 0.0f32 {
+                                    let (chg, acc_a) = bs_alpha_accum(mut cs.alpha, si, mo, ta * dab.flow, has_op, dab.opacity)
+                                    if chg {
+                                        let (sx, sy) = cs.src_cfg.map_dst_to_src(px_i.to_f64() + 0.5f64, py_i.to_f64() + 0.5f64, cs.origin_x, cs.origin_y)
+                                        let sc = if sx < 0.0f64 || sy < 0.0f64 || sx >= src.width.to_f64() || sy >= src.height.to_f64() {
+                                            (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                                        } else {
+                                            bs_v1_sample_clamped(src, arena, sx, sy)
+                                        }
+                                        let off = mo * 4u64
+                                        let (br, bg, bb, ba) = arena.get_rgba8(base_rl, off)
+                                        let ea = clamp01_f32(acc_a * op * u8_to_f32(sv))
+                                        let (or_, og_, ob_, oa_) = composite_paint_f32(
+                                            cs.spec.blend, u8_to_f32(br), u8_to_f32(bg), u8_to_f32(bb), u8_to_f32(ba),
+                                            sc.0, sc.1, sc.2, sc.3, ea, dab.seed,
+                                            cs.spec.lock_transparent, cs.spec.chan_mask, cs.spec.blend_math, .U8,
+                                        )
+                                        arena.set_rgba8(wl, off, f32_to_u8(or_), f32_to_u8(og_), f32_to_u8(ob_), f32_to_u8(oa_))
+                                        wrote = true
+                                    }
+                                }
+                            }
+                            px += 1i64
+                        }
+                        py += 1i64
+                    }
+                    if wrote { dst.mark_dirty(tx, ty) }
+                }
+                if tx == std.i32.MAX { break }
+                tx += 1i32
+            }
+            if ty == std.i32.MAX { break }
+            ty += 1i32
+        }
+    }
+    .Ok(())
+}
+
+pub fn CloneSessionV2.start(
+    mut cs: CloneSessionV2,
+    mut bank: CloneSourceBank,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sample_src: Option<TileSurface>,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    cs.release(mut arena)
+    let (cfg, ox, oy) = bank.begin_stroke_anchor(sample.x, sample.y)?
+    let cfg_sid = cfg.surface_id
+    cs.src_cfg = move cfg
+    cs.origin_x = ox
+    cs.origin_y = oy
+    let snap = if cs.sample_all && sample_src is .Some(es) {
+        es.clone_surface(mut arena, 0u64)
+    } else if sample_src is .Some(es) && cfg_sid != 0u64 && cfg_sid == es.id {
+        es.clone_surface(mut arena, 0u64)
+    } else {
+        dst.clone_surface(mut arena, 0u64)
+    }
+    cs.snap_v1 = .Some(move snap)
+    cs.undo = TileUndo.begin(dst)
+    cs.kind = 1u8
+    let dabs = cs.stream.start(cs.spec, geom.Color.white(), geom.Color.black(), sample)
+    bs_clone_stamp_v1(mut cs, mut arena, mut dst, sel, lib, dabs.view_of())
+}
+
+pub fn CloneSessionV2.move_to(
+    mut cs: CloneSessionV2,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    if cs.kind != 1u8 { return .Err(.Inactive) }
+    let dabs = cs.stream.push(cs.spec, geom.Color.white(), geom.Color.black(), sample, zoom)
+    bs_clone_stamp_v1(mut cs, mut arena, mut dst, sel, lib, dabs.view_of())
+}
+
+pub fn CloneSessionV2.finish(
+    mut cs: CloneSessionV2,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+) -> Result<TileUndo, BrushError> {
+    if cs.kind != 1u8 { return .Err(.Inactive) }
+    let dabs = cs.stream.flush(cs.spec, geom.Color.white(), geom.Color.black(), cs.spec.smooth_catchup_end)
+    bs_clone_stamp_v1(mut cs, mut arena, mut dst, sel, lib, dabs.view_of())?
+    let u = std.mem.replace(mut cs.undo, TileUndo.empty(false))
+    cs.release(mut arena)
+    u.commit_diff(dst, mut arena)
+    .Ok(move u)
+}
+
+pub fn CloneSessionV2.cancel(mut cs: CloneSessionV2, mut arena: TileArena, mut dst: TileSurface) {
+    if cs.kind == 1u8 {
+        let r = cs.undo.apply_swap(mut dst, mut arena)
+        r.release(mut arena)
+    }
+    cs.release(mut arena)
+}
+
+// ============================================================================
+// 3. History Brush (TileSurface & TileSurfaceV2, incl. stylized modes)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum HistoryStyle {
+    Normal
+    TightShort
+    MediumShort
+    LooseShort
+    TightMedium
+    MediumMedium
+    LooseMedium
+    TightLong
+    LooseLong
+    TightCurl
+    Dab
+}
+
+@derive(Copy, Eq, Show)
+pub struct HistoryBrushOptions {
+    pub style: HistoryStyle = .Normal
+    pub area_px: f32 = 32.0f32
+    /// Skip stylized dabs when `||src - dst|| < tolerance` (`0..1`).
+    pub tolerance: f32 = 0.0f32
+}
+
+pub struct HistoryBrushSession {
+    pub spec: BrushSpec
+    pub options: HistoryBrushOptions
+    pub stream: DabStream
+    priv kind: u8 // 0=idle, 1=v1, 2=v2
+    priv alpha: BsAlphaBuf
+    priv saved_map: Map<u64, u64>
+    priv undo: TileUndo
+}
+
+pub fn HistoryBrushSession.new(spec: BrushSpec, options: HistoryBrushOptions = HistoryBrushOptions {}, seed: u32 = 0x4849_5354u32) -> HistoryBrushSession {
+    HistoryBrushSession {
+        spec: spec.clone_spec(),
+        options,
+        stream: DabStream.new(seed),
+        kind: 0u8,
+        alpha: bs_alpha_new(),
+        saved_map: Map.new<u64, u64>(),
+        undo: TileUndo.empty(false),
+    }
+}
+
+pub fn HistoryBrushSession.release(mut hs: HistoryBrushSession, mut arena: TileArena) {
+    hs.undo.release(mut arena)
+    bs_alpha_clear(mut hs.alpha)
+    hs.saved_map.clear()
+    hs.stream.active = false
+    hs.kind = 0u8
+}
+
+priv fn bs_hist_style_params(st: HistoryStyle) -> (u32, f32, f32) {
+    // (sub_dabs, spread_scale, size_scale)
+    match st {
+        .Normal => (1u32, 0.0f32, 1.0f32),
+        .TightShort => (4u32, 0.35f32, 0.45f32),
+        .MediumShort => (4u32, 0.65f32, 0.5f32),
+        .LooseShort => (5u32, 1.0f32, 0.55f32),
+        .TightMedium => (5u32, 0.4f32, 0.65f32),
+        .MediumMedium => (5u32, 0.7f32, 0.7f32),
+        .LooseMedium => (6u32, 1.0f32, 0.75f32),
+        .TightLong => (6u32, 0.45f32, 0.9f32),
+        .LooseLong => (7u32, 1.0f32, 0.95f32),
+        .TightCurl => (6u32, 0.5f32, 0.6f32),
+        .Dab => (3u32, 0.8f32, 0.5f32),
+    }
+}
+
+priv fn bs_hist_stamp_v1(
+    mut hs: HistoryBrushSession,
+    mut arena: TileArena,
+    history_src: TileSurface,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    dabs: [DabDesc],
+) -> Result<(), BrushError> {
+    let has_op = hs.spec.opacity_dyn.is_active()
+    let op = clamp01_f32(hs.spec.opacity)
+    let is_stylized = !(hs.options.style is .Normal)
+    let (sub_n, spread, sz_sc) = bs_hist_style_params(hs.options.style)
+    let area = safe_clamp_f32(hs.options.area_px, 1.0f32, 500.0f32, 32.0f32)
+    let tol = clamp01_f32(hs.options.tolerance)
+    for di in 0u64..dabs.len() {
+        let base_dab = dabs[di]
+        if (base_dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let si_sub: u32 = 0u32
+        while si_sub < sub_n {
+            let dab = base_dab
+            if is_stylized {
+                let (h0, h1, h2) = pcg3d(base_dab.seed, si_sub, 0x5354_594cu32)
+                let ang = u32_to_unit_f32(h0) * std.f32.TAU
+                let rad = u32_to_unit_f32(h1) * area * spread
+                let (sn, co) = std.f32.sin_cos(ang)
+                dab.x = base_dab.x + co * rad
+                dab.y = base_dab.y + sn * rad
+                dab.rx = std.f32.max(0.5f32, base_dab.rx * sz_sc)
+                dab.ry = std.f32.max(0.5f32, base_dab.ry * sz_sc * 0.6f32)
+                let (rs, rc) = std.f32.sin_cos(u32_to_unit_f32(h2) * std.f32.TAU)
+                dab.sin_a = rs; dab.cos_a = rc
+            }
+            let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(hs.spec, dab, lib, dst.width, dst.height)
+            if !bounds.is_empty() {
+                bv_check_res(dst.ensure_resident(mut arena, bounds, 0u8))?
+                bv_check_res(history_src.ensure_resident(mut arena, bounds, 0u8))?
+                if sel is .Some(sm) { bv_check_res(sm.ensure_resident(mut arena, bounds, 0u8))? }
+                let center_col = if is_stylized {
+                    let cx = std.f32.clamp(dab.x, 0.0f32, (dst.width - 1u32).to_f32()).to_i32()
+                    let cy = std.f32.clamp(dab.y, 0.0f32, (dst.height - 1u32).to_f32()).to_i32()
+                    let hp = history_src.get_px(arena, cx, cy)
+                    let dp = dst.get_px(arena, cx, cy)
+                    let dr = u8_to_f32(hp.0) - u8_to_f32(dp.0)
+                    let dg = u8_to_f32(hp.1) - u8_to_f32(dp.1)
+                    let db = u8_to_f32(hp.2) - u8_to_f32(dp.2)
+                    if std.f32.sqrt(dr * dr + dg * dg + db * db) < tol {
+                        si_sub += 1u32
+                        continue
+                    }
+                    (u8_to_f32(hp.0), u8_to_f32(hp.1), u8_to_f32(hp.2), u8_to_f32(hp.3))
+                } else {
+                    (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                }
+                let (tx0, ty0, tx1, ty1) = tl_rect_tile_span(bounds)
+                let rx0 = bounds.x.to_i64(); let ry0 = bounds.y.to_i64()
+                let rx1 = rx0 + bounds.w.to_i64(); let ry1 = ry0 + bounds.h.to_i64()
+                let ty = ty0
+                while ty <= ty1 {
+                    let t_y0 = ty.to_i64() * 256i64
+                    let iy0 = if ry0 > t_y0 { ry0 } else { t_y0 }
+                    let iy1 = if ry1 < t_y0 + 256i64 { ry1 } else { t_y0 + 256i64 }
+                    let tx = tx0
+                    while tx <= tx1 {
+                        let k = tile_key(tx, ty)
+                        let (sel_rl, skip) = bv_sel_read_loc(arena, sel, k)
+                        if !skip {
+                            let t_x0 = tx.to_i64() * 256i64
+                            let ix0 = if rx0 > t_x0 { rx0 } else { t_x0 }
+                            let ix1 = if rx1 < t_x0 + 256i64 { rx1 } else { t_x0 + 256i64 }
+                            let bh = bs_capture_v1(mut hs.undo, mut hs.saved_map, dst, mut arena, tx, ty)
+                            let base_rl = if !bh.is_none() { arena.read_loc(bh) } else { TileReadLoc.solid_u8(0u8) }
+                            let hh = history_src.tile_handle_at(tx, ty)
+                            let hist_rl = if !hh.is_none() { arena.read_loc(hh) } else { TileReadLoc.solid_u8(0u8) }
+                            let tidx = match dst.try_ensure_tile(mut arena, tx, ty) { .Ok(i) => i, .Err(f) => return .Err(.Tile(f)) }
+                            let wl = dst.make_tile_writable(mut arena, tidx)
+                            if !wl.is_valid() { return .Err(.Tile(.NotLiveRef)) }
+                            let si = bs_alpha_slot(mut hs.alpha, k)
+                            let wrote = false
+                            let py = iy0
+                            while py < iy1 {
+                                let py_i = py.to_i32(); let ly = (py - t_y0).to_u64()
+                                let px = ix0
+                                while px < ix1 {
+                                    let mo = ly * 256u64 + (px - t_x0).to_u64()
+                                    let sv = arena.get_u8(sel_rl, mo)
+                                    if sv > 0u8 {
+                                        let px_i = px.to_i32()
+                                        let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px_i, py_i, pix_cx, pix_cy)
+                                        if ta > 0.0f32 {
+                                            let (chg, acc_a) = bs_alpha_accum(mut hs.alpha, si, mo, ta * dab.flow, has_op, dab.opacity)
+                                            if chg {
+                                                let off = mo * 4u64
+                                                let (br, bg, bb, ba) = arena.get_rgba8(base_rl, off)
+                                                let sc = if is_stylized {
+                                                    center_col
+                                                } else {
+                                                    let hp = arena.get_rgba8(hist_rl, off)
+                                                    (u8_to_f32(hp.0), u8_to_f32(hp.1), u8_to_f32(hp.2), u8_to_f32(hp.3))
+                                                }
+                                                let ea = clamp01_f32(acc_a * op * u8_to_f32(sv))
+                                                // Normal history restores exact snapshot (including lower alpha).
+                                                let (or_, og_, ob_, oa_) = if hs.spec.blend is .Mode(.Normal) && !is_stylized {
+                                                    mixer_deposit_rgba((u8_to_f32(br), u8_to_f32(bg), u8_to_f32(bb), u8_to_f32(ba)), sc, ea, 1.0f32)
+                                                } else {
+                                                    composite_paint_f32(
+                                                        hs.spec.blend, u8_to_f32(br), u8_to_f32(bg), u8_to_f32(bb), u8_to_f32(ba),
+                                                        sc.0, sc.1, sc.2, sc.3, ea, dab.seed,
+                                                        hs.spec.lock_transparent, hs.spec.chan_mask, hs.spec.blend_math, .U8,
+                                                    )
+                                                }
+                                                arena.set_rgba8(wl, off, f32_to_u8(or_), f32_to_u8(og_), f32_to_u8(ob_), f32_to_u8(oa_))
+                                                wrote = true
+                                            }
+                                        }
+                                    }
+                                    px += 1i64
+                                }
+                                py += 1i64
+                            }
+                            if wrote { dst.mark_dirty(tx, ty) }
+                        }
+                        if tx == std.i32.MAX { break }
+                        tx += 1i32
+                    }
+                    if ty == std.i32.MAX { break }
+                    ty += 1i32
+                }
+            }
+            si_sub += 1u32
+        }
+    }
+    .Ok(())
+}
+
+pub fn HistoryBrushSession.start(
+    mut hs: HistoryBrushSession,
+    mut arena: TileArena,
+    history_src: TileSurface,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    if history_src.width != dst.width || history_src.height != dst.height {
+        return .Err(.DimensionMismatch)
+    }
+    hs.release(mut arena)
+    hs.kind = 1u8
+    hs.undo = TileUndo.begin(dst)
+    let dabs = hs.stream.start(hs.spec, geom.Color.white(), geom.Color.black(), sample)
+    bs_hist_stamp_v1(mut hs, mut arena, history_src, mut dst, sel, lib, dabs.view_of())
+}
+
+pub fn HistoryBrushSession.move_to(
+    mut hs: HistoryBrushSession,
+    mut arena: TileArena,
+    history_src: TileSurface,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    if hs.kind != 1u8 { return .Err(.Inactive) }
+    let dabs = hs.stream.push(hs.spec, geom.Color.white(), geom.Color.black(), sample, zoom)
+    bs_hist_stamp_v1(mut hs, mut arena, history_src, mut dst, sel, lib, dabs.view_of())
+}
+
+pub fn HistoryBrushSession.finish(
+    mut hs: HistoryBrushSession,
+    mut arena: TileArena,
+    history_src: TileSurface,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+) -> Result<TileUndo, BrushError> {
+    if hs.kind != 1u8 { return .Err(.Inactive) }
+    let dabs = hs.stream.flush(hs.spec, geom.Color.white(), geom.Color.black(), hs.spec.smooth_catchup_end)
+    bs_hist_stamp_v1(mut hs, mut arena, history_src, mut dst, sel, lib, dabs.view_of())?
+    let u = std.mem.replace(mut hs.undo, TileUndo.empty(false))
+    hs.release(mut arena)
+    u.commit_diff(dst, mut arena)
+    .Ok(move u)
+}
+
+pub fn HistoryBrushSession.cancel(mut hs: HistoryBrushSession, mut arena: TileArena, mut dst: TileSurface) {
+    if hs.kind == 1u8 {
+        let r = hs.undo.apply_swap(mut dst, mut arena)
+        r.release(mut arena)
+    }
+    hs.release(mut arena)
+}
+
+/// Restores pixels from a CoW `TileSurfaceV2` snapshot along `samples` (8/16/32f).
+pub fn history_stroke_typed(
+    mut arena: TileArena,
+    history_src: TileSurfaceV2,
+    mut dst: TileSurfaceV2,
+    sel: Option<MaskSurface>,
+    spec: BrushSpec,
+    lib: BrushLibrary,
+    samples: [StylusSample],
+    seed: u32 = 0x4849_5354u32,
+) -> Result<TileTxV2, BrushError> {
+    if history_src.width != dst.width || history_src.height != dst.height {
+        return .Err(.DimensionMismatch)
+    }
+    if !v2_format_supported(dst.fmt) || !v2_format_supported(history_src.fmt) {
+        return .Err(.UnsupportedFormat)
+    }
+    let tx_v2 = TileTxV2.begin(dst)
+    if samples.is_empty() { return .Ok(move tx_v2) }
+    let ds = DabStream.new(seed)
+    let all_dabs = ds.start(spec, geom.Color.white(), geom.Color.black(), samples[0u64])
+    for i in 1u64..samples.len() {
+        let more = ds.push(spec, geom.Color.white(), geom.Color.black(), samples[i], 1.0f32)
+        for j in 0u64..more.len() { all_dabs.push(more[j]) }
+    }
+    let tail = ds.flush(spec, geom.Color.white(), geom.Color.black(), spec.smooth_catchup_end)
+    for j in 0u64..tail.len() { all_dabs.push(tail[j]) }
+    let ab = bs_alpha_new()
+    let smap = Map.new<u64, u64>()
+    let has_op = spec.opacity_dyn.is_active()
+    let op = clamp01_f32(spec.opacity)
+    for di in 0u64..all_dabs.len() {
+        let dab = all_dabs[di]
+        if (dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(spec, dab, lib, dst.width, dst.height)
+        if bounds.is_empty() { continue }
+        if bv_check_res(dst.ensure_resident(mut arena, bounds, 0u8)) is .Err(e) {
+            tx_v2.rollback(mut dst, mut arena); return .Err(e)
+        }
+        if bv_check_res(history_src.ensure_resident(mut arena, bounds, 0u8)) is .Err(e) {
+            tx_v2.rollback(mut dst, mut arena); return .Err(e)
+        }
+        let (tx0, ty0, tx1, ty1) = tv_rect_tile_span(bounds)
+        let rx0 = bounds.x.to_i64(); let ry0 = bounds.y.to_i64()
+        let rx1 = rx0 + bounds.w.to_i64(); let ry1 = ry0 + bounds.h.to_i64()
+        let ty = ty0
+        while ty <= ty1 {
+            let t_y0 = ty.to_i64() * 256i64
+            let iy0 = if ry0 > t_y0 { ry0 } else { t_y0 }
+            let iy1 = if ry1 < t_y0 + 256i64 { ry1 } else { t_y0 + 256i64 }
+            let tx = tx0
+            while tx <= tx1 {
+                let k = tile_key(tx, ty)
+                let (sel_rl, skip) = bv_sel_read_loc(arena, sel, k)
+                if !skip {
+                    let t_x0 = tx.to_i64() * 256i64
+                    let ix0 = if rx0 > t_x0 { rx0 } else { t_x0 }
+                    let ix1 = if rx1 < t_x0 + 256i64 { rx1 } else { t_x0 + 256i64 }
+                    let bh = bs_capture_v2(mut tx_v2, mut smap, dst, mut arena, tx, ty)
+                    let hh = history_src.get_tile(0u8, tx, ty) ?? TileHandle.none()
+                    let dh = match dst.ensure_tile_writable(mut arena, tx, ty) {
+                        .Ok(uh) => uh,
+                        .Err(f) => { tx_v2.rollback(mut dst, mut arena); return .Err(.Tile(f)) }
+                    }
+                    let wl = arena.write_loc(dh)
+                    let si = bs_alpha_slot(mut ab, k)
+                    let py = iy0
+                    while py < iy1 {
+                        let py_i = py.to_i32(); let ly = (py - t_y0).to_u64()
+                        let px = ix0
+                        while px < ix1 {
+                            let mo = ly * 256u64 + (px - t_x0).to_u64()
+                            let sv = arena.get_u8(sel_rl, mo)
+                            if sv > 0u8 {
+                                let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px.to_i32(), py_i, pix_cx, pix_cy)
+                                if ta > 0.0f32 {
+                                    let (chg, acc_a) = bs_alpha_accum(mut ab, si, mo, ta * dab.flow, has_op, dab.opacity)
+                                    if chg {
+                                        let bc = bv_v2_read_handle_px(arena, bh, dst.fmt, dst.alpha_mode, dst.default_px, mo)
+                                        let hc = bv_v2_read_handle_px(arena, hh, history_src.fmt, history_src.alpha_mode, history_src.default_px, mo)
+                                        let ea = clamp01_f32(acc_a * op * u8_to_f32(sv))
+                                        let oc = mixer_deposit_rgba(bc, hc, ea, 1.0f32)
+                                        bv_v2_write_px_wl(mut arena, wl, dst.fmt, dst.alpha_mode, mo, oc.0, oc.1, oc.2, oc.3)
+                                    }
+                                }
+                            }
+                            px += 1i64
+                        }
+                        py += 1i64
+                    }
+                }
+                if tx == std.i32.MAX { break }
+                tx += 1i32
+            }
+            if ty == std.i32.MAX { break }
+            ty += 1i32
+        }
+    }
+    tx_v2.commit_diff(dst, mut arena)
+    .Ok(move tx_v2)
+}
+
+// ============================================================================
+// 4. Pattern Stamp Brush
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PatternStampOptions {
+    pub pattern_id: u64 = 0u64
+    pub scale: f32 = 1.0f32
+    /// When true, locks pattern phase to canvas `(0, 0)`; else to stroke start.
+    pub aligned: bool = true
+    /// When true, tints each dab with the pattern color sampled at the dab center.
+    pub impressionist: bool = false
+}
+
+pub struct PatternStampSession {
+    pub spec: BrushSpec
+    pub options: PatternStampOptions
+    pub stream: DabStream
+    priv active: bool
+    priv alpha: BsAlphaBuf
+    priv saved_map: Map<u64, u64>
+    priv undo: TileUndo
+}
+
+pub fn PatternStampSession.new(spec: BrushSpec, options: PatternStampOptions, seed: u32 = 0x5041_5454u32) -> PatternStampSession {
+    PatternStampSession {
+        spec: spec.clone_spec(),
+        options,
+        stream: DabStream.new(seed),
+        active: false,
+        alpha: bs_alpha_new(),
+        saved_map: Map.new<u64, u64>(),
+        undo: TileUndo.empty(false),
+    }
+}
+
+pub fn PatternStampSession.release(mut ps: PatternStampSession, mut arena: TileArena) {
+    ps.undo.release(mut arena)
+    bs_alpha_clear(mut ps.alpha)
+    ps.saved_map.clear()
+    ps.stream.active = false
+    ps.active = false
+}
+
+priv fn bs_pat_stamp_v1(
+    mut ps: PatternStampSession,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    dabs: [DabDesc],
+) -> Result<(), BrushError> {
+    let .Some(pidx) = lib.find_pattern(ps.options.pattern_id) else { return .Err(.MissingPattern) }
+    let ox = if ps.options.aligned { 0.0f64 } else { ps.stream.origin_x }
+    let oy = if ps.options.aligned { 0.0f64 } else { ps.stream.origin_y }
+    let has_op = ps.spec.opacity_dyn.is_active()
+    let op = clamp01_f32(ps.spec.opacity)
+    for di in 0u64..dabs.len() {
+        let dab = dabs[di]
+        if (dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(ps.spec, dab, lib, dst.width, dst.height)
+        if bounds.is_empty() { continue }
+        bv_check_res(dst.ensure_resident(mut arena, bounds, 0u8))?
+        if sel is .Some(sm) { bv_check_res(sm.ensure_resident(mut arena, bounds, 0u8))? }
+        let imp_col = if ps.options.impressionist {
+            lib.sample_pattern_rgba_at(pidx, dab.x.to_f64() - ox, dab.y.to_f64() - oy, ps.options.scale)
+        } else {
+            (0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        }
+        let (tx0, ty0, tx1, ty1) = tl_rect_tile_span(bounds)
+        let rx0 = bounds.x.to_i64(); let ry0 = bounds.y.to_i64()
+        let rx1 = rx0 + bounds.w.to_i64(); let ry1 = ry0 + bounds.h.to_i64()
+        let ty = ty0
+        while ty <= ty1 {
+            let t_y0 = ty.to_i64() * 256i64
+            let iy0 = if ry0 > t_y0 { ry0 } else { t_y0 }
+            let iy1 = if ry1 < t_y0 + 256i64 { ry1 } else { t_y0 + 256i64 }
+            let tx = tx0
+            while tx <= tx1 {
+                let k = tile_key(tx, ty)
+                let (sel_rl, skip) = bv_sel_read_loc(arena, sel, k)
+                if !skip {
+                    let t_x0 = tx.to_i64() * 256i64
+                    let ix0 = if rx0 > t_x0 { rx0 } else { t_x0 }
+                    let ix1 = if rx1 < t_x0 + 256i64 { rx1 } else { t_x0 + 256i64 }
+                    let bh = bs_capture_v1(mut ps.undo, mut ps.saved_map, dst, mut arena, tx, ty)
+                    let base_rl = if !bh.is_none() { arena.read_loc(bh) } else { TileReadLoc.solid_u8(0u8) }
+                    let tidx = match dst.try_ensure_tile(mut arena, tx, ty) { .Ok(i) => i, .Err(f) => return .Err(.Tile(f)) }
+                    let wl = dst.make_tile_writable(mut arena, tidx)
+                    if !wl.is_valid() { return .Err(.Tile(.NotLiveRef)) }
+                    let si = bs_alpha_slot(mut ps.alpha, k)
+                    let wrote = false
+                    let py = iy0
+                    while py < iy1 {
+                        let py_i = py.to_i32(); let ly = (py - t_y0).to_u64()
+                        let px = ix0
+                        while px < ix1 {
+                            let mo = ly * 256u64 + (px - t_x0).to_u64()
+                            let sv = arena.get_u8(sel_rl, mo)
+                            if sv > 0u8 {
+                                let px_i = px.to_i32()
+                                let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px_i, py_i, pix_cx, pix_cy)
+                                if ta > 0.0f32 {
+                                    let (chg, acc_a) = bs_alpha_accum(mut ps.alpha, si, mo, ta * dab.flow, has_op, dab.opacity)
+                                    if chg {
+                                        let sc = if ps.options.impressionist {
+                                            imp_col
+                                        } else {
+                                            lib.sample_pattern_rgba_at(pidx, px_i.to_f64() + 0.5f64 - ox, py_i.to_f64() + 0.5f64 - oy, ps.options.scale)
+                                        }
+                                        let off = mo * 4u64
+                                        let (br, bg, bb, ba) = arena.get_rgba8(base_rl, off)
+                                        let ea = clamp01_f32(acc_a * op * u8_to_f32(sv))
+                                        let (or_, og_, ob_, oa_) = composite_paint_f32(
+                                            ps.spec.blend, u8_to_f32(br), u8_to_f32(bg), u8_to_f32(bb), u8_to_f32(ba),
+                                            sc.0, sc.1, sc.2, sc.3, ea, dab.seed,
+                                            ps.spec.lock_transparent, ps.spec.chan_mask, ps.spec.blend_math, .U8,
+                                        )
+                                        arena.set_rgba8(wl, off, f32_to_u8(or_), f32_to_u8(og_), f32_to_u8(ob_), f32_to_u8(oa_))
+                                        wrote = true
+                                    }
+                                }
+                            }
+                            px += 1i64
+                        }
+                        py += 1i64
+                    }
+                    if wrote { dst.mark_dirty(tx, ty) }
+                }
+                if tx == std.i32.MAX { break }
+                tx += 1i32
+            }
+            if ty == std.i32.MAX { break }
+            ty += 1i32
+        }
+    }
+    .Ok(())
+}
+
+pub fn PatternStampSession.start(
+    mut ps: PatternStampSession,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    if lib.find_pattern(ps.options.pattern_id) is .None { return .Err(.MissingPattern) }
+    ps.release(mut arena)
+    ps.active = true
+    ps.undo = TileUndo.begin(dst)
+    let dabs = ps.stream.start(ps.spec, geom.Color.white(), geom.Color.black(), sample)
+    bs_pat_stamp_v1(mut ps, mut arena, mut dst, sel, lib, dabs.view_of())
+}
+
+pub fn PatternStampSession.move_to(
+    mut ps: PatternStampSession,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    if !ps.active { return .Err(.Inactive) }
+    let dabs = ps.stream.push(ps.spec, geom.Color.white(), geom.Color.black(), sample, zoom)
+    bs_pat_stamp_v1(mut ps, mut arena, mut dst, sel, lib, dabs.view_of())
+}
+
+pub fn PatternStampSession.finish(
+    mut ps: PatternStampSession,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+) -> Result<TileUndo, BrushError> {
+    if !ps.active { return .Err(.Inactive) }
+    let dabs = ps.stream.flush(ps.spec, geom.Color.white(), geom.Color.black(), ps.spec.smooth_catchup_end)
+    bs_pat_stamp_v1(mut ps, mut arena, mut dst, sel, lib, dabs.view_of())?
+    let u = std.mem.replace(mut ps.undo, TileUndo.empty(false))
+    ps.release(mut arena)
+    u.commit_diff(dst, mut arena)
+    .Ok(move u)
+}
+
+pub fn PatternStampSession.cancel(mut ps: PatternStampSession, mut arena: TileArena, mut dst: TileSurface) {
+    if ps.active {
+        let r = ps.undo.apply_swap(mut dst, mut arena)
+        r.release(mut arena)
+    }
+    ps.release(mut arena)
+}
+
+// ============================================================================
+// 5. Erasers: Standard Eraser, Background Eraser, and Magic Eraser
+// ============================================================================
+
+/// Creates a `StrokeSessionV2` configured as a standard Eraser (`PaintBlend.Clear`).
+pub fn new_eraser_session(spec: BrushSpec, seed: u32 = 0x4552_4153u32) -> StrokeSessionV2 {
+    let es = spec.clone_spec()
+    es.blend = .Clear
+    es.lock_transparent = false
+    StrokeSessionV2.new(es, geom.Color.black(), geom.Color.black(), seed)
+}
+
+@derive(Copy, Eq, Show)
+pub struct BgEraserSettings {
+    pub sampling: SampleMode = .Continuous
+    pub limits: EraseLimits = .Contiguous
+    /// Oklab distance tolerance in `(0, 1.5]` (typical `0.10..0.35`).
+    pub tolerance: f32 = 0.20f32
+    pub protect_fg: bool = false
+    pub fg: geom.Color = geom.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    pub bg: geom.Color = geom.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    pub edge_threshold: f32 = 0.20f32
+    /// Unmix foreground color `F = (C - (1 - a) * T) / a` to suppress fringe.
+    pub decontaminate: bool = true
+}
+
+/// Background Eraser session with Oklab gating, `protect_fg`, and fringe unmixing.
+pub struct BgEraserSession {
+    pub spec: BrushSpec
+    pub settings: BgEraserSettings
+    pub stream: DabStream
+    priv active: bool
+    priv has_target: bool
+    priv target_rgb: (f32, f32, f32)
+    priv target_lab: (f32, f32, f32)
+    priv undo: TileUndo
+}
+
+pub fn BgEraserSession.new(spec: BrushSpec, settings: BgEraserSettings, seed: u32 = 0x4247_4552u32) -> BgEraserSession {
+    BgEraserSession {
+        spec: spec.clone_spec(),
+        settings,
+        stream: DabStream.new(seed),
+        active: false,
+        has_target: false,
+        target_rgb: (1.0f32, 1.0f32, 1.0f32),
+        target_lab: (1.0f32, 0.0f32, 0.0f32),
+        undo: TileUndo.empty(false),
+    }
+}
+
+pub fn BgEraserSession.release(mut be: BgEraserSession, mut arena: TileArena) {
+    be.undo.release(mut arena)
+    be.stream.active = false
+    be.active = false
+    be.has_target = false
+}
+
+priv fn bs_bg_erase_dabs(
+    mut be: BgEraserSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    dabs: [DabDesc],
+) -> Result<(), BrushError> {
+    let tol = safe_clamp_f32(be.settings.tolerance, 0.001f32, 1.5f32, 0.20f32)
+    let fg_lab = bs_color_to_oklab(be.settings.fg)
+    let op = clamp01_f32(be.spec.opacity)
+    for di in 0u64..dabs.len() {
+        let dab = dabs[di]
+        if (dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(be.spec, dab, lib, s.width, s.height)
+        if bounds.is_empty() { continue }
+        bv_check_res(s.ensure_resident(mut arena, bounds, 0u8))?
+        if sel is .Some(sm) { bv_check_res(sm.ensure_resident(mut arena, bounds, 0u8))? }
+        let scx = if pix_cx < 0i32 { 0i32 } else if pix_cx >= s.width.to_i32() { s.width.to_i32() - 1i32 } else { pix_cx }
+        let scy = if pix_cy < 0i32 { 0i32 } else if pix_cy >= s.height.to_i32() { s.height.to_i32() - 1i32 } else { pix_cy }
+        match be.settings.sampling {
+            .BgSwatch => {
+                be.target_rgb = (clamp01_f32(be.settings.bg.r), clamp01_f32(be.settings.bg.g), clamp01_f32(be.settings.bg.b))
+                be.target_lab = bs_color_to_oklab(be.settings.bg)
+                be.has_target = true
+            }
+            .Once => {
+                if !be.has_target {
+                    let cp = s.get_px(arena, scx, scy)
+                    if cp.3 > 0u8 {
+                        be.target_rgb = (u8_to_f32(cp.0), u8_to_f32(cp.1), u8_to_f32(cp.2))
+                        be.target_lab = rgb_to_oklab_f32(cp.0, cp.1, cp.2)
+                        be.has_target = true
+                    }
+                }
+            }
+            .Continuous => {
+                let cp = s.get_px(arena, scx, scy)
+                if cp.3 > 0u8 {
+                    be.target_rgb = (u8_to_f32(cp.0), u8_to_f32(cp.1), u8_to_f32(cp.2))
+                    be.target_lab = rgb_to_oklab_f32(cp.0, cp.1, cp.2)
+                    be.has_target = true
+                }
+            }
+        }
+        if !be.has_target { continue }
+        let bw = bounds.w.to_u32(); let bh = bounds.h.to_u32()
+        let rgba = s.to_rgba(arena, bounds)
+        let lmask = bs_build_limit_mask(
+            rgba.view_of(), bw, bh, scx - bounds.x, scy - bounds.y,
+            be.target_lab, tol, be.settings.limits, be.settings.edge_threshold,
+        )?
+        let use_lm = !lmask.is_empty()
+        be.undo.capture_rect(s, mut arena, bounds)
+        let bwu = bw.to_u64()
+        let y: i32 = 0i32
+        while y < bounds.h {
+            let py = bounds.y + y
+            let x: i32 = 0i32
+            while x < bounds.w {
+                let li = y.to_u64() * bwu + x.to_u64()
+                if !use_lm || lmask[li] == 1u8 {
+                    let o = li * 4u64
+                    let pa = rgba[o + 3u64]
+                    if pa > 0u8 {
+                        let px = bounds.x + x
+                        let sv = if sel is .Some(sm) { sm.get(arena, px, py) } else { 255u8 }
+                        if sv > 0u8 {
+                            let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px, py, pix_cx, pix_cy)
+                            if ta > 0.0f32 {
+                                let pr = rgba[o]; let pg = rgba[o + 1u64]; let pb = rgba[o + 2u64]
+                                let plab = rgb_to_oklab_f32(pr, pg, pb)
+                                let d_bg = bs_oklab_dist(plab, be.target_lab)
+                                let match_w = 1.0f32 - smoothstep_f32(tol * 0.6f32, tol, d_bg)
+                                let prot_w = if be.settings.protect_fg {
+                                    let d_fg = bs_oklab_dist(plab, fg_lab)
+                                    smoothstep_f32(tol * 0.5f32, tol, d_fg)
+                                } else {
+                                    1.0f32
+                                }
+                                let erase_w = clamp01_f32(match_w * prot_w * ta * dab.flow * op * u8_to_f32(sv))
+                                if erase_w > 1.0e-4f32 {
+                                    let keep = 1.0f32 - erase_w
+                                    let na = u8_to_f32(pa) * keep
+                                    if na <= 0.5f32 * INV_255_F32 {
+                                        s.set_px(mut arena, px, py, 0u8, 0u8, 0u8, 0u8)
+                                    } else if be.settings.decontaminate && keep > 0.05f32 && keep < 0.995f32 {
+                                        let inv = 1.0f32 / keep
+                                        let fr = clamp01_f32((u8_to_f32(pr) - erase_w * be.target_rgb.0) * inv)
+                                        let fg_c = clamp01_f32((u8_to_f32(pg) - erase_w * be.target_rgb.1) * inv)
+                                        let fb = clamp01_f32((u8_to_f32(pb) - erase_w * be.target_rgb.2) * inv)
+                                        s.set_px(mut arena, px, py, f32_to_u8(fr), f32_to_u8(fg_c), f32_to_u8(fb), f32_to_u8(na))
+                                    } else {
+                                        s.set_px(mut arena, px, py, pr, pg, pb, f32_to_u8(na))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+    }
+    .Ok(())
+}
+
+pub fn BgEraserSession.start(
+    mut be: BgEraserSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    be.release(mut arena)
+    be.active = true
+    be.undo = TileUndo.begin(s)
+    let dabs = be.stream.start(be.spec, be.settings.fg, be.settings.bg, sample)
+    bs_bg_erase_dabs(mut be, mut arena, mut s, sel, lib, dabs.view_of())
+}
+
+pub fn BgEraserSession.move_to(
+    mut be: BgEraserSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    if !be.active { return .Err(.Inactive) }
+    let dabs = be.stream.push(be.spec, be.settings.fg, be.settings.bg, sample, zoom)
+    bs_bg_erase_dabs(mut be, mut arena, mut s, sel, lib, dabs.view_of())
+}
+
+pub fn BgEraserSession.finish(
+    mut be: BgEraserSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+) -> Result<TileUndo, BrushError> {
+    if !be.active { return .Err(.Inactive) }
+    let dabs = be.stream.flush(be.spec, be.settings.fg, be.settings.bg, be.spec.smooth_catchup_end)
+    bs_bg_erase_dabs(mut be, mut arena, mut s, sel, lib, dabs.view_of())?
+    let u = std.mem.replace(mut be.undo, TileUndo.empty(false))
+    be.release(mut arena)
+    u.commit_diff(s, mut arena)
+    .Ok(move u)
+}
+
+pub fn BgEraserSession.cancel(mut be: BgEraserSession, mut arena: TileArena, mut s: TileSurface) {
+    if be.active {
+        let r = be.undo.apply_swap(mut s, mut arena)
+        r.release(mut arena)
+    }
+    be.release(mut arena)
+}
+
+@derive(Copy, Eq, Show)
+pub struct MagicEraserOptions {
+    /// Oklab tolerance in `[0, 1.5]` (typical `0.12`).
+    pub tolerance: f32 = 0.12f32
+    pub anti_alias: bool = true
+    pub contiguous: bool = true
+    pub opacity: f32 = 1.0f32
+    pub sample_all: bool = false
+}
+
+/// One-click Magic / Color Eraser removing alpha of pixels matching `(x, y)`.
+/// Returns the number of modified pixels.
+pub fn magic_erase(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sample_src: Option<TileSurface>,
+    sel: Option<MaskSurface>,
+    x: i32,
+    y: i32,
+    options: MagicEraserOptions,
+    mut undo: TileUndo,
+) -> Result<u64, BrushError> {
+    if s.width == 0u32 || s.height == 0u32 { return .Ok(0u64) }
+    if x < 0i32 || y < 0i32 || x.to_u32() >= s.width || y.to_u32() >= s.height {
+        return .Ok(0u64)
+    }
+    let wu = s.width.to_u64(); let hu = s.height.to_u64()
+    let n = std.u64.saturating_mul(wu, hu)
+    if n > MAX_MAGIC_ERASE_PX { return .Err(.BudgetExceeded) }
+    let full = IRect.new(0i32, 0i32, s.width.to_i32(), s.height.to_i32())
+    bv_check_res(s.ensure_resident(mut arena, full, 0u8))?
+    let use_ext = options.sample_all && sample_src is .Some
+    if use_ext && sample_src is .Some(es) {
+        if es.width != s.width || es.height != s.height { return .Err(.DimensionMismatch) }
+        bv_check_res(es.ensure_resident(mut arena, full, 0u8))?
+    }
+    if sel is .Some(sm) { bv_check_res(sm.ensure_resident(mut arena, full, 0u8))? }
+    let seed_px = if use_ext && sample_src is .Some(es) { es.get_px(arena, x, y) } else { s.get_px(arena, x, y) }
+    if seed_px.3 == 0u8 { return .Ok(0u64) }
+    let seed_lab = rgb_to_oklab_f32(seed_px.0, seed_px.1, seed_px.2)
+    let tol = safe_clamp_f32(options.tolerance, 0.0f32, 1.5f32, 0.12f32)
+    let aa_hi = if options.anti_alias { tol + 0.04f32 } else { tol }
+    let op = clamp01_f32(options.opacity)
+    if op <= 0.0f32 { return .Ok(0u64) }
+
+    let changed: u64 = 0u64
+    if options.contiguous {
+        let vis = Vec.zeroed_u8(n)
+        let q: Vec<u32> = []
+        let si = y.to_u64() * wu + x.to_u64()
+        vis[si] = 1u8
+        q.push(si.to_u32())
+        let head: u64 = 0u64
+        while head < q.len() {
+            let cur = q[head].to_u64()
+            head += 1u64
+            let cx = (cur % wu).to_i32()
+            let cy = (cur / wu).to_i32()
+            let sp = if use_ext && sample_src is .Some(es) { es.get_px(arena, cx, cy) } else { s.get_px(arena, cx, cy) }
+            let d = bs_oklab_dist(rgb_to_oklab_f32(sp.0, sp.1, sp.2), seed_lab)
+            if sp.3 > 0u8 && d <= aa_hi {
+                let w = if d <= tol { 1.0f32 } else { 1.0f32 - smoothstep_f32(tol, aa_hi, d) }
+                let sv = if sel is .Some(sm) { sm.get(arena, cx, cy) } else { 255u8 }
+                if sv > 0u8 {
+                    let dp = s.get_px(arena, cx, cy)
+                    if dp.3 > 0u8 {
+                        let (tx, _lx) = px_to_tile(cx); let (ty, _ly) = px_to_tile(cy)
+                        undo.capture_tile(s, mut arena, tx, ty)
+                        let na = f32_to_u8(u8_to_f32(dp.3) * (1.0f32 - clamp01_f32(w * op * u8_to_f32(sv))))
+                        if na != dp.3 {
+                            if na == 0u8 { s.set_px(mut arena, cx, cy, 0u8, 0u8, 0u8, 0u8) }
+                            else { s.set_px(mut arena, cx, cy, dp.0, dp.1, dp.2, na) }
+                            changed += 1u64
+                        }
+                    }
+                }
+                if d <= tol {
+                    let dxs: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
+                    let dys: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
+                    let k: u64 = 0u64
+                    while k < 4u64 {
+                        let nx = cx + dxs[k]; let ny = cy + dys[k]
+                        if nx >= 0i32 && ny >= 0i32 && nx < s.width.to_i32() && ny < s.height.to_i32() {
+                            let ni = ny.to_u64() * wu + nx.to_u64()
+                            if vis[ni] == 0u8 { vis[ni] = 1u8; q.push(ni.to_u32()) }
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+        }
+    } else {
+        let coords = s.tile_coords()
+        for ci in 0u64..coords.len() {
+            let tc = coords[ci]
+            let tr = br_clip_surface(IRect.new(tc.tx * 256i32, tc.ty * 256i32, 256i32, 256i32), s.width, s.height)
+            let py = tr.y
+            while py < tr.y + tr.h {
+                let px = tr.x
+                while px < tr.x + tr.w {
+                    let dp = s.get_px(arena, px, py)
+                    if dp.3 > 0u8 {
+                        let sp = if use_ext && sample_src is .Some(es) { es.get_px(arena, px, py) } else { dp }
+                        let d = bs_oklab_dist(rgb_to_oklab_f32(sp.0, sp.1, sp.2), seed_lab)
+                        if d <= aa_hi {
+                            let sv = if sel is .Some(sm) { sm.get(arena, px, py) } else { 255u8 }
+                            if sv > 0u8 {
+                                let w = if d <= tol { 1.0f32 } else { 1.0f32 - smoothstep_f32(tol, aa_hi, d) }
+                                undo.capture_tile(s, mut arena, tc.tx, tc.ty)
+                                let na = f32_to_u8(u8_to_f32(dp.3) * (1.0f32 - clamp01_f32(w * op * u8_to_f32(sv))))
+                                if na != dp.3 {
+                                    if na == 0u8 { s.set_px(mut arena, px, py, 0u8, 0u8, 0u8, 0u8) }
+                                    else { s.set_px(mut arena, px, py, dp.0, dp.1, dp.2, na) }
+                                    changed += 1u64
+                                }
+                            }
+                        }
+                    }
+                    px += 1i32
+                }
+                py += 1i32
+            }
+        }
+    }
+    .Ok(changed)
+}
+
+// ============================================================================
+// 6. Color-Replacement / Recolor Brush
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RecolorMode {
+    Hue
+    Saturation
+    Color
+    Luminosity
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecolorSettings {
+    pub mode: RecolorMode = .Color
+    pub sampling: SampleMode = .Continuous
+    pub limits: EraseLimits = .Contiguous
+    pub tolerance: f32 = 0.25f32
+    pub edge_threshold: f32 = 0.20f32
+    pub fg: geom.Color = geom.Color { r: 0.0f32, g: 0.5f32, b: 1.0f32, a: 1.0f32 }
+    pub bg: geom.Color = geom.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+}
+
+pub struct RecolorSession {
+    pub spec: BrushSpec
+    pub settings: RecolorSettings
+    pub stream: DabStream
+    priv active: bool
+    priv has_target: bool
+    priv target_lab: (f32, f32, f32)
+    priv undo: TileUndo
+}
+
+pub fn RecolorSession.new(spec: BrushSpec, settings: RecolorSettings, seed: u32 = 0x5245_434fu32) -> RecolorSession {
+    RecolorSession {
+        spec: spec.clone_spec(),
+        settings,
+        stream: DabStream.new(seed),
+        active: false,
+        has_target: false,
+        target_lab: (0.0f32, 0.0f32, 0.0f32),
+        undo: TileUndo.empty(false),
+    }
+}
+
+pub fn RecolorSession.release(mut rs: RecolorSession, mut arena: TileArena) {
+    rs.undo.release(mut arena)
+    rs.stream.active = false
+    rs.active = false
+    rs.has_target = false
+}
+
+priv fn bs_recolor_dabs(
+    mut rs: RecolorSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    dabs: [DabDesc],
+) -> Result<(), BrushError> {
+    let tol = safe_clamp_f32(rs.settings.tolerance, 0.001f32, 1.5f32, 0.25f32)
+    let bm = match rs.settings.mode {
+        .Hue => doc.BlendMode.Hue,
+        .Saturation => doc.BlendMode.Saturation,
+        .Color => doc.BlendMode.Color,
+        .Luminosity => doc.BlendMode.Luminosity,
+    }
+    let fg_rgb = (clamp01_f32(rs.settings.fg.r), clamp01_f32(rs.settings.fg.g), clamp01_f32(rs.settings.fg.b))
+    let op = clamp01_f32(rs.spec.opacity)
+    for di in 0u64..dabs.len() {
+        let dab = dabs[di]
+        if (dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(rs.spec, dab, lib, s.width, s.height)
+        if bounds.is_empty() { continue }
+        bv_check_res(s.ensure_resident(mut arena, bounds, 0u8))?
+        if sel is .Some(sm) { bv_check_res(sm.ensure_resident(mut arena, bounds, 0u8))? }
+        let scx = if pix_cx < 0i32 { 0i32 } else if pix_cx >= s.width.to_i32() { s.width.to_i32() - 1i32 } else { pix_cx }
+        let scy = if pix_cy < 0i32 { 0i32 } else if pix_cy >= s.height.to_i32() { s.height.to_i32() - 1i32 } else { pix_cy }
+        match rs.settings.sampling {
+            .BgSwatch => { rs.target_lab = bs_color_to_oklab(rs.settings.bg); rs.has_target = true }
+            .Once => {
+                if !rs.has_target {
+                    let cp = s.get_px(arena, scx, scy)
+                    if cp.3 > 0u8 { rs.target_lab = rgb_to_oklab_f32(cp.0, cp.1, cp.2); rs.has_target = true }
+                }
+            }
+            .Continuous => {
+                let cp = s.get_px(arena, scx, scy)
+                if cp.3 > 0u8 { rs.target_lab = rgb_to_oklab_f32(cp.0, cp.1, cp.2); rs.has_target = true }
+            }
+        }
+        if !rs.has_target { continue }
+        let bw = bounds.w.to_u32(); let bh = bounds.h.to_u32()
+        let rgba = s.to_rgba(arena, bounds)
+        let lmask = bs_build_limit_mask(
+            rgba.view_of(), bw, bh, scx - bounds.x, scy - bounds.y,
+            rs.target_lab, tol, rs.settings.limits, rs.settings.edge_threshold,
+        )?
+        let use_lm = !lmask.is_empty()
+        rs.undo.capture_rect(s, mut arena, bounds)
+        let bwu = bw.to_u64()
+        let y: i32 = 0i32
+        while y < bounds.h {
+            let py = bounds.y + y
+            let x: i32 = 0i32
+            while x < bounds.w {
+                let li = y.to_u64() * bwu + x.to_u64()
+                if !use_lm || lmask[li] == 1u8 {
+                    let o = li * 4u64
+                    let pa = rgba[o + 3u64]
+                    if pa > 0u8 {
+                        let px = bounds.x + x
+                        let sv = if sel is .Some(sm) { sm.get(arena, px, py) } else { 255u8 }
+                        if sv > 0u8 {
+                            let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px, py, pix_cx, pix_cy)
+                            if ta > 0.0f32 {
+                                let pr = rgba[o]; let pg = rgba[o + 1u64]; let pb = rgba[o + 2u64]
+                                let d = bs_oklab_dist(rgb_to_oklab_f32(pr, pg, pb), rs.target_lab)
+                                let mw = 1.0f32 - smoothstep_f32(tol * 0.8f32, tol, d)
+                                let w = clamp01_f32(mw * ta * dab.flow * op * u8_to_f32(sv))
+                                if w > 1.0e-4f32 {
+                                    let cr = u8_to_f32(pr); let cg = u8_to_f32(pg); let cb = u8_to_f32(pb)
+                                    let (nr, ng, nb) = blend_rgb(bm, (cr, cg, cb), fg_rgb)
+                                    s.set_px(
+                                        mut arena, px, py,
+                                        f32_to_u8(cr + (nr - cr) * w),
+                                        f32_to_u8(cg + (ng - cg) * w),
+                                        f32_to_u8(cb + (nb - cb) * w),
+                                        pa,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+    }
+    .Ok(())
+}
+
+pub fn RecolorSession.start(
+    mut rs: RecolorSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    rs.release(mut arena)
+    rs.active = true
+    rs.undo = TileUndo.begin(s)
+    let dabs = rs.stream.start(rs.spec, rs.settings.fg, rs.settings.bg, sample)
+    bs_recolor_dabs(mut rs, mut arena, mut s, sel, lib, dabs.view_of())
+}
+
+pub fn RecolorSession.move_to(
+    mut rs: RecolorSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    if !rs.active { return .Err(.Inactive) }
+    let dabs = rs.stream.push(rs.spec, rs.settings.fg, rs.settings.bg, sample, zoom)
+    bs_recolor_dabs(mut rs, mut arena, mut s, sel, lib, dabs.view_of())
+}
+
+pub fn RecolorSession.finish(
+    mut rs: RecolorSession,
+    mut arena: TileArena,
+    mut s: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+) -> Result<TileUndo, BrushError> {
+    if !rs.active { return .Err(.Inactive) }
+    let dabs = rs.stream.flush(rs.spec, rs.settings.fg, rs.settings.bg, rs.spec.smooth_catchup_end)
+    bs_recolor_dabs(mut rs, mut arena, mut s, sel, lib, dabs.view_of())?
+    let u = std.mem.replace(mut rs.undo, TileUndo.empty(false))
+    rs.release(mut arena)
+    u.commit_diff(s, mut arena)
+    .Ok(move u)
+}
+
+pub fn RecolorSession.cancel(mut rs: RecolorSession, mut arena: TileArena, mut s: TileSurface) {
+    if rs.active {
+        let r = rs.undo.apply_swap(mut s, mut arena)
+        r.release(mut arena)
+    }
+    rs.release(mut arena)
+}
+
+// ============================================================================
+// 7. Selection Brush & Adjustment Brush (mask-painting brushes)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SelectionBrushMode {
+    Add
+    Subtract
+}
+
+/// Selection Brush: paints soft or hard selection coverage directly into a
+/// `MaskSurface` (with opacity-vs-flow non-double-darkening via `StrokeSessionV2`).
+pub struct SelectionBrushSession {
+    pub mode: SelectionBrushMode
+    pub inner: StrokeSessionV2
+}
+
+pub fn SelectionBrushSession.new(spec: BrushSpec, mode: SelectionBrushMode = .Add, seed: u32 = 0x5345_4c42u32) -> SelectionBrushSession {
+    SelectionBrushSession {
+        mode,
+        inner: StrokeSessionV2.new(spec, geom.Color.white(), geom.Color.black(), seed),
+    }
+}
+
+pub fn SelectionBrushSession.start(
+    mut sb: SelectionBrushSession,
+    mut arena: TileArena,
+    mut sel_mask: MaskSurface,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    let mm = match sb.mode {
+        .Add => MaskPaintMode.Max,
+        .Subtract => MaskPaintMode.Subtract,
+    }
+    sb.inner.start_mask(mut arena, mut sel_mask, lib, mm, sample)
+}
+
+pub fn SelectionBrushSession.move_to(
+    mut sb: SelectionBrushSession,
+    mut arena: TileArena,
+    mut sel_mask: MaskSurface,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    sb.inner.move_mask(mut arena, mut sel_mask, lib, sample, zoom)
+}
+
+pub fn SelectionBrushSession.finish(
+    mut sb: SelectionBrushSession,
+    mut arena: TileArena,
+    mut sel_mask: MaskSurface,
+    lib: BrushLibrary,
+) -> Result<TileUndo, BrushError> {
+    sb.inner.finish_mask(mut arena, mut sel_mask, lib)
+}
+
+pub fn SelectionBrushSession.cancel(mut sb: SelectionBrushSession, mut arena: TileArena, mut sel_mask: MaskSurface) {
+    sb.inner.cancel_mask(mut arena, mut sel_mask)
+}
+
+pub fn SelectionBrushSession.release(mut sb: SelectionBrushSession, mut arena: TileArena) {
+    sb.inner.release(mut arena)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdjustmentBrushMode {
+    Reveal
+    Hide
+    Paint(f32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AdjustmentBrushOptions {
+    pub mode: AdjustmentBrushMode = .Reveal
+    /// Optional edge-aware Oklab gating against a reference image.
+    pub auto_mask: bool = false
+    pub auto_mask_tolerance: f32 = 0.20f32
+}
+
+/// Adjustment Brush: paints into an adjustment layer's `MaskSurface` (with
+/// optional edge-aware `auto_mask` when given a reference `TileSurface`).
+pub struct AdjustmentBrushSession {
+    pub options: AdjustmentBrushOptions
+    pub inner: StrokeSessionV2
+    priv has_ref_lab: bool
+    priv ref_lab: (f32, f32, f32)
+    priv auto_undo: TileUndo
+    priv auto_active: bool
+}
+
+pub fn AdjustmentBrushSession.new(spec: BrushSpec, options: AdjustmentBrushOptions = AdjustmentBrushOptions {}, seed: u32 = 0x4144_4a42u32) -> AdjustmentBrushSession {
+    AdjustmentBrushSession {
+        options,
+        inner: StrokeSessionV2.new(spec, geom.Color.white(), geom.Color.black(), seed),
+        has_ref_lab: false,
+        ref_lab: (0.0f32, 0.0f32, 0.0f32),
+        auto_undo: TileUndo.empty(true),
+        auto_active: false,
+    }
+}
+
+priv fn bs_adj_target(mode: AdjustmentBrushMode) -> f32 {
+    match mode {
+        .Reveal => 1.0f32,
+        .Hide => 0.0f32,
+        .Paint(v) => clamp01_f32(v),
+    }
+}
+
+priv fn bs_adj_auto_dabs(
+    mut ab: AdjustmentBrushSession,
+    mut arena: TileArena,
+    mut mask: MaskSurface,
+    guide: TileSurface,
+    lib: BrushLibrary,
+    dabs: [DabDesc],
+) -> Result<(), BrushError> {
+    let tgt = bs_adj_target(ab.options.mode)
+    let tol = safe_clamp_f32(ab.options.auto_mask_tolerance, 0.01f32, 1.5f32, 0.20f32)
+    let op = clamp01_f32(ab.inner.spec.opacity)
+    for di in 0u64..dabs.len() {
+        let dab = dabs[di]
+        if (dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(ab.inner.spec, dab, lib, mask.width, mask.height)
+        if bounds.is_empty() { continue }
+        bv_check_res(mask.ensure_resident(mut arena, bounds, 0u8))?
+        let gb = br_clip_surface(bounds, guide.width, guide.height)
+        if !gb.is_empty() { bv_check_res(guide.ensure_resident(mut arena, gb, 0u8))? }
+        if !ab.has_ref_lab && guide.width > 0u32 && guide.height > 0u32 {
+            let gx = if pix_cx < 0i32 { 0i32 } else if pix_cx >= guide.width.to_i32() { guide.width.to_i32() - 1i32 } else { pix_cx }
+            let gy = if pix_cy < 0i32 { 0i32 } else if pix_cy >= guide.height.to_i32() { guide.height.to_i32() - 1i32 } else { pix_cy }
+            let gp = guide.get_px(arena, gx, gy)
+            ab.ref_lab = rgb_to_oklab_f32(gp.0, gp.1, gp.2)
+            ab.has_ref_lab = true
+        }
+        ab.auto_undo.capture_mask_rect(mask, mut arena, bounds)
+        let py = bounds.y
+        while py < bounds.y + bounds.h {
+            let px = bounds.x
+            while px < bounds.x + bounds.w {
+                let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px, py, pix_cx, pix_cy)
+                if ta > 0.0f32 {
+                    let gp = guide.get_px(arena, px, py)
+                    let d = bs_oklab_dist(rgb_to_oklab_f32(gp.0, gp.1, gp.2), ab.ref_lab)
+                    let gw = 1.0f32 - smoothstep_f32(tol * 0.6f32, tol, d)
+                    let w = clamp01_f32(ta * dab.flow * op * gw)
+                    if w > 1.0e-4f32 {
+                        let cur = u8_to_f32(mask.get(arena, px, py))
+                        mask.set(mut arena, px, py, f32_to_u8(cur + (tgt - cur) * w))
+                    }
+                }
+                px += 1i32
+            }
+            py += 1i32
+        }
+    }
+    .Ok(())
+}
+
+pub fn AdjustmentBrushSession.start(
+    mut ab: AdjustmentBrushSession,
+    mut arena: TileArena,
+    mut mask: MaskSurface,
+    guide: Option<TileSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), BrushError> {
+    ab.release(mut arena)
+    if ab.options.auto_mask && guide is .Some(gs) {
+        ab.auto_active = true
+        ab.has_ref_lab = false
+        ab.auto_undo = TileUndo.begin_mask(mask)
+        let dabs = ab.inner.stream.start(ab.inner.spec, geom.Color.white(), geom.Color.black(), sample)
+        return bs_adj_auto_dabs(mut ab, mut arena, mut mask, gs, lib, dabs.view_of())
+    }
+    ab.inner.start_mask(mut arena, mut mask, lib, .Replace(bs_adj_target(ab.options.mode)), sample)
+}
+
+pub fn AdjustmentBrushSession.move_to(
+    mut ab: AdjustmentBrushSession,
+    mut arena: TileArena,
+    mut mask: MaskSurface,
+    guide: Option<TileSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), BrushError> {
+    if ab.auto_active {
+        let .Some(gs) = guide else { return .Err(.MissingSource) }
+        let dabs = ab.inner.stream.push(ab.inner.spec, geom.Color.white(), geom.Color.black(), sample, zoom)
+        return bs_adj_auto_dabs(mut ab, mut arena, mut mask, gs, lib, dabs.view_of())
+    }
+    ab.inner.move_mask(mut arena, mut mask, lib, sample, zoom)
+}
+
+pub fn AdjustmentBrushSession.finish(
+    mut ab: AdjustmentBrushSession,
+    mut arena: TileArena,
+    mut mask: MaskSurface,
+    guide: Option<TileSurface>,
+    lib: BrushLibrary,
+) -> Result<TileUndo, BrushError> {
+    if ab.auto_active {
+        if guide is .Some(gs) {
+            let dabs = ab.inner.stream.flush(ab.inner.spec, geom.Color.white(), geom.Color.black(), ab.inner.spec.smooth_catchup_end)
+            bs_adj_auto_dabs(mut ab, mut arena, mut mask, gs, lib, dabs.view_of())?
+        }
+        ab.auto_active = false
+        ab.inner.stream.active = false
+        return .Ok(std.mem.replace(mut ab.auto_undo, TileUndo.empty(true)))
+    }
+    ab.inner.finish_mask(mut arena, mut mask, lib)
+}
+
+pub fn AdjustmentBrushSession.cancel(mut ab: AdjustmentBrushSession, mut arena: TileArena, mut mask: MaskSurface) {
+    if ab.auto_active {
+        let r = ab.auto_undo.apply_swap_mask(mut mask, mut arena)
+        r.release(mut arena)
+        ab.auto_active = false
+        ab.inner.stream.active = false
+        return
+    }
+    ab.inner.cancel_mask(mut arena, mut mask)
+}
+
+pub fn AdjustmentBrushSession.release(mut ab: AdjustmentBrushSession, mut arena: TileArena) {
+    ab.auto_undo.release(mut arena)
+    ab.auto_active = false
+    ab.has_ref_lab = false
+    ab.inner.release(mut arena)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "brush_special: Mixer B-M11 (0%/100% wet/mix, 2D well, clean, sample_all) & zero leaks" {
+    let red = (1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let blue = (0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    // B-M11: D = mix(well, C, wet * mix_rate)
+    assert mixer_deposit_rgba(red, blue, 0.0f32, 0.0f32) == red
+    assert mixer_deposit_rgba(red, blue, 0.0f32, 1.0f32) == red
+    assert mixer_deposit_rgba(red, blue, 1.0f32, 0.0f32) == red
+    assert mixer_deposit_rgba(red, blue, 1.0f32, 1.0f32) == blue
+    let half = mixer_deposit_rgba(red, blue, 0.5f32, 1.0f32)
+    assert std.f32.abs(half.0 - 0.5f32) < 1.0e-5f32 && std.f32.abs(half.2 - 0.5f32) < 1.0e-5f32
+
+    let arena = TileArena.new(32u64 * 1_048_576u64, 16u64 * 1_048_576u64)
+    let lib = BrushLibrary.empty()
+    let no_sel: Option<MaskSurface> = .None
+    let no_src: Option<TileSurface> = .None
+    let s = TileSurface.new_in(mut arena, 1u64, 64u32, 64u32)
+    s.fill_rect(mut arena, IRect.new(0i32, 0i32, 64i32, 64i32), geom.Color.new(0.0f32, 0.0f32, 1.0f32, 1.0f32))
+
+    let spec = BrushSpec { size: 12.0f32, hardness: 1.0f32, smooth_mode: .Off }
+    // wet=1, mix=1 -> 100% canvas (stays pure blue on 1st dab!).
+    let m_all_c = MixerSession.new(spec, MixerSettings { wet: 1.0f32, load: 1.0f32, mix_rate: 1.0f32, flow: 1.0f32 }, geom.Color.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    assert m_all_c.start(mut arena, mut s, no_src, no_sel, lib, StylusSample.xy(20.0f64, 20.0f64)).is_ok()
+    let .Ok(u1) = m_all_c.finish(mut arena, mut s, no_src, no_sel, lib) else { assert false; return }
+    let p_c = s.get_px(arena, 20i32, 20i32)
+    assert p_c.0 == 0u8 && p_c.2 == 255u8
+    u1.release(mut arena)
+
+    // wet=0, mix=1 -> 100% reservoir (pure red!).
+    let m_dry = MixerSession.new(spec, MixerSettings { wet: 0.0f32, load: 1.0f32, mix_rate: 1.0f32, flow: 1.0f32 }, geom.Color.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    assert m_dry.start(mut arena, mut s, no_src, no_sel, lib, StylusSample.xy(40.0f64, 20.0f64)).is_ok()
+    let .Ok(u2) = m_dry.finish(mut arena, mut s, no_src, no_sel, lib) else { assert false; return }
+    let p_d = s.get_px(arena, 40i32, 20i32)
+    assert p_d.0 == 255u8 && p_d.2 == 0u8
+    u2.release(mut arena)
+
+    // Clean brush with auto_load=false picks up red at (40,20) and smears it onto blue!
+    let m_clean = MixerSession.new(spec, MixerSettings { wet: 1.0f32, load: 1.0f32, mix_rate: 0.0f32, flow: 1.0f32, auto_load: false, auto_clean: true }, geom.Color.black())
+    assert m_clean.start(mut arena, mut s, no_src, no_sel, lib, StylusSample.xy(40.0f64, 20.0f64)).is_ok()
+    assert m_clean.move_to(mut arena, mut s, no_src, no_sel, lib, StylusSample.xy(40.0f64, 40.0f64)).is_ok()
+    let .Ok(u3) = m_clean.finish(mut arena, mut s, no_src, no_sel, lib) else { assert false; return }
+    assert s.get_px(arena, 40i32, 30i32).0 > 0u8
+    u3.release(mut arena)
+
+    s.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}
+
+test "brush_special: 5-slot Clone, History, Pattern, 3 Erasers, Recolor, Selection & Adjustment" {
+    let arena = TileArena.new(64u64 * 1_048_576u64, 32u64 * 1_048_576u64)
+    let lib = BrushLibrary.empty()
+    let no_sel: Option<MaskSurface> = .None
+    let no_src: Option<TileSurface> = .None
+
+    // 5-slot Clone Source bank (all 5 slots, out-of-range rejected, flip_x & aligned).
+    let bank = CloneSourceBank.new()
+    for i in 0u8..5u8 {
+        assert bank.set_source(i, (10u8 + i * 5u8).to_f64(), 10.0f64)
+    }
+    assert !bank.select(5u8)
+    assert bank.select(2u8)
+    assert bank.set_transform(2u8, CloneTransform { flip_x: true })
+    let s = TileSurface.new_in(mut arena, 1u64, 128u32, 128u32)
+    s.fill_rect(mut arena, IRect.new(10i32, 0i32, 10i32, 20i32), geom.Color.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    s.fill_rect(mut arena, IRect.new(20i32, 0i32, 10i32, 20i32), geom.Color.new(0.0f32, 1.0f32, 0.0f32, 1.0f32))
+    let spec = BrushSpec { size: 16.0f32, hardness: 1.0f32, smooth_mode: .Off }
+    let cs = CloneSessionV2.new(spec, false)
+    assert cs.start(mut bank, mut arena, mut s, no_src, no_sel, lib, StylusSample.xy(80.0f64, 80.0f64)).is_ok()
+    let .Ok(uc) = cs.finish(mut arena, mut s, no_sel, lib) else { assert false; return }
+    // Source at x=20: left of 20 is red, right is green; flip_x mirrors so right of 80 is red!
+    assert s.get_px(arena, 83i32, 80i32).0 > 200u8
+    assert s.get_px(arena, 76i32, 80i32).1 > 200u8
+    uc.release(mut arena)
+
+    // History brush restores from CoW snapshot (and rejects mismatched dims).
+    let snap = s.clone_surface(mut arena, 99u64)
+    s.fill_rect(mut arena, IRect.new(0i32, 0i32, 40i32, 40i32), geom.Color.black())
+    let hs = HistoryBrushSession.new(spec)
+    assert hs.start(mut arena, snap, mut s, no_sel, lib, StylusSample.xy(15.0f64, 10.0f64)).is_ok()
+    let .Ok(uh) = hs.finish(mut arena, snap, mut s, no_sel, lib) else { assert false; return }
+    assert s.get_px(arena, 15i32, 10i32).0 == 255u8
+    uh.release(mut arena)
+    let bad_snap = TileSurface.new_in(mut arena, 100u64, 32u32, 32u32)
+    assert hs.start(mut arena, bad_snap, mut s, no_sel, lib, StylusSample.xy(5.0f64, 5.0f64)) == .Err(.DimensionMismatch)
+    bad_snap.release_surface(mut arena)
+    snap.release_surface(mut arena)
+
+    // Pattern stamp (aligned).
+    let pat_rgba: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,  0u8, 0u8, 255u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,  255u8, 0u8, 0u8, 255u8,
+    ]
+    let .Ok(pt) = PatternTile.from_rgba8(11u64, "rb", 2u32, 2u32, pat_rgba) else { assert false; return }
+    assert lib.insert_pattern(move pt).is_ok()
+    let ps = PatternStampSession.new(spec, PatternStampOptions { pattern_id: 11u64, aligned: true })
+    assert ps.start(mut arena, mut s, no_sel, lib, StylusSample.xy(60.0f64, 20.0f64)).is_ok()
+    let .Ok(up) = ps.finish(mut arena, mut s, no_sel, lib) else { assert false; return }
+    assert s.get_px(arena, 60i32, 20i32).0 == 255u8 && s.get_px(arena, 61i32, 20i32).2 == 255u8
+    up.release(mut arena)
+
+    // Standard Eraser, Background Eraser (protect_fg + contiguous), Magic Eraser.
+    let er = new_eraser_session(BrushSpec { size: 8.0f32, hardness: 1.0f32, smooth_mode: .Off })
+    assert er.start(mut arena, mut s, no_sel, lib, StylusSample.xy(60.0f64, 20.0f64)).is_ok()
+    let .Ok(ue) = er.finish(mut arena, mut s, no_sel, lib) else { assert false; return }
+    assert s.get_px(arena, 60i32, 20i32).3 == 0u8
+    ue.release(mut arena)
+
+    let bg_s = TileSurface.new_in(mut arena, 2u64, 64u32, 64u32)
+    bg_s.fill_rect(mut arena, IRect.new(0i32, 0i32, 64i32, 64i32), geom.Color.new(0.0f32, 1.0f32, 0.0f32, 1.0f32))
+    bg_s.fill_rect(mut arena, IRect.new(32i32, 0i32, 32i32, 64i32), geom.Color.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let be = BgEraserSession.new(
+        BrushSpec { size: 24.0f32, hardness: 1.0f32, smooth_mode: .Off },
+        BgEraserSettings {
+            sampling: .Once, limits: .Contiguous, tolerance: 0.25f32,
+            protect_fg: true, fg: geom.Color.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+        },
+    )
+    assert be.start(mut arena, mut bg_s, no_sel, lib, StylusSample.xy(28.0f64, 32.0f64)).is_ok()
+    let .Ok(ube) = be.finish(mut arena, mut bg_s, no_sel, lib) else { assert false; return }
+    assert bg_s.get_px(arena, 28i32, 32i32).3 == 0u8
+    assert bg_s.get_px(arena, 34i32, 32i32).3 == 255u8
+    ube.release(mut arena)
+
+    let um = TileUndo.begin(bg_s)
+    let .Ok(mc) = magic_erase(mut arena, mut bg_s, no_src, no_sel, 50i32, 32i32, MagicEraserOptions { tolerance: 0.15f32, contiguous: true }, mut um) else {
+        assert false; return
+    }
+    assert mc == 32u64 * 64u64 && bg_s.get_px(arena, 50i32, 32i32).3 == 0u8
+    assert bg_s.get_px(arena, 5i32, 5i32).3 == 255u8
+    um.release(mut arena)
+
+    // Recolor brush (green -> blue hue/color, preserves alpha).
+    let rc = RecolorSession.new(
+        BrushSpec { size: 12.0f32, hardness: 1.0f32, smooth_mode: .Off },
+        RecolorSettings { mode: .Color, sampling: .Once, limits: .Discontiguous, tolerance: 0.3f32, fg: geom.Color.new(0.0f32, 0.0f32, 1.0f32, 1.0f32) },
+    )
+    assert rc.start(mut arena, mut bg_s, no_sel, lib, StylusSample.xy(6.0f64, 6.0f64)).is_ok()
+    let .Ok(urc) = rc.finish(mut arena, mut bg_s, no_sel, lib) else { assert false; return }
+    let rcp = bg_s.get_px(arena, 6i32, 6i32)
+    assert rcp.2 > rcp.1 && rcp.3 == 255u8
+    urc.release(mut arena)
+    bg_s.release_surface(mut arena)
+
+    // Selection brush (Add & Subtract) and Adjustment brush (Reveal into mask).
+    let mask = MaskSurface.new_in(mut arena, 3u64, 64u32, 64u32, 0u8)
+    let sb = SelectionBrushSession.new(BrushSpec { size: 16.0f32, hardness: 1.0f32, opacity: 0.8f32, smooth_mode: .Off }, .Add)
+    assert sb.start(mut arena, mut mask, lib, StylusSample.xy(32.0f64, 32.0f64)).is_ok()
+    let .Ok(usb) = sb.finish(mut arena, mut mask, lib) else { assert false; return }
+    assert mask.get(arena, 32i32, 32i32) >= 200u8
+    usb.release(mut arena)
+
+    let sb_sub = SelectionBrushSession.new(BrushSpec { size: 10.0f32, hardness: 1.0f32, opacity: 1.0f32, smooth_mode: .Off }, .Subtract)
+    assert sb_sub.start(mut arena, mut mask, lib, StylusSample.xy(32.0f64, 32.0f64)).is_ok()
+    let .Ok(uss) = sb_sub.finish(mut arena, mut mask, lib) else { assert false; return }
+    assert mask.get(arena, 32i32, 32i32) == 0u8
+    uss.release(mut arena)
+
+    let ab = AdjustmentBrushSession.new(BrushSpec { size: 12.0f32, hardness: 1.0f32, smooth_mode: .Off }, AdjustmentBrushOptions { mode: .Paint(0.5f32) })
+    assert ab.start(mut arena, mut mask, no_src, lib, StylusSample.xy(10.0f64, 10.0f64)).is_ok()
+    let .Ok(uab) = ab.finish(mut arena, mut mask, no_src, lib) else { assert false; return }
+    let av = mask.get(arena, 10i32, 10i32)
+    assert av >= 126u8 && av <= 129u8
+    uab.release(mut arena)
+
+    mask.release_mask(mut arena)
+    s.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}
+
+test "brush_special: 2D Mixer well, sample_all, Clone non-aligned/rot, typed History, FindEdges, auto_mask" {
+    let arena = TileArena.new(64u64 * 1_048_576u64, 32u64 * 1_048_576u64)
+    let lib = BrushLibrary.empty()
+    let no_sel: Option<MaskSurface> = .None
+    let no_src: Option<TileSurface> = .None
+
+    // 2D Mixer well loaded from a split red/green source preserves spatial colors.
+    let src = TileSurface.new_in(mut arena, 1u64, 64u32, 64u32)
+    src.fill_rect(mut arena, IRect.new(0i32, 0i32, 32i32, 64i32), geom.Color.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    src.fill_rect(mut arena, IRect.new(32i32, 0i32, 32i32, 64i32), geom.Color.new(0.0f32, 1.0f32, 0.0f32, 1.0f32))
+    let dst = TileSurface.new_in(mut arena, 2u64, 64u32, 64u32)
+    let spec = BrushSpec { size: 20.0f32, hardness: 1.0f32, smooth_mode: .Off }
+    let ms = MixerSession.new(spec, MixerSettings { wet: 0.0f32, load: 0.5f32, mix_rate: 0.0f32, auto_load: false }, geom.Color.black())
+    assert ms.well.load_from_surface(mut arena, src, 32.0f64, 32.0f64, 10.0f64, false, 1.0f32).is_ok()
+    assert ms.start(mut arena, mut dst, no_src, no_sel, lib, StylusSample.xy(32.0f64, 32.0f64)).is_ok()
+    let .Ok(um) = ms.finish(mut arena, mut dst, no_src, no_sel, lib) else { assert false; return }
+    assert dst.get_px(arena, 26i32, 32i32).0 > 200u8
+    assert dst.get_px(arena, 38i32, 32i32).1 > 200u8
+    assert ms.well.load_rem < 1.0f32 // load < 1 decays per dab
+    um.release(mut arena)
+
+    // Mixer sample_all reads from external composite snapshot.
+    let src_opt: Option<TileSurface> = .Some(src.clone_surface(mut arena, 10u64))
+    let ms_all = MixerSession.new(BrushSpec { size: 8.0f32, hardness: 1.0f32, smooth_mode: .Off }, MixerSettings { wet: 1.0f32, load: 1.0f32, mix_rate: 1.0f32, sample_all: true }, geom.Color.black())
+    assert ms_all.start(mut arena, mut dst, src_opt, no_sel, lib, StylusSample.xy(10.0f64, 10.0f64)).is_ok()
+    let .Ok(uma) = ms_all.finish(mut arena, mut dst, src_opt, no_sel, lib) else { assert false; return }
+    assert dst.get_px(arena, 10i32, 10i32).0 == 255u8
+    uma.release(mut arena)
+
+    // Clone non-aligned + 90 deg rotation + sample_all.
+    let bank = CloneSourceBank.new()
+    assert bank.set_source(4u8, 32.0f64, 32.0f64)
+    assert bank.set_aligned(4u8, false)
+    assert bank.set_transform(4u8, CloneTransform { angle_deg: 90.0f32 })
+    assert bank.select(4u8)
+    let cs = CloneSessionV2.new(BrushSpec { size: 14.0f32, hardness: 1.0f32, smooth_mode: .Off }, true)
+    dst.clear(mut arena)
+    assert cs.start(mut bank, mut arena, mut dst, src_opt, no_sel, lib, StylusSample.xy(32.0f64, 32.0f64)).is_ok()
+    let .Ok(uc) = cs.finish(mut arena, mut dst, no_sel, lib) else { assert false; return }
+    // +90 deg maps source +x (green) to dst +y (below 32), source -x (red) to dst -y (above 32).
+    assert dst.get_px(arena, 32i32, 36i32).1 > 200u8
+    assert dst.get_px(arena, 32i32, 28i32).0 > 200u8
+    uc.release(mut arena)
+
+    // BgEraser FindEdges stops at sharp luminance barrier even with generous tolerance.
+    let edge_s = TileSurface.new_in(mut arena, 3u64, 64u32, 64u32)
+    edge_s.fill_rect(mut arena, IRect.new(0i32, 0i32, 32i32, 64i32), geom.Color.from_u8(200u8, 200u8, 200u8, 255u8))
+    edge_s.fill_rect(mut arena, IRect.new(32i32, 0i32, 32i32, 64i32), geom.Color.from_u8(60u8, 60u8, 60u8, 255u8))
+    let be = BgEraserSession.new(
+        BrushSpec { size: 24.0f32, hardness: 1.0f32, smooth_mode: .Off },
+        BgEraserSettings { sampling: .Once, limits: .FindEdges, tolerance: 0.9f32, edge_threshold: 0.15f32 },
+    )
+    assert be.start(mut arena, mut edge_s, no_sel, lib, StylusSample.xy(24.0f64, 32.0f64)).is_ok()
+    let .Ok(ube) = be.finish(mut arena, mut edge_s, no_sel, lib) else { assert false; return }
+    assert edge_s.get_px(arena, 24i32, 32i32).3 == 0u8
+    assert edge_s.get_px(arena, 34i32, 32i32).3 == 255u8
+    ube.release(mut arena)
+    edge_s.release_surface(mut arena)
+
+    // Adjustment brush auto_mask respects the red/green edge in `src_opt`.
+    let am = MaskSurface.new_in(mut arena, 4u64, 64u32, 64u32, 0u8)
+    let ab = AdjustmentBrushSession.new(
+        BrushSpec { size: 24.0f32, hardness: 1.0f32, smooth_mode: .Off },
+        AdjustmentBrushOptions { mode: .Reveal, auto_mask: true, auto_mask_tolerance: 0.2f32 },
+    )
+    assert ab.start(mut arena, mut am, src_opt, lib, StylusSample.xy(28.0f64, 32.0f64)).is_ok()
+    let .Ok(uab) = ab.finish(mut arena, mut am, src_opt, lib) else { assert false; return }
+    assert am.get(arena, 28i32, 32i32) == 255u8
+    assert am.get(arena, 35i32, 32i32) == 0u8
+    uab.release(mut arena)
+    am.release_mask(mut arena)
+
+    // Typed History stroke on Rgba16U.
+    let h16 = TileSurfaceV2.new(mut arena, 5u64, 32u32, 32u32, .Rgba16U, .Straight)
+    let _ = v2_set_px_f32(mut h16, mut arena, 16i32, 16i32, 0.75f32, 0.25f32, 0.5f32, 1.0f32)
+    let d16 = TileSurfaceV2.new(mut arena, 6u64, 32u32, 32u32, .Rgba16U, .Straight)
+    let .Ok(txh) = history_stroke_typed(mut arena, h16, mut d16, no_sel, BrushSpec { size: 8.0f32, hardness: 1.0f32, smooth_mode: .Off }, lib, [StylusSample.xy(16.0f64, 16.0f64)]) else {
+        assert false; return
+    }
+    let .Ok(hp) = v2_get_px_f32(d16, arena, 16i32, 16i32) else { assert false; return }
+    assert std.f32.abs(hp.0 - 0.75f32) < 1.0e-4f32 && std.f32.abs(hp.2 - 0.5f32) < 1.0e-4f32
+    txh.release(mut arena)
+    d16.release_surface(mut arena)
+    h16.release_surface(mut arena)
+
+    release_opt_surface(mut src_opt, mut arena)
+    dst.release_surface(mut arena)
+    src.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}

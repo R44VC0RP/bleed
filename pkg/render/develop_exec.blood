@@ -1,0 +1,3963 @@
+/// Pure-Blood `BDGP` v2 compute executor for `pkg/develop`'s 26 WGSL kernels
+/// (`R0-R8`, `D0-D17`, `AdjustKind.RawDevelop = 95` entry `C3b`, histogram
+/// readback, and `1024^2 + 128` halo tiled export with `1/8`-res `O_3` stitch).
+///
+/// All GPU layouts, pipelines, scratch bindings, and buffers are allocated
+/// lazily on first Develop execution so non-Develop SDR startup pays zero extra
+/// pipelines and zero extra VRAM. When the backend is not WebGPU or lacks
+/// `GPU_FEAT_HAS_COMPUTE`, every entry point returns `DevStatus.NoCompute` and
+/// emits zero compute opcodes (`29..34`, `38`).
+namespace render
+
+// ---------------------------------------------------------------------------
+// Pipeline IDs, reduction buffer sizes, and public constants
+// ---------------------------------------------------------------------------
+
+/// Reserved built-in compute pipeline IDs (`64..=89`), strictly disjoint from
+/// SDR (`0..20`), HDR (`32..52`), and custom user shaders (`>= 100`).
+pub const PIPE_DEVELOP_BASE: u32 = 64u32
+pub const PIPE_DEVELOP_END: u32 = 90u32
+
+/// `scene.FX_ADJUST_BASE + doc.AdjustKind.RawDevelop.to_u32()` (`100 + 95`).
+pub const GX_FX_ADJ_RAW_DEVELOP: u32 = 195u32
+
+/// Reduction buffer element/byte counts (all 4-byte aligned).
+pub const DEV_HL_STATS_U32S: u32 = 18u32
+pub const DEV_HL_STATS_BYTES: u64 = 72u64
+pub const DEV_AIRLIGHT_U32S: u32 = 1028u32
+pub const DEV_AIRLIGHT_BYTES: u64 = 4112u64
+pub const DEV_HIST_BINS: u32 = 256u32
+pub const DEV_HIST_RGBY_U32S: u32 = 1024u32
+pub const DEV_HIST_RGBY_BYTES: u64 = 4096u64
+pub const DEV_HIST_LUMA_U32S: u32 = 256u32
+pub const DEV_HIST_LUMA_BYTES: u64 = 1024u64
+pub const DEV_ZERO_BUF_BYTES: u64 = 4112u64
+
+pub const DEV_HIST_MODE_RGBY: u32 = 0u32
+pub const DEV_HIST_MODE_LUMA_LOG2: u32 = 1u32
+
+/// Quarter-resolution Dehaze dark-channel and fast guided-filter radii.
+pub const DEV_DEHAZE_DARK_RADIUS: u32 = 2u32
+pub const DEV_DEHAZE_GUIDED_RADIUS: u32 = 8u32
+
+priv const DEV_SCRATCH_BUF_BYTES: u64 = 256u64
+priv const DEV_MAX_LLF_LEVELS: u64 = 9u64
+priv const DEV_MAX_COARSE_LEVELS: u64 = 6u64
+priv const DEV_HL_PYR_LEVELS: u64 = 6u64
+priv const DEV_HL_PUSH_LEVELS: u64 = 5u64
+priv const DEV_AUX_COUNT: u64 = 6u64
+
+priv const DEV_USAGE_SRC: u8 = TEX_USAGE_COPY_SRC | TEX_USAGE_COPY_DST | TEX_USAGE_SAMPLED
+priv const DEV_USAGE_AUX: u8 = TEX_USAGE_COPY_DST | TEX_USAGE_SAMPLED
+priv const DEV_USAGE_RW: u8 = TEX_USAGE_SAMPLED | TEX_USAGE_STORAGE
+priv const DEV_USAGE_RW_COPY: u8 = TEX_USAGE_COPY_SRC | TEX_USAGE_COPY_DST | TEX_USAGE_SAMPLED | TEX_USAGE_STORAGE
+priv const DEV_USAGE_STOR_ONLY: u8 = TEX_USAGE_STORAGE
+
+priv const DEV_BUF_REDUCE: u32 = BUF_USAGE_STORAGE | BUF_USAGE_COPY_DST | BUF_USAGE_COPY_SRC
+priv const DEV_BUF_RO: u32 = BUF_USAGE_STORAGE | BUF_USAGE_COPY_DST
+priv const DEV_BUF_COPY: u32 = BUF_USAGE_COPY_SRC | BUF_USAGE_COPY_DST
+
+@inline
+pub fn dev_kernel_pipe_id(k: develop.KernelKind) -> u32 {
+    PIPE_DEVELOP_BASE + k.to_u32()
+}
+
+@inline
+pub fn is_develop_pipe_id(pipe_id: u32) -> bool {
+    pipe_id >= PIPE_DEVELOP_BASE && pipe_id < PIPE_DEVELOP_END
+}
+
+/// Deterministic 64-bit lookup key for `GpuRenderer.set_develop_filter_for_node`.
+@inline
+pub fn dev_node_filter_key(id: geom.NodeId) -> u64 {
+    let h = id.peer ^ (id.seq.wrapping_mul(0x9e37_79b9_7f4a_7c15u64))
+    let m = (h ^ (h >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let n = (m ^ (m >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    n ^ (n >> 31u64)
+}
+
+// ---------------------------------------------------------------------------
+// Public configuration, upload-queue, status, and histogram types
+// ---------------------------------------------------------------------------
+
+/// Queued `bd_rhi_upload_buf` payload. Submit `rhi.alloc_framed` strictly before
+/// draining `take_buf_uploads()` and `rhi.framed` strictly after.
+@derive(Eq, Show)
+pub struct DevBufUpload {
+    pub buf_id: u32
+    pub data: Vec<u8>
+}
+
+/// Queued `bd_rhi_upload_tex` payload (`fmt_packed` from `pack_upload_tex_fmt`).
+/// Submit `rhi.alloc_framed` strictly before draining `take_tex_uploads()`.
+@derive(Eq, Show)
+pub struct DevTexUpload {
+    pub tex_id: u32
+    pub fmt_packed: u32
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub data: Vec<u8>
+}
+
+/// One host-held `ArrayBuffer` slice copied into `raw_tbl_buf` via op 40 (`RHI_BUF_FROM_HOST_BUF`).
+@derive(Copy, Eq, Show)
+pub struct DevHostBufSlice {
+    pub host_buf_id: u32
+    /// 4-byte-aligned byte offset inside the combined `raw_tbl` storage buffer.
+    pub dst_off: u64 = 0u64
+    pub byte_len: u64 = 0u64
+    pub free_after: bool = false
+}
+
+/// One tightly packed 2D row-band copied into a `DevelopRunner` source texture
+/// at row offset `y0` via op 39 (`RHI_TEX_FROM_HOST_BUF`).
+@derive(Copy, Eq, Show)
+pub struct DevHostBufBand {
+    pub host_buf_id: u32
+    pub y0: u32
+    pub row_count: u32
+    pub byte_len: u64 = 0u64
+    pub free_after: bool = false
+}
+
+/// Optional DNG/DCP auxiliary texture slots bound during `RawPrep`, `DcpColor`, and `ColorGrade`.
+@derive(Copy, Eq, Show)
+pub enum DevAuxSlot {
+    /// 2D OpcodeList2 gain map (`R32F`, `R16F`, or `RGBA16F`) for `RawPrep`.
+    RawGainMap
+    /// 2D OpcodeList3 gain map (filterable: `RGBA16F`, `R16F`, `RGBA8`) for `DcpColor`.
+    DcpGainMap
+    /// 2D `ProfileGainTableMap` (filterable: `RGBA16F`, `R16F`) for `DcpColor`.
+    DcpGtm
+    /// 3D `ProfileHueSatMap` HSV LUT (`RGBA16F`) for `DcpColor`.
+    DcpHsm3d
+    /// 3D `ProfileLookTable` HSV LUT (`RGBA16F`) for `ColorGrade`.
+    LookLut3d
+    /// 2D `W x 1` `ProfileToneCurve` LUT (`RGBA16F`) for `ColorGrade`.
+    ProfCurve
+}
+
+pub fn DevAuxSlot.index(s: DevAuxSlot) -> u64 {
+    match s {
+        .RawGainMap => 0u64,
+        .DcpGainMap => 1u64,
+        .DcpGtm => 2u64,
+        .DcpHsm3d => 3u64,
+        .LookLut3d => 4u64,
+        .ProfCurve => 5u64,
+    }
+}
+
+/// Alt-drag / diagnostic preview override applied during `DevelopRunner.run`.
+@derive(Copy, Eq, Show)
+pub enum DevAltMode {
+    None
+    ClipWarn
+    VisualizeHdr
+    SharpenMask
+    SharpenEdges
+    NrMask
+}
+
+pub fn DevAltMode.from_doc(alt: doc.AltPreview, is_nr: bool = false) -> DevAltMode {
+    match alt {
+        .None => .None,
+        .Mask => if is_nr { .NrMask } else { .SharpenMask },
+        .Threshold => .ClipWarn,
+        .Edges => .SharpenEdges,
+    }
+}
+
+/// Before/after comparison mode for `GpuRenderer.render_develop_preview`.
+@derive(Copy, Eq, Show)
+pub enum DevCompareMode {
+    Off
+    Before
+    /// Vertical divider at normalized `pos` in `[0, 1]` (left = before, right = after).
+    SplitV { pos: f32 }
+    /// Horizontal divider at normalized `pos` in `[0, 1]` (top = before, bottom = after).
+    SplitH { pos: f32 }
+    /// Left half = before, right half = after.
+    SideBySide
+}
+
+/// Options for `DevelopRunner.set_source_host_buf`.
+@derive(Copy, Eq, Show)
+pub struct DevHostSourceOptions {
+    pub free_after: bool = false
+    pub src_cs: doc.ColorSpace = .Srgb
+    pub premul: bool = false
+    /// Required when `bpr > 0` (staged op 40 + op 37 path).
+    pub byte_len: u64 = 0u64
+    /// `0` = tightly packed rows via op 39; `> 0` (multiple of 256) = op 40 + op 37.
+    pub bpr: u32 = 0u32
+}
+
+/// Flags for `GpuRenderer.draw_develop_tex`.
+@derive(Copy, Eq, Show)
+pub struct DevDrawOptions {
+    pub is_linear: bool = false
+    pub premul: bool = false
+    pub nearest: bool = false
+}
+
+/// Viewport placement for `GpuRenderer.render_develop_preview`.
+@derive(Copy, Eq, Show)
+pub struct DevPreviewView {
+    pub phys_w: u32 = 1u32
+    pub phys_h: u32 = 1u32
+    /// Destination image rect `[x, y, w, h]` in physical pixels (`w == 0 || h == 0` = aspect-fit).
+    pub dst_rect: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    /// Backdrop clear color (sRGB `[0, 1]` RGBA; linearized automatically when `main_rt` is float).
+    pub bg_rgba: [f32; 4] = [0.07f32, 0.07f32, 0.07f32, 1.0f32]
+    pub compare: DevCompareMode = .Off
+    pub nearest: bool = false
+    pub display_p3: bool = false
+    pub hdr_swap: bool = false
+}
+
+/// Per-source RAW/DNG/DCP and geometry metadata.
+@derive(Eq, Show)
+pub struct DevRawMeta {
+    pub prep: develop.RawPrepParams = develop.RawPrepParams {}
+    pub dcp: develop.DcpColorParams = develop.DcpColorParams {}
+    /// White-balance gains applied during `HlRecon` (pre-demosaic).
+    pub wb_gains: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    /// If `true`, folds `diag(1 / cached_wb_gains)` into `dcp.cam_to_romm` for `RawCfa`
+    /// so WB drags skip re-demosaicing cleanly.
+    pub fold_inv_wb: bool = false
+    pub hl_delta_rgb: [f32; 3] = [0.0f32; 3]
+    pub hl_delta_pair: [f32; 3] = [0.0f32; 3]
+    pub ca_r_k1: f32 = 0.0f32
+    pub ca_b_k1: f32 = 0.0f32
+    pub is_mono: bool = false
+    pub is_xtrans: bool = false
+    pub has_clipped_hl: bool = false
+    pub orientation: u8 = 1u8
+    pub flip_h: bool = false
+    pub flip_v: bool = false
+    pub distortion: develop.LensDistortion = develop.LensDistortion {}
+    pub look_dims: [u32; 3] = [0u32; 3]
+    pub look_srgb_v: bool = false
+    pub prof_tone_method: u32 = 0u32
+    pub sdr_white_nits: f32 = 203.0f32
+    pub hlg_peak_nits: f32 = 1000.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum DevStatus {
+    Ok
+    Cached
+    NoCompute
+    NoSource
+    InvalidSource
+    DispatchOverflow
+    EncodeError
+}
+
+@derive(Eq, Show)
+pub struct DevRunOptions {
+    pub out_w: u32 = 0u32
+    pub out_h: u32 = 0u32
+    pub output: develop.OutputSpec = develop.OutputSpec {}
+    pub is_export: bool = false
+    pub want_histogram: bool = false
+    pub hist_mode: u32 = DEV_HIST_MODE_RGBY
+    pub hist_max_val: f32 = 1.0f32
+    pub hist_req_id: u32 = 0u32
+    pub hist_job_id: u32 = 0u32
+    pub hist_flags: u8 = 0u8
+    pub out_readback_req_id: u32 = 0u32
+    pub out_readback_job_id: u32 = 0u32
+    pub out_readback_flags: u8 = 0u8
+    pub alt_mode: DevAltMode = .None
+    pub preview_scale: f32 = 1.0f32
+    pub wb_dragging: bool = false
+    pub lanczos3: bool = false
+    pub clamp_border: bool = false
+    pub force_dirty: develop.DirtyMask = develop.DirtyMask {}
+    pub use_explicit_dirty: bool = false
+    pub explicit_dirty: develop.DirtyMask = develop.DirtyMask {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct DevRunResult {
+    pub status: DevStatus = .NoSource
+    pub out_tex_id: u32 = 0u32
+    pub out_w: u32 = 0u32
+    pub out_h: u32 = 0u32
+    pub work_w: u32 = 0u32
+    pub work_h: u32 = 0u32
+    pub passes_dispatched: u32 = 0u32
+    pub used_demosaic_cache: bool = false
+    pub used_pre_tone_cache: bool = false
+    pub demosaic_substituted: bool = false
+    pub ran_demosaic: bool = false
+    pub hist_readback_emitted: bool = false
+    pub out_is_linear: bool = false
+}
+
+/// Options for `1024^2 + 128` halo tiled export.
+@derive(Eq, Show)
+pub struct DevTiledOptions {
+    pub output: develop.OutputSpec = develop.OutputSpec {}
+    /// Tile core size in pixels (`0` = `develop.EXPORT_TILE_CORE` = `1024`; snapped down to multiple of 8).
+    pub core_size: u32 = 1024u32
+    /// Tile halo in pixels (`0` = `develop.EXPORT_TILE_HALO` = `128`).
+    pub halo: u32 = 128u32
+    pub lanczos3: bool = true
+    pub clamp_border: bool = false
+    /// When `true`, allocates/reuses `out_tex` (`out_w x out_h rgba16float`) and copies each tile core into it.
+    pub assemble_output: bool = false
+    /// When non-zero, emits `RHI_TEX_READBACK` for each tile `i` with `req_id = tile_req_id_base + i`.
+    pub tile_req_id_base: u32 = 0u32
+    /// When non-zero and `assemble_output` is `true`, emits `RHI_TEX_READBACK` for the assembled output.
+    pub out_readback_req_id: u32 = 0u32
+    pub job_id: u32 = 0u32
+    pub readback_flags: u8 = 0u8
+}
+
+/// Summary returned by `run_tiled_export` / `begin_tiled_export`.
+@derive(Copy, Eq, Show)
+pub struct DevTiledResult {
+    pub status: DevStatus = .NoSource
+    pub out_tex_id: u32 = 0u32
+    pub out_w: u32 = 0u32
+    pub out_h: u32 = 0u32
+    pub coarse_w: u32 = 0u32
+    pub coarse_h: u32 = 0u32
+    pub total_llf_levels: u32 = 0u32
+    pub tile_count: u32 = 0u32
+    pub passes_dispatched: u32 = 0u32
+    pub used_global_o3: bool = false
+    pub used_global_airlight: bool = false
+    pub used_global_hl_stats: bool = false
+}
+
+/// Per-tile result from `encode_export_tile`.
+@derive(Copy, Eq, Show)
+pub struct DevTileOutput {
+    pub status: DevStatus = .NoSource
+    pub tile_tex_id: u32 = 0u32
+    pub src_x: u32 = 0u32
+    pub src_y: u32 = 0u32
+    pub core: develop.IntRect = develop.IntRect {}
+    pub passes_dispatched: u32 = 0u32
+}
+
+/// Parsed 256-bin histogram from `HistReduce` `RHI_BUF_READBACK`.
+@derive(Eq, Show)
+pub struct DevHistogram {
+    pub r: [u32; 256] = [0u32; 256]
+    pub g: [u32; 256] = [0u32; 256]
+    pub b: [u32; 256] = [0u32; 256]
+    pub l: [u32; 256] = [0u32; 256]
+    pub total: u64 = 0u64
+}
+
+/// Converts fixed `[u32; 256]` arrays into `(r, g, b, l)` `Vec<u32>`s matching `App.hist_*`.
+pub fn DevHistogram.to_vecs(h: DevHistogram) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
+    let rv = Vec.filled(256u64, 0u32)
+    let gv = Vec.filled(256u64, 0u32)
+    let bv = Vec.filled(256u64, 0u32)
+    let lv = Vec.filled(256u64, 0u32)
+    for i in 0u64..256u64 {
+        rv[i] = h.r[i]; gv[i] = h.g[i]; bv[i] = h.b[i]; lv[i] = h.l[i]
+    }
+    (rv, gv, bv, lv)
+}
+
+/// Parses a `HistReduce` `RHI_BUF_READBACK` byte payload:
+/// - `>= 4096` B (mode 0, 1024 `u32` LE): `R`, `G`, `B`, `L` (256 bins each).
+/// - `1024..4095` B (mode 1, 256 `u32` LE): log2-shaper luma in `l` (`r/g/b` remain zero).
+pub fn parse_hist_readback(bytes: [u8]) -> Option<DevHistogram> {
+    if bytes.len() < DEV_HIST_LUMA_BYTES { return .None }
+    let h = DevHistogram {}
+    if bytes.len() >= DEV_HIST_RGBY_BYTES {
+        let tot: u64 = 0u64
+        for i in 0u64..256u64 {
+            let rv = std.bytes.load_u32_le(bytes, i * 4u64)
+            let gv = std.bytes.load_u32_le(bytes, 1024u64 + i * 4u64)
+            let bv = std.bytes.load_u32_le(bytes, 2048u64 + i * 4u64)
+            let lv = std.bytes.load_u32_le(bytes, 3072u64 + i * 4u64)
+            h.r[i] = rv; h.g[i] = gv; h.b[i] = bv; h.l[i] = lv
+            tot += lv.to_u64()
+        }
+        h.total = tot
+    } else {
+        let tot: u64 = 0u64
+        for i in 0u64..256u64 {
+            let lv = std.bytes.load_u32_le(bytes, i * 4u64)
+            h.l[i] = lv
+            tot += lv.to_u64()
+        }
+        h.total = tot
+    }
+    .Some(h)
+}
+
+/// Parses a 256-bin mode-1 log2-shaper luma histogram (for `develop.auto_tone_from_luma_hist`).
+pub fn parse_hist_luma_readback(bytes: [u8]) -> Option<[u32; 256]> {
+    if bytes.len() < DEV_HIST_LUMA_BYTES { return .None }
+    let out: [u32; 256] = [0u32; 256]
+    for i in 0u64..256u64 {
+        out[i] = std.bytes.load_u32_le(bytes, i * 4u64)
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Internal GPU resource descriptors & staged inputs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct DevTex {
+    id: u32 = 0u32
+    fmt: u8 = 0u8
+    dim: u8 = TEX_DIM_2D
+    usage: u8 = 0u8
+    w: u32 = 0u32
+    h: u32 = 0u32
+    d: u32 = 0u32
+    bytes: u64 = 0u64
+    owned: bool = true
+}
+
+@derive(Copy, Eq, Show)
+priv struct DevBuf {
+    id: u32 = 0u32
+    usage: u32 = 0u32
+    size: u64 = 0u64
+}
+
+@derive(Eq, Show)
+priv enum DevPendingTex {
+    None
+    Bytes { fmt: u8, w: u32, h: u32, d: u32, data: Vec<u8> }
+    HostBuf { fmt: u8, w: u32, h: u32, d: u32, host_buf_id: u32, byte_len: u64, bpr: u32, free_after: bool }
+    HostBufBands { fmt: u8, w: u32, h: u32, bands: Vec<DevHostBufBand> }
+    External { tex_id: u32, fmt: u8, w: u32, h: u32, d: u32 }
+    Clear
+}
+
+@derive(Eq, Show)
+priv enum DevPendingTbl {
+    None
+    Bytes { data: Vec<u8> }
+    HostSlices { total_bytes: u64, slices: Vec<DevHostBufSlice> }
+    Clear
+}
+
+@derive(Copy, Eq, Show)
+priv struct DevTiledState {
+    active: bool = false
+    full_sw: u32 = 0u32
+    full_sh: u32 = 0u32
+    full_ww: u32 = 0u32
+    full_wh: u32 = 0u32
+    half_div: u32 = 1u32
+    out_w: u32 = 0u32
+    out_h: u32 = 0u32
+    coarse_w: u32 = 0u32
+    coarse_h: u32 = 0u32
+    total_levels: u32 = 1u32
+    core_size: u32 = 1024u32
+    halo: u32 = 128u32
+    use_stitch: bool = false
+    use_global_air: bool = false
+    use_global_hl: bool = false
+    need_warp: bool = false
+    assemble_tex_id: u32 = 0u32
+}
+
+@derive(Eq, Show)
+priv struct DevSubRect {
+    /// Origin in work-space (or sensor-space when `half_div == 1`).
+    wx: u32 = 0u32
+    wy: u32 = 0u32
+    ww: u32 = 0u32
+    wh: u32 = 0u32
+    /// Origin and size in RAW CFA sensor-space (relative to `meta.prep.active_x/y`).
+    sx: u32 = 0u32
+    sy: u32 = 0u32
+    sw: u32 = 0u32
+    sh: u32 = 0u32
+    full_sw: u32 = 0u32
+    full_sh: u32 = 0u32
+    full_ww: u32 = 0u32
+    full_wh: u32 = 0u32
+    /// Output origin and full output size (for `WarpGeom` and `FinishOut`).
+    ox: u32 = 0u32
+    oy: u32 = 0u32
+    full_ow: u32 = 0u32
+    full_oh: u32 = 0u32
+    /// Whether `src_tex` is the full-frame image (needs `active + sx/sy` or `tex_copy`).
+    is_tile: bool = false
+    stitch_o3: bool = false
+    reuse_hl_stats: bool = false
+    reuse_airlight: bool = false
+    coarse: develop.IntRect = develop.IntRect {}
+}
+
+// ---------------------------------------------------------------------------
+// DevelopRunner state
+// ---------------------------------------------------------------------------
+
+/// Stateful, lazy `BDGP` v2 compute runner for `pkg/develop`.
+pub struct DevelopRunner {
+    priv backend: GpuBackend = .None
+    priv caps: GpuCaps = GpuCaps {}
+
+    // Bitmask of created explicit layouts (bits 0..3 -> CK_RAW..CK_REDUCE) and kernels (bits 0..25).
+    priv layouts_mask: u8 = 0u8
+    priv pipes_mask: u32 = 0u32
+    priv pipes_err_mask: u32 = 0u32
+    pub last_error: str = ""
+    pub last_error_pipe_id: u32 = 0u32
+
+    // Pending zero-copy uploads (drain after `rhi.alloc_framed`, before `rhi.framed`).
+    priv pending_buf_uploads: Vec<DevBufUpload> = []
+    priv pending_tex_uploads: Vec<DevTexUpload> = []
+
+    // Shared 1x1 dummy storage targets & zero-init source (allocated lazily).
+    priv scratch_r32f: DevTex = DevTex {}
+    priv scratch_rgba16f: DevTex = DevTex {}
+    priv scratch_rgba16f_arr: DevTex = DevTex {}
+    priv scratch_buf_ro: DevBuf = DevBuf {}
+    priv scratch_buf_rw: DevBuf = DevBuf {}
+    priv zero_buf: DevBuf = DevBuf {}
+
+    // Reduction & tile-copy staging buffers.
+    priv hl_stats_buf: DevBuf = DevBuf {}
+    priv airlight_buf: DevBuf = DevBuf {}
+    priv hist_buf: DevBuf = DevBuf {}
+    priv tile_stage_buf: DevBuf = DevBuf {}
+
+    // Active source & staged uploads.
+    priv has_source: bool = false
+    priv entry: develop.EntryMode = .RenderedFilter
+    priv src_cs: doc.ColorSpace = .Srgb
+    priv src_premul: bool = false
+    priv src_fmt: u8 = TEX_FMT_RGBA8
+    priv src_w: u32 = 0u32
+    priv src_h: u32 = 0u32
+    priv src_tex: DevTex = DevTex {}
+    priv pending_src: DevPendingTex = .None
+    priv raw_tbl_buf: DevBuf = DevBuf {}
+    priv pending_tbl: DevPendingTbl = .None
+    priv aux_tex: Vec<DevTex> = []
+    priv pending_aux: Vec<DevPendingTex> = []
+    priv meta: DevRawMeta = DevRawMeta {}
+
+    // Cached 1024x1 rgba16float tone-curve LUT.
+    priv curve_lut_tex: DevTex = DevTex {}
+    priv last_curve: Option<doc.ToneCurve> = .None
+
+    // RAW CFA & highlight-inpaint intermediates.
+    priv cfa_a: DevTex = DevTex {}
+    priv cfa_b: DevTex = DevTex {}
+    priv hl_pyr: Vec<DevTex> = []
+    priv hl_push: Vec<DevTex> = []
+
+    // Cached checkpoints & ping-pong work textures.
+    priv demosaic_tex: DevTex = DevTex {}
+    priv pre_tone_tex: DevTex = DevTex {}
+    priv ping_tex: DevTex = DevTex {}
+    priv pong_tex: DevTex = DevTex {}
+    priv warp_tex: DevTex = DevTex {}
+    priv out_tex: DevTex = DevTex {}
+    priv before_tex: DevTex = DevTex {}
+    priv filter_out_tex: DevTex = DevTex {}
+
+    // Dehaze & LLF pyramid intermediates.
+    priv dh_a: DevTex = DevTex {}
+    priv dh_b: DevTex = DevTex {}
+    priv dh_ab: DevTex = DevTex {}
+    priv dh_core: DevTex = DevTex {}
+    priv llf_g: Vec<DevTex> = []
+    priv llf_r: Vec<DevTex> = []
+    priv llf_o: Vec<DevTex> = []
+
+    // Tiled-export 1/8-res global coarse pyramid & tile scratch.
+    priv global_g: Vec<DevTex> = []
+    priv global_r: Vec<DevTex> = []
+    priv global_o: Vec<DevTex> = []
+    priv tile_src_tex: DevTex = DevTex {}
+    priv tile_out_tex: DevTex = DevTex {}
+    priv tile_core_tex: DevTex = DevTex {}
+    priv tiled_state: DevTiledState = DevTiledState {}
+    priv tiled_jobs: Vec<develop.ExportTileJob> = []
+
+    // Cache validity & previous-frame tracking for `DirtyMask`.
+    priv has_demosaic: bool = false
+    priv has_pre_tone: bool = false
+    priv has_out: bool = false
+    priv has_before: bool = false
+    priv out_is_linear: bool = false
+    priv out_premul: bool = false
+    priv before_is_linear: bool = false
+    priv before_premul: bool = false
+    priv hist_valid: bool = false
+    priv last_hist_mode: u32 = DEV_HIST_MODE_RGBY
+    priv last_hist_max_bits: u32 = 0u32
+    priv cached_wb: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    priv pending_dirty: develop.DirtyMask = develop.DirtyMask { bits: 0x1ffffu32 }
+    priv last_settings: Option<doc.DevelopSettings> = .None
+    priv last_output: develop.OutputSpec = develop.OutputSpec {}
+    priv last_alt: DevAltMode = .None
+    priv last_out_w: u32 = 0u32
+    priv last_out_h: u32 = 0u32
+    priv last_is_export: bool = false
+    priv last_preview_scale_bits: u32 = 0u32
+    priv last_lanczos3: bool = false
+    priv last_clamp_border: bool = false
+    priv last_had_run: bool = false
+    priv vram_total: u64 = 0u64
+}
+
+pub fn DevelopRunner.new() -> DevelopRunner {
+    DevelopRunner {}
+}
+
+// ---------------------------------------------------------------------------
+// Small ID, math, format, and resource helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn dev_alloc_tex_id(mut next_tex_id: u32) -> u32 {
+    let tid = if next_tex_id == 0u32 || next_tex_id == NO_INDEX { 1u32 } else { next_tex_id }
+    next_tex_id = if tid >= NO_INDEX - 1u32 { 1u32 } else { tid + 1u32 }
+    tid
+}
+
+@inline
+priv fn dev_alloc_buf_id(mut next_buf_id: u32) -> u32 {
+    let bid = if next_buf_id < BUF_DYN_BASE || next_buf_id == NO_INDEX { BUF_DYN_BASE } else { next_buf_id }
+    next_buf_id = if bid >= NO_INDEX - 1u32 { BUF_DYN_BASE } else { bid + 1u32 }
+    bid
+}
+
+@inline
+priv fn dev_align4(n: u64) -> u64 {
+    if n == 0u64 { return 16u64 }
+    let r = n & 3u64
+    let a = if r == 0u64 { n } else { n + (4u64 - r) }
+    if a < 16u64 { 16u64 } else { a }
+}
+
+@inline
+priv fn dev_sat_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a >= b { a + b } else { std.u64.MAX }
+}
+
+@inline
+priv fn dev_sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+@inline
+priv fn dev_max_wg(caps: GpuCaps) -> u32 {
+    if caps.max_workgroups_per_dim == 0u32 { RHI_DEFAULT_MAX_WORKGROUPS } else { caps.max_workgroups_per_dim }
+}
+
+@inline
+priv fn dev_max_2d(caps: GpuCaps) -> u32 {
+    if caps.max_tex_dim_2d == 0u32 { 8192u32 } else { caps.max_tex_dim_2d }
+}
+
+@inline
+priv fn dev_max_3d(caps: GpuCaps) -> u32 {
+    if caps.max_tex_dim_3d == 0u32 { 2048u32 } else { caps.max_tex_dim_3d }
+}
+
+@inline
+priv fn dev_is_linear_cs(cs: doc.ColorSpace) -> bool {
+    develop.transfer_for_color_space(cs) is .Linear
+}
+
+@inline
+priv fn dev_is_uint_fmt(fmt: u8) -> bool {
+    fmt == TEX_FMT_R16U || fmt == TEX_FMT_RGBA16U || fmt == TEX_FMT_R32U
+}
+
+@inline
+priv fn dev_is_unfilt_or_float_fmt(fmt: u8, caps: GpuCaps) -> bool {
+    if !caps.supports_tex_fmt(fmt) { return false }
+    fmt == TEX_FMT_RGBA8 || fmt == TEX_FMT_R8 || fmt == TEX_FMT_RGBA8_RT
+        || fmt == TEX_FMT_RGBA16F || fmt == TEX_FMT_RGBA32F
+        || fmt == TEX_FMT_R16F || fmt == TEX_FMT_R32F
+        || fmt == TEX_FMT_RG11B10F || fmt == TEX_FMT_RG16F
+        || fmt == TEX_FMT_RG32F || fmt == TEX_FMT_RGBA16UNORM
+}
+
+@inline
+priv fn dev_is_filterable_float_fmt(fmt: u8, caps: GpuCaps) -> bool {
+    if !caps.supports_tex_fmt(fmt) { return false }
+    if fmt == TEX_FMT_RGBA8 || fmt == TEX_FMT_R8 || fmt == TEX_FMT_RGBA8_RT
+        || fmt == TEX_FMT_RGBA16F || fmt == TEX_FMT_R16F
+        || fmt == TEX_FMT_RG11B10F || fmt == TEX_FMT_RG16F
+        || fmt == TEX_FMT_RGBA16UNORM {
+        return true
+    }
+    if fmt == TEX_FMT_RGBA32F || fmt == TEX_FMT_R32F || fmt == TEX_FMT_RG32F {
+        return caps.has(GPU_FEAT_FLOAT32_FILTERABLE)
+    }
+    false
+}
+
+@inline
+priv fn dev_valid_source_fmt(entry: develop.EntryMode, fmt: u8, caps: GpuCaps) -> bool {
+    match entry {
+        .RawCfa => dev_is_uint_fmt(fmt) || dev_is_unfilt_or_float_fmt(fmt, caps),
+        .LinearRaw | .RenderedFilter => dev_is_filterable_float_fmt(fmt, caps),
+    }
+}
+
+@inline
+priv fn dev_has_point_curve(c: doc.ToneCurve) -> bool {
+    c.rgb.len() >= 2u64 || c.r.len() >= 2u64 || c.g.len() >= 2u64 || c.b.len() >= 2u64
+}
+
+priv fn dev_ensure_tex_vec(mut v: Vec<DevTex>, n: u64) {
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(DevTex {}) }
+    }
+}
+
+priv fn dev_ensure_aux_vecs(mut d: DevelopRunner) {
+    if d.aux_tex.len() < DEV_AUX_COUNT {
+        d.aux_tex.reserve(DEV_AUX_COUNT - d.aux_tex.len())
+        while d.aux_tex.len() < DEV_AUX_COUNT { d.aux_tex.push(DevTex {}) }
+    }
+    if d.pending_aux.len() < DEV_AUX_COUNT {
+        d.pending_aux.reserve(DEV_AUX_COUNT - d.pending_aux.len())
+        while d.pending_aux.len() < DEV_AUX_COUNT { d.pending_aux.push(.None) }
+    }
+}
+
+priv fn dev_free_tex(mut slot: DevTex, mut rhi: RhiBuf, mut vram: u64, emit_free: bool) {
+    if slot.id != 0u32 && slot.owned {
+        if emit_free {
+            rhi.end_compute()
+            rhi.tex_free(slot.id)
+        }
+        vram = dev_sat_sub(vram, slot.bytes)
+    }
+    slot = DevTex {}
+}
+
+priv fn dev_free_tex_vec(mut v: Vec<DevTex>, mut rhi: RhiBuf, mut vram: u64, emit_free: bool) {
+    for i in 0u64..v.len() {
+        let s = v[i]
+        dev_free_tex(mut s, mut rhi, mut vram, emit_free)
+        v[i] = s
+    }
+}
+
+priv fn dev_free_buf(mut slot: DevBuf, mut rhi: RhiBuf, mut vram: u64, emit_free: bool) {
+    if slot.id != 0u32 {
+        if emit_free {
+            rhi.end_compute()
+            let _ = rhi.buf_free(slot.id)
+        }
+        vram = dev_sat_sub(vram, slot.size)
+    }
+    slot = DevBuf {}
+}
+
+/// Ensures `slot` holds an owned texture with exact `(fmt, dim, usage, w, h, d)`.
+/// On mismatch, frees the old ID in `rhi.ops` and allocates a fresh ID so
+/// `alloc_cmds` and `ops` can never race on the same `tex_id`.
+priv fn dev_ensure_tex(
+    mut slot: DevTex,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut vram: u64,
+    fmt: u8,
+    dim: u8,
+    usage: u8,
+    w: u32,
+    h: u32,
+    d: u32,
+    in_alloc_cmds: bool,
+) -> u32 {
+    if w == 0u32 || h == 0u32 || d == 0u32 { return 0u32 }
+    if slot.id != 0u32 && slot.owned && slot.fmt == fmt && slot.dim == dim
+        && slot.usage == usage && slot.w == w && slot.h == h && slot.d == d {
+        return slot.id
+    }
+    dev_free_tex(mut slot, mut rhi, mut vram, true)
+    let tid = dev_alloc_tex_id(mut next_tex_id)
+    let ok = if in_alloc_cmds {
+        rhi.alloc_tex_ex(tid, fmt, dim, 1u8, usage, w, h, d)
+    } else {
+        rhi.end_compute()
+        rhi.tex_alloc_ex(tid, fmt, dim, 1u8, usage, w, h, d)
+    }
+    if !ok { return 0u32 }
+    let b = tex_fmt_vram_bytes(fmt, w, h, d) ?? 0u64
+    vram = dev_sat_add(vram, b)
+    slot = DevTex { id: tid, fmt, dim, usage, w, h, d, bytes: b, owned: true }
+    tid
+}
+
+priv fn dev_ensure_buf(
+    mut slot: DevBuf,
+    mut rhi: RhiBuf,
+    mut next_buf_id: u32,
+    mut vram: u64,
+    usage: u32,
+    min_size: u64,
+    in_alloc_cmds: bool,
+) -> u32 {
+    let want = dev_align4(min_size)
+    if slot.id != 0u32 && slot.usage == usage && slot.size >= want {
+        return slot.id
+    }
+    dev_free_buf(mut slot, mut rhi, mut vram, true)
+    let bid = dev_alloc_buf_id(mut next_buf_id)
+    let ok = if in_alloc_cmds {
+        rhi.alloc_buf(bid, usage, want)
+    } else {
+        rhi.end_compute()
+        rhi.buf_alloc(bid, usage, want)
+    }
+    if !ok { return 0u32 }
+    vram = dev_sat_add(vram, want)
+    slot = DevBuf { id: bid, usage, size: want }
+    bid
+}
+
+priv fn dev_ensure_vec_tex(
+    mut v: Vec<DevTex>,
+    idx: u64,
+    cap: u64,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut vram: u64,
+    fmt: u8,
+    dim: u8,
+    usage: u8,
+    w: u32,
+    h: u32,
+    d: u32,
+) -> u32 {
+    dev_ensure_tex_vec(mut v, cap)
+    let s = v[idx]
+    let id = dev_ensure_tex(mut s, mut rhi, mut next_tex_id, mut vram, fmt, dim, usage, w, h, d, false)
+    v[idx] = s
+    id
+}
+
+@inline
+priv fn dev_aux_id(d: DevelopRunner, slot: DevAuxSlot) -> u32 {
+    let i = slot.index()
+    if i < d.aux_tex.len() { d.aux_tex[i].id } else { 0u32 }
+}
+
+priv fn dev_active_sensor_dims(d: DevelopRunner) -> (u32, u32) {
+    if !(d.entry is .RawCfa) { return (d.src_w, d.src_h) }
+    let ax = d.meta.prep.active_x
+    let ay = d.meta.prep.active_y
+    if ax >= d.src_w || ay >= d.src_h { return (0u32, 0u32) }
+    let avail_w = d.src_w - ax
+    let avail_h = d.src_h - ay
+    let dw = if d.meta.prep.dst_w > 1u32 && d.meta.prep.dst_w <= avail_w { d.meta.prep.dst_w } else { avail_w }
+    let dh = if d.meta.prep.dst_h > 1u32 && d.meta.prep.dst_h <= avail_h { d.meta.prep.dst_h } else { avail_h }
+    (dw, dh)
+}
+
+priv fn dev_effective_distortion(meta: DevRawMeta, s: doc.DevelopSettings) -> develop.LensDistortion {
+    let dist = meta.distortion.clone()
+    if s.is_section_enabled(.Optics) {
+        let md = develop.clamp_f32_safe(develop.sanitize_f32(s.manual_dist), -100.0f32, 100.0f32)
+        if std.f32.abs(md) > 1.0e-4f32 {
+            dist.k1 = dist.k1 + md.to_f64() * 0.002
+        }
+    }
+    dist
+}
+
+priv fn dev_fold_inv_wb(m: [f64; 9], wb: [f32; 3]) -> [f64; 9] {
+    let ir = 1.0 / std.f64.max(develop.sanitize_f32_or(wb[0], 1.0f32).to_f64(), 1.0e-4)
+    let ig = 1.0 / std.f64.max(develop.sanitize_f32_or(wb[1], 1.0f32).to_f64(), 1.0e-4)
+    let ib = 1.0 / std.f64.max(develop.sanitize_f32_or(wb[2], 1.0f32).to_f64(), 1.0e-4)
+    [
+        m[0] * ir, m[1] * ig, m[2] * ib,
+        m[3] * ir, m[4] * ig, m[5] * ib,
+        m[6] * ir, m[7] * ig, m[8] * ib,
+    ]
+}
+
+priv fn dev_effective_output(options: DevRunOptions) -> develop.OutputSpec {
+    let sp = options.output
+    match options.alt_mode {
+        .ClipWarn => sp.clip_warn = true,
+        .VisualizeHdr => sp.visualize_hdr = true,
+        _ => {},
+    }
+    sp
+}
+
+// ---------------------------------------------------------------------------
+// Explicit op-38 layouts, lazy op-29 pipelines, scratch & op-32 bind helpers
+// ---------------------------------------------------------------------------
+
+priv fn dev_ensure_layout(mut d: DevelopRunner, mut rhi: RhiBuf, layout_id: u8) -> bool {
+    if layout_id < develop.CK_RAW || layout_id > develop.CK_REDUCE { return false }
+    let bit = 1u8 << (layout_id - 1u8)
+    if (d.layouts_mask & bit) != 0u8 { return true }
+    let src = develop.compute_layout_entries(layout_id)
+    if !develop.validate_compute_layout(src.view_of()) { return false }
+    let out: Vec<RhiComputeLayoutEntry> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        let e = src[i]
+        out.push(RhiComputeLayoutEntry {
+            binding: e.binding,
+            kind: e.kind,
+            dim: e.dim,
+            sample_or_fmt: e.sample_or_fmt,
+            flags: e.flags,
+        })
+    }
+    rhi.end_compute()
+    if !rhi.create_compute_layout(layout_id, out.view_of()) { return false }
+    d.layouts_mask = d.layouts_mask | bit
+    true
+}
+
+priv fn dev_ensure_kernel(mut d: DevelopRunner, mut rhi: RhiBuf, k: develop.KernelKind) -> bool {
+    let bit = 1u32 << k.to_u32()
+    if (d.pipes_err_mask & bit) != 0u32 { return false }
+    if (d.pipes_mask & bit) != 0u32 { return true }
+    let lid = k.layout_id()
+    if !dev_ensure_layout(mut d, mut rhi, lid) { return false }
+    let pid = dev_kernel_pipe_id(k)
+    let ep = develop.kernel_entry_point(k)
+    let wgsl = develop.kernel_wgsl(k)
+    rhi.end_compute()
+    if !rhi.create_compute(pid, lid, false, ep, wgsl) { return false }
+    d.pipes_mask = d.pipes_mask | bit
+    true
+}
+
+priv fn dev_ensure_scratch(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+) -> bool {
+    let vr = d.vram_total
+    let sr = d.scratch_r32f
+    let id_r = dev_ensure_tex(mut sr, mut rhi, mut next_tex_id, mut vr, TEX_FMT_R32F, TEX_DIM_2D, DEV_USAGE_STOR_ONLY, 1u32, 1u32, 1u32, false)
+    d.scratch_r32f = sr
+    let s16 = d.scratch_rgba16f
+    let id_16 = dev_ensure_tex(mut s16, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_STOR_ONLY, 1u32, 1u32, 1u32, false)
+    d.scratch_rgba16f = s16
+    let sa = d.scratch_rgba16f_arr
+    let id_a = dev_ensure_tex(mut sa, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D_ARRAY, DEV_USAGE_STOR_ONLY, 1u32, 1u32, 1u32, false)
+    d.scratch_rgba16f_arr = sa
+    let bro = d.scratch_buf_ro
+    let id_bro = dev_ensure_buf(mut bro, mut rhi, mut next_buf_id, mut vr, DEV_BUF_RO, DEV_SCRATCH_BUF_BYTES, false)
+    d.scratch_buf_ro = bro
+    let brw = d.scratch_buf_rw
+    let id_brw = dev_ensure_buf(mut brw, mut rhi, mut next_buf_id, mut vr, DEV_BUF_RO, DEV_SCRATCH_BUF_BYTES, false)
+    d.scratch_buf_rw = brw
+    let need_zero_upload = d.zero_buf.id == 0u32
+    let zb = d.zero_buf
+    let id_z = dev_ensure_buf(mut zb, mut rhi, mut next_buf_id, mut vr, DEV_BUF_COPY, DEV_ZERO_BUF_BYTES, true)
+    d.zero_buf = zb
+    d.vram_total = vr
+    if id_r == 0u32 || id_16 == 0u32 || id_a == 0u32 || id_bro == 0u32 || id_brw == 0u32 || id_z == 0u32 {
+        return false
+    }
+    if need_zero_upload {
+        d.pending_buf_uploads.push(DevBufUpload {
+            buf_id: id_z,
+            data: Vec.zeroed_u8(DEV_ZERO_BUF_BYTES),
+        })
+    }
+    true
+}
+
+priv fn dev_zero_buf(d: DevelopRunner, mut rhi: RhiBuf, dst_buf: u32, nbytes: u64) -> bool {
+    if d.zero_buf.id == 0u32 || dst_buf == 0u32 || nbytes > DEV_ZERO_BUF_BYTES { return false }
+    rhi.end_compute()
+    rhi.buf_copy(d.zero_buf.id, dst_buf, 0u64, 0u64, nbytes)
+}
+
+@inline
+priv fn dev_cb_ubo(off: u32, len: u32) -> RhiComputeBind {
+    RhiComputeBind { binding: 0u8, kind: CMP_BIND_UBO_RING, id: 0u32, mip: 0u8, layer: 0u16, off, len }
+}
+
+@inline
+priv fn dev_cb_tex(b: u8, id: u32, layer: u16 = 0u16) -> RhiComputeBind {
+    RhiComputeBind { binding: b, kind: CMP_BIND_TEX_VIEW, id, mip: 0u8, layer, off: 0u32, len: 0u32 }
+}
+
+@inline
+priv fn dev_cb_stor(b: u8, id: u32, layer: u16 = 0u16) -> RhiComputeBind {
+    RhiComputeBind { binding: b, kind: CMP_BIND_STORAGE_TEX, id, mip: 0u8, layer, off: 0u32, len: 0u32 }
+}
+
+@inline
+priv fn dev_cb_buf(b: u8, id: u32) -> RhiComputeBind {
+    RhiComputeBind { binding: b, kind: CMP_BIND_BUF, id, mip: 0u8, layer: 0u16, off: 0u32, len: 0u32 }
+}
+
+@inline
+priv fn dev_cb_samp(b: u8, samp: u8) -> RhiComputeBind {
+    RhiComputeBind { binding: b, kind: CMP_BIND_SAMPLER, id: samp.to_u32(), mip: 0u8, layer: 0u16, off: 0u32, len: 0u32 }
+}
+
+priv fn dev_dispatch_raw(
+    mut d: DevelopRunner, mut rhi: RhiBuf, k: develop.KernelKind, ubo_off: u32,
+    t_u16: u32, t_f0: u32, t_f1: u32, buf_ro: u32, dst_r32f: u32, dst_rgba16f: u32,
+    w: u32, h: u32,
+) -> DevStatus {
+    let mwg = dev_max_wg(d.caps)
+    let .Some(g) = develop.dispatch_groups(w, h, 1u32, k.workgroup_size(), mwg) else { return .DispatchOverflow }
+    if g[0] == 0u32 || g[1] == 0u32 { return .Ok }
+    if !dev_ensure_kernel(mut d, mut rhi, k) { return .EncodeError }
+    let entries: [RhiComputeBind; 7] = [
+        dev_cb_ubo(ubo_off, k.ubo_bytes()),
+        dev_cb_tex(1u8, t_u16),
+        dev_cb_tex(2u8, t_f0),
+        dev_cb_tex(3u8, t_f1),
+        dev_cb_buf(4u8, if buf_ro != 0u32 { buf_ro } else { d.scratch_buf_ro.id }),
+        dev_cb_stor(5u8, if dst_r32f != 0u32 { dst_r32f } else { d.scratch_r32f.id }),
+        dev_cb_stor(6u8, if dst_rgba16f != 0u32 { dst_rgba16f } else { d.scratch_rgba16f.id }),
+    ]
+    rhi.begin_compute()
+    if !rhi.bind_compute(dev_kernel_pipe_id(k), entries) { return .EncodeError }
+    if !rhi.dispatch_with_limit(g[0], g[1], g[2], mwg) { return .DispatchOverflow }
+    .Ok
+}
+
+priv fn dev_dispatch_img(
+    mut d: DevelopRunner, mut rhi: RhiBuf, k: develop.KernelKind, ubo_off: u32,
+    t0: u32, t1: u32, t2: u32, t3d: u32, buf_ro: u32, dst: u32,
+    w: u32, h: u32,
+) -> DevStatus {
+    let mwg = dev_max_wg(d.caps)
+    let .Some(g) = develop.dispatch_groups(w, h, 1u32, k.workgroup_size(), mwg) else { return .DispatchOverflow }
+    if g[0] == 0u32 || g[1] == 0u32 { return .Ok }
+    if !dev_ensure_kernel(mut d, mut rhi, k) { return .EncodeError }
+    let entries: [RhiComputeBind; 8] = [
+        dev_cb_ubo(ubo_off, k.ubo_bytes()),
+        dev_cb_tex(1u8, t0),
+        dev_cb_tex(2u8, t1),
+        dev_cb_tex(3u8, t2),
+        dev_cb_tex(4u8, t3d),
+        dev_cb_samp(5u8, SAMP_LINEAR_CLAMP),
+        dev_cb_buf(6u8, if buf_ro != 0u32 { buf_ro } else { d.scratch_buf_ro.id }),
+        dev_cb_stor(7u8, if dst != 0u32 { dst } else { d.scratch_rgba16f.id }),
+    ]
+    rhi.begin_compute()
+    if !rhi.bind_compute(dev_kernel_pipe_id(k), entries) { return .EncodeError }
+    if !rhi.dispatch_with_limit(g[0], g[1], g[2], mwg) { return .DispatchOverflow }
+    .Ok
+}
+
+priv fn dev_dispatch_pyr(
+    mut d: DevelopRunner, mut rhi: RhiBuf, k: develop.KernelKind, ubo_off: u32,
+    t0: u32, t1: u32, arr0: u32, arr1: u32, dst_2d: u32, dst_arr: u32,
+    w: u32, h: u32, z: u32,
+) -> DevStatus {
+    let mwg = dev_max_wg(d.caps)
+    let .Some(g) = develop.dispatch_groups(w, h, z, k.workgroup_size(), mwg) else { return .DispatchOverflow }
+    if g[0] == 0u32 || g[1] == 0u32 || g[2] == 0u32 { return .Ok }
+    if !dev_ensure_kernel(mut d, mut rhi, k) { return .EncodeError }
+    let entries: [RhiComputeBind; 8] = [
+        dev_cb_ubo(ubo_off, k.ubo_bytes()),
+        dev_cb_tex(1u8, t0),
+        dev_cb_tex(2u8, t1),
+        dev_cb_tex(3u8, arr0, RHI_VIEW_ALL_LAYERS),
+        dev_cb_tex(4u8, arr1, RHI_VIEW_ALL_LAYERS),
+        dev_cb_samp(5u8, SAMP_LINEAR_CLAMP),
+        dev_cb_stor(6u8, if dst_2d != 0u32 { dst_2d } else { d.scratch_rgba16f.id }),
+        dev_cb_stor(7u8, if dst_arr != 0u32 { dst_arr } else { d.scratch_rgba16f_arr.id }, RHI_VIEW_ALL_LAYERS),
+    ]
+    rhi.begin_compute()
+    if !rhi.bind_compute(dev_kernel_pipe_id(k), entries) { return .EncodeError }
+    if !rhi.dispatch_with_limit(g[0], g[1], g[2], mwg) { return .DispatchOverflow }
+    .Ok
+}
+
+priv fn dev_dispatch_reduce(
+    mut d: DevelopRunner, mut rhi: RhiBuf, k: develop.KernelKind, ubo_off: u32,
+    t_f: u32, t_unfilt: u32, buf_ro: u32, buf_rw: u32,
+    w: u32, h: u32,
+) -> DevStatus {
+    let mwg = dev_max_wg(d.caps)
+    let .Some(g) = develop.dispatch_groups(w, h, 1u32, k.workgroup_size(), mwg) else { return .DispatchOverflow }
+    if g[0] == 0u32 || g[1] == 0u32 { return .Ok }
+    if !dev_ensure_kernel(mut d, mut rhi, k) { return .EncodeError }
+    let entries: [RhiComputeBind; 5] = [
+        dev_cb_ubo(ubo_off, k.ubo_bytes()),
+        dev_cb_tex(1u8, t_f),
+        dev_cb_tex(2u8, t_unfilt),
+        dev_cb_buf(3u8, if buf_ro != 0u32 { buf_ro } else { d.scratch_buf_ro.id }),
+        dev_cb_buf(4u8, if buf_rw != 0u32 { buf_rw } else { d.scratch_buf_rw.id }),
+    ]
+    rhi.begin_compute()
+    if !rhi.bind_compute(dev_kernel_pipe_id(k), entries) { return .EncodeError }
+    if !rhi.dispatch_with_limit(g[0], g[1], g[2], mwg) { return .DispatchOverflow }
+    .Ok
+}
+
+// ---------------------------------------------------------------------------
+// Flushing staged source, raw_tbl, aux textures, and curve LUT
+// ---------------------------------------------------------------------------
+
+priv fn dev_flush_pending_tex(
+    move pend: DevPendingTex,
+    mut slot: DevTex,
+    dim: u8,
+    usage: u8,
+    caps: GpuCaps,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    mut vram: u64,
+    mut tex_uploads: Vec<DevTexUpload>,
+) -> bool {
+    match pend {
+        .None => true,
+        .Clear => {
+            dev_free_tex(mut slot, mut rhi, mut vram, true)
+            true
+        },
+        .External { tex_id, fmt, w, h, d } => {
+            dev_free_tex(mut slot, mut rhi, mut vram, true)
+            if tex_id == 0u32 || w == 0u32 || h == 0u32 || d == 0u32 { return false }
+            slot = DevTex { id: tex_id, fmt, dim, usage, w, h, d, bytes: 0u64, owned: false }
+            true
+        },
+        .Bytes { fmt, w, h, d, data } => {
+            let lim = if dim == TEX_DIM_3D { dev_max_3d(caps) } else { dev_max_2d(caps) }
+            if w == 0u32 || h == 0u32 || d == 0u32 || w > lim || h > lim { return false }
+            if dim == TEX_DIM_3D && d > lim { return false }
+            if dim == TEX_DIM_2D && d != 1u32 { return false }
+            let .Some(need) = tex_fmt_bytes(fmt, w, h, d) else { return false }
+            if data.len() < need { return false }
+            // Always allocate a fresh ID in alloc_cmds when replacing so prior reads or ops never race.
+            dev_free_tex(mut slot, mut rhi, mut vram, true)
+            let tid = dev_ensure_tex(mut slot, mut rhi, mut next_tex_id, mut vram, fmt, dim, usage, w, h, d, true)
+            if tid == 0u32 { return false }
+            if d <= 256u32 {
+                let .Some(fp) = pack_upload_tex_fmt(fmt, 0u8, 0u32, d) else { return false }
+                tex_uploads.push(DevTexUpload { tex_id: tid, fmt_packed: fp, x: 0u32, y: 0u32, w, h, data: move data })
+                return true
+            }
+            // Chunk 3D volumes deeper than 256 slices (packed fmt holds depth-1 in 8 bits).
+            let .Some(slice_b) = tex_fmt_bytes(fmt, w, h, 1u32) else { return false }
+            let z: u32 = 0u32
+            while z < d {
+                let rem = d - z
+                let cnt = if rem > 256u32 { 256u32 } else { rem }
+                let .Some(fp) = pack_upload_tex_fmt(fmt, 0u8, z, cnt) else { return false }
+                let off = z.to_u64() * slice_b
+                let len = cnt.to_u64() * slice_b
+                let chunk = Vec.zeroed_u8(len)
+                for i in 0u64..len { chunk[i] = data[off + i] }
+                tex_uploads.push(DevTexUpload { tex_id: tid, fmt_packed: fp, x: 0u32, y: 0u32, w, h, data: move chunk })
+                z += cnt
+            }
+            true
+        },
+        .HostBuf { fmt, w, h, d, host_buf_id, byte_len, bpr, free_after } => {
+            let lim = if dim == TEX_DIM_3D { dev_max_3d(caps) } else { dev_max_2d(caps) }
+            if host_buf_id == 0u32 || w == 0u32 || h == 0u32 || d == 0u32 || w > lim || h > lim { return false }
+            if dim == TEX_DIM_3D && d > lim { return false }
+            if dim == TEX_DIM_2D && d != 1u32 { return false }
+            let tid = dev_ensure_tex(mut slot, mut rhi, mut next_tex_id, mut vram, fmt, dim, usage, w, h, d, false)
+            if tid == 0u32 { return false }
+            rhi.end_compute()
+            if bpr == 0u32 {
+                if d != 1u32 { return false }
+                return rhi.tex_from_host_buf(tid, host_buf_id, 0u8, 0u16, 0u32, 0u32, w, h, free_after)
+            }
+            // Staged op-40 (`RHI_BUF_FROM_HOST_BUF`) + op-37 (`RHI_COPY_BUF_TO_TEX`) for 256-B-padded 2D/3D blobs.
+            let .Some(row_b) = tex_fmt_row_bytes(fmt, w) else { return false }
+            if (bpr % RHI_COPY_BPR_ALIGN) != 0u32 || bpr.to_u64() < row_b { return false }
+            let slice_stride = bpr.to_u64() * h.to_u64()
+            let need = (d - 1u32).to_u64() * slice_stride + (h - 1u32).to_u64() * bpr.to_u64() + row_b
+            let sz = if byte_len >= need { byte_len } else { return false }
+            if caps.max_buffer_size > 0u64 && dev_align4(sz) > caps.max_buffer_size { return false }
+            let stg_id = dev_alloc_buf_id(mut next_buf_id)
+            if !rhi.buf_alloc(stg_id, DEV_BUF_COPY, dev_align4(sz)) { return false }
+            let ok = rhi.buf_from_host_buf(stg_id, host_buf_id, 0u64, free_after)
+            if ok {
+                for z in 0u32..d {
+                    let off = z.to_u64() * slice_stride
+                    if !rhi.copy_buf_to_tex(stg_id, off, bpr, tid, 0u8, z.to_u16(), 0u32, 0u32, w, h) {
+                        let _ = rhi.buf_free(stg_id)
+                        return false
+                    }
+                }
+            }
+            let _ = rhi.buf_free(stg_id)
+            ok
+        },
+        .HostBufBands { fmt, w, h, bands } => {
+            if dim != TEX_DIM_2D || bands.is_empty() { return false }
+            let lim = dev_max_2d(caps)
+            if w == 0u32 || h == 0u32 || w > lim || h > lim { return false }
+            let .Some(row_b) = tex_fmt_row_bytes(fmt, w) else { return false }
+            for i in 0u64..bands.len() {
+                let bd = bands[i]
+                if bd.host_buf_id == 0u32 || bd.row_count == 0u32 { return false }
+                if bd.y0 >= h || bd.row_count > h - bd.y0 { return false }
+                let need = std.u64.saturating_mul(row_b, bd.row_count.to_u64())
+                if bd.byte_len > 0u64 && bd.byte_len < need { return false }
+            }
+            let tid = dev_ensure_tex(mut slot, mut rhi, mut next_tex_id, mut vram, fmt, TEX_DIM_2D, usage, w, h, 1u32, false)
+            if tid == 0u32 { return false }
+            rhi.end_compute()
+            for i in 0u64..bands.len() {
+                let bd = bands[i]
+                if !rhi.tex_from_host_buf(tid, bd.host_buf_id, 0u8, 0u16, 0u32, bd.y0, w, bd.row_count, bd.free_after) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn dev_flush_inputs(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+) -> bool {
+    let caps = d.caps
+    let vr = d.vram_total
+    let tu = std.mem.replace(mut d.pending_tex_uploads, Vec.new<DevTexUpload>())
+
+    let psrc = std.mem.replace(mut d.pending_src, .None)
+    let st = d.src_tex
+    let ok_src = dev_flush_pending_tex(move psrc, mut st, TEX_DIM_2D, DEV_USAGE_SRC, caps, mut rhi, mut next_tex_id, mut next_buf_id, mut vr, mut tu)
+    d.src_tex = st
+
+    let ok_tbl = true
+    let ptbl = std.mem.replace(mut d.pending_tbl, .None)
+    let tb = d.raw_tbl_buf
+    match ptbl {
+        .None => {},
+        .Clear => dev_free_buf(mut tb, mut rhi, mut vr, true),
+        .Bytes { data } => {
+            if data.is_empty() {
+                dev_free_buf(mut tb, mut rhi, mut vr, true)
+            } else {
+                let sz = dev_align4(data.len())
+                if caps.max_storage_buffer_binding_size > 0u64 && sz > caps.max_storage_buffer_binding_size {
+                    ok_tbl = false
+                } else {
+                    let bid = dev_ensure_buf(mut tb, mut rhi, mut next_buf_id, mut vr, DEV_BUF_RO, sz, true)
+                    if bid == 0u32 { ok_tbl = false }
+                    else { d.pending_buf_uploads.push(DevBufUpload { buf_id: bid, data: move data }) }
+                }
+            }
+        },
+        .HostSlices { total_bytes, slices } => {
+            if total_bytes == 0u64 || slices.is_empty() {
+                dev_free_buf(mut tb, mut rhi, mut vr, true)
+            } else {
+                let sz = dev_align4(total_bytes)
+                if caps.max_storage_buffer_binding_size > 0u64 && sz > caps.max_storage_buffer_binding_size {
+                    ok_tbl = false
+                } else {
+                    let bid = dev_ensure_buf(mut tb, mut rhi, mut next_buf_id, mut vr, DEV_BUF_RO, sz, false)
+                    if bid == 0u32 {
+                        ok_tbl = false
+                    } else {
+                        rhi.end_compute()
+                        for i in 0u64..slices.len() {
+                            let sl = slices[i]
+                            if sl.host_buf_id == 0u32 || (sl.dst_off & 3u64) != 0u64
+                                || sl.dst_off > sz || sl.byte_len > sz - sl.dst_off {
+                                ok_tbl = false
+                                break
+                            }
+                            if !rhi.buf_from_host_buf(bid, sl.host_buf_id, sl.dst_off, sl.free_after) {
+                                ok_tbl = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+    d.raw_tbl_buf = tb
+
+    let ok_aux = true
+    if !d.pending_aux.is_empty() {
+        dev_ensure_aux_vecs(mut d)
+        let paux = std.mem.replace(mut d.pending_aux, Vec.new<DevPendingTex>())
+        let atex = std.mem.replace(mut d.aux_tex, Vec.new<DevTex>())
+        for i in 0u64..paux.len() {
+            let dim = if i == DevAuxSlot.DcpHsm3d.index() || i == DevAuxSlot.LookLut3d.index() {
+                TEX_DIM_3D
+            } else {
+                TEX_DIM_2D
+            }
+            let item = std.mem.replace(mut paux[i], .None)
+            let fmt_ok = match item {
+                .Bytes { fmt, .. } | .HostBuf { fmt, .. } | .External { fmt, .. } => {
+                    if i == DevAuxSlot.RawGainMap.index() { dev_is_unfilt_or_float_fmt(fmt, caps) }
+                    else { dev_is_filterable_float_fmt(fmt, caps) }
+                },
+                _ => true,
+            }
+            let slot = atex[i]
+            if !fmt_ok || !dev_flush_pending_tex(move item, mut slot, dim, DEV_USAGE_AUX, caps, mut rhi, mut next_tex_id, mut next_buf_id, mut vr, mut tu) {
+                ok_aux = false
+            }
+            atex[i] = slot
+        }
+        d.aux_tex = move atex
+        d.pending_aux = move paux
+    }
+
+    d.pending_tex_uploads = move tu
+    d.vram_total = vr
+    ok_src && ok_tbl && ok_aux
+}
+
+priv fn dev_ensure_curve_lut(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    s: doc.DevelopSettings,
+) -> u32 {
+    if !s.is_section_enabled(.ToneCurve) || !dev_has_point_curve(s.curve) { return 0u32 }
+    if d.curve_lut_tex.id != 0u32 {
+        if d.last_curve is .Some(prev) && prev == s.curve {
+            return d.curve_lut_tex.id
+        }
+    }
+    let vr = d.vram_total
+    let ct = d.curve_lut_tex
+    let tid = dev_ensure_tex(mut ct, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_AUX, develop.CURVE_LUT_LEN, 1u32, 1u32, false)
+    d.curve_lut_tex = ct
+    d.vram_total = vr
+    if tid == 0u32 { return 0u32 }
+    let bytes = develop.bake_curve_lut_rgba16f(s.curve)
+    rhi.end_compute()
+    if !rhi.tex_write_3d(tid, TEX_FMT_RGBA16F, 0u8, 0u32, 0u32, 0u32, develop.CURVE_LUT_LEN, 1u32, 1u32, bytes.view_of()) {
+        return 0u32
+    }
+    d.last_curve = .Some(s.curve.clone())
+    tid
+}
+
+// ---------------------------------------------------------------------------
+// Stage execution helpers (shared by interactive, before, C3b filter, & tiled)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn dev_pick_ping_pong(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    cur_id: u32,
+    w: u32,
+    h: u32,
+) -> u32 {
+    let vr = d.vram_total
+    let id = if cur_id == d.ping_tex.id {
+        let s = d.pong_tex
+        let tid = dev_ensure_tex(mut s, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, w, h, 1u32, false)
+        d.pong_tex = s
+        tid
+    } else {
+        let s = d.ping_tex
+        let tid = dev_ensure_tex(mut s, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, w, h, 1u32, false)
+        d.ping_tex = s
+        tid
+    }
+    d.vram_total = vr
+    id
+}
+
+priv fn dev_run_raw_prep_and_canr(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    src_id: u32,
+    src_fmt: u8,
+    src_w: u32,
+    src_h: u32,
+    sr: DevSubRect,
+    s: doc.DevelopSettings,
+    mut count: u32,
+) -> (DevStatus, u32) {
+    let vr = d.vram_total
+    let ca = d.cfa_a
+    let cfa_a_id = dev_ensure_tex(mut ca, mut rhi, mut next_tex_id, mut vr, TEX_FMT_R32F, TEX_DIM_2D, DEV_USAGE_RW_COPY, sr.sw, sr.sh, 1u32, false)
+    d.cfa_a = ca
+    d.vram_total = vr
+    if cfa_a_id == 0u32 { return (.EncodeError, 0u32) }
+
+    let pp = d.meta.prep.clone()
+    let is_float = !dev_is_uint_fmt(src_fmt)
+    let gm_id = dev_aux_id(d, .RawGainMap)
+    let fl = (pp.flags & ~(develop.RP_FLAG_FLOAT_IN | develop.RP_FLAG_MONO))
+        | (if is_float { develop.RP_FLAG_FLOAT_IN } else { 0u32 })
+        | (if d.meta.is_mono { develop.RP_FLAG_MONO } else { 0u32 })
+    if gm_id == 0u32 { fl = fl & ~develop.RP_FLAG_HAS_GAIN_MAP }
+    if d.raw_tbl_buf.id == 0u32 {
+        fl = fl & ~(develop.RP_FLAG_HAS_LIN | develop.RP_FLAG_HAS_DELTA_HV | develop.RP_FLAG_HAS_ROWCOL_OP2)
+    }
+    let cfa_ox = pp.cfa_ox + sr.sx
+    let cfa_oy = pp.cfa_oy + sr.sy
+    pp.src_w = src_w
+    pp.src_h = src_h
+    pp.dst_w = sr.sw
+    pp.dst_h = sr.sh
+    pp.active_x = pp.active_x + sr.sx
+    pp.active_y = pp.active_y + sr.sy
+    pp.cfa_ox = cfa_ox
+    pp.cfa_oy = cfa_oy
+    pp.flags = fl
+    if (fl & develop.RP_FLAG_HAS_DELTA_HV) != 0u32 {
+        pp.delta_h_off = pp.delta_h_off + sr.sx
+        pp.delta_v_off = pp.delta_v_off + sr.sy
+    }
+    pp.full_w = sr.full_sw
+    pp.full_h = sr.full_sh
+    pp.tile_x = sr.sx
+    pp.tile_y = sr.sy
+
+    let off = rhi.begin_ubo()
+    develop.pack_raw_prep_ubo(mut rhi.ubo, pp)
+    let st = dev_dispatch_raw(
+        mut d, mut rhi, .RawPrep, off,
+        if is_float { 0u32 } else { src_id },
+        if is_float { src_id } else { 0u32 },
+        gm_id, d.raw_tbl_buf.id, cfa_a_id, 0u32, sr.sw, sr.sh,
+    )
+    if !(st is .Ok) { return (st, 0u32) }
+    count += 1u32
+    let cur_cfa = cfa_a_id
+
+    if s.raw_ca || develop.sanitize_f32(s.raw_nr) > 0.0f32 {
+        let vr2 = d.vram_total
+        let cb = d.cfa_b
+        let cfa_b_id = dev_ensure_tex(mut cb, mut rhi, mut next_tex_id, mut vr2, TEX_FMT_R32F, TEX_DIM_2D, DEV_USAGE_RW_COPY, sr.sw, sr.sh, 1u32, false)
+        d.cfa_b = cb
+        d.vram_total = vr2
+        if cfa_b_id == 0u32 { return (.EncodeError, 0u32) }
+        let rfl = (if s.raw_ca { develop.RCN_FLAG_CA } else { 0u32 })
+            | (if develop.sanitize_f32(s.raw_nr) > 0.0f32 { develop.RCN_FLAG_NR } else { 0u32 })
+            | (if d.meta.is_mono { develop.RCN_FLAG_MONO } else { 0u32 })
+        let off2 = rhi.begin_ubo()
+        develop.pack_raw_ca_nr_ubo(
+            mut rhi.ubo, sr.sw, sr.sh, cfa_ox, cfa_oy, d.meta.prep.cfa_pattern, rfl,
+            sr.sx, sr.sy, sr.full_sw, sr.full_sh,
+            d.meta.prep.noise_s, d.meta.prep.noise_o, s.raw_nr, d.meta.ca_r_k1, d.meta.ca_b_k1,
+        )
+        let st2 = dev_dispatch_raw(mut d, mut rhi, .RawCaNr, off2, 0u32, cur_cfa, 0u32, 0u32, cfa_b_id, 0u32, sr.sw, sr.sh)
+        if !(st2 is .Ok) { return (st2, 0u32) }
+        count += 1u32
+        cur_cfa = cfa_b_id
+    }
+    (.Ok, cur_cfa)
+}
+
+priv fn dev_run_raw_cfa(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    src_id: u32,
+    src_fmt: u8,
+    src_w: u32,
+    src_h: u32,
+    sr: DevSubRect,
+    s: doc.DevelopSettings,
+    eff_dm: doc.DemosaicMode,
+    dst_demosaic_id: u32,
+    mut count: u32,
+) -> DevStatus {
+    let (st0, cur_cfa) = dev_run_raw_prep_and_canr(mut d, mut rhi, mut next_tex_id, src_id, src_fmt, src_w, src_h, sr, s, mut count)
+    if !(st0 is .Ok) { return st0 }
+
+    let cfa_ox = d.meta.prep.cfa_ox + sr.sx
+    let cfa_oy = d.meta.prep.cfa_oy + sr.sy
+    let pat = d.meta.prep.cfa_pattern
+    let clip_thr = std.f32.max(
+        develop.clamp_f32_safe(develop.sanitize_f32_or(d.meta.prep.lin_resp_limit, 1.0f32), 0.1f32, 1.0f32)
+            - develop.clamp_f32_safe(develop.sanitize_f32_or(d.meta.prep.clip_margin, 0.005f32), 0.0f32, 0.2f32),
+        0.1f32,
+    )
+    let wb = d.meta.wb_gains
+    let drgb = d.meta.hl_delta_rgb
+    let dpair = d.meta.hl_delta_pair
+    let mono_hl = if d.meta.is_mono { develop.HL_FLAG_MONO } else { 0u32 }
+
+    // Ensure both CFA ping-pong buffers exist for HlRecon.
+    let vr = d.vram_total
+    let ca = d.cfa_a
+    let cfa_a_id = dev_ensure_tex(mut ca, mut rhi, mut next_tex_id, mut vr, TEX_FMT_R32F, TEX_DIM_2D, DEV_USAGE_RW_COPY, sr.sw, sr.sh, 1u32, false)
+    d.cfa_a = ca
+    let cb = d.cfa_b
+    let cfa_b_id = dev_ensure_tex(mut cb, mut rhi, mut next_tex_id, mut vr, TEX_FMT_R32F, TEX_DIM_2D, DEV_USAGE_RW_COPY, sr.sw, sr.sh, 1u32, false)
+    d.cfa_b = cb
+    d.vram_total = vr
+    if cfa_a_id == 0u32 || cfa_b_id == 0u32 { return .EncodeError }
+    let next_cfa = if cur_cfa == cfa_a_id { cfa_b_id } else { cfa_a_id }
+
+    match s.highlight_mode {
+        .Clip => {
+            let off = rhi.begin_ubo()
+            develop.pack_hl_recon_ubo(mut rhi.ubo, sr.sw, sr.sh, cfa_ox, cfa_oy, pat, .Clip, 0u32, mono_hl, wb, clip_thr, drgb, dpair)
+            let st = dev_dispatch_raw(mut d, mut rhi, .HlRecon, off, 0u32, cur_cfa, 0u32, 0u32, next_cfa, 0u32, sr.sw, sr.sh)
+            if !(st is .Ok) { return st }
+            count += 1u32
+            cur_cfa = next_cfa
+        },
+        .Opposed => {
+            let vr_h = d.vram_total
+            let hb = d.hl_stats_buf
+            let hid = dev_ensure_buf(mut hb, mut rhi, mut next_buf_id, mut vr_h, DEV_BUF_REDUCE, DEV_HL_STATS_BYTES, false)
+            d.hl_stats_buf = hb
+            d.vram_total = vr_h
+            if hid == 0u32 { return .EncodeError }
+            if !sr.reuse_hl_stats {
+                if !dev_zero_buf(d, mut rhi, hid, DEV_HL_STATS_BYTES) { return .EncodeError }
+                let (hw, hh) = develop.coarse_dims(sr.sw, sr.sh, 2u32)
+                let off_s = rhi.begin_ubo()
+                // WGSL_HL_OPPOSED_STATS tests `gid * 2 + 1 < u.dims.xy`, so pass full CFA (sw, sh).
+                develop.pack_hl_recon_ubo(mut rhi.ubo, sr.sw, sr.sh, cfa_ox, cfa_oy, pat, .Opposed, 0u32, mono_hl, wb, clip_thr, drgb, dpair)
+                let st_s = dev_dispatch_reduce(mut d, mut rhi, .HlOpposedStats, off_s, 0u32, cur_cfa, 0u32, hid, hw, hh)
+                if !(st_s is .Ok) { return st_s }
+                count += 1u32
+            }
+            let off = rhi.begin_ubo()
+            develop.pack_hl_recon_ubo(mut rhi.ubo, sr.sw, sr.sh, cfa_ox, cfa_oy, pat, .Opposed, 0u32, mono_hl | develop.HL_FLAG_USE_STATS_BUF, wb, clip_thr, drgb, dpair)
+            let st = dev_dispatch_raw(mut d, mut rhi, .HlRecon, off, 0u32, cur_cfa, 0u32, hid, next_cfa, 0u32, sr.sw, sr.sh)
+            if !(st is .Ok) { return st }
+            count += 1u32
+            cur_cfa = next_cfa
+        },
+        .Inpaint => {
+            let (pw, ph) = develop.coarse_dims(sr.sw, sr.sh, 2u32)
+            let pyr = std.mem.replace(mut d.hl_pyr, Vec.new<DevTex>())
+            let psh = std.mem.replace(mut d.hl_push, Vec.new<DevTex>())
+            let vr_p = d.vram_total
+            let seed_id = dev_ensure_vec_tex(mut pyr, 0u64, DEV_HL_PYR_LEVELS, mut rhi, mut next_tex_id, mut vr_p, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW, pw, ph, 1u32)
+            let pull_ids: [u32; 6] = [0u32; 6]
+            let pull_w: [u32; 6] = [0u32; 6]
+            let pull_h: [u32; 6] = [0u32; 6]
+            pull_ids[0u64] = seed_id; pull_w[0u64] = pw; pull_h[0u64] = ph
+            let ok_alloc = seed_id != 0u32
+            for lv in 1u32..6u32 {
+                let (lw, lh) = develop.coarse_dims(pw, ph, 1u32 << lv)
+                let id = dev_ensure_vec_tex(mut pyr, lv.to_u64(), DEV_HL_PYR_LEVELS, mut rhi, mut next_tex_id, mut vr_p, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW, lw, lh, 1u32)
+                if id == 0u32 { ok_alloc = false }
+                pull_ids[lv.to_u64()] = id; pull_w[lv.to_u64()] = lw; pull_h[lv.to_u64()] = lh
+            }
+            let push_ids: [u32; 5] = [0u32; 5]
+            for lv in 0u32..5u32 {
+                let id = dev_ensure_vec_tex(mut psh, lv.to_u64(), DEV_HL_PUSH_LEVELS, mut rhi, mut next_tex_id, mut vr_p, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW, pull_w[lv.to_u64()], pull_h[lv.to_u64()], 1u32)
+                if id == 0u32 { ok_alloc = false }
+                push_ids[lv.to_u64()] = id
+            }
+            d.hl_pyr = move pyr
+            d.hl_push = move psh
+            d.vram_total = vr_p
+            if !ok_alloc { return .EncodeError }
+
+            let off1 = rhi.begin_ubo()
+            develop.pack_hl_recon_ubo(mut rhi.ubo, sr.sw, sr.sh, cfa_ox, cfa_oy, pat, .Inpaint, 1u32, mono_hl, wb, clip_thr, drgb, dpair)
+            let st1 = dev_dispatch_raw(mut d, mut rhi, .HlRecon, off1, 0u32, cur_cfa, 0u32, 0u32, next_cfa, seed_id, sr.sw, sr.sh)
+            if !(st1 is .Ok) { return st1 }
+            count += 1u32
+            let pre_wb_cfa = next_cfa
+            let final_cfa = cur_cfa
+
+            // 5 pull passes (2x2 downsample from seed = level 0 into levels 1..5).
+            for lv in 1u32..6u32 {
+                let lw = pull_w[lv.to_u64()]; let lh = pull_h[lv.to_u64()]
+                let off_p = rhi.begin_ubo()
+                develop.pack_hl_recon_ubo(mut rhi.ubo, lw, lh, 0u32, 0u32, pat, .Inpaint, 3u32, mono_hl, wb, clip_thr, drgb, dpair)
+                let st_p = dev_dispatch_img(mut d, mut rhi, .HlInpaintPyr, off_p, pull_ids[(lv - 1u32).to_u64()], 0u32, 0u32, 0u32, 0u32, pull_ids[lv.to_u64()], lw, lh)
+                if !(st_p is .Ok) { return st_p }
+                count += 1u32
+            }
+            // 5 push passes (levels 4 down to 0).
+            for r in 0u32..5u32 {
+                let lv = 4u32 - r
+                let lw = pull_w[lv.to_u64()]; let lh = pull_h[lv.to_u64()]
+                let coarse_id = if lv == 4u32 { pull_ids[5u64] } else { push_ids[(lv + 1u32).to_u64()] }
+                let off_u = rhi.begin_ubo()
+                develop.pack_hl_recon_ubo(mut rhi.ubo, lw, lh, 0u32, 0u32, pat, .Inpaint, 4u32, mono_hl, wb, clip_thr, drgb, dpair)
+                let st_u = dev_dispatch_img(mut d, mut rhi, .HlInpaintPyr, off_u, pull_ids[lv.to_u64()], coarse_id, 0u32, 0u32, 0u32, push_ids[lv.to_u64()], lw, lh)
+                if !(st_u is .Ok) { return st_u }
+                count += 1u32
+            }
+            let off2 = rhi.begin_ubo()
+            develop.pack_hl_recon_ubo(mut rhi.ubo, sr.sw, sr.sh, cfa_ox, cfa_oy, pat, .Inpaint, 2u32, mono_hl, wb, clip_thr, drgb, dpair)
+            let st2 = dev_dispatch_raw(mut d, mut rhi, .HlRecon, off2, 0u32, pre_wb_cfa, push_ids[0u64], 0u32, final_cfa, 0u32, sr.sw, sr.sh)
+            if !(st2 is .Ok) { return st2 }
+            count += 1u32
+            cur_cfa = final_cfa
+        },
+    }
+
+    // C3: Demosaic (R6).
+    let dm_fl = (if d.meta.is_mono { develop.DM_FLAG_MONO } else { 0u32 })
+        | (if d.meta.is_xtrans { develop.DM_FLAG_XTRANS } else { 0u32 })
+    let off_d = rhi.begin_ubo()
+    develop.pack_demosaic_ubo(mut rhi.ubo, sr.sw, sr.sh, sr.ww, sr.wh, pat, cfa_ox, cfa_oy, dm_fl)
+    if d.meta.is_mono {
+        let st = dev_dispatch_raw(mut d, mut rhi, .DemosaicMalvar, off_d, 0u32, cur_cfa, 0u32, 0u32, 0u32, dst_demosaic_id, sr.ww, sr.wh)
+        if !(st is .Ok) { return st }
+        count += 1u32
+    } else {
+        match eff_dm {
+            .Half => {
+                let st = dev_dispatch_raw(mut d, mut rhi, .DemosaicHalf, off_d, 0u32, cur_cfa, 0u32, 0u32, 0u32, dst_demosaic_id, sr.ww, sr.wh)
+                if !(st is .Ok) { return st }
+                count += 1u32
+            },
+            .Fast => {
+                let st = dev_dispatch_raw(mut d, mut rhi, .DemosaicMalvar, off_d, 0u32, cur_cfa, 0u32, 0u32, 0u32, dst_demosaic_id, sr.ww, sr.wh)
+                if !(st is .Ok) { return st }
+                count += 1u32
+            },
+            _ => {
+                let dir_id = dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, dst_demosaic_id, sr.ww, sr.wh)
+                let grn_id = dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, dir_id, sr.ww, sr.wh)
+                if dir_id == 0u32 || grn_id == 0u32 || grn_id == dst_demosaic_id { return .EncodeError }
+                let st1 = dev_dispatch_raw(mut d, mut rhi, .DemosaicGbtfDir, off_d, 0u32, cur_cfa, 0u32, 0u32, 0u32, dir_id, sr.ww, sr.wh)
+                if !(st1 is .Ok) { return st1 }
+                let st2 = dev_dispatch_raw(mut d, mut rhi, .DemosaicGbtfGreen, off_d, 0u32, cur_cfa, dir_id, 0u32, 0u32, grn_id, sr.ww, sr.wh)
+                if !(st2 is .Ok) { return st2 }
+                let st3 = dev_dispatch_raw(mut d, mut rhi, .DemosaicGbtfColor, off_d, 0u32, cur_cfa, grn_id, 0u32, 0u32, dst_demosaic_id, sr.ww, sr.wh)
+                if !(st3 is .Ok) { return st3 }
+                count += 3u32
+            },
+        }
+    }
+    .Ok
+}
+
+priv fn dev_run_to_pre_tone(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    entry: develop.EntryMode,
+    in_tex_id: u32,
+    src_cs: doc.ColorSpace,
+    src_premul: bool,
+    sr: DevSubRect,
+    s: doc.DevelopSettings,
+    wb_for_fold: [f32; 3],
+    preview_scale: f32,
+    nr_mask_preview: bool,
+    dst_pre_tone_id: u32,
+    mut count: u32,
+) -> (DevStatus, u32) {
+    let run_nr = develop.needs_nr_defringe(s) || nr_mask_preview
+    let c4_dst = if run_nr {
+        dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, if dst_pre_tone_id != 0u32 { dst_pre_tone_id } else { in_tex_id }, sr.ww, sr.wh)
+    } else if dst_pre_tone_id != 0u32 {
+        dst_pre_tone_id
+    } else {
+        dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, in_tex_id, sr.ww, sr.wh)
+    }
+    if c4_dst == 0u32 { return (.EncodeError, 0u32) }
+
+    match entry {
+        .RenderedFilter => {
+            let off = rhi.begin_ubo()
+            develop.pack_input_romm_ubo(
+                mut rhi.ubo, sr.ww, sr.wh, src_cs, src_premul, s,
+                sr.wx, sr.wy, sr.full_ww, sr.full_wh,
+                d.meta.sdr_white_nits, d.meta.hlg_peak_nits,
+            )
+            let st = dev_dispatch_img(mut d, mut rhi, .InputToRomm, off, in_tex_id, 0u32, 0u32, 0u32, 0u32, c4_dst, sr.ww, sr.wh)
+            if !(st is .Ok) { return (st, 0u32) }
+            count += 1u32
+        },
+        .RawCfa | .LinearRaw => {
+            let dp = d.meta.dcp.clone()
+            let gm_id = dev_aux_id(d, .DcpGainMap)
+            let gtm_id = dev_aux_id(d, .DcpGtm)
+            let hsm_id = dev_aux_id(d, .DcpHsm3d)
+            let fl = dp.flags
+            if d.meta.is_mono { fl = fl | develop.DCP_FLAG_MONO }
+            if gm_id == 0u32 { fl = fl & ~develop.DCP_FLAG_HAS_GAIN_MAP }
+            if gtm_id == 0u32 { fl = fl & ~develop.DCP_FLAG_HAS_GTM }
+            if hsm_id == 0u32 || dp.hsm_dims[0] == 0u32 || dp.hsm_dims[1] == 0u32 || dp.hsm_dims[2] == 0u32 {
+                fl = fl & ~develop.DCP_FLAG_HAS_HSM
+            }
+            dp.w = sr.ww
+            dp.h = sr.wh
+            dp.flags = fl
+            dp.tile_x = sr.wx
+            dp.tile_y = sr.wy
+            dp.full_w = sr.full_ww
+            dp.full_h = sr.full_wh
+            if (entry is .RawCfa) && d.meta.fold_inv_wb {
+                dp.cam_to_romm = dev_fold_inv_wb(dp.cam_to_romm, wb_for_fold)
+            }
+            let off = rhi.begin_ubo()
+            develop.pack_dcp_color_ubo(mut rhi.ubo, dp, s)
+            let st = dev_dispatch_img(mut d, mut rhi, .DcpColor, off, in_tex_id, gm_id, gtm_id, hsm_id, 0u32, c4_dst, sr.ww, sr.wh)
+            if !(st is .Ok) { return (st, 0u32) }
+            count += 1u32
+        },
+    }
+
+    if !run_nr { return (.Ok, c4_dst) }
+    let nr_dst = if dst_pre_tone_id != 0u32 {
+        dst_pre_tone_id
+    } else {
+        dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, c4_dst, sr.ww, sr.wh)
+    }
+    if nr_dst == 0u32 || nr_dst == c4_dst { return (.EncodeError, 0u32) }
+    let off_nr = rhi.begin_ubo()
+    develop.pack_nr_defringe_ubo(
+        mut rhi.ubo, sr.ww, sr.wh, s,
+        d.meta.prep.noise_s, d.meta.prep.noise_o, preview_scale, nr_mask_preview,
+    )
+    let st_nr = dev_dispatch_img(mut d, mut rhi, .NrDefringe, off_nr, c4_dst, 0u32, 0u32, 0u32, 0u32, nr_dst, sr.ww, sr.wh)
+    if !(st_nr is .Ok) { return (st_nr, 0u32) }
+    count += 1u32
+    (.Ok, nr_dst)
+}
+
+priv fn dev_run_dehaze_dark_only(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    cur_img: u32,
+    ww: u32,
+    wh: u32,
+    amount: f32,
+    mut count: u32,
+) -> (DevStatus, u32, u32, u32) {
+    let (dw, dh) = develop.coarse_dims(ww, wh, 4u32)
+    let vr = d.vram_total
+    let da = d.dh_a
+    let id_a = dev_ensure_tex(mut da, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, dw, dh, 1u32, false)
+    d.dh_a = da
+    let db = d.dh_b
+    let id_b = dev_ensure_tex(mut db, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, dw, dh, 1u32, false)
+    d.dh_b = db
+    d.vram_total = vr
+    if id_a == 0u32 || id_b == 0u32 { return (.EncodeError, 0u32, dw, dh) }
+
+    let o0 = rhi.begin_ubo()
+    develop.pack_dehaze_ubo(mut rhi.ubo, dw, dh, 0u32, DEV_DEHAZE_DARK_RADIUS, 0u32, ww, wh, amount)
+    let s0 = dev_dispatch_img(mut d, mut rhi, .DehazeDark, o0, cur_img, 0u32, 0u32, 0u32, 0u32, id_a, dw, dh)
+    if !(s0 is .Ok) { return (s0, 0u32, dw, dh) }
+    let o1 = rhi.begin_ubo()
+    develop.pack_dehaze_ubo(mut rhi.ubo, dw, dh, 1u32, DEV_DEHAZE_DARK_RADIUS, 0u32, dw, dh, amount)
+    let s1 = dev_dispatch_img(mut d, mut rhi, .DehazeDark, o1, id_a, 0u32, 0u32, 0u32, 0u32, id_b, dw, dh)
+    if !(s1 is .Ok) { return (s1, 0u32, dw, dh) }
+    count += 2u32
+    (.Ok, id_b, dw, dh)
+}
+
+priv fn dev_run_dehaze(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    cur_img: u32,
+    ww: u32,
+    wh: u32,
+    amount: f32,
+    reuse_airlight: bool,
+    mut count: u32,
+) -> (DevStatus, u32) {
+    let (dw, dh) = develop.coarse_dims(ww, wh, 4u32)
+    let vr = d.vram_total
+    let da = d.dh_a
+    let id_a = dev_ensure_tex(mut da, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, dw, dh, 1u32, false)
+    d.dh_a = da
+    let db = d.dh_b
+    let id_b = dev_ensure_tex(mut db, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, dw, dh, 1u32, false)
+    d.dh_b = db
+    let dab = d.dh_ab
+    let id_ab = dev_ensure_tex(mut dab, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, dw, dh, 1u32, false)
+    d.dh_ab = dab
+    let ab = d.airlight_buf
+    let air_id = dev_ensure_buf(mut ab, mut rhi, mut next_buf_id, mut vr, DEV_BUF_REDUCE, DEV_AIRLIGHT_BYTES, false)
+    d.airlight_buf = ab
+    d.vram_total = vr
+    if id_a == 0u32 || id_b == 0u32 || id_ab == 0u32 || air_id == 0u32 { return (.EncodeError, 0u32) }
+
+    if !reuse_airlight {
+        let (sd, dark_id, _dw, _dh) = dev_run_dehaze_dark_only(mut d, mut rhi, mut next_tex_id, cur_img, ww, wh, amount, mut count)
+        if !(sd is .Ok) { return (sd, 0u32) }
+        if !dev_zero_buf(d, mut rhi, air_id, DEV_AIRLIGHT_BYTES) { return (.EncodeError, 0u32) }
+        let oa0 = rhi.begin_ubo()
+        develop.pack_dehaze_ubo(mut rhi.ubo, dw, dh, 0u32, DEV_DEHAZE_DARK_RADIUS, 0u32, ww, wh, amount)
+        let sa0 = dev_dispatch_reduce(mut d, mut rhi, .DehazeAirlight, oa0, cur_img, dark_id, 0u32, air_id, dw, dh)
+        if !(sa0 is .Ok) { return (sa0, 0u32) }
+        let oa2 = rhi.begin_ubo()
+        develop.pack_dehaze_ubo(mut rhi.ubo, 1u32, 1u32, 2u32, DEV_DEHAZE_DARK_RADIUS, 0u32, dw, dh, amount)
+        let sa2 = dev_dispatch_reduce(mut d, mut rhi, .DehazeAirlight, oa2, 0u32, 0u32, 0u32, air_id, 1u32, 1u32)
+        if !(sa2 is .Ok) { return (sa2, 0u32) }
+        count += 2u32
+    }
+
+    let fl = develop.DH_FLAG_USE_AIRLIGHT_BUF
+    let o2 = rhi.begin_ubo()
+    develop.pack_dehaze_ubo(mut rhi.ubo, dw, dh, 2u32, DEV_DEHAZE_DARK_RADIUS, fl, ww, wh, amount)
+    let s2 = dev_dispatch_img(mut d, mut rhi, .DehazeDark, o2, cur_img, 0u32, 0u32, 0u32, air_id, id_a, dw, dh)
+    if !(s2 is .Ok) { return (s2, 0u32) }
+    let o3 = rhi.begin_ubo()
+    develop.pack_dehaze_ubo(mut rhi.ubo, dw, dh, 3u32, DEV_DEHAZE_DARK_RADIUS, fl, dw, dh, amount)
+    let s3 = dev_dispatch_img(mut d, mut rhi, .DehazeDark, o3, id_a, 0u32, 0u32, 0u32, air_id, id_b, dw, dh)
+    if !(s3 is .Ok) { return (s3, 0u32) }
+
+    let og0 = rhi.begin_ubo()
+    develop.pack_dehaze_ubo(mut rhi.ubo, dw, dh, 0u32, DEV_DEHAZE_GUIDED_RADIUS, fl, ww, wh, amount)
+    let sg0 = dev_dispatch_img(mut d, mut rhi, .DehazeGuided, og0, cur_img, id_b, 0u32, 0u32, 0u32, id_a, dw, dh)
+    if !(sg0 is .Ok) { return (sg0, 0u32) }
+    let og1 = rhi.begin_ubo()
+    develop.pack_dehaze_ubo(mut rhi.ubo, dw, dh, 1u32, DEV_DEHAZE_GUIDED_RADIUS, fl, dw, dh, amount)
+    let sg1 = dev_dispatch_img(mut d, mut rhi, .DehazeGuided, og1, id_a, 0u32, 0u32, 0u32, 0u32, id_b, dw, dh)
+    if !(sg1 is .Ok) { return (sg1, 0u32) }
+    let og2 = rhi.begin_ubo()
+    develop.pack_dehaze_ubo(mut rhi.ubo, dw, dh, 2u32, DEV_DEHAZE_GUIDED_RADIUS, fl, dw, dh, amount)
+    let sg2 = dev_dispatch_img(mut d, mut rhi, .DehazeGuided, og2, id_b, 0u32, 0u32, 0u32, 0u32, id_ab, dw, dh)
+    if !(sg2 is .Ok) { return (sg2, 0u32) }
+
+    let dst = dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, cur_img, ww, wh)
+    if dst == 0u32 { return (.EncodeError, 0u32) }
+    let oap = rhi.begin_ubo()
+    develop.pack_dehaze_ubo(mut rhi.ubo, ww, wh, 0u32, DEV_DEHAZE_GUIDED_RADIUS, fl, dw, dh, amount)
+    let sap = dev_dispatch_img(mut d, mut rhi, .DehazeApply, oap, cur_img, id_ab, 0u32, 0u32, air_id, dst, ww, wh)
+    if !(sap is .Ok) { return (sap, 0u32) }
+    count += 6u32
+    (.Ok, dst)
+}
+
+/// Runs `LlfRemap` + `LlfDown` for `levels` (`1..=9`). When `down_only` is `true`,
+/// stops after building `llf_g[0..levels]` and `llf_r[0..levels]` (used by tiled Pass A).
+priv fn dev_run_llf(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    cur_img: u32,
+    ww: u32,
+    wh: u32,
+    levels: u32,
+    k_slices: u32,
+    stitch_o3: bool,
+    coarse: develop.IntRect,
+    down_only: bool,
+    s: doc.DevelopSettings,
+    mut count: u32,
+) -> (DevStatus, u32) {
+    let nl = if levels == 0u32 { 1u32 } else if levels > 9u32 { 9u32 } else { levels }
+    let ks = if k_slices == 12u32 { 12u32 } else { 8u32 }
+    let kl = ks / 4u32
+    let lp = develop.llf_params_from_settings(s)
+    let lws: [u32; 9] = [0u32; 9]
+    let lhs: [u32; 9] = [0u32; 9]
+    let g_ids: [u32; 9] = [0u32; 9]
+    let r_ids: [u32; 9] = [0u32; 9]
+    let o_ids: [u32; 9] = [0u32; 9]
+
+    let vg = std.mem.replace(mut d.llf_g, Vec.new<DevTex>())
+    let vr_arr = std.mem.replace(mut d.llf_r, Vec.new<DevTex>())
+    let vo = std.mem.replace(mut d.llf_o, Vec.new<DevTex>())
+    let vr = d.vram_total
+    let lw = ww; let lh = wh
+    let ok = true
+    for lv in 0u32..nl {
+        if lv > 0u32 {
+            lw = (lw + 1u32) / 2u32
+            lh = (lh + 1u32) / 2u32
+        }
+        let i = lv.to_u64()
+        lws[i] = lw; lhs[i] = lh
+        let gi = dev_ensure_vec_tex(mut vg, i, DEV_MAX_LLF_LEVELS, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, lw, lh, 1u32)
+        let ri = dev_ensure_vec_tex(mut vr_arr, i, DEV_MAX_LLF_LEVELS, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D_ARRAY, DEV_USAGE_RW_COPY, lw, lh, kl)
+        if gi == 0u32 || ri == 0u32 { ok = false }
+        g_ids[i] = gi; r_ids[i] = ri
+        if !down_only {
+            let oi = dev_ensure_vec_tex(mut vo, i, DEV_MAX_LLF_LEVELS, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, lw, lh, 1u32)
+            if oi == 0u32 { ok = false }
+            o_ids[i] = oi
+        }
+    }
+    d.llf_g = move vg
+    d.llf_r = move vr_arr
+    d.llf_o = move vo
+    d.vram_total = vr
+    if !ok { return (.EncodeError, 0u32) }
+
+    let zero_r = develop.IntRect {}
+    let o_rm = rhi.begin_ubo()
+    develop.pack_llf_ubo(mut rhi.ubo, ww, wh, ww, wh, 0u32, nl, ks, 0u32, zero_r, lp)
+    let s_rm = dev_dispatch_pyr(mut d, mut rhi, .LlfRemap, o_rm, cur_img, 0u32, 0u32, 0u32, g_ids[0u64], r_ids[0u64], ww, wh, kl)
+    if !(s_rm is .Ok) { return (s_rm, 0u32) }
+    count += 1u32
+
+    for lv in 1u32..nl {
+        let i = lv.to_u64()
+        let p = (lv - 1u32).to_u64()
+        let od = rhi.begin_ubo()
+        develop.pack_llf_ubo(mut rhi.ubo, lws[i], lhs[i], lws[p], lhs[p], lv, nl, ks, 0u32, zero_r, lp)
+        let sd = dev_dispatch_pyr(mut d, mut rhi, .LlfDown, od, g_ids[p], 0u32, r_ids[p], 0u32, g_ids[i], r_ids[i], lws[i], lhs[i], kl)
+        if !(sd is .Ok) { return (sd, 0u32) }
+        count += 1u32
+    }
+    if down_only { return (.Ok, cur_img) }
+
+    let go3_id = if stitch_o3 && !d.global_o.is_empty() { d.global_o[0u64].id } else { 0u32 }
+    if stitch_o3 && go3_id == 0u32 { return (.EncodeError, 0u32) }
+
+    for r in 0u32..nl {
+        let lv = nl - 1u32 - r
+        let i = lv.to_u64()
+        let oc = rhi.begin_ubo()
+        if lv == nl - 1u32 {
+            if stitch_o3 {
+                develop.pack_llf_ubo(mut rhi.ubo, lws[i], lhs[i], coarse.w, coarse.h, lv, nl, ks, develop.LLF_FLAG_STITCH_GLOBAL, coarse, lp)
+                let sc = dev_dispatch_pyr(mut d, mut rhi, .LlfCollapse, oc, 0u32, go3_id, 0u32, 0u32, o_ids[i], 0u32, lws[i], lhs[i], 1u32)
+                if !(sc is .Ok) { return (sc, 0u32) }
+            } else {
+                develop.pack_llf_ubo(mut rhi.ubo, lws[i], lhs[i], lws[i], lhs[i], lv, nl, ks, develop.LLF_FLAG_COARSEST, zero_r, lp)
+                let sc = dev_dispatch_pyr(mut d, mut rhi, .LlfCollapse, oc, g_ids[i], 0u32, 0u32, 0u32, o_ids[i], 0u32, lws[i], lhs[i], 1u32)
+                if !(sc is .Ok) { return (sc, 0u32) }
+            }
+        } else {
+            let c = (lv + 1u32).to_u64()
+            develop.pack_llf_ubo(mut rhi.ubo, lws[i], lhs[i], lws[c], lhs[c], lv, nl, ks, 0u32, zero_r, lp)
+            let sc = dev_dispatch_pyr(mut d, mut rhi, .LlfCollapse, oc, g_ids[i], o_ids[c], r_ids[i], r_ids[c], o_ids[i], 0u32, lws[i], lhs[i], 1u32)
+            if !(sc is .Ok) { return (sc, 0u32) }
+        }
+        count += 1u32
+    }
+
+    let dst = dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, cur_img, ww, wh)
+    if dst == 0u32 { return (.EncodeError, 0u32) }
+    let or_ = rhi.begin_ubo()
+    develop.pack_llf_ubo(mut rhi.ubo, ww, wh, ww, wh, 0u32, nl, ks, 0u32, zero_r, lp)
+    let sr_ = dev_dispatch_pyr(mut d, mut rhi, .LlfReconstruct, or_, cur_img, o_ids[0u64], 0u32, 0u32, dst, 0u32, ww, wh, 1u32)
+    if !(sr_ is .Ok) { return (sr_, 0u32) }
+    count += 1u32
+    (.Ok, dst)
+}
+
+priv fn dev_run_post_tone(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    pre_tone_id: u32,
+    sr: DevSubRect,
+    s: doc.DevelopSettings,
+    llf_levels: u32,
+    k_slices: u32,
+    need_warp: bool,
+    tf: develop.CoordTransform,
+    dist: develop.LensDistortion,
+    out_w: u32,
+    out_h: u32,
+    out_spec: develop.OutputSpec,
+    dst_out_id: u32,
+    alt_mode: DevAltMode,
+    preview_scale: f32,
+    lanczos3: bool,
+    clamp_border: bool,
+    use_aux_look: bool,
+    mut count: u32,
+) -> DevStatus {
+    let cur = pre_tone_id
+
+    // C6: Dehaze (D5).
+    if develop.needs_dehaze(s) {
+        let (sd, next) = dev_run_dehaze(mut d, mut rhi, mut next_tex_id, mut next_buf_id, cur, sr.ww, sr.wh, s.dehaze, sr.reuse_airlight, mut count)
+        if !(sd is .Ok) { return sd }
+        cur = next
+    }
+
+    // C8: Fast Local Laplacian (D6).
+    if develop.needs_llf(s) {
+        let (sl, next) = dev_run_llf(mut d, mut rhi, mut next_tex_id, cur, sr.ww, sr.wh, llf_levels, k_slices, sr.stitch_o3, sr.coarse, false, s, mut count)
+        if !(sl is .Ok) { return sl }
+        cur = next
+    }
+
+    // C9: ColorGrade (D7-D11).
+    let curve_id = dev_ensure_curve_lut(mut d, mut rhi, mut next_tex_id, s)
+    let prof_id = if use_aux_look { dev_aux_id(d, .ProfCurve) } else { 0u32 }
+    let look_id = if use_aux_look { dev_aux_id(d, .LookLut3d) } else { 0u32 }
+    let ldims = if use_aux_look { d.meta.look_dims } else { [0u32; 3] }
+    let has_look = look_id != 0u32 && ldims[0] > 0u32 && ldims[1] > 0u32 && ldims[2] > 0u32
+    let cg_fl = (if curve_id != 0u32 { develop.CG_FLAG_HAS_CURVE_LUT } else { 0u32 })
+        | (if prof_id != 0u32 { develop.CG_FLAG_HAS_PROF_CURVE } else { 0u32 })
+        | (if has_look { develop.CG_FLAG_HAS_LOOK_LUT } else { 0u32 })
+        | (if has_look && d.meta.look_srgb_v { develop.CG_FLAG_LOOK_SRGB_V } else { 0u32 })
+    let cg_dst = dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, cur, sr.ww, sr.wh)
+    if cg_dst == 0u32 { return .EncodeError }
+    let ocg = rhi.begin_ubo()
+    develop.pack_color_grade_ubo(mut rhi.ubo, sr.ww, sr.wh, s, cg_fl, ldims, if use_aux_look { d.meta.prof_tone_method } else { 0u32 })
+    let scg = dev_dispatch_img(mut d, mut rhi, .ColorGrade, ocg, cur, curve_id, prof_id, if has_look { look_id } else { 0u32 }, 0u32, cg_dst, sr.ww, sr.wh)
+    if !(scg is .Ok) { return scg }
+    count += 1u32
+    cur = cg_dst
+
+    // C10: Sharpen (D13), also forced when Alt-previewing sharpen mask/edges.
+    let sh_fl = match alt_mode {
+        .SharpenMask => develop.SH_FLAG_PREVIEW_MASK,
+        .SharpenEdges => develop.SH_FLAG_PREVIEW_EDGES,
+        _ => 0u32,
+    }
+    if develop.needs_sharpen(s) || sh_fl != 0u32 {
+        let sh_dst = dev_pick_ping_pong(mut d, mut rhi, mut next_tex_id, cur, sr.ww, sr.wh)
+        if sh_dst == 0u32 { return .EncodeError }
+        let osh = rhi.begin_ubo()
+        develop.pack_sharpen_ubo(mut rhi.ubo, sr.ww, sr.wh, s, preview_scale, sh_fl)
+        let ssh = dev_dispatch_img(mut d, mut rhi, .Sharpen, osh, cur, 0u32, 0u32, 0u32, 0u32, sh_dst, sr.ww, sr.wh)
+        if !(ssh is .Ok) { return ssh }
+        count += 1u32
+        cur = sh_dst
+    }
+
+    // C11: WarpGeom (D14).
+    if need_warp {
+        let vr = d.vram_total
+        let wt = d.warp_tex
+        let wid = dev_ensure_tex(mut wt, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW, out_w, out_h, 1u32, false)
+        d.warp_tex = wt
+        d.vram_total = vr
+        if wid == 0u32 { return .EncodeError }
+        let wopts = develop.WarpPackOptions {
+            tile_ox: sr.ox,
+            tile_oy: sr.oy,
+            src_tile_x: sr.wx,
+            src_tile_y: sr.wy,
+            lanczos3,
+            clamp_border,
+        }
+        let wtf = tf.clone()
+        wtf.out_w = sr.full_ow
+        wtf.out_h = sr.full_oh
+        let owg = rhi.begin_ubo()
+        develop.pack_warp_geom_ubo(mut rhi.ubo, out_w, out_h, sr.ww, sr.wh, wtf, dist, wopts)
+        let swg = dev_dispatch_img(mut d, mut rhi, .WarpGeom, owg, cur, 0u32, 0u32, 0u32, 0u32, wid, out_w, out_h)
+        if !(swg is .Ok) { return swg }
+        count += 1u32
+        cur = wid
+    }
+
+    // C13: FinishOut (D16-D17).
+    let ofo = rhi.begin_ubo()
+    develop.pack_finish_out_ubo(mut rhi.ubo, out_w, out_h, s, out_spec, sr.ox, sr.oy, sr.full_ow, sr.full_oh)
+    let sfo = dev_dispatch_img(mut d, mut rhi, .FinishOut, ofo, cur, 0u32, 0u32, 0u32, 0u32, dst_out_id, out_w, out_h)
+    if !(sfo is .Ok) { return sfo }
+    count += 1u32
+    .Ok
+}
+
+priv fn dev_run_hist(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_buf_id: u32,
+    src_tex_id: u32,
+    w: u32,
+    h: u32,
+    mode: u32,
+    hdr: bool,
+    max_val: f32,
+    req_id: u32,
+    job_id: u32,
+    flags: u8,
+    mut count: u32,
+) -> (DevStatus, bool) {
+    let vr = d.vram_total
+    let hb = d.hist_buf
+    let hid = dev_ensure_buf(mut hb, mut rhi, mut next_buf_id, mut vr, DEV_BUF_REDUCE, DEV_HIST_RGBY_BYTES, false)
+    d.hist_buf = hb
+    d.vram_total = vr
+    if hid == 0u32 { return (.EncodeError, false) }
+    let m = if mode == DEV_HIST_MODE_LUMA_LOG2 { DEV_HIST_MODE_LUMA_LOG2 } else { DEV_HIST_MODE_RGBY }
+    let nbytes = if m == DEV_HIST_MODE_LUMA_LOG2 { DEV_HIST_LUMA_BYTES } else { DEV_HIST_RGBY_BYTES }
+    if !dev_zero_buf(d, mut rhi, hid, nbytes) { return (.EncodeError, false) }
+    let oh = rhi.begin_ubo()
+    develop.pack_hist_reduce_ubo(mut rhi.ubo, w, h, m, hdr, max_val)
+    let sh = dev_dispatch_reduce(mut d, mut rhi, .HistReduce, oh, src_tex_id, 0u32, 0u32, hid, w, h)
+    if !(sh is .Ok) { return (sh, false) }
+    count += 1u32
+    let rb = false
+    if req_id != 0u32 {
+        rhi.end_compute()
+        rb = rhi.buf_readback(hid, 0u64, nbytes.to_u32(), flags, job_id, req_id)
+        if !rb { return (.EncodeError, false) }
+    }
+    (.Ok, rb)
+}
+
+// ---------------------------------------------------------------------------
+// Public lifecycle, capability, and input-staging API
+// ---------------------------------------------------------------------------
+
+/// Updates backend and host-reported GPU capabilities.
+pub fn DevelopRunner.set_backend(mut d: DevelopRunner, backend: GpuBackend, caps: GpuCaps) {
+    d.backend = backend
+    d.caps = caps
+}
+
+/// Returns `true` iff compute execution is enabled (WebGPU + `GPU_FEAT_HAS_COMPUTE`).
+@inline
+pub fn DevelopRunner.can_compute(d: DevelopRunner) -> bool {
+    (d.backend is .WebGpu) && d.caps.has_compute()
+        && d.caps.max_storage_textures_per_stage >= 2u32
+        && d.caps.max_storage_buffers_per_stage >= 2u32
+}
+
+/// Returns `true` if any GPU layout, pipeline, buffer, or owned texture is currently live.
+@inline
+pub fn DevelopRunner.has_gpu_resources(d: DevelopRunner) -> bool {
+    d.layouts_mask != 0u8 || d.pipes_mask != 0u32 || d.vram_total > 0u64
+}
+
+@inline
+pub fn DevelopRunner.vram_bytes(d: DevelopRunner) -> u64 { d.vram_total }
+
+@inline
+pub fn DevelopRunner.created_layout_count(d: DevelopRunner) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u8..4u8 { if (d.layouts_mask & (1u8 << i)) != 0u8 { n += 1u32 } }
+    n
+}
+
+@inline
+pub fn DevelopRunner.created_pipeline_count(d: DevelopRunner) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u32..develop.KERNEL_COUNT { if (d.pipes_mask & (1u32 << i)) != 0u32 { n += 1u32 } }
+    n
+}
+
+@inline
+pub fn DevelopRunner.has_source(d: DevelopRunner) -> bool { d.has_source }
+
+@inline
+pub fn DevelopRunner.output_tex_id(d: DevelopRunner) -> u32 { if d.has_out { d.out_tex.id } else { 0u32 } }
+
+@inline
+pub fn DevelopRunner.output_dims(d: DevelopRunner) -> (u32, u32) {
+    if d.has_out { (d.out_tex.w, d.out_tex.h) } else { (0u32, 0u32) }
+}
+
+@inline
+pub fn DevelopRunner.output_is_linear(d: DevelopRunner) -> bool { d.out_is_linear }
+
+@inline
+pub fn DevelopRunner.output_is_premul(d: DevelopRunner) -> bool { d.out_premul }
+
+@inline
+pub fn DevelopRunner.before_tex_id(d: DevelopRunner) -> u32 { if d.has_before { d.before_tex.id } else { 0u32 } }
+
+@inline
+pub fn DevelopRunner.before_dims(d: DevelopRunner) -> (u32, u32) {
+    if d.has_before { (d.before_tex.w, d.before_tex.h) } else { (0u32, 0u32) }
+}
+
+@inline
+pub fn DevelopRunner.before_is_linear(d: DevelopRunner) -> bool { d.before_is_linear }
+
+@inline
+pub fn DevelopRunner.before_is_premul(d: DevelopRunner) -> bool { d.before_premul }
+
+@inline
+pub fn DevelopRunner.hist_buf_id(d: DevelopRunner) -> u32 { d.hist_buf.id }
+
+@inline
+pub fn DevelopRunner.has_pending_uploads(d: DevelopRunner) -> bool {
+    !d.pending_buf_uploads.is_empty() || !d.pending_tex_uploads.is_empty()
+}
+
+/// Drains queued `bd_rhi_upload_buf` payloads (call strictly after submitting `rhi.alloc_framed`).
+pub fn DevelopRunner.take_buf_uploads(mut d: DevelopRunner) -> Vec<DevBufUpload> {
+    std.mem.replace(mut d.pending_buf_uploads, Vec.new<DevBufUpload>())
+}
+
+/// Drains queued `bd_rhi_upload_tex` payloads (call strictly after submitting `rhi.alloc_framed`).
+pub fn DevelopRunner.take_tex_uploads(mut d: DevelopRunner) -> Vec<DevTexUpload> {
+    std.mem.replace(mut d.pending_tex_uploads, Vec.new<DevTexUpload>())
+}
+
+/// Records a host-reported shader compilation/validation error for a Develop compute pipeline.
+pub fn DevelopRunner.on_shader_error(mut d: DevelopRunner, pipe_id: u32, msg: str) {
+    if !is_develop_pipe_id(pipe_id) { return }
+    let bit = 1u32 << (pipe_id - PIPE_DEVELOP_BASE)
+    d.pipes_mask = d.pipes_mask & ~bit
+    d.pipes_err_mask = d.pipes_err_mask | bit
+    d.last_error_pipe_id = pipe_id
+    d.last_error = msg.clone()
+}
+
+/// Marks all stages from `stage` onward dirty for the next `run`.
+pub fn DevelopRunner.invalidate_from(mut d: DevelopRunner, stage: develop.DevStage) {
+    d.pending_dirty.mark(stage)
+}
+
+/// Marks the entire Develop pipeline dirty without freeing GPU textures.
+pub fn DevelopRunner.invalidate_all(mut d: DevelopRunner) {
+    d.pending_dirty = develop.DirtyMask.all()
+    d.has_demosaic = false
+    d.has_pre_tone = false
+    d.has_out = false
+    d.hist_valid = false
+    d.last_had_run = false
+}
+
+/// Pre-registers all 4 explicit op-38 layouts (`CK_RAW..CK_REDUCE`) and all 26
+/// compute pipelines. Returns `false` (emitting nothing) when `!can_compute()`.
+pub fn DevelopRunner.ensure_all_pipelines(mut d: DevelopRunner, mut rhi: RhiBuf) -> bool {
+    if !d.can_compute() { return false }
+    let lays = develop.all_compute_layouts()
+    for i in 0u64..lays.len() {
+        if !dev_ensure_layout(mut d, mut rhi, lays[i]) { return false }
+    }
+    let ks = develop.all_kernels()
+    for i in 0u64..ks.len() {
+        if !dev_ensure_kernel(mut d, mut rhi, ks[i]) { return false }
+    }
+    true
+}
+
+/// Stages a 2D source image from CPU bytes (uploaded via `alloc_tex_ex` + `take_tex_uploads()`).
+pub fn DevelopRunner.set_source_bytes(
+    mut d: DevelopRunner,
+    entry: develop.EntryMode,
+    fmt: u8,
+    w: u32,
+    h: u32,
+    move data: Vec<u8>,
+    src_cs: doc.ColorSpace = .Srgb,
+    premul: bool = false,
+) -> bool {
+    if w == 0u32 || h == 0u32 { return false }
+    let .Some(need) = tex_fmt_bytes(fmt, w, h, 1u32) else { return false }
+    if data.len() < need { return false }
+    d.has_source = true
+    d.entry = entry
+    d.src_fmt = fmt
+    d.src_w = w
+    d.src_h = h
+    d.src_cs = src_cs
+    d.src_premul = premul
+    d.pending_src = .Bytes { fmt, w, h, d: 1u32, data: move data }
+    d.has_before = false
+    d.invalidate_all()
+    true
+}
+
+/// Stages a 2D source image from a worker-owned `host_buf_id` (zero-copy).
+/// When `bpr == 0`, uses op 39 (`RHI_TEX_FROM_HOST_BUF`, tightly packed rows).
+/// When `bpr > 0` (multiple of 256), stages via op 40 (`RHI_BUF_FROM_HOST_BUF`) + op 37 (`RHI_COPY_BUF_TO_TEX`).
+pub fn DevelopRunner.set_source_host_buf(
+    mut d: DevelopRunner,
+    entry: develop.EntryMode,
+    fmt: u8,
+    w: u32,
+    h: u32,
+    host_buf_id: u32,
+    options: DevHostSourceOptions = DevHostSourceOptions {},
+) -> bool {
+    if host_buf_id == 0u32 || w == 0u32 || h == 0u32 || !tex_fmt_is_valid(fmt) { return false }
+    if options.bpr != 0u32 && (options.bpr % RHI_COPY_BPR_ALIGN) != 0u32 { return false }
+    d.has_source = true
+    d.entry = entry
+    d.src_fmt = fmt
+    d.src_w = w
+    d.src_h = h
+    d.src_cs = options.src_cs
+    d.src_premul = options.premul
+    d.pending_src = .HostBuf {
+        fmt, w, h, d: 1u32, host_buf_id,
+        byte_len: options.byte_len, bpr: options.bpr, free_after: options.free_after,
+    }
+    d.has_before = false
+    d.invalidate_all()
+    true
+}
+
+/// Stages a full `w × h` 2D source image stitched from tightly packed worker-owned
+/// row-bands (`host_buf_id`, `y0`, `row_count`) via op 39 (`RHI_TEX_FROM_HOST_BUF`).
+/// Rejects empty/gapped/overlapping/OOB bands, dimensions above `max_tex_dim_2d`,
+/// and textures exceeding `gpu_vram_budget` (when non-zero).
+pub fn DevelopRunner.set_source_host_buf_bands(
+    mut d: DevelopRunner,
+    entry: develop.EntryMode,
+    fmt: u8,
+    w: u32,
+    h: u32,
+    move bands: Vec<DevHostBufBand>,
+    options: DevHostSourceOptions = DevHostSourceOptions {},
+) -> bool {
+    if bands.is_empty() || w == 0u32 || h == 0u32 || !tex_fmt_is_valid(fmt) { return false }
+    if options.bpr != 0u32 { return false }
+    let lim = dev_max_2d(d.caps)
+    if w > lim || h > lim { return false }
+    let .Some(row_b) = tex_fmt_row_bytes(fmt, w) else { return false }
+    let .Some(total_b) = tex_fmt_bytes(fmt, w, h, 1u32) else { return false }
+    if d.caps.gpu_vram_budget > 0u64 && total_b > d.caps.gpu_vram_budget { return false }
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(bands.len())
+    for i in 0u64..bands.len() {
+        let bd = bands[i]
+        if bd.host_buf_id == 0u32 || bd.row_count == 0u32 { return false }
+        if bd.y0 >= h || bd.row_count > h - bd.y0 { return false }
+        let need = std.u64.saturating_mul(row_b, bd.row_count.to_u64())
+        if bd.byte_len > 0u64 && bd.byte_len < need { return false }
+        spans.push((bd.y0, bd.row_count))
+    }
+    // Insertion sort by y0 and verify exact [0, h) coverage with no gaps or overlaps.
+    for i in 1u64..spans.len() {
+        let cur = spans[i]
+        let j = i
+        while j > 0u64 && spans[j - 1u64].0 > cur.0 {
+            spans[j] = spans[j - 1u64]
+            j -= 1u64
+        }
+        spans[j] = cur
+    }
+    let expect_y: u32 = 0u32
+    for i in 0u64..spans.len() {
+        if spans[i].0 != expect_y { return false }
+        expect_y += spans[i].1
+    }
+    if expect_y != h { return false }
+    d.has_source = true
+    d.entry = entry
+    d.src_fmt = fmt
+    d.src_w = w
+    d.src_h = h
+    d.src_cs = options.src_cs
+    d.src_premul = options.premul
+    d.pending_src = .HostBufBands { fmt, w, h, bands: move bands }
+    d.has_before = false
+    d.invalidate_all()
+    true
+}
+
+/// Borrows an existing GPU texture (never freed by `DevelopRunner`).
+pub fn DevelopRunner.set_source_tex(
+    mut d: DevelopRunner,
+    entry: develop.EntryMode,
+    tex_id: u32,
+    fmt: u8,
+    w: u32,
+    h: u32,
+    src_cs: doc.ColorSpace = .Srgb,
+    premul: bool = false,
+) -> bool {
+    if tex_id == 0u32 || w == 0u32 || h == 0u32 || !tex_fmt_is_valid(fmt) { return false }
+    d.has_source = true
+    d.entry = entry
+    d.src_fmt = fmt
+    d.src_w = w
+    d.src_h = h
+    d.src_cs = src_cs
+    d.src_premul = premul
+    d.pending_src = .External { tex_id, fmt, w, h, d: 1u32 }
+    d.has_before = false
+    d.invalidate_all()
+    true
+}
+
+/// Stages packed `f32` RAW tables (linearization, `BlackLevelDeltaH/V`, OpcodeList2 row/col)
+/// from CPU bytes via `alloc_buf` + `take_buf_uploads()`.
+pub fn DevelopRunner.set_raw_tables_bytes(mut d: DevelopRunner, move data: Vec<u8>) {
+    d.pending_tbl = if data.is_empty() { .Clear } else { .Bytes { data: move data } }
+    d.pending_dirty.mark(.RawPrep)
+}
+
+/// Stages one or more `DngDoc.tables.blobs` slices into the `raw_tbl` storage buffer via op 40 (`RHI_BUF_FROM_HOST_BUF`).
+pub fn DevelopRunner.set_raw_tables_host_bufs(mut d: DevelopRunner, total_bytes: u64, move slices: Vec<DevHostBufSlice>) {
+    d.pending_tbl = if total_bytes == 0u64 || slices.is_empty() {
+        .Clear
+    } else {
+        .HostSlices { total_bytes, slices: move slices }
+    }
+    d.pending_dirty.mark(.RawPrep)
+}
+
+/// Convenience wrapper for a single `host_buf_id` `raw_tbl` upload via op 40.
+pub fn DevelopRunner.set_raw_tables_host_buf(mut d: DevelopRunner, host_buf_id: u32, byte_len: u64, free_after: bool = false) {
+    if host_buf_id == 0u32 || byte_len == 0u64 {
+        d.pending_tbl = .Clear
+    } else {
+        let sl: Vec<DevHostBufSlice> = [DevHostBufSlice { host_buf_id, dst_off: 0u64, byte_len, free_after }]
+        d.pending_tbl = .HostSlices { total_bytes: byte_len, slices: move sl }
+    }
+    d.pending_dirty.mark(.RawPrep)
+}
+
+priv fn dev_mark_aux_dirty(mut d: DevelopRunner, slot: DevAuxSlot) {
+    match slot {
+        .RawGainMap => d.pending_dirty.mark(.RawPrep),
+        .DcpGainMap | .DcpGtm | .DcpHsm3d => d.pending_dirty.mark(.DcpColor),
+        .LookLut3d | .ProfCurve => d.pending_dirty.mark(.ColorGrade),
+    }
+}
+
+/// Stages a 2D/3D DNG/DCP auxiliary texture (gain map, GTM, 3D HSV LUT, profile tone curve) from CPU bytes.
+pub fn DevelopRunner.set_aux_tex_bytes(
+    mut d: DevelopRunner,
+    slot: DevAuxSlot,
+    fmt: u8,
+    w: u32,
+    h: u32,
+    depth: u32,
+    move data: Vec<u8>,
+) -> bool {
+    let .Some(need) = tex_fmt_bytes(fmt, w, h, depth) else { return false }
+    if data.len() < need { return false }
+    dev_ensure_aux_vecs(mut d)
+    d.pending_aux[slot.index()] = .Bytes { fmt, w, h, d: depth, data: move data }
+    dev_mark_aux_dirty(mut d, slot)
+    true
+}
+
+/// Stages a 2D/3D auxiliary texture from a `host_buf_id` (op 39 when `depth == 1 && bpr == 0`,
+/// else op 40 `RHI_BUF_FROM_HOST_BUF` + op 37 `RHI_COPY_BUF_TO_TEX` with 256-B-aligned `bpr`).
+pub fn DevelopRunner.set_aux_tex_host_buf(
+    mut d: DevelopRunner,
+    slot: DevAuxSlot,
+    fmt: u8,
+    w: u32,
+    h: u32,
+    depth: u32,
+    host_buf_id: u32,
+    byte_len: u64 = 0u64,
+    bpr: u32 = 0u32,
+    free_after: bool = false,
+) -> bool {
+    if host_buf_id == 0u32 || w == 0u32 || h == 0u32 || depth == 0u32 || !tex_fmt_is_valid(fmt) { return false }
+    if depth > 1u32 && bpr == 0u32 { return false }
+    if bpr != 0u32 && (bpr % RHI_COPY_BPR_ALIGN) != 0u32 { return false }
+    dev_ensure_aux_vecs(mut d)
+    d.pending_aux[slot.index()] = .HostBuf { fmt, w, h, d: depth, host_buf_id, byte_len, bpr, free_after }
+    dev_mark_aux_dirty(mut d, slot)
+    true
+}
+
+/// Borrows an external GPU texture for an auxiliary slot (never freed by `DevelopRunner`).
+pub fn DevelopRunner.set_aux_tex_external(
+    mut d: DevelopRunner,
+    slot: DevAuxSlot,
+    tex_id: u32,
+    fmt: u8,
+    w: u32,
+    h: u32,
+    depth: u32 = 1u32,
+) -> bool {
+    if tex_id == 0u32 || w == 0u32 || h == 0u32 || depth == 0u32 { return false }
+    dev_ensure_aux_vecs(mut d)
+    d.pending_aux[slot.index()] = .External { tex_id, fmt, w, h, d: depth }
+    dev_mark_aux_dirty(mut d, slot)
+    true
+}
+
+pub fn DevelopRunner.clear_aux_tex(mut d: DevelopRunner, slot: DevAuxSlot) {
+    dev_ensure_aux_vecs(mut d)
+    d.pending_aux[slot.index()] = .Clear
+    dev_mark_aux_dirty(mut d, slot)
+}
+
+/// Updates RAW/DCP/geometry metadata and marks only the affected downstream stages dirty.
+pub fn DevelopRunner.set_raw_meta(mut d: DevelopRunner, move next: DevRawMeta, wb_dragging: bool = false) {
+    if d.meta.prep != next.prep || d.meta.is_mono != next.is_mono || d.meta.is_xtrans != next.is_xtrans
+        || d.meta.ca_r_k1 != next.ca_r_k1 || d.meta.ca_b_k1 != next.ca_b_k1 {
+        d.pending_dirty.mark(.RawPrep)
+    }
+    if d.meta.hl_delta_rgb != next.hl_delta_rgb || d.meta.hl_delta_pair != next.hl_delta_pair {
+        d.pending_dirty.mark(.HlRecon)
+    }
+    if d.meta.wb_gains != next.wb_gains {
+        let g0 = [d.cached_wb[0].to_f64(), d.cached_wb[1].to_f64(), d.cached_wb[2].to_f64()]
+        let g1 = [next.wb_gains[0].to_f64(), next.wb_gains[1].to_f64(), next.wb_gains[2].to_f64()]
+        let delta = develop.wb_gain_ratio_delta(g0, g1)
+        if !next.fold_inv_wb || (!wb_dragging && next.has_clipped_hl && delta > develop.WB_REDEMOSAIC_THRESHOLD) {
+            d.pending_dirty.mark(.HlRecon)
+        } else {
+            d.pending_dirty.mark(.DcpColor)
+        }
+    }
+    if d.meta.dcp != next.dcp || d.meta.fold_inv_wb != next.fold_inv_wb {
+        d.pending_dirty.mark(.DcpColor)
+    }
+    if d.meta.sdr_white_nits != next.sdr_white_nits || d.meta.hlg_peak_nits != next.hlg_peak_nits {
+        d.pending_dirty.mark(.InputToRomm)
+    }
+    if d.meta.look_dims != next.look_dims || d.meta.look_srgb_v != next.look_srgb_v
+        || d.meta.prof_tone_method != next.prof_tone_method {
+        d.pending_dirty.mark(.ColorGrade)
+    }
+    if d.meta.orientation != next.orientation || d.meta.flip_h != next.flip_h
+        || d.meta.flip_v != next.flip_v || d.meta.distortion != next.distortion {
+        d.pending_dirty.mark(.WarpGeom)
+    }
+    d.meta = move next
+}
+
+/// Emits `RHI_BUF_READBACK` for the most recently computed histogram buffer.
+pub fn DevelopRunner.request_hist_readback(
+    d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mode: u32,
+    req_id: u32,
+    job_id: u32 = 0u32,
+    flags: u8 = 0u8,
+) -> bool {
+    if !d.can_compute() || d.hist_buf.id == 0u32 || req_id == 0u32 { return false }
+    let nbytes = if mode == DEV_HIST_MODE_LUMA_LOG2 { DEV_HIST_LUMA_BYTES } else { DEV_HIST_RGBY_BYTES }
+    rhi.end_compute()
+    rhi.buf_readback(d.hist_buf.id, 0u64, nbytes.to_u32(), flags, job_id, req_id)
+}
+
+/// Copies the current `out_tex` into `before_tex` for instant before/after comparison.
+pub fn DevelopRunner.capture_before(mut d: DevelopRunner, mut rhi: RhiBuf, mut next_tex_id: u32) -> u32 {
+    if !d.has_out || d.out_tex.id == 0u32 { return 0u32 }
+    let w = d.out_tex.w; let h = d.out_tex.h
+    let vr = d.vram_total
+    let bt = d.before_tex
+    let bid = dev_ensure_tex(mut bt, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, w, h, 1u32, false)
+    d.before_tex = bt
+    d.vram_total = vr
+    if bid == 0u32 { return 0u32 }
+    rhi.end_compute()
+    rhi.tex_copy(d.out_tex.id, bid, 0u32, 0u32, 0u32, 0u32, w, h)
+    d.has_before = true
+    d.before_is_linear = d.out_is_linear
+    d.before_premul = d.out_premul
+    bid
+}
+
+// ---------------------------------------------------------------------------
+// Interactive / single-frame execution, before render, and C3b live filter
+// ---------------------------------------------------------------------------
+
+priv fn dev_compute_dirty(d: DevelopRunner, s: doc.DevelopSettings, options: DevRunOptions, out_spec: develop.OutputSpec) -> develop.DirtyMask {
+    if !d.last_had_run || !d.has_out { return develop.DirtyMask.all() }
+    let m = if options.use_explicit_dirty {
+        options.explicit_dirty
+    } else if d.last_settings is .Some(prev) {
+        let g0 = [d.cached_wb[0].to_f64(), d.cached_wb[1].to_f64(), d.cached_wb[2].to_f64()]
+        let g1 = [d.meta.wb_gains[0].to_f64(), d.meta.wb_gains[1].to_f64(), d.meta.wb_gains[2].to_f64()]
+        let dopts = develop.DirtyOptions {
+            is_raw: d.entry is .RawCfa,
+            wb_gain_delta: develop.wb_gain_ratio_delta(g0, g1),
+            wb_dragging: options.wb_dragging,
+            has_clipped_hl: d.meta.has_clipped_hl,
+        }
+        develop.dirty_between(prev, s, dopts)
+    } else {
+        develop.DirtyMask.all()
+    }
+    m.bits = m.bits | d.pending_dirty.bits | options.force_dirty.bits
+    let ps_bits = std.f32.to_bits(options.preview_scale)
+    if ps_bits != d.last_preview_scale_bits { m.mark(.NrDefringe) }
+    if options.is_export != d.last_is_export { m.mark(.LlfTone) }
+    if options.alt_mode != d.last_alt {
+        if (options.alt_mode is .NrMask) || (d.last_alt is .NrMask) {
+            m.mark(.NrDefringe)
+        } else if (options.alt_mode is .SharpenMask) || (options.alt_mode is .SharpenEdges)
+            || (d.last_alt is .SharpenMask) || (d.last_alt is .SharpenEdges) {
+            m.mark(.Sharpen)
+        } else {
+            m.mark(.FinishOut)
+        }
+    }
+    if options.out_w != d.last_out_w || options.out_h != d.last_out_h
+        || options.lanczos3 != d.last_lanczos3 || options.clamp_border != d.last_clamp_border {
+        m.mark(.WarpGeom)
+    }
+    if out_spec != d.last_output { m.mark(.FinishOut) }
+    m
+}
+
+/// Encodes the Develop compute pass graph for the active source into `rhi`,
+/// reusing cached `demosaic_tex` and `pre_tone_tex` checkpoints via `DirtyMask`.
+pub fn DevelopRunner.run(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    s: doc.DevelopSettings,
+    options: DevRunOptions = DevRunOptions {},
+) -> DevRunResult {
+    if !d.can_compute() { return DevRunResult { status: .NoCompute } }
+    if !d.has_source || d.src_w == 0u32 || d.src_h == 0u32 { return DevRunResult { status: .NoSource } }
+    if !dev_valid_source_fmt(d.entry, d.src_fmt, d.caps) { return DevRunResult { status: .InvalidSource } }
+    let max2d = dev_max_2d(d.caps)
+    if d.src_w > max2d || d.src_h > max2d { return DevRunResult { status: .InvalidSource } }
+    let (sw, sh) = dev_active_sensor_dims(d)
+    if sw == 0u32 || sh == 0u32 { return DevRunResult { status: .InvalidSource } }
+
+    if !dev_ensure_scratch(mut d, mut rhi, mut next_tex_id, mut next_buf_id) {
+        return DevRunResult { status: .EncodeError }
+    }
+    if !dev_flush_inputs(mut d, mut rhi, mut next_tex_id, mut next_buf_id) || d.src_tex.id == 0u32 {
+        return DevRunResult { status: .InvalidSource }
+    }
+
+    let out_spec = dev_effective_output(options)
+    let out_lin = dev_is_linear_cs(out_spec.color_space)
+    let dirty = dev_compute_dirty(d, s, options, out_spec)
+    let dist = dev_effective_distortion(d.meta, s)
+    let mwg = dev_max_wg(d.caps)
+    let want_hmode = if options.hist_mode == DEV_HIST_MODE_LUMA_LOG2 { DEV_HIST_MODE_LUMA_LOG2 } else { DEV_HIST_MODE_RGBY }
+    let hmax_bits = std.f32.to_bits(options.hist_max_val)
+
+    // Fast path: nothing dirty (or only histogram requested).
+    if dirty.is_empty() && d.has_out && d.out_tex.id != 0u32 {
+        let cnt: u32 = 0u32
+        let hrb = false
+        if options.want_histogram {
+            if d.hist_valid && d.last_hist_mode == want_hmode && d.last_hist_max_bits == hmax_bits {
+                if options.hist_req_id != 0u32 {
+                    hrb = d.request_hist_readback(mut rhi, want_hmode, options.hist_req_id, options.hist_job_id, options.hist_flags)
+                }
+            } else {
+                let (htex, hw, hh) = if want_hmode == DEV_HIST_MODE_LUMA_LOG2 && d.has_pre_tone {
+                    (d.pre_tone_tex.id, d.pre_tone_tex.w, d.pre_tone_tex.h)
+                } else {
+                    (d.out_tex.id, d.out_tex.w, d.out_tex.h)
+                }
+                let (hs, did_rb) = dev_run_hist(mut d, mut rhi, mut next_buf_id, htex, hw, hh, want_hmode, out_spec.hdr_mode, options.hist_max_val, options.hist_req_id, options.hist_job_id, options.hist_flags, mut cnt)
+                if !(hs is .Ok) { return DevRunResult { status: hs } }
+                d.hist_valid = true; d.last_hist_mode = want_hmode; d.last_hist_max_bits = hmax_bits
+                hrb = did_rb
+            }
+        }
+        if options.out_readback_req_id != 0u32 {
+            rhi.end_compute()
+            let _ = rhi.tex_readback(d.out_tex.id, 0u8, 0u16, 0u32, 0u32, d.out_tex.w, d.out_tex.h, options.out_readback_flags, options.out_readback_job_id, options.out_readback_req_id)
+        }
+        rhi.end_compute()
+        return DevRunResult {
+            status: .Cached,
+            out_tex_id: d.out_tex.id,
+            out_w: d.out_tex.w,
+            out_h: d.out_tex.h,
+            work_w: d.pre_tone_tex.w,
+            work_h: d.pre_tone_tex.h,
+            passes_dispatched: cnt,
+            used_demosaic_cache: d.entry is .RawCfa,
+            used_pre_tone_cache: true,
+            hist_readback_emitted: hrb,
+            out_is_linear: out_lin,
+        }
+    }
+
+    let plan = develop.plan_passes(develop.PlanRequest {
+        entry: d.entry,
+        src_w: sw,
+        src_h: sh,
+        out_w: options.out_w,
+        out_h: options.out_h,
+        orientation: d.meta.orientation,
+        flip_h: d.meta.flip_h,
+        flip_v: d.meta.flip_v,
+        is_export: options.is_export,
+        is_mono: d.meta.is_mono,
+        is_xtrans: d.meta.is_xtrans,
+        want_histogram: options.want_histogram,
+        has_lens_distortion: !dist.is_identity(),
+        dirty,
+        cache: develop.CacheState {
+            has_demosaic: d.has_demosaic && d.demosaic_tex.id != 0u32,
+            has_pre_tone: d.has_pre_tone && d.pre_tone_tex.id != 0u32 && !(d.last_alt is .NrMask),
+            has_global_coarse: false,
+        },
+        max_wg_per_dim: mwg,
+    }, s)
+    if plan.dispatch_overflow { return DevRunResult { status: .DispatchOverflow } }
+    if plan.work_w > max2d || plan.work_h > max2d || plan.out_w > max2d || plan.out_h > max2d {
+        return DevRunResult { status: .InvalidSource }
+    }
+
+    let tf = develop.compose_settings_transform(
+        s, plan.work_w, plan.work_h, d.meta.orientation,
+        develop.FlipFlags { h: d.meta.flip_h, v: d.meta.flip_v },
+    )
+    let need_warp = plan.has_kernel(.WarpGeom)
+    let sr = DevSubRect {
+        ww: plan.work_w, wh: plan.work_h,
+        sw, sh,
+        full_sw: sw, full_sh: sh,
+        full_ww: plan.work_w, full_wh: plan.work_h,
+        full_ow: plan.out_w, full_oh: plan.out_h,
+    }
+    let count: u32 = 0u32
+    let ran_dm = false
+
+    // C0-C3: RAW CFA -> demosaic_tex (cached).
+    let in_id = d.src_tex.id
+    if d.entry is .RawCfa {
+        if plan.used_demosaic_cache && d.demosaic_tex.w == plan.work_w && d.demosaic_tex.h == plan.work_h {
+            in_id = d.demosaic_tex.id
+        } else {
+            let vr = d.vram_total
+            let dm = d.demosaic_tex
+            let dm_id = dev_ensure_tex(mut dm, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, plan.work_w, plan.work_h, 1u32, false)
+            d.demosaic_tex = dm
+            d.vram_total = vr
+            if dm_id == 0u32 { return DevRunResult { status: .EncodeError } }
+            let st_r = dev_run_raw_cfa(mut d, mut rhi, mut next_tex_id, mut next_buf_id, d.src_tex.id, d.src_fmt, d.src_w, d.src_h, sr, s, plan.effective_demosaic, dm_id, mut count)
+            if !(st_r is .Ok) { rhi.end_compute(); return DevRunResult { status: st_r } }
+            d.has_demosaic = true
+            d.cached_wb = d.meta.wb_gains
+            d.has_pre_tone = false
+            ran_dm = true
+            in_id = dm_id
+        }
+    }
+
+    // C3b/C4 + C5: -> pre_tone_tex (cached).
+    let nr_mask = options.alt_mode is .NrMask
+    let use_pt_cache = plan.used_pre_tone_cache && !ran_dm && !nr_mask
+        && d.pre_tone_tex.w == plan.work_w && d.pre_tone_tex.h == plan.work_h
+    let pt_id = if use_pt_cache {
+        d.pre_tone_tex.id
+    } else {
+        let vr = d.vram_total
+        let pt = d.pre_tone_tex
+        let pid = dev_ensure_tex(mut pt, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, plan.work_w, plan.work_h, 1u32, false)
+        d.pre_tone_tex = pt
+        d.vram_total = vr
+        if pid == 0u32 { rhi.end_compute(); return DevRunResult { status: .EncodeError } }
+        let (st_p, out_p) = dev_run_to_pre_tone(
+            mut d, mut rhi, mut next_tex_id, d.entry, in_id, d.src_cs, d.src_premul,
+            sr, s, d.cached_wb, options.preview_scale, nr_mask, pid, mut count,
+        )
+        if !(st_p is .Ok) { rhi.end_compute(); return DevRunResult { status: st_p } }
+        d.has_pre_tone = !nr_mask
+        out_p
+    }
+
+    // Ensure output texture.
+    let vr_o = d.vram_total
+    let ot = d.out_tex
+    let out_id = dev_ensure_tex(mut ot, mut rhi, mut next_tex_id, mut vr_o, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, plan.out_w, plan.out_h, 1u32, false)
+    d.out_tex = ot
+    d.vram_total = vr_o
+    if out_id == 0u32 { rhi.end_compute(); return DevRunResult { status: .EncodeError } }
+
+    // C6..C13: Dehaze -> LLF -> ColorGrade -> Sharpen -> WarpGeom -> FinishOut.
+    let st_post = dev_run_post_tone(
+        mut d, mut rhi, mut next_tex_id, mut next_buf_id, pt_id, sr, s,
+        plan.llf_levels, plan.llf_k_slices, need_warp, tf, dist,
+        plan.out_w, plan.out_h, out_spec, out_id, options.alt_mode,
+        options.preview_scale, options.lanczos3, options.clamp_border, true, mut count,
+    )
+    if !(st_post is .Ok) { rhi.end_compute(); return DevRunResult { status: st_post } }
+
+    // C13b: optional histogram + readback.
+    let hrb = false
+    if options.want_histogram {
+        let (htex, hw, hh) = if want_hmode == DEV_HIST_MODE_LUMA_LOG2 {
+            (pt_id, plan.work_w, plan.work_h)
+        } else {
+            (out_id, plan.out_w, plan.out_h)
+        }
+        let (hs, did_rb) = dev_run_hist(mut d, mut rhi, mut next_buf_id, htex, hw, hh, want_hmode, out_spec.hdr_mode, options.hist_max_val, options.hist_req_id, options.hist_job_id, options.hist_flags, mut count)
+        if !(hs is .Ok) { rhi.end_compute(); return DevRunResult { status: hs } }
+        d.hist_valid = true; d.last_hist_mode = want_hmode; d.last_hist_max_bits = hmax_bits
+        hrb = did_rb
+    } else {
+        d.hist_valid = false
+    }
+
+    if options.out_readback_req_id != 0u32 {
+        rhi.end_compute()
+        if !rhi.tex_readback(out_id, 0u8, 0u16, 0u32, 0u32, plan.out_w, plan.out_h, options.out_readback_flags, options.out_readback_job_id, options.out_readback_req_id) {
+            return DevRunResult { status: .EncodeError }
+        }
+    }
+    rhi.end_compute()
+
+    d.has_out = true
+    d.out_is_linear = out_lin
+    d.out_premul = out_spec.premul_out
+    d.pending_dirty = develop.DirtyMask.none()
+    d.last_settings = .Some(s.clone())
+    d.last_output = out_spec
+    d.last_alt = options.alt_mode
+    d.last_out_w = options.out_w
+    d.last_out_h = options.out_h
+    d.last_is_export = options.is_export
+    d.last_preview_scale_bits = std.f32.to_bits(options.preview_scale)
+    d.last_lanczos3 = options.lanczos3
+    d.last_clamp_border = options.clamp_border
+    d.last_had_run = true
+
+    DevRunResult {
+        status: .Ok,
+        out_tex_id: out_id,
+        out_w: plan.out_w,
+        out_h: plan.out_h,
+        work_w: plan.work_w,
+        work_h: plan.work_h,
+        passes_dispatched: count,
+        used_demosaic_cache: (d.entry is .RawCfa) && !ran_dm,
+        used_pre_tone_cache: use_pt_cache,
+        demosaic_substituted: plan.demosaic_substituted,
+        ran_demosaic: ran_dm,
+        hist_readback_emitted: hrb,
+        out_is_linear: out_lin,
+    }
+}
+
+/// Renders `before_settings` into `before_tex` without overwriting `out_tex` or
+/// `pre_tone_tex` (reuses `demosaic_tex` when already valid for the same RAW mode).
+pub fn DevelopRunner.render_before(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    before_settings: doc.DevelopSettings,
+    options: DevRunOptions = DevRunOptions {},
+) -> DevRunResult {
+    if !d.can_compute() { return DevRunResult { status: .NoCompute } }
+    if !d.has_source || d.src_w == 0u32 || d.src_h == 0u32 { return DevRunResult { status: .NoSource } }
+    if !dev_valid_source_fmt(d.entry, d.src_fmt, d.caps) { return DevRunResult { status: .InvalidSource } }
+    let (sw, sh) = dev_active_sensor_dims(d)
+    if sw == 0u32 || sh == 0u32 { return DevRunResult { status: .InvalidSource } }
+    if !dev_ensure_scratch(mut d, mut rhi, mut next_tex_id, mut next_buf_id) {
+        return DevRunResult { status: .EncodeError }
+    }
+    if !dev_flush_inputs(mut d, mut rhi, mut next_tex_id, mut next_buf_id) || d.src_tex.id == 0u32 {
+        return DevRunResult { status: .InvalidSource }
+    }
+    let out_spec = dev_effective_output(options)
+    let dist = dev_effective_distortion(d.meta, before_settings)
+    let (eff_dm, dm_sub) = develop.resolve_w3_demosaic(before_settings.demosaic)
+    let (ww, wh) = if (d.entry is .RawCfa) && (eff_dm is .Half) && !d.meta.is_mono {
+        develop.coarse_dims(sw, sh, if d.meta.is_xtrans { 3u32 } else { 2u32 })
+    } else { (sw, sh) }
+    let tf = develop.compose_settings_transform(
+        before_settings, ww, wh, d.meta.orientation,
+        develop.FlipFlags { h: d.meta.flip_h, v: d.meta.flip_v },
+    )
+    let ow = if options.out_w > 0u32 { options.out_w } else { tf.out_w }
+    let oh = if options.out_h > 0u32 { options.out_h } else { tf.out_h }
+    let max2d = dev_max_2d(d.caps)
+    if ww > max2d || wh > max2d || ow > max2d || oh > max2d { return DevRunResult { status: .InvalidSource } }
+    let need_warp = !tf.is_identity() || !dist.is_identity() || ow != ww || oh != wh
+    let sr = DevSubRect { ww, wh, sw, sh, full_sw: sw, full_sh: sh, full_ww: ww, full_wh: wh, full_ow: ow, full_oh: oh }
+    let count: u32 = 0u32
+    let in_id = d.src_tex.id
+    let wb_fold = d.meta.wb_gains
+    let ran_dm = false
+    if d.entry is .RawCfa {
+        let same_raw = d.has_demosaic && d.demosaic_tex.id != 0u32
+            && d.demosaic_tex.w == ww && d.demosaic_tex.h == wh
+            && (match d.last_settings {
+                .Some(prev) => prev.demosaic == before_settings.demosaic
+                    && prev.highlight_mode == before_settings.highlight_mode
+                    && prev.raw_ca == before_settings.raw_ca
+                    && prev.raw_nr == before_settings.raw_nr,
+                .None => false,
+            })
+        if same_raw {
+            in_id = d.demosaic_tex.id
+            wb_fold = d.cached_wb
+        } else {
+            let vr = d.vram_total
+            let ts = d.tile_src_tex
+            let dm_id = dev_ensure_tex(mut ts, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, ww, wh, 1u32, false)
+            d.tile_src_tex = ts
+            d.vram_total = vr
+            if dm_id == 0u32 { return DevRunResult { status: .EncodeError } }
+            let st_r = dev_run_raw_cfa(mut d, mut rhi, mut next_tex_id, mut next_buf_id, d.src_tex.id, d.src_fmt, d.src_w, d.src_h, sr, before_settings, eff_dm, dm_id, mut count)
+            if !(st_r is .Ok) { rhi.end_compute(); return DevRunResult { status: st_r } }
+            in_id = dm_id
+            ran_dm = true
+        }
+    }
+    let (st_p, pt_id) = dev_run_to_pre_tone(
+        mut d, mut rhi, mut next_tex_id, d.entry, in_id, d.src_cs, d.src_premul,
+        sr, before_settings, wb_fold, options.preview_scale, false, 0u32, mut count,
+    )
+    if !(st_p is .Ok) { rhi.end_compute(); return DevRunResult { status: st_p } }
+    let vr_b = d.vram_total
+    let bt = d.before_tex
+    let bid = dev_ensure_tex(mut bt, mut rhi, mut next_tex_id, mut vr_b, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, ow, oh, 1u32, false)
+    d.before_tex = bt
+    d.vram_total = vr_b
+    if bid == 0u32 { rhi.end_compute(); return DevRunResult { status: .EncodeError } }
+    let llf_lv = develop.choose_llf_levels(ww, wh, options.is_export)
+    let ks = if options.is_export { 12u32 } else { 8u32 }
+    let st_post = dev_run_post_tone(
+        mut d, mut rhi, mut next_tex_id, mut next_buf_id, pt_id, sr, before_settings,
+        llf_lv, ks, need_warp, tf, dist, ow, oh, out_spec, bid, .None,
+        options.preview_scale, options.lanczos3, options.clamp_border, true, mut count,
+    )
+    rhi.end_compute()
+    if !(st_post is .Ok) { return DevRunResult { status: st_post } }
+    let out_lin = dev_is_linear_cs(out_spec.color_space)
+    d.has_before = true
+    d.before_is_linear = out_lin
+    d.before_premul = out_spec.premul_out
+    DevRunResult {
+        status: .Ok, out_tex_id: bid, out_w: ow, out_h: oh, work_w: ww, work_h: wh,
+        passes_dispatched: count, used_demosaic_cache: (d.entry is .RawCfa) && !ran_dm,
+        demosaic_substituted: dm_sub, ran_demosaic: ran_dm, out_is_linear: out_lin,
+    }
+}
+
+/// Runs `AdjustKind.RawDevelop = 95` (`C3b: InputToRomm`, strictly skipping `R0-R8`)
+/// on an arbitrary borrowed RGBA GPU texture without disturbing the active Develop
+/// session's `src_tex`, `demosaic_tex`, `pre_tone_tex`, `out_tex`, or `before_tex`.
+pub fn DevelopRunner.run_filter_tex(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    src_tex_id: u32,
+    w: u32,
+    h: u32,
+    src_cs: doc.ColorSpace,
+    src_premul: bool,
+    s: doc.DevelopSettings,
+    options: DevRunOptions = DevRunOptions {},
+) -> DevRunResult {
+    if !d.can_compute() { return DevRunResult { status: .NoCompute } }
+    let max2d = dev_max_2d(d.caps)
+    if src_tex_id == 0u32 || w == 0u32 || h == 0u32 || w > max2d || h > max2d {
+        return DevRunResult { status: .InvalidSource }
+    }
+    let .Some(plan) = develop.plan_raw_develop_filter(
+        .RawDevelop, w, h, s,
+        develop.FilterPlanOptions { is_export: options.is_export, want_histogram: options.want_histogram },
+    ) else {
+        return DevRunResult { status: .EncodeError }
+    }
+    if plan.dispatch_overflow { return DevRunResult { status: .DispatchOverflow } }
+    if !dev_ensure_scratch(mut d, mut rhi, mut next_tex_id, mut next_buf_id) {
+        return DevRunResult { status: .EncodeError }
+    }
+    let out_spec = dev_effective_output(options)
+    let ow = if options.out_w > 0u32 { options.out_w } else { plan.out_w }
+    let oh = if options.out_h > 0u32 { options.out_h } else { plan.out_h }
+    if ow > max2d || oh > max2d { return DevRunResult { status: .InvalidSource } }
+    let tf = develop.compose_settings_transform(s, w, h, 1u8)
+    let empty_meta = DevRawMeta {}
+    let dist = dev_effective_distortion(empty_meta, s)
+    let need_warp = !tf.is_identity() || !dist.is_identity() || ow != w || oh != h
+    let sr = DevSubRect { ww: w, wh: h, sw: w, sh: h, full_sw: w, full_sh: h, full_ww: w, full_wh: h, full_ow: ow, full_oh: oh }
+    let count: u32 = 0u32
+    let (st_p, pt_id) = dev_run_to_pre_tone(
+        mut d, mut rhi, mut next_tex_id, .RenderedFilter, src_tex_id, src_cs, src_premul,
+        sr, s, [1.0f32, 1.0f32, 1.0f32], options.preview_scale, options.alt_mode is .NrMask, 0u32, mut count,
+    )
+    if !(st_p is .Ok) { rhi.end_compute(); return DevRunResult { status: st_p } }
+    let vr = d.vram_total
+    let ft = d.filter_out_tex
+    let fid = dev_ensure_tex(mut ft, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, ow, oh, 1u32, false)
+    d.filter_out_tex = ft
+    d.vram_total = vr
+    if fid == 0u32 { rhi.end_compute(); return DevRunResult { status: .EncodeError } }
+    let st_post = dev_run_post_tone(
+        mut d, mut rhi, mut next_tex_id, mut next_buf_id, pt_id, sr, s,
+        plan.llf_levels, plan.llf_k_slices, need_warp, tf, dist,
+        ow, oh, out_spec, fid, options.alt_mode, options.preview_scale, options.lanczos3, options.clamp_border, false, mut count,
+    )
+    if !(st_post is .Ok) { rhi.end_compute(); return DevRunResult { status: st_post } }
+    let hrb = false
+    if options.want_histogram {
+        let (hs, did_rb) = dev_run_hist(mut d, mut rhi, mut next_buf_id, fid, ow, oh, options.hist_mode, out_spec.hdr_mode, options.hist_max_val, options.hist_req_id, options.hist_job_id, options.hist_flags, mut count)
+        if !(hs is .Ok) { rhi.end_compute(); return DevRunResult { status: hs } }
+        d.hist_valid = false
+        hrb = did_rb
+    }
+    if options.out_readback_req_id != 0u32 {
+        rhi.end_compute()
+        if !rhi.tex_readback(fid, 0u8, 0u16, 0u32, 0u32, ow, oh, options.out_readback_flags, options.out_readback_job_id, options.out_readback_req_id) {
+            return DevRunResult { status: .EncodeError }
+        }
+    }
+    rhi.end_compute()
+    DevRunResult {
+        status: .Ok, out_tex_id: fid, out_w: ow, out_h: oh, work_w: w, work_h: h,
+        passes_dispatched: count, hist_readback_emitted: hrb, out_is_linear: dev_is_linear_cs(out_spec.color_space),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1024^2 + 128 halo tiled export (1/8-res global coarse O_3 pyramid)
+// ---------------------------------------------------------------------------
+
+priv fn dev_make_tile_subrect(ts: DevTiledState, wr: develop.IntRect, ox: u32, oy: u32, reuse_hl: bool, reuse_air: bool, stitch: bool) -> DevSubRect {
+    let div = if ts.half_div == 0u32 { 1u32 } else { ts.half_div }
+    let sx = wr.x * div
+    let sy = wr.y * div
+    let sw_raw = wr.w * div
+    let sh_raw = wr.h * div
+    let sw = if sx + sw_raw > ts.full_sw { ts.full_sw - sx } else { sw_raw }
+    let sh = if sy + sh_raw > ts.full_sh { ts.full_sh - sy } else { sh_raw }
+    DevSubRect {
+        wx: wr.x, wy: wr.y, ww: wr.w, wh: wr.h,
+        sx, sy, sw, sh,
+        full_sw: ts.full_sw, full_sh: ts.full_sh,
+        full_ww: ts.full_ww, full_wh: ts.full_wh,
+        ox, oy, full_ow: ts.out_w, full_oh: ts.out_h,
+        is_tile: true,
+        stitch_o3: stitch,
+        reuse_hl_stats: reuse_hl,
+        reuse_airlight: reuse_air,
+        coarse: develop.tile_coarse_rect(wr, develop.GLOBAL_COARSE_DIV),
+    }
+}
+
+priv fn dev_run_tile_pre_tone(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    sr: DevSubRect,
+    s: doc.DevelopSettings,
+    eff_dm: doc.DemosaicMode,
+    mut count: u32,
+) -> (DevStatus, u32) {
+    let in_id = if d.entry is .RawCfa {
+        let vr = d.vram_total
+        let ts = d.tile_src_tex
+        let dm_id = dev_ensure_tex(mut ts, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, sr.ww, sr.wh, 1u32, false)
+        d.tile_src_tex = ts
+        d.vram_total = vr
+        if dm_id == 0u32 { return (.EncodeError, 0u32) }
+        let st_r = dev_run_raw_cfa(mut d, mut rhi, mut next_tex_id, mut next_buf_id, d.src_tex.id, d.src_fmt, d.src_w, d.src_h, sr, s, eff_dm, dm_id, mut count)
+        if !(st_r is .Ok) { return (st_r, 0u32) }
+        dm_id
+    } else {
+        let vr = d.vram_total
+        let ts = d.tile_src_tex
+        let copy_fmt = if d.src_fmt == TEX_FMT_RGBA8_RT { TEX_FMT_RGBA8 } else { d.src_fmt }
+        let tid = dev_ensure_tex(mut ts, mut rhi, mut next_tex_id, mut vr, copy_fmt, TEX_DIM_2D, DEV_USAGE_SRC, sr.ww, sr.wh, 1u32, false)
+        d.tile_src_tex = ts
+        d.vram_total = vr
+        if tid == 0u32 { return (.EncodeError, 0u32) }
+        rhi.end_compute()
+        rhi.tex_copy(d.src_tex.id, tid, sr.wx, sr.wy, 0u32, 0u32, sr.ww, sr.wh)
+        tid
+    }
+    dev_run_to_pre_tone(
+        mut d, mut rhi, mut next_tex_id, d.entry, in_id, d.src_cs, d.src_premul,
+        sr, s, d.meta.wb_gains, 1.0f32, false, 0u32, mut count,
+    )
+}
+
+/// Pass A of tiled export: builds global opposed-highlight stats (when `RawCfa` +
+/// `Opposed`), global Dehaze airlight (when `dehaze != 0`), and the exact
+/// `1/8`-res global LLF coarse pyramid `O_3` (streaming `G_3`/`R_3` from
+/// `core + halo` tiles so peak VRAM stays `O(1/64 image + 1 tile)`).
+pub fn DevelopRunner.begin_tiled_export(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    s: doc.DevelopSettings,
+    options: DevTiledOptions = DevTiledOptions {},
+) -> DevTiledResult {
+    d.tiled_state = DevTiledState {}
+    d.tiled_jobs.clear()
+    if !d.can_compute() { return DevTiledResult { status: .NoCompute } }
+    if !d.has_source || d.src_w == 0u32 || d.src_h == 0u32 { return DevTiledResult { status: .NoSource } }
+    if !dev_valid_source_fmt(d.entry, d.src_fmt, d.caps) { return DevTiledResult { status: .InvalidSource } }
+    let (sw, sh) = dev_active_sensor_dims(d)
+    if sw == 0u32 || sh == 0u32 { return DevTiledResult { status: .InvalidSource } }
+    if !dev_ensure_scratch(mut d, mut rhi, mut next_tex_id, mut next_buf_id) {
+        return DevTiledResult { status: .EncodeError }
+    }
+    if !dev_flush_inputs(mut d, mut rhi, mut next_tex_id, mut next_buf_id) || d.src_tex.id == 0u32 {
+        return DevTiledResult { status: .InvalidSource }
+    }
+
+    let (eff_dm, _sub) = develop.resolve_w3_demosaic(s.demosaic)
+    let half_div = if (d.entry is .RawCfa) && (eff_dm is .Half) && !d.meta.is_mono {
+        if d.meta.is_xtrans { 3u32 } else { 2u32 }
+    } else { 1u32 }
+    let (full_ww, full_wh) = develop.coarse_dims(sw, sh, half_div)
+    let dist = dev_effective_distortion(d.meta, s)
+    let cfa_p = if d.meta.is_xtrans { 6u32 } else { 2u32 }
+    let align = if d.meta.is_xtrans { 24u32 } else { develop.GLOBAL_COARSE_DIV }
+    let raw_core = if options.core_size == 0u32 { develop.EXPORT_TILE_CORE } else { options.core_size }
+    let core_sz = if raw_core < align { align } else { raw_core - (raw_core % align) }
+    let halo = if options.halo == 0u32 { develop.EXPORT_TILE_HALO } else { options.halo }
+
+    let tf = develop.compose_settings_transform(
+        s, full_ww, full_wh, d.meta.orientation,
+        develop.FlipFlags { h: d.meta.flip_h, v: d.meta.flip_v },
+    )
+    let need_warp = !tf.is_identity() || !dist.is_identity()
+    let (cw, ch) = develop.coarse_dims(full_ww, full_wh, develop.GLOBAL_COARSE_DIV)
+    let total_levels = develop.choose_llf_levels(full_ww, full_wh, true)
+    let use_stitch = develop.needs_llf(s) && total_levels > develop.GLOBAL_COARSE_LEVEL
+    let use_air = develop.needs_dehaze(s)
+    let use_hl = (d.entry is .RawCfa) && (s.highlight_mode is .Opposed) && !d.meta.is_mono
+    let max2d = dev_max_2d(d.caps)
+    if cw > max2d || ch > max2d { return DevTiledResult { status: .InvalidSource } }
+
+    let assemble_id: u32 = 0u32
+    if options.assemble_output {
+        if tf.out_w > max2d || tf.out_h > max2d { return DevTiledResult { status: .InvalidSource } }
+        let vr = d.vram_total
+        let ot = d.out_tex
+        assemble_id = dev_ensure_tex(mut ot, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, tf.out_w, tf.out_h, 1u32, false)
+        d.out_tex = ot
+        d.vram_total = vr
+        if assemble_id == 0u32 { return DevTiledResult { status: .EncodeError } }
+    }
+
+    let ts = DevTiledState {
+        active: true,
+        full_sw: sw, full_sh: sh,
+        full_ww, full_wh, half_div,
+        out_w: tf.out_w, out_h: tf.out_h,
+        coarse_w: cw, coarse_h: ch,
+        total_levels, core_size: core_sz, halo,
+        use_stitch, use_global_air: use_air, use_global_hl: use_hl,
+        need_warp, assemble_tex_id: assemble_id,
+    }
+    let count: u32 = 0u32
+
+    // Pass A0: global opposed-highlight stats across disjoint sensor cores.
+    if use_hl {
+        let vr = d.vram_total
+        let hb = d.hl_stats_buf
+        let hid = dev_ensure_buf(mut hb, mut rhi, mut next_buf_id, mut vr, DEV_BUF_REDUCE, DEV_HL_STATS_BYTES, false)
+        d.hl_stats_buf = hb
+        d.vram_total = vr
+        if hid == 0u32 || !dev_zero_buf(d, mut rhi, hid, DEV_HL_STATS_BYTES) {
+            return DevTiledResult { status: .EncodeError }
+        }
+        let hl_halo = if s.raw_ca || develop.sanitize_f32(s.raw_nr) > 0.0f32 { 8u32 } else { 0u32 }
+        let stiles = develop.plan_tiles(sw, sh, core_sz, hl_halo, 2u32, cfa_p)
+        let clip_thr = std.f32.max(
+            develop.clamp_f32_safe(develop.sanitize_f32_or(d.meta.prep.lin_resp_limit, 1.0f32), 0.1f32, 1.0f32)
+                - develop.clamp_f32_safe(develop.sanitize_f32_or(d.meta.prep.clip_margin, 0.005f32), 0.0f32, 0.2f32),
+            0.1f32,
+        )
+        for i in 0u64..stiles.len() {
+            let t = stiles[i].clone()
+            let sr = DevSubRect {
+                sx: t.padded.x, sy: t.padded.y, sw: t.padded.w, sh: t.padded.h,
+                full_sw: sw, full_sh: sh, is_tile: true,
+            }
+            let (stp, cfa_id) = dev_run_raw_prep_and_canr(mut d, mut rhi, mut next_tex_id, d.src_tex.id, d.src_fmt, d.src_w, d.src_h, sr, s, mut count)
+            if !(stp is .Ok) { rhi.end_compute(); return DevTiledResult { status: stp } }
+            let stat_cfa = if hl_halo > 0u32 {
+                let vr2 = d.vram_total
+                let tc = d.tile_core_tex
+                let cid = dev_ensure_tex(mut tc, mut rhi, mut next_tex_id, mut vr2, TEX_FMT_R32F, TEX_DIM_2D, DEV_USAGE_SRC, t.core.w, t.core.h, 1u32, false)
+                d.tile_core_tex = tc
+                d.vram_total = vr2
+                if cid == 0u32 { rhi.end_compute(); return DevTiledResult { status: .EncodeError } }
+                rhi.end_compute()
+                rhi.tex_copy(cfa_id, cid, t.core_in_padded_x, t.core_in_padded_y, 0u32, 0u32, t.core.w, t.core.h)
+                cid
+            } else { cfa_id }
+            let (hw, hh) = develop.coarse_dims(t.core.w, t.core.h, 2u32)
+            let off_s = rhi.begin_ubo()
+            develop.pack_hl_recon_ubo(
+                mut rhi.ubo, t.core.w, t.core.h,
+                d.meta.prep.cfa_ox + t.core.x, d.meta.prep.cfa_oy + t.core.y,
+                d.meta.prep.cfa_pattern, .Opposed, 0u32, 0u32,
+                d.meta.wb_gains, clip_thr, d.meta.hl_delta_rgb, d.meta.hl_delta_pair,
+            )
+            let sts = dev_dispatch_reduce(mut d, mut rhi, .HlOpposedStats, off_s, 0u32, stat_cfa, 0u32, hid, hw, hh)
+            if !(sts is .Ok) { rhi.end_compute(); return DevTiledResult { status: sts } }
+            count += 1u32
+        }
+    }
+
+    let wtiles = if use_air || use_stitch {
+        develop.plan_tiles(full_ww, full_wh, core_sz, halo, align, cfa_p)
+    } else { [] }
+
+    // Pass A1: global Dehaze airlight histogram across disjoint work-space cores.
+    if use_air {
+        let vr = d.vram_total
+        let ab = d.airlight_buf
+        let air_id = dev_ensure_buf(mut ab, mut rhi, mut next_buf_id, mut vr, DEV_BUF_REDUCE, DEV_AIRLIGHT_BYTES, false)
+        d.airlight_buf = ab
+        d.vram_total = vr
+        if air_id == 0u32 || !dev_zero_buf(d, mut rhi, air_id, DEV_AIRLIGHT_BYTES) {
+            return DevTiledResult { status: .EncodeError }
+        }
+        for i in 0u64..wtiles.len() {
+            let t = wtiles[i].clone()
+            let sr = dev_make_tile_subrect(ts, t.padded, 0u32, 0u32, use_hl, false, false)
+            let (stp, pt_id) = dev_run_tile_pre_tone(mut d, mut rhi, mut next_tex_id, mut next_buf_id, sr, s, eff_dm, mut count)
+            if !(stp is .Ok) { rhi.end_compute(); return DevTiledResult { status: stp } }
+            let (sd, dark_id, _dw, _dh) = dev_run_dehaze_dark_only(mut d, mut rhi, mut next_tex_id, pt_id, sr.ww, sr.wh, s.dehaze, mut count)
+            if !(sd is .Ok) { rhi.end_compute(); return DevTiledResult { status: sd } }
+            let (cw4, ch4) = develop.coarse_dims(t.core.w, t.core.h, 4u32)
+            let vr2 = d.vram_total
+            let dc = d.dh_core
+            let dc_id = dev_ensure_tex(mut dc, mut rhi, mut next_tex_id, mut vr2, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_SRC, cw4, ch4, 1u32, false)
+            d.dh_core = dc
+            let tc = d.tile_core_tex
+            let tc_id = dev_ensure_tex(mut tc, mut rhi, mut next_tex_id, mut vr2, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_SRC, t.core.w, t.core.h, 1u32, false)
+            d.tile_core_tex = tc
+            d.vram_total = vr2
+            if dc_id == 0u32 || tc_id == 0u32 { rhi.end_compute(); return DevTiledResult { status: .EncodeError } }
+            rhi.end_compute()
+            rhi.tex_copy(dark_id, dc_id, t.core_in_padded_x / 4u32, t.core_in_padded_y / 4u32, 0u32, 0u32, cw4, ch4)
+            rhi.tex_copy(pt_id, tc_id, t.core_in_padded_x, t.core_in_padded_y, 0u32, 0u32, t.core.w, t.core.h)
+            let oa = rhi.begin_ubo()
+            develop.pack_dehaze_ubo(mut rhi.ubo, cw4, ch4, 0u32, DEV_DEHAZE_DARK_RADIUS, 0u32, t.core.w, t.core.h, s.dehaze)
+            let sa = dev_dispatch_reduce(mut d, mut rhi, .DehazeAirlight, oa, tc_id, dc_id, 0u32, air_id, cw4, ch4)
+            if !(sa is .Ok) { rhi.end_compute(); return DevTiledResult { status: sa } }
+            count += 1u32
+        }
+        let ofin = rhi.begin_ubo()
+        develop.pack_dehaze_ubo(mut rhi.ubo, 1u32, 1u32, 2u32, DEV_DEHAZE_DARK_RADIUS, 0u32, full_ww, full_wh, s.dehaze)
+        let sfin = dev_dispatch_reduce(mut d, mut rhi, .DehazeAirlight, ofin, 0u32, 0u32, 0u32, air_id, 1u32, 1u32)
+        if !(sfin is .Ok) { rhi.end_compute(); return DevTiledResult { status: sfin } }
+        count += 1u32
+    }
+
+    // Pass A2: gather exact 1/8-res (G_3, R_3) from tiles and collapse levels 3..L-1 -> O_3.
+    if use_stitch {
+        let c_levels = total_levels - develop.GLOBAL_COARSE_LEVEL
+        let ks = 12u32
+        let kl = 3u32
+        let clws: [u32; 6] = [0u32; 6]
+        let clhs: [u32; 6] = [0u32; 6]
+        let gg_ids: [u32; 6] = [0u32; 6]
+        let gr_ids: [u32; 6] = [0u32; 6]
+        let go_ids: [u32; 6] = [0u32; 6]
+        let vg = std.mem.replace(mut d.global_g, Vec.new<DevTex>())
+        let vr_a = std.mem.replace(mut d.global_r, Vec.new<DevTex>())
+        let vo = std.mem.replace(mut d.global_o, Vec.new<DevTex>())
+        let vr = d.vram_total
+        let lw = cw; let lh = ch
+        let ok = true
+        for clv in 0u32..c_levels {
+            if clv > 0u32 { lw = (lw + 1u32) / 2u32; lh = (lh + 1u32) / 2u32 }
+            let i = clv.to_u64()
+            clws[i] = lw; clhs[i] = lh
+            let gi = dev_ensure_vec_tex(mut vg, i, DEV_MAX_COARSE_LEVELS, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, lw, lh, 1u32)
+            let ri = dev_ensure_vec_tex(mut vr_a, i, DEV_MAX_COARSE_LEVELS, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D_ARRAY, DEV_USAGE_RW_COPY, lw, lh, kl)
+            let oi = dev_ensure_vec_tex(mut vo, i, DEV_MAX_COARSE_LEVELS, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, lw, lh, 1u32)
+            if gi == 0u32 || ri == 0u32 || oi == 0u32 { ok = false }
+            gg_ids[i] = gi; gr_ids[i] = ri; go_ids[i] = oi
+        }
+        d.global_g = move vg; d.global_r = move vr_a; d.global_o = move vo
+        d.vram_total = vr
+        if !ok { return DevTiledResult { status: .EncodeError } }
+
+        let (max_tw, max_th) = develop.coarse_dims(core_sz, core_sz, develop.GLOBAL_COARSE_DIV)
+        let .Some(max_bpr) = align_bpr_256(max_tw.to_u64() * 8u64) else { return DevTiledResult { status: .EncodeError } }
+        let vr_s = d.vram_total
+        let sb = d.tile_stage_buf
+        let stg_id = dev_ensure_buf(mut sb, mut rhi, mut next_buf_id, mut vr_s, DEV_BUF_COPY, max_bpr.to_u64() * max_th.to_u64(), false)
+        d.tile_stage_buf = sb
+        d.vram_total = vr_s
+        if stg_id == 0u32 { return DevTiledResult { status: .EncodeError } }
+
+        for i in 0u64..wtiles.len() {
+            let t = wtiles[i].clone()
+            let sr = dev_make_tile_subrect(ts, t.padded, 0u32, 0u32, use_hl, use_air, false)
+            let (stp, cur) = dev_run_tile_pre_tone(mut d, mut rhi, mut next_tex_id, mut next_buf_id, sr, s, eff_dm, mut count)
+            if !(stp is .Ok) { rhi.end_compute(); return DevTiledResult { status: stp } }
+            if use_air {
+                let (sd, next) = dev_run_dehaze(mut d, mut rhi, mut next_tex_id, mut next_buf_id, cur, sr.ww, sr.wh, s.dehaze, true, mut count)
+                if !(sd is .Ok) { rhi.end_compute(); return DevTiledResult { status: sd } }
+                cur = next
+            }
+            let (sl, _c) = dev_run_llf(mut d, mut rhi, mut next_tex_id, cur, sr.ww, sr.wh, develop.GLOBAL_COARSE_LEVEL + 1u32, ks, false, develop.IntRect {}, true, s, mut count)
+            if !(sl is .Ok) { rhi.end_compute(); return DevTiledResult { status: sl } }
+            let csx = t.core_in_padded_x / 8u32
+            let csy = t.core_in_padded_y / 8u32
+            let cdx = t.core.x / 8u32
+            let cdy = t.core.y / 8u32
+            let (tw, th) = develop.coarse_dims(t.core.w, t.core.h, 8u32)
+            let .Some(bpr) = align_bpr_256(tw.to_u64() * 8u64) else { rhi.end_compute(); return DevTiledResult { status: .EncodeError } }
+            let g3_id = d.llf_g[3u64].id
+            let r3_id = d.llf_r[3u64].id
+            rhi.end_compute()
+            rhi.tex_copy(g3_id, gg_ids[0u64], csx, csy, cdx, cdy, tw, th)
+            // RHI_TEX_COPY is layer-0 only; copy 2D-array layers via op 36 + op 37.
+            for z in 0u32..kl {
+                if !rhi.copy_tex_to_buf(r3_id, 0u8, z.to_u16(), csx, csy, tw, th, stg_id, 0u64, bpr)
+                    || !rhi.copy_buf_to_tex(stg_id, 0u64, bpr, gr_ids[0u64], 0u8, z.to_u16(), cdx, cdy, tw, th) {
+                    return DevTiledResult { status: .EncodeError }
+                }
+            }
+        }
+
+        let lp = develop.llf_params_from_settings(s)
+        let zr = develop.IntRect {}
+        for clv in 1u32..c_levels {
+            let i = clv.to_u64(); let p = (clv - 1u32).to_u64()
+            let glv = clv + develop.GLOBAL_COARSE_LEVEL
+            let od = rhi.begin_ubo()
+            develop.pack_llf_ubo(mut rhi.ubo, clws[i], clhs[i], clws[p], clhs[p], glv, total_levels, ks, 0u32, zr, lp)
+            let sd = dev_dispatch_pyr(mut d, mut rhi, .LlfDown, od, gg_ids[p], 0u32, gr_ids[p], 0u32, gg_ids[i], gr_ids[i], clws[i], clhs[i], kl)
+            if !(sd is .Ok) { rhi.end_compute(); return DevTiledResult { status: sd } }
+            count += 1u32
+        }
+        for r in 0u32..c_levels {
+            let clv = c_levels - 1u32 - r
+            let i = clv.to_u64()
+            let glv = clv + develop.GLOBAL_COARSE_LEVEL
+            let oc = rhi.begin_ubo()
+            if clv == c_levels - 1u32 {
+                develop.pack_llf_ubo(mut rhi.ubo, clws[i], clhs[i], clws[i], clhs[i], glv, total_levels, ks, develop.LLF_FLAG_COARSEST, zr, lp)
+                let sc = dev_dispatch_pyr(mut d, mut rhi, .LlfCollapse, oc, gg_ids[i], 0u32, 0u32, 0u32, go_ids[i], 0u32, clws[i], clhs[i], 1u32)
+                if !(sc is .Ok) { rhi.end_compute(); return DevTiledResult { status: sc } }
+            } else {
+                let c = (clv + 1u32).to_u64()
+                develop.pack_llf_ubo(mut rhi.ubo, clws[i], clhs[i], clws[c], clhs[c], glv, total_levels, ks, 0u32, zr, lp)
+                let sc = dev_dispatch_pyr(mut d, mut rhi, .LlfCollapse, oc, gg_ids[i], go_ids[c], gr_ids[i], gr_ids[c], go_ids[i], 0u32, clws[i], clhs[i], 1u32)
+                if !(sc is .Ok) { rhi.end_compute(); return DevTiledResult { status: sc } }
+            }
+            count += 1u32
+        }
+    }
+    rhi.end_compute()
+
+    // Build output-space tile jobs (using `plan_tiled_export` for canonical 1024+128 when unflipped).
+    let ogrid = develop.plan_tiles(tf.out_w, tf.out_h, core_sz, halo, align, cfa_p)
+    let dm_halo = if d.entry is .RawCfa { develop.demosaic_halo(s.demosaic) } else { 0u32 }
+    let jobs: Vec<develop.ExportTileJob> = Vec.with_capacity(ogrid.len())
+    for i in 0u64..ogrid.len() {
+        let t = ogrid[i].clone()
+        let wr = if need_warp {
+            let bp = develop.backproject_tile_to_sensor(tf, t.core, dist, halo + dm_halo, align)
+            let x0 = bp.x - (bp.x % align)
+            let y0 = bp.y - (bp.y % align)
+            let x1 = if bp.right() > full_ww { full_ww } else { bp.right() }
+            let y1 = if bp.bottom() > full_wh { full_wh } else { bp.bottom() }
+            develop.IntRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        } else {
+            t.padded
+        }
+        let cr = develop.tile_coarse_rect(wr, develop.GLOBAL_COARSE_DIV)
+        jobs.push(develop.ExportTileJob { tile: t, sensor_rect: wr, coarse_rect: cr })
+    }
+    let tc = jobs.len().to_u32()
+    d.tiled_jobs = move jobs
+    d.tiled_state = ts
+    DevTiledResult {
+        status: .Ok, out_tex_id: assemble_id,
+        out_w: tf.out_w, out_h: tf.out_h, coarse_w: cw, coarse_h: ch,
+        total_llf_levels: total_levels, tile_count: tc, passes_dispatched: count,
+        used_global_o3: use_stitch, used_global_airlight: use_air, used_global_hl_stats: use_hl,
+    }
+}
+
+/// Returns the number of output tiles planned by the active `begin_tiled_export`.
+@inline
+pub fn DevelopRunner.export_tile_count(d: DevelopRunner) -> u32 {
+    if d.tiled_state.active { d.tiled_jobs.len().to_u32() } else { 0u32 }
+}
+
+/// Returns the output `core` rect for tile `tile_idx` in the active tiled export.
+pub fn DevelopRunner.export_tile_core(d: DevelopRunner, tile_idx: u32) -> Option<develop.IntRect> {
+    if !d.tiled_state.active || tile_idx.to_u64() >= d.tiled_jobs.len() { return .None }
+    .Some(d.tiled_jobs[tile_idx.to_u64()].tile.core)
+}
+
+/// Pass B of tiled export: encodes one output tile `tile_idx` into `rhi`.
+pub fn DevelopRunner.encode_export_tile(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    tile_idx: u32,
+    s: doc.DevelopSettings,
+    options: DevTiledOptions = DevTiledOptions {},
+) -> DevTileOutput {
+    if !d.can_compute() { return DevTileOutput { status: .NoCompute } }
+    let ts = d.tiled_state
+    if !ts.active || tile_idx.to_u64() >= d.tiled_jobs.len() { return DevTileOutput { status: .NoSource } }
+    let job = d.tiled_jobs[tile_idx.to_u64()].clone()
+    let wr = job.sensor_rect
+    let core = job.tile.core
+    let max2d = dev_max_2d(d.caps)
+    if wr.is_empty() || wr.w > max2d || wr.h > max2d { return DevTileOutput { status: .InvalidSource } }
+
+    let (eff_dm, _sub) = develop.resolve_w3_demosaic(s.demosaic)
+    let dist = dev_effective_distortion(d.meta, s)
+    let tf = develop.compose_settings_transform(
+        s, ts.full_ww, ts.full_wh, d.meta.orientation,
+        develop.FlipFlags { h: d.meta.flip_h, v: d.meta.flip_v },
+    )
+    let (ox, oy, tow, toh, cix, ciy) = if ts.need_warp {
+        (core.x, core.y, core.w, core.h, 0u32, 0u32)
+    } else {
+        (wr.x, wr.y, wr.w, wr.h, job.tile.core_in_padded_x, job.tile.core_in_padded_y)
+    }
+    let sr = dev_make_tile_subrect(ts, wr, ox, oy, ts.use_global_hl, ts.use_global_air, ts.use_stitch)
+    let count: u32 = 0u32
+    let (stp, pt_id) = dev_run_tile_pre_tone(mut d, mut rhi, mut next_tex_id, mut next_buf_id, sr, s, eff_dm, mut count)
+    if !(stp is .Ok) { rhi.end_compute(); return DevTileOutput { status: stp } }
+
+    let vr = d.vram_total
+    let tot = d.tile_out_tex
+    let to_id = dev_ensure_tex(mut tot, mut rhi, mut next_tex_id, mut vr, TEX_FMT_RGBA16F, TEX_DIM_2D, DEV_USAGE_RW_COPY, tow, toh, 1u32, false)
+    d.tile_out_tex = tot
+    d.vram_total = vr
+    if to_id == 0u32 { rhi.end_compute(); return DevTileOutput { status: .EncodeError } }
+
+    let tile_levels = if ts.use_stitch { develop.GLOBAL_COARSE_LEVEL + 1u32 } else { ts.total_levels }
+    let st_post = dev_run_post_tone(
+        mut d, mut rhi, mut next_tex_id, mut next_buf_id, pt_id, sr, s,
+        tile_levels, 12u32, ts.need_warp, tf, dist,
+        tow, toh, options.output, to_id, .None, 1.0f32, options.lanczos3, options.clamp_border, true, mut count,
+    )
+    rhi.end_compute()
+    if !(st_post is .Ok) { return DevTileOutput { status: st_post } }
+
+    if ts.assemble_tex_id != 0u32 {
+        rhi.tex_copy(to_id, ts.assemble_tex_id, cix, ciy, core.x, core.y, core.w, core.h)
+    }
+    if options.tile_req_id_base != 0u32 {
+        let rid = options.tile_req_id_base + tile_idx
+        if !rhi.tex_readback(to_id, 0u8, 0u16, cix, ciy, core.w, core.h, options.readback_flags, options.job_id, rid) {
+            return DevTileOutput { status: .EncodeError }
+        }
+    }
+    DevTileOutput { status: .Ok, tile_tex_id: to_id, src_x: cix, src_y: ciy, core, passes_dispatched: count }
+}
+
+/// Finishes a tiled export session and frees its global coarse pyramid & tile scratch.
+pub fn DevelopRunner.end_tiled_export(mut d: DevelopRunner, mut rhi: RhiBuf, options: DevTiledOptions = DevTiledOptions {}) {
+    if d.tiled_state.active && d.tiled_state.assemble_tex_id != 0u32 {
+        d.has_out = true
+        d.out_is_linear = dev_is_linear_cs(options.output.color_space)
+        d.out_premul = options.output.premul_out
+        d.last_had_run = false
+        d.hist_valid = false
+        if options.out_readback_req_id != 0u32 {
+            rhi.end_compute()
+            let _ = rhi.tex_readback(
+                d.tiled_state.assemble_tex_id, 0u8, 0u16, 0u32, 0u32,
+                d.tiled_state.out_w, d.tiled_state.out_h,
+                options.readback_flags, options.job_id, options.out_readback_req_id,
+            )
+        }
+    }
+    let vr = d.vram_total
+    let vg = std.mem.replace(mut d.global_g, Vec.new<DevTex>())
+    let vra = std.mem.replace(mut d.global_r, Vec.new<DevTex>())
+    let vo = std.mem.replace(mut d.global_o, Vec.new<DevTex>())
+    dev_free_tex_vec(mut vg, mut rhi, mut vr, true)
+    dev_free_tex_vec(mut vra, mut rhi, mut vr, true)
+    dev_free_tex_vec(mut vo, mut rhi, mut vr, true)
+    let ts = d.tile_src_tex; dev_free_tex(mut ts, mut rhi, mut vr, true); d.tile_src_tex = ts
+    let to = d.tile_out_tex; dev_free_tex(mut to, mut rhi, mut vr, true); d.tile_out_tex = to
+    let tc = d.tile_core_tex; dev_free_tex(mut tc, mut rhi, mut vr, true); d.tile_core_tex = tc
+    let dc = d.dh_core; dev_free_tex(mut dc, mut rhi, mut vr, true); d.dh_core = dc
+    let sb = d.tile_stage_buf; dev_free_buf(mut sb, mut rhi, mut vr, true); d.tile_stage_buf = sb
+    d.vram_total = vr
+    d.tiled_state = DevTiledState {}
+    d.tiled_jobs.clear()
+}
+
+/// Convenience wrapper encoding Pass A + all Pass B tiles + cleanup into `rhi`.
+pub fn DevelopRunner.run_tiled_export(
+    mut d: DevelopRunner,
+    mut rhi: RhiBuf,
+    mut next_tex_id: u32,
+    mut next_buf_id: u32,
+    s: doc.DevelopSettings,
+    options: DevTiledOptions = DevTiledOptions {},
+) -> DevTiledResult {
+    let res = d.begin_tiled_export(mut rhi, mut next_tex_id, mut next_buf_id, s, options)
+    if !(res.status is .Ok) {
+        d.end_tiled_export(mut rhi, options)
+        return res
+    }
+    let total_p = res.passes_dispatched
+    for i in 0u32..res.tile_count {
+        let tr = d.encode_export_tile(mut rhi, mut next_tex_id, mut next_buf_id, i, s, options)
+        if !(tr.status is .Ok) {
+            let no_rb = options.clone(); no_rb.out_readback_req_id = 0u32
+            d.end_tiled_export(mut rhi, no_rb)
+            res.status = tr.status
+            res.passes_dispatched = total_p
+            return res
+        }
+        total_p += tr.passes_dispatched
+    }
+    d.end_tiled_export(mut rhi, options)
+    res.passes_dispatched = total_p
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup & context-loss reset
+// ---------------------------------------------------------------------------
+
+priv fn dev_release_media(mut d: DevelopRunner, mut rhi: RhiBuf, emit_free: bool) {
+    let vr = d.vram_total
+    let s = d.src_tex; dev_free_tex(mut s, mut rhi, mut vr, emit_free); d.src_tex = s
+    let tb = d.raw_tbl_buf; dev_free_buf(mut tb, mut rhi, mut vr, emit_free); d.raw_tbl_buf = tb
+    let at = std.mem.replace(mut d.aux_tex, Vec.new<DevTex>())
+    dev_free_tex_vec(mut at, mut rhi, mut vr, emit_free)
+    d.pending_aux.clear()
+    let cl = d.curve_lut_tex; dev_free_tex(mut cl, mut rhi, mut vr, emit_free); d.curve_lut_tex = cl
+    let ca = d.cfa_a; dev_free_tex(mut ca, mut rhi, mut vr, emit_free); d.cfa_a = ca
+    let cb = d.cfa_b; dev_free_tex(mut cb, mut rhi, mut vr, emit_free); d.cfa_b = cb
+    let hp = std.mem.replace(mut d.hl_pyr, Vec.new<DevTex>())
+    let hu = std.mem.replace(mut d.hl_push, Vec.new<DevTex>())
+    dev_free_tex_vec(mut hp, mut rhi, mut vr, emit_free)
+    dev_free_tex_vec(mut hu, mut rhi, mut vr, emit_free)
+    let dm = d.demosaic_tex; dev_free_tex(mut dm, mut rhi, mut vr, emit_free); d.demosaic_tex = dm
+    let pt = d.pre_tone_tex; dev_free_tex(mut pt, mut rhi, mut vr, emit_free); d.pre_tone_tex = pt
+    let pi = d.ping_tex; dev_free_tex(mut pi, mut rhi, mut vr, emit_free); d.ping_tex = pi
+    let po = d.pong_tex; dev_free_tex(mut po, mut rhi, mut vr, emit_free); d.pong_tex = po
+    let wt = d.warp_tex; dev_free_tex(mut wt, mut rhi, mut vr, emit_free); d.warp_tex = wt
+    let ot = d.out_tex; dev_free_tex(mut ot, mut rhi, mut vr, emit_free); d.out_tex = ot
+    let bt = d.before_tex; dev_free_tex(mut bt, mut rhi, mut vr, emit_free); d.before_tex = bt
+    let ft = d.filter_out_tex; dev_free_tex(mut ft, mut rhi, mut vr, emit_free); d.filter_out_tex = ft
+    let da = d.dh_a; dev_free_tex(mut da, mut rhi, mut vr, emit_free); d.dh_a = da
+    let db = d.dh_b; dev_free_tex(mut db, mut rhi, mut vr, emit_free); d.dh_b = db
+    let dab = d.dh_ab; dev_free_tex(mut dab, mut rhi, mut vr, emit_free); d.dh_ab = dab
+    let dc = d.dh_core; dev_free_tex(mut dc, mut rhi, mut vr, emit_free); d.dh_core = dc
+    let lg = std.mem.replace(mut d.llf_g, Vec.new<DevTex>())
+    let lr = std.mem.replace(mut d.llf_r, Vec.new<DevTex>())
+    let lo = std.mem.replace(mut d.llf_o, Vec.new<DevTex>())
+    dev_free_tex_vec(mut lg, mut rhi, mut vr, emit_free)
+    dev_free_tex_vec(mut lr, mut rhi, mut vr, emit_free)
+    dev_free_tex_vec(mut lo, mut rhi, mut vr, emit_free)
+    let gg = std.mem.replace(mut d.global_g, Vec.new<DevTex>())
+    let gr = std.mem.replace(mut d.global_r, Vec.new<DevTex>())
+    let go = std.mem.replace(mut d.global_o, Vec.new<DevTex>())
+    dev_free_tex_vec(mut gg, mut rhi, mut vr, emit_free)
+    dev_free_tex_vec(mut gr, mut rhi, mut vr, emit_free)
+    dev_free_tex_vec(mut go, mut rhi, mut vr, emit_free)
+    let ts = d.tile_src_tex; dev_free_tex(mut ts, mut rhi, mut vr, emit_free); d.tile_src_tex = ts
+    let to = d.tile_out_tex; dev_free_tex(mut to, mut rhi, mut vr, emit_free); d.tile_out_tex = to
+    let tc = d.tile_core_tex; dev_free_tex(mut tc, mut rhi, mut vr, emit_free); d.tile_core_tex = tc
+    let sb = d.tile_stage_buf; dev_free_buf(mut sb, mut rhi, mut vr, emit_free); d.tile_stage_buf = sb
+    d.vram_total = vr
+
+    d.has_source = false
+    d.src_w = 0u32
+    d.src_h = 0u32
+    d.pending_src = .None
+    d.pending_tbl = .None
+    d.last_curve = .None
+    d.last_settings = .None
+    d.has_before = false
+    d.out_is_linear = false
+    d.out_premul = false
+    d.before_is_linear = false
+    d.before_premul = false
+    d.tiled_state = DevTiledState {}
+    d.tiled_jobs.clear()
+    d.pending_tex_uploads.clear()
+    // Keep any queued zero_buf upload only when zero_buf stays alive.
+    let zid = d.zero_buf.id
+    if zid == 0u32 {
+        d.pending_buf_uploads.clear()
+    } else {
+        d.pending_buf_uploads.retain({ u => u.buf_id == zid })
+    }
+    d.invalidate_all()
+}
+
+priv fn dev_release_all(mut d: DevelopRunner, mut rhi: RhiBuf, emit_free: bool) {
+    dev_release_media(mut d, mut rhi, emit_free)
+    let vr = d.vram_total
+    let sr = d.scratch_r32f; dev_free_tex(mut sr, mut rhi, mut vr, emit_free); d.scratch_r32f = sr
+    let s16 = d.scratch_rgba16f; dev_free_tex(mut s16, mut rhi, mut vr, emit_free); d.scratch_rgba16f = s16
+    let sa = d.scratch_rgba16f_arr; dev_free_tex(mut sa, mut rhi, mut vr, emit_free); d.scratch_rgba16f_arr = sa
+    let bro = d.scratch_buf_ro; dev_free_buf(mut bro, mut rhi, mut vr, emit_free); d.scratch_buf_ro = bro
+    let brw = d.scratch_buf_rw; dev_free_buf(mut brw, mut rhi, mut vr, emit_free); d.scratch_buf_rw = brw
+    let zb = d.zero_buf; dev_free_buf(mut zb, mut rhi, mut vr, emit_free); d.zero_buf = zb
+    let hb = d.hl_stats_buf; dev_free_buf(mut hb, mut rhi, mut vr, emit_free); d.hl_stats_buf = hb
+    let ab = d.airlight_buf; dev_free_buf(mut ab, mut rhi, mut vr, emit_free); d.airlight_buf = ab
+    let hi = d.hist_buf; dev_free_buf(mut hi, mut rhi, mut vr, emit_free); d.hist_buf = hi
+    d.vram_total = 0u64
+    if emit_free && d.pipes_mask != 0u32 {
+        rhi.end_compute()
+        for i in 0u32..develop.KERNEL_COUNT {
+            if (d.pipes_mask & (1u32 << i)) != 0u32 {
+                rhi.free_pipeline(PIPE_DEVELOP_BASE + i)
+            }
+        }
+    }
+    d.layouts_mask = 0u8
+    d.pipes_mask = 0u32
+    d.pipes_err_mask = 0u32
+    d.last_error = ""
+    d.last_error_pipe_id = 0u32
+    d.pending_buf_uploads.clear()
+    d.pending_tex_uploads.clear()
+}
+
+/// Frees the active source, aux textures, intermediates, and outputs while keeping
+/// compiled compute pipelines and 1x1 scratch bindings warm across document switches.
+pub fn DevelopRunner.clear_source(mut d: DevelopRunner, mut rhi: RhiBuf) {
+    dev_release_media(mut d, mut rhi, true)
+    d.meta = DevRawMeta {}
+    d.cached_wb = [1.0f32, 1.0f32, 1.0f32]
+}
+
+/// Frees all GPU textures, dynamic buffers, and compute pipelines owned by `d`.
+pub fn DevelopRunner.clear(mut d: DevelopRunner, mut rhi: RhiBuf) {
+    dev_release_all(mut d, mut rhi, true)
+    d.meta = DevRawMeta {}
+    d.cached_wb = [1.0f32, 1.0f32, 1.0f32]
+}
+
+/// Drops all GPU handles and cached state after device/context loss without emitting
+/// `RHI_TEX_FREE` / `RHI_BUF_FREE` / `RHI_FREE_PIPELINE`. Callers must re-stage sources.
+pub fn DevelopRunner.on_context_lost(mut d: DevelopRunner) {
+    let dummy = RhiBuf {}
+    dev_release_all(mut d, mut dummy, false)
+}
+
+// ---------------------------------------------------------------------------
+// Inline unit tests
+// ---------------------------------------------------------------------------
+
+priv fn dev_test_count_ops(framed: [u8]) -> (bool, u32, u32, u32, u32, u32, u32) {
+    if framed.len() < 16u64 { return (false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32) }
+    let op_cnt = std.bytes.load_u32_le(framed, 8u64)
+    let ops_len = std.bytes.load_u32_le(framed, 12u64).to_u64()
+    if 16u64 + ops_len != framed.len() { return (false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32) }
+    let ops = framed[16u64..framed.len()]
+    let off: u64 = 0u64
+    let seen: u32 = 0u32
+    let n_lay: u32 = 0u32; let n_cp: u32 = 0u32; let n_disp: u32 = 0u32
+    let n_bcopy: u32 = 0u32; let n_brb: u32 = 0u32; let n_hbuf: u32 = 0u32
+    while off < ops.len() {
+        let .Some(wl) = bdgp_op_wire_len(ops, off) else { return (false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32) }
+        let op = ops[off]
+        if op == RHI_CREATE_COMPUTE_LAYOUT { n_lay += 1u32 }
+        else if op == RHI_CREATE_COMPUTE { n_cp += 1u32 }
+        else if op == RHI_DISPATCH { n_disp += 1u32 }
+        else if op == RHI_BUF_COPY { n_bcopy += 1u32 }
+        else if op == RHI_BUF_READBACK { n_brb += 1u32 }
+        else if op == RHI_BUF_FROM_HOST_BUF || op == RHI_TEX_FROM_HOST_BUF { n_hbuf += 1u32 }
+        off += wl
+        seen += 1u32
+    }
+    (seen == op_cnt, n_lay, n_cp, n_disp, n_bcopy, n_brb, n_hbuf)
+}
+
+test "develop_exec lazy startup and WebGL2 no-compute fallback" {
+    let d = DevelopRunner.new()
+    assert !d.has_gpu_resources() && d.vram_bytes() == 0u64
+    assert d.created_layout_count() == 0u32 && d.created_pipeline_count() == 0u32
+
+    let rhi = RhiBuf.new()
+    let ntid = 1u32; let nbid = BUF_DYN_BASE
+    d.set_backend(.WebGl2, GpuCaps { features: GPU_FEAT_HAS_COMPUTE })
+    assert !d.can_compute()
+    assert !d.ensure_all_pipelines(mut rhi)
+    assert d.set_source_bytes(.RenderedFilter, TEX_FMT_RGBA8, 8u32, 8u32, Vec.zeroed_u8(256u64))
+    let res = d.run(mut rhi, mut ntid, mut nbid, doc.DevelopSettings.for_rendered())
+    assert res.status is .NoCompute
+    assert rhi.op_count == 0u32 && rhi.alloc_op_count == 0u32 && !rhi.has_v2
+
+    // WebGPU without GPU_FEAT_HAS_COMPUTE also emits zero compute ops.
+    d.set_backend(.WebGpu, GpuCaps { features: 0u32 })
+    assert !d.can_compute()
+    let res2 = d.run(mut rhi, mut ntid, mut nbid, doc.DevelopSettings.for_rendered())
+    assert res2.status is .NoCompute && rhi.op_count == 0u32
+    let tres = d.run_tiled_export(mut rhi, mut ntid, mut nbid, doc.DevelopSettings.for_rendered())
+    assert tres.status is .NoCompute && rhi.op_count == 0u32
+}
+
+test "develop_exec registers 4 layouts and 26 pipelines without ID collisions" {
+    let d = DevelopRunner.new()
+    d.set_backend(.WebGpu, GpuCaps { features: GPU_FEAT_HAS_COMPUTE })
+    let rhi = RhiBuf.new()
+    assert d.ensure_all_pipelines(mut rhi)
+    assert d.created_layout_count() == 4u32
+    assert d.created_pipeline_count() == 26u32
+    rhi.seal()
+    let (ok, n_lay, n_cp, _nd, _nb, _nr, _nh) = dev_test_count_ops(rhi.framed.view_of())
+    assert ok && n_lay == 4u32 && n_cp == 26u32
+    assert PIPE_DEVELOP_BASE >= 64u32 && PIPE_DEVELOP_END <= PIPE_CUSTOM_BASE
+
+    // Second call is idempotent (0 new ops).
+    rhi.reset()
+    assert d.ensure_all_pipelines(mut rhi)
+    assert rhi.op_count == 0u32
+
+    // clear() frees all 26 pipelines and resets counters.
+    d.clear(mut rhi)
+    assert !d.has_gpu_resources() && d.vram_bytes() == 0u64
+    assert rhi.op_count == 26u32
+}
+
+test "develop_exec set_source_host_buf_bands stitches 4000x3008 at y0 offsets and rejects bad bands" {
+    let d = DevelopRunner.new()
+    d.set_backend(.WebGpu, GpuCaps {
+        features: GPU_FEAT_HAS_COMPUTE,
+        max_tex_dim_2d: 8192u32,
+        gpu_vram_budget: 256u64 * 1024u64 * 1024u64,
+    })
+    let row_b: u64 = 4000u64 * 4u64
+    // Reject gap, overlap, short byte_len, and over max_tex_dim_2d / VRAM.
+    assert !d.set_source_host_buf_bands(.RawCfa, TEX_FMT_R32F, 4000u32, 3008u32, [
+        DevHostBufBand { host_buf_id: 1u32, y0: 0u32, row_count: 2097u32, byte_len: row_b * 2097u64 },
+        DevHostBufBand { host_buf_id: 2u32, y0: 2098u32, row_count: 910u32, byte_len: row_b * 910u64 },
+    ])
+    assert !d.set_source_host_buf_bands(.RawCfa, TEX_FMT_R32F, 4000u32, 3008u32, [
+        DevHostBufBand { host_buf_id: 1u32, y0: 0u32, row_count: 2097u32, byte_len: row_b * 2097u64 },
+        DevHostBufBand { host_buf_id: 2u32, y0: 2096u32, row_count: 912u32, byte_len: row_b * 912u64 },
+    ])
+    assert !d.set_source_host_buf_bands(.RawCfa, TEX_FMT_R32F, 4000u32, 3008u32, [
+        DevHostBufBand { host_buf_id: 1u32, y0: 0u32, row_count: 2097u32, byte_len: 16u64 },
+        DevHostBufBand { host_buf_id: 2u32, y0: 2097u32, row_count: 911u32, byte_len: row_b * 911u64 },
+    ])
+    assert !d.set_source_host_buf_bands(.RawCfa, TEX_FMT_R32F, 9000u32, 100u32, [
+        DevHostBufBand { host_buf_id: 1u32, y0: 0u32, row_count: 100u32 },
+    ])
+    assert !d.set_source_host_buf_bands(.LinearRaw, TEX_FMT_RGBA32F, 6000u32, 4000u32, [
+        DevHostBufBand { host_buf_id: 1u32, y0: 0u32, row_count: 4000u32 },
+    ])
+    assert !d.has_source()
+
+    // Valid 12 MP (4000x3008) 2-band Bayer DNG (2097 + 911 rows).
+    assert d.set_source_host_buf_bands(.RawCfa, TEX_FMT_R32F, 4000u32, 3008u32, [
+        DevHostBufBand { host_buf_id: 11u32, y0: 0u32, row_count: 2097u32, byte_len: row_b * 2097u64 },
+        DevHostBufBand { host_buf_id: 12u32, y0: 2097u32, row_count: 911u32, byte_len: row_b * 911u64 },
+    ])
+    let rhi = RhiBuf.new()
+    let ntid = 10u32; let nbid = BUF_DYN_BASE
+    let s = doc.DevelopSettings.for_raw()
+    let res = d.run(mut rhi, mut ntid, mut nbid, s, DevRunOptions { output: develop.OutputSpec.sdr(.Srgb) })
+    rhi.seal()
+    assert res.status is .Ok && res.out_w == 4000u32 && res.out_h == 3008u32
+    // Verify both op 39 (RHI_TEX_FROM_HOST_BUF) records target the same texture at y=0 and y=2097.
+    let ops = rhi.framed.view_of()[16u64..rhi.framed.len()]
+    let off: u64 = 0u64
+    let seen_bands: Vec<(u32, u32, u32, u32, u32)> = []
+    while off < ops.len() {
+        let .Some(wl) = bdgp_op_wire_len(ops, off) else { assert false; return }
+        if ops[off] == RHI_TEX_FROM_HOST_BUF {
+            let tid = std.bytes.load_u32_le(ops, off + 1u64)
+            let hbid = std.bytes.load_u32_le(ops, off + 5u64)
+            let y = std.bytes.load_u32_le(ops, off + 16u64)
+            let bw = std.bytes.load_u32_le(ops, off + 20u64)
+            let bh = std.bytes.load_u32_le(ops, off + 24u64)
+            seen_bands.push((tid, hbid, y, bw, bh))
+        }
+        off += wl
+    }
+    assert seen_bands.len() == 2u64
+    assert seen_bands[0u64].0 == seen_bands[1u64].0 && seen_bands[0u64].0 != 0u32
+    assert seen_bands[0u64].1 == 11u32 && seen_bands[0u64].2 == 0u32 && seen_bands[0u64].3 == 4000u32 && seen_bands[0u64].4 == 2097u32
+    assert seen_bands[1u64].1 == 12u32 && seen_bands[1u64].2 == 2097u32 && seen_bands[1u64].3 == 4000u32 && seen_bands[1u64].4 == 911u32
+}
+
+test "develop_exec RAW CFA caching skips demosaic on exposure and pre_tone on contrast" {
+    let d = DevelopRunner.new()
+    d.set_backend(.WebGpu, GpuCaps { features: GPU_FEAT_HAS_COMPUTE })
+    let rhi = RhiBuf.new()
+    let ntid = 10u32; let nbid = BUF_DYN_BASE
+    assert d.set_source_host_buf(.RawCfa, TEX_FMT_R16U, 32u32, 32u32, 7u32, DevHostSourceOptions { free_after: true })
+    d.set_raw_tables_host_buf(8u32, 64u64, false)
+    let s = doc.DevelopSettings.for_raw()
+    s.highlight_mode = .Opposed
+    s.dehaze = 25.0f32
+    let options = DevRunOptions {
+        output: develop.OutputSpec.sdr(.LinearSrgb),
+        want_histogram: true,
+        hist_req_id: 42u32,
+    }
+    let r0 = d.run(mut rhi, mut ntid, mut nbid, s, options)
+    rhi.seal()
+    assert r0.status is .Ok && r0.ran_demosaic && !r0.used_demosaic_cache && r0.hist_readback_emitted && r0.out_is_linear
+    assert rhi.alloc_framed.len() >= 16u64 // zero_buf in alloc_cmds
+    let bu = d.take_buf_uploads()
+    assert bu.len() == 1u64 && bu[0u64].data.len() == DEV_ZERO_BUF_BYTES && bu[0u64].buf_id >= BUF_DYN_BASE
+    let (ok0, _nl, _nc, nd0, nb0, nr0, nh0) = dev_test_count_ops(rhi.framed.view_of())
+    assert ok0 && nd0 == r0.passes_dispatched && nb0 == 3u32 && nr0 == 1u32 && nh0 == 2u32
+
+    // Exposure scrub: reuses demosaic_tex (no re-demosaic, no hl_stats zero-copy).
+    rhi.reset()
+    s.exposure = 1.0f32
+    let r1 = d.run(mut rhi, mut ntid, mut nbid, s, options)
+    rhi.seal()
+    assert r1.status is .Ok && !r1.ran_demosaic && r1.used_demosaic_cache && !r1.used_pre_tone_cache
+    let (ok1, _nl1, _nc1, _nd1, nb1, _nr1, _nh1) = dev_test_count_ops(rhi.framed.view_of())
+    assert ok1 && nb1 == 2u32 // airlight + hist only
+
+    // Contrast scrub: reuses both demosaic_tex and pre_tone_tex.
+    rhi.reset()
+    s.contrast = 20.0f32
+    let r2 = d.run(mut rhi, mut ntid, mut nbid, s, options)
+    rhi.seal()
+    assert r2.status is .Ok && !r2.ran_demosaic && r2.used_demosaic_cache && r2.used_pre_tone_cache
+
+    // Identical settings: Cached (0 dispatches, still emits readback when requested).
+    rhi.reset()
+    let r3 = d.run(mut rhi, mut ntid, mut nbid, s, options)
+    assert r3.status is .Cached && r3.passes_dispatched == 0u32 && r3.hist_readback_emitted
+
+    // Before snapshot & C3b filter preserve active out_tex.
+    rhi.reset()
+    let bef = d.capture_before(mut rhi, mut ntid)
+    assert bef != 0u32 && bef != r0.out_tex_id && d.before_tex_id() == bef
+    let fr = d.run_filter_tex(mut rhi, mut ntid, mut nbid, 999u32, 16u32, 16u32, .Srgb, true, doc.DevelopSettings.for_rendered())
+    assert fr.status is .Ok && fr.out_tex_id != r0.out_tex_id && d.output_tex_id() == r0.out_tex_id
+
+    // Context loss drops everything without emitting frees.
+    d.on_context_lost()
+    assert !d.has_gpu_resources() && d.vram_bytes() == 0u64 && d.output_tex_id() == 0u32 && !d.has_source()
+}
+
+test "develop_exec parse_hist_readback RGBY and luma modes" {
+    assert parse_hist_readback(Vec.zeroed_u8(512u64).view_of()) is .None
+    let raw = Vec.zeroed_u8(DEV_HIST_RGBY_BYTES)
+    raw.put_u32_le(0u64, 10u32)
+    raw.put_u32_le(1024u64 + 5u64 * 4u64, 20u32)
+    raw.put_u32_le(2048u64 + 255u64 * 4u64, 30u32)
+    raw.put_u32_le(3072u64 + 128u64 * 4u64, 40u32)
+    raw.put_u32_le(3072u64 + 200u64 * 4u64, 24u32)
+    let .Some(h) = parse_hist_readback(raw.view_of()) else { assert false; return }
+    assert h.r[0u64] == 10u32 && h.g[5u64] == 20u32 && h.b[255u64] == 30u32
+    assert h.l[128u64] == 40u32 && h.l[200u64] == 24u32 && h.total == 64u64
+    let (rv, gv, bv, lv) = h.to_vecs()
+    assert rv.len() == 256u64 && gv[5u64] == 20u32 && bv[255u64] == 30u32 && lv[128u64] == 40u32
+
+    let lraw = Vec.zeroed_u8(DEV_HIST_LUMA_BYTES)
+    lraw.put_u32_le(7u64 * 4u64, 99u32)
+    let .Some(hl) = parse_hist_readback(lraw.view_of()) else { assert false; return }
+    assert hl.l[7u64] == 99u32 && hl.r[7u64] == 0u32 && hl.total == 99u64
+    let .Some(la) = parse_hist_luma_readback(lraw.view_of()) else { assert false; return }
+    assert la[7u64] == 99u32
+}
+
+test "develop_exec tiled export encodes valid BDGP v2 and cleans up scratch" {
+    let d = DevelopRunner.new()
+    d.set_backend(.WebGpu, GpuCaps { features: GPU_FEAT_HAS_COMPUTE })
+    let rhi = RhiBuf.new()
+    let ntid = 1u32; let nbid = BUF_DYN_BASE
+    assert d.set_source_tex(.RenderedFilter, 500u32, TEX_FMT_RGBA8, 320u32, 256u32, .Srgb, false)
+    let s = doc.DevelopSettings.for_rendered()
+    s.clarity = 35.0f32
+    s.shadows = 25.0f32
+    let tr = d.run_tiled_export(mut rhi, mut ntid, mut nbid, s, DevTiledOptions {
+        output: develop.OutputSpec.sdr(.Srgb),
+        core_size: 128u32,
+        halo: 32u32,
+        assemble_output: true,
+        tile_req_id_base: 100u32,
+    })
+    rhi.seal()
+    assert tr.status is .Ok && tr.tile_count == 6u32 && tr.used_global_o3 && tr.out_tex_id != 0u32
+    let (ok, _nl, _nc, nd, _nb, _nr, _nh) = dev_test_count_ops(rhi.framed.view_of())
+    assert ok && nd == tr.passes_dispatched
+    assert d.export_tile_count() == 0u32
+    // External source tex 500 must not be freed by clear().
+    rhi.reset()
+    d.clear(mut rhi)
+    rhi.seal()
+    let ops = rhi.framed.view_of()[16u64..rhi.framed.len()]
+    let off: u64 = 0u64
+    while off < ops.len() {
+        let .Some(wl) = bdgp_op_wire_len(ops, off) else { assert false; return }
+        if ops[off] == RHI_TEX_FREE {
+            assert std.bytes.load_u32_le(ops, off + 1u64) != 500u32
+        }
+        off += wl
+    }
+    assert d.vram_bytes() == 0u64
+}
+
+test "develop_exec GpuRenderer preview, RawDevelop 95 hook, error routing, and context loss" {
+    provide { TextMeasureEstimate } {
+        let imgs = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+        let txt = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let r = GpuRenderer.new()
+        r.set_caps(GpuCaps { features: GPU_FEAT_HAS_COMPUTE })
+        r.init_backend(.WebGpu, 4096u32)
+        assert r.has_develop_compute()
+        assert !r.dev.has_gpu_resources() && r.stats(imgs, txt).gpu_bytes == 0u64
+
+        // Preview with linear output triggers PK_TEX + GX_TEX_FLAG_LINEAR_IN + PK_DISPLAY.
+        assert r.dev.set_source_bytes(.RenderedFilter, TEX_FMT_RGBA8, 16u32, 16u32, Vec.zeroed_u8(1024u64))
+        let s = doc.DevelopSettings.for_rendered()
+        s.exposure = 0.5f32
+        let opt = DevRunOptions { output: develop.OutputSpec.sdr(.LinearSrgb) }
+        let view = DevPreviewView { phys_w: 64u32, phys_h: 64u32, compare: .SplitV { pos: 0.5f32 } }
+        let pr = r.render_develop_preview(s, opt, view)
+        assert pr.status is .Ok && pr.out_is_linear && r.develop_output_tex_id() == pr.out_tex_id
+        assert r.last_frame_submitted() && r.working_rt_format() == TEX_FMT_RGBA16F
+        assert r.stats(imgs, txt).gpu_bytes >= r.dev.vram_bytes() && r.dev.vram_bytes() > 0u64
+        let (ok_p, _nl, _nc, nd_p, _nb, _nr, _nh) = dev_test_count_ops(r.rhi.framed.view_of())
+        assert ok_p && nd_p == pr.passes_dispatched
+        let _ = r.dev.take_buf_uploads()
+        let _ = r.dev.take_tex_uploads()
+
+        // RawDevelop = 95 (FX 195) inside render_frame dispatches compute without clobbering out_tex.
+        let nid = geom.NodeId.new(1u64, 42u64)
+        let fs = doc.DevelopSettings.for_rendered()
+        fs.exposure = 1.0f32
+        r.set_develop_filter_for_node(nid, move fs)
+        let fb = scene.FrameBuf.new()
+        fb.clear_scene()
+        let key_b = Vec.zeroed_u8(16u64)
+        key_b.put_u64_le(0u64, nid.peer)
+        key_b.put_u64_le(8u64, nid.seq)
+        let (ko, kl) = fb.push_bytes(key_b.view_of())
+        let fx0 = fb.push_fx(scene.FX_LAYER_HEADER, 1u32, 0u32, 1.0f32,
+            doc.AdjParams { p0: -16.0f32, p1: -16.0f32, p2: 32.0f32, p3: 32.0f32 }, 0u32, 0u32, 0u32)
+        let _ = fb.push_fx(GX_FX_ADJ_RAW_DEVELOP, 1u32, 0u32, 1.0f32, doc.AdjParams {}, ko, kl, 0u32)
+        fb.push_op(scene.OP_PUSH_LAYER, fx0, 2u32, NO_INDEX)
+        let sh = fb.push_shape(
+            geom.Affine.translate(-16.0, -16.0), 0.0, 0.0, 32.0f32, 32.0f32, geom.Radii.zero(),
+            scene.SK_RECT_FILL, scene.PK_SOLID, NO_INDEX, 0u32,
+            0xff808080u32, 0u32, 0u32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        )
+        fb.push_op(scene.OP_SHAPES, sh, 1u32, NO_INDEX)
+        fb.push_op(scene.OP_POP_LAYER, fx0, 2u32, NO_INDEX)
+        let hdr = scene.FrameHeader {
+            win_w: 64.0f32, win_h: 64.0f32, stage_w: 64.0f32, stage_h: 64.0f32,
+            dpr: 1.0f32, zoom: 1.0, bg_abgr: 0xff000000u32, bg_visible: true,
+        }
+        r.render_frame(fb, hdr, mut imgs, mut txt, true)
+        let (ok_f, _nlf, _ncf, nd_f, _nbf, _nrf, _nhf) = dev_test_count_ops(r.rhi.framed.view_of())
+        assert ok_f && nd_f >= 3u32 && r.develop_output_tex_id() == pr.out_tex_id
+
+        // Shader error on 64..89 routes to r.dev, not custom_shaders.
+        r.on_shader_error(PIPE_DEVELOP_BASE, "boom")
+        assert r.dev.last_error_pipe_id == PIPE_DEVELOP_BASE && r.dev.last_error == "boom"
+        assert r.custom_shader_errors().is_empty()
+
+        // Context loss resets r.dev and next_buf_id.
+        r.on_context_lost(mut imgs, mut txt)
+        assert !r.dev.has_gpu_resources() && r.next_buf_id == BUF_DYN_BASE && r.next_tex_id == 1u32
+        assert r.has_develop_compute()
+
+        // WebGL2 skips RawDevelop 95 and render_develop_preview with zero compute ops.
+        let rgl = GpuRenderer.new()
+        rgl.init_backend(.WebGl2, 4096u32)
+        rgl.set_develop_filter_for_node(nid, doc.DevelopSettings.for_rendered())
+        rgl.render_frame(fb, hdr, mut imgs, mut txt, true)
+        let (ok_g, nlg, ncg, ndg, _nbg, _nrg, _nhg) = dev_test_count_ops(rgl.rhi.framed.view_of())
+        assert ok_g && nlg == 0u32 && ncg == 0u32 && ndg == 0u32
+        assert (rgl.rhi.flags & BDGP_FLAG_HAS_COMPUTE) == 0u16
+        let pr_g = rgl.render_develop_preview(s, opt, view)
+        assert pr_g.status is .NoCompute && !rgl.last_frame_submitted()
+    }
+}

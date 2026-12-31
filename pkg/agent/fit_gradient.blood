@@ -1,0 +1,612 @@
+/// Read-only image gradient fitting. Coordinates refer to pixel centers in the source image.
+namespace agent
+
+priv const GF_SCHEMA: str = r#"{"type":"object","properties":{"png_b64":{"type":"string"},"image_b64":{"type":"string"},"rgba_b64":{"type":"string"},"w":{"type":"integer"},"h":{"type":"integer"},"path":{"type":"string","description":"Local CLI or stdio MCP only"},"crop":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"}},"required":["x","y","w","h"]},"kind":{"enum":["linear","radial","auto"],"default":"linear"},"stops":{"oneOf":[{"type":"integer","minimum":2,"maximum":8},{"const":"auto"}],"default":2},"exclude_rects":{"type":"array","maxItems":64,"items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number","exclusiveMinimum":0},"h":{"type":"number","exclusiveMinimum":0}},"required":["x","y","w","h"]}},"mask_polygon":{"type":"array","minItems":3,"maxItems":256,"items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"elliptical":{"type":"boolean","default":true},"layers":{"type":"integer","minimum":1,"maximum":4,"default":1},"min_alpha":{"type":"integer","minimum":0,"maximum":255,"default":200}}}"#
+priv const GF_DESC: str = "Fit linear or rotated radial sRGB gradients with adaptive stops. Crop, exclusions and polygon use source pixels. Returns style.set_fill fill (also fills for layers > 1), RMSE and maximum channel error. Local CLI and stdio MCP also accept path."
+priv const GF_BINS: u64 = 256u64
+
+@derive(Copy)
+priv struct GfSample {
+    pt: geom.Pt
+    rgb: [f64; 3]
+}
+
+@derive(Copy)
+priv struct GfBasis {
+    radial: bool = false
+    origin: geom.Pt
+    axis: geom.Pt
+    ratio: f64 = 1.0
+    span: f64 = 1.0
+}
+
+priv struct GfFit {
+    basis: GfBasis
+    knots: Vec<f64>
+    rgb: Vec<f64>
+    opacity: f64 = 1.0
+    rmse: f64
+}
+
+priv struct GfProfile {
+    sums: Vec<f64>
+    weights: Vec<f64>
+}
+
+// Least-squares RGB planes share the same 2x2 position covariance.
+// The principal direction of their slopes also handles isoluminant ramps.
+priv fn gf_axis(samples: [GfSample]) -> geom.Pt {
+    let mean = geom.Pt.zero()
+    for i in 0u64..samples.len() { mean = mean.add(samples[i].pt) }
+    mean = mean.scale(1.0 / samples.len().to_f64())
+    let xx = 0.0; let xy = 0.0; let yy = 0.0
+    let xc = [0.0f64, 0.0, 0.0]; let yc = [0.0f64, 0.0, 0.0]
+    for i in 0u64..samples.len() {
+        let q = samples[i].pt.sub(mean)
+        xx += q.x * q.x; xy += q.x * q.y; yy += q.y * q.y
+        for c in 0u64..3u64 {
+            xc[c] += q.x * samples[i].rgb[c]
+            yc[c] += q.y * samples[i].rgb[c]
+        }
+    }
+    if xx * yy - xy * xy <= 1.0e-9 {
+        return if xx > yy { geom.Pt.new(xx, xy).norm() } else { geom.Pt.new(xy, yy).norm() }
+    }
+    let u = 0.0; let v = 0.0
+    for c in 0u64..3u64 {
+        let x = yy * xc[c] - xy * yc[c]
+        let y = xx * yc[c] - xy * xc[c]
+        u += x * x - y * y; v += 2.0 * x * y
+    }
+    let (sn, cs) = std.f64.sin_cos(0.5 * std.f64.atan2(v, u))
+    geom.Pt.new(cs, sn)
+}
+
+priv fn gf_col(x: f64, width: u64) -> u64 {
+    geom.clamp_f64(std.f64.ceil(x - 0.5), 0.0, width.to_f64()).to_u64()
+}
+
+// Build a scanline mask once so the sample and full-resolution error passes
+// agree, even when the requested crop was clipped to the source image.
+priv fn gf_region(p: std.json.DocNode, offset: geom.Pt, w: u64, h: u64) -> Result<Vec<u8>, str> {
+    let points: Vec<geom.Pt> = []
+    if p.get("mask_polygon") is .Some(poly) {
+        if !poly.is_array() || poly.len() < 3u64 || poly.len() > 256u64 { return .Err("mask_polygon needs 3..256 vertices") }
+        for i in 0u64..poly.len() {
+            let .Some(v) = poly.at(i) else { return .Err("Missing polygon vertex") }
+            let .Some(pt) = parse_pt_node(v) else { return .Err("Expected finite [x,y] polygon vertices") }
+            if !v.is_array() || v.len() != 2u64 || std.f64.abs(pt.x) > 1.0e12 || std.f64.abs(pt.y) > 1.0e12 {
+                return .Err("Expected [x,y] polygon vertices in source pixels")
+            }
+            points.push(pt.sub(offset))
+        }
+    }
+    let rects: Vec<geom.Rect> = []
+    if p.get("exclude_rects") is .Some(arr) {
+        if !arr.is_array() || arr.len() > 64u64 { return .Err("exclude_rects must be an array of at most 64 rectangles") }
+        for i in 0u64..arr.len() {
+            let .Some(r) = arr.at(i) else { return .Err("Missing exclusion rectangle") }
+            let .Some(x) = j_f64(r, "x") else { return .Err("exclude_rects requires finite x,y,w,h") }
+            let .Some(y) = j_f64(r, "y") else { return .Err("exclude_rects requires finite x,y,w,h") }
+            let rw = j_f64(r, "w") ?? 0.0
+            let rh = j_f64(r, "h") ?? 0.0
+            if rw <= 0.0 || rh <= 0.0 { return .Err("exclude_rects requires positive w,h") }
+            rects.push(geom.Rect.new(x - offset.x, y - offset.y, rw, rh))
+        }
+    }
+    if rects.is_empty() && points.is_empty() { return .Ok([]) }
+    let mask = Vec.filled(w * h, if points.is_empty() { 1u8 } else { 0u8 })
+    let hits: Vec<f64> = []
+    for y in 0u64..h {
+        let py = y.to_f64() + 0.5
+        hits.clear()
+        for i in 0u64..points.len() {
+            let a = points[i]
+            let b = points[(i + 1u64) % points.len()]
+            if (a.y > py) != (b.y > py) { hits.push(a.x + (py - a.y) / (b.y - a.y) * (b.x - a.x)) }
+        }
+        hits.sort_unstable_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for i in 0u64..(hits.len() / 2u64) {
+            let lo = gf_col(hits[i * 2u64], w)
+            let hi = gf_col(hits[i * 2u64 + 1u64], w)
+            for x in lo..hi { mask[y * w + x] = 1u8 }
+        }
+        for i in 0u64..rects.len() {
+            let r = rects[i]
+            if py >= r.y && py < r.bottom() {
+                let lo = gf_col(r.x, w); let hi = gf_col(r.right(), w)
+                for x in lo..hi { mask[y * w + x] = 0u8 }
+            }
+        }
+    }
+    .Ok(move mask)
+}
+
+@inline
+priv fn gf_position(pt: geom.Pt, b: GfBasis) -> f64 {
+    let q = pt.sub(b.origin)
+    let u = q.dot(b.axis)
+    if !b.radial { return u }
+    let v = q.dot(b.axis.perp()) / b.ratio
+    std.f64.sqrt(u * u + v * v)
+}
+
+priv fn gf_basis(samples: [GfSample], b: GfBasis) -> GfBasis {
+    let lo = if b.radial { 0.0 } else { 1.0e30 }
+    let hi = -1.0e30
+    for i in 0u64..samples.len() {
+        let z = gf_position(samples[i].pt, b)
+        lo = geom.min_f64(lo, z); hi = geom.max_f64(hi, z)
+    }
+    let basis = b
+    basis.origin = b.origin.add(b.axis.scale(lo))
+    basis.span = geom.max_f64(hi - lo, 1.0e-6)
+    basis
+}
+
+// Score geometry independently of stop count by minimizing within-bin
+// variance. The sum of squared input colors is identical for every trial.
+priv fn gf_scatter(samples: [GfSample], basis: GfBasis) -> f64 {
+    let b = gf_basis(samples, basis)
+    let sums = Vec.filled(96u64 * 3u64, 0.0f64)
+    let size = Vec.filled(96u64, 0.0f64)
+    for i in 0u64..samples.len() {
+        let t = gf_position(samples[i].pt, b) / b.span
+        let bin = geom.clamp_f64(t * 96.0, 0.0, 95.0).to_u64()
+        size[bin] += 1.0
+        for c in 0u64..3u64 { sums[bin * 3u64 + c] += samples[i].rgb[c] }
+    }
+    let cost = 0.0
+    for i in 0u64..96u64 {
+        if size[i] == 0.0 { continue }
+        for c in 0u64..3u64 {
+            let x = sums[i * 3u64 + c]
+            cost -= x * x / size[i]
+        }
+    }
+    cost
+}
+
+priv fn gf_dir(angle: f64) -> geom.Pt {
+    let (sn, cs) = std.f64.sin_cos(angle)
+    geom.Pt.new(cs, sn)
+}
+
+priv fn gf_refine(samples: [GfSample], start: GfBasis, extent: f64, ellipse: bool) -> GfBasis {
+    let best = start
+    let cost = gf_scatter(samples, best)
+    let step = 0.25
+    for _ in 0u64..10u64 {
+        // Alternate the center, axis ratio and angle; shrinking the step
+        // after updating just one coordinate can strand the others.
+        let stages = if ellipse { 3u64 } else { 1u64 }
+        for stage in 0u64..stages {
+            let base = best
+            let angle = std.f64.atan2(base.axis.y, base.axis.x)
+            let trials = if base.radial && stage == 0u64 { 8u64 } else { 2u64 }
+            for i in 0u64..trials {
+                let b = base
+                let sign = if i == 0u64 { -1.0 } else { 1.0 }
+                if !base.radial || stage == 2u64 {
+                    b.axis = gf_dir(angle + sign * step)
+                } else if stage == 1u64 {
+                    b.ratio = geom.clamp_f64(base.ratio + sign * step, 0.06, 1.0)
+                } else {
+                    let j = if i < 4u64 { i } else { i + 1u64 }
+                    b.origin = base.origin.add(geom.Pt.new((j % 3u64).to_f64() - 1.0, (j / 3u64).to_f64() - 1.0).scale(step * extent))
+                }
+                let s = gf_scatter(samples, b)
+                if s < cost { best = b; cost = s }
+            }
+        }
+        step *= 0.5
+    }
+    best
+}
+
+priv fn gf_projections(samples: [GfSample], center: geom.Pt, kind: str, elliptical: bool) -> Vec<GfBasis> {
+    let small: Vec<GfSample> = []
+    let n = std.num.min(2048u64, samples.len())
+    for i in 0u64..n { small.push(samples[i * samples.len() / n]) }
+    let extent = 2.0 * geom.max_f64(center.x, center.y)
+    let out: Vec<GfBasis> = []
+    if kind != "radial" {
+        let linear = GfBasis { origin: center, axis: gf_axis(samples) }
+        out.push(gf_basis(samples, linear))
+        let tilted = gf_refine(small.view_of(), linear, extent, false)
+        if std.f64.abs(tilted.axis.dot(linear.axis)) < 0.9999999 { out.push(gf_basis(samples, tilted)) }
+    }
+    if kind != "linear" {
+        let seed = GfBasis { radial: true, origin: center, axis: geom.Pt.new(1.0, 0.0) }
+        let circle = gf_refine(small.view_of(), seed, extent, false)
+        out.push(gf_basis(samples, circle))
+        if elliptical {
+            let best = circle
+            let cost = gf_scatter(small.view_of(), circle)
+            for origin in [center, circle.origin] {
+                for ratio in [0.25f64, 0.5, 0.75] {
+                    for i in 0u64..12u64 {
+                        let b = GfBasis { radial: true, origin, axis: gf_dir(geom.PI * i.to_f64() / 12.0), ratio }
+                        let s = gf_scatter(small.view_of(), b)
+                        if s < cost { best = b; cost = s }
+                    }
+                }
+            }
+            let oval = gf_refine(small.view_of(), best, extent, true)
+            if oval.ratio <= 0.96 { out.push(gf_basis(samples, oval)) }
+        }
+    }
+    out
+}
+
+priv fn gf_profile(samples: [GfSample], b: GfBasis) -> GfProfile {
+    let profile = GfProfile {
+        sums: Vec.filled(GF_BINS * 3u64, 0.0),
+        weights: Vec.filled(GF_BINS, 0.0),
+    }
+    for i in 0u64..samples.len() {
+        let t = gf_position(samples[i].pt, b) / b.span
+        let bin = std.f64.round(geom.clamp_f64(t, 0.0, 1.0) * 255.0).to_u64()
+        profile.weights[bin] += 1.0
+        for c in 0u64..3u64 { profile.sums[3u64 * bin + c] += samples[i].rgb[c] }
+    }
+    profile
+}
+
+priv fn gf_colors(profile: GfProfile, knots: [f64]) -> Vec<f64> {
+    let count = knots.len()
+    let weights = profile.weights.view_of()
+    let sums = profile.sums.view_of()
+    // Each bin touches just two neighboring stops. Solve the tridiagonal
+    // normal equations once for all three sRGB channels.
+    let diag: Vec<f64> = Vec.filled(count, 1.0e-8)
+    let side: Vec<f64> = Vec.filled(count, 0.0)
+    let colors: Vec<f64> = Vec.filled(count * 3u64, 0.0)
+    let seg = 0u64
+    for b in 0u64..GF_BINS {
+        if weights[b] == 0.0 { continue }
+        let z = b.to_f64() / 255.0
+        while seg + 2u64 < count && z > knots[seg + 1u64] { seg += 1u64 }
+        let i = seg
+        let v = geom.clamp_f64((z - knots[i]) / (knots[i + 1u64] - knots[i]), 0.0, 1.0)
+        let u = 1.0 - v
+        diag[i] += weights[b] * u * u
+        diag[i + 1u64] += weights[b] * v * v
+        side[i] += weights[b] * u * v
+        for c in 0u64..3u64 {
+            colors[3u64 * i + c] += u * sums[3u64 * b + c]
+            colors[3u64 * i + 3u64 + c] += v * sums[3u64 * b + c]
+        }
+    }
+    // Remember which stops had real sample support before elimination modifies `diag`
+    // (1e-6 is 100x the 1e-8 ridge and well below a single-sample 1/255 edge weight).
+    let supported: Vec<bool> = Vec.filled(count, false)
+    for i in 0u64..count { supported[i] = diag[i] > 1.0e-6 }
+    for i in 1u64..count {
+        let k = side[i - 1u64] / diag[i - 1u64]
+        diag[i] -= k * side[i - 1u64]
+        for c in 0u64..3u64 {
+            let j = 3u64 * i + c
+            colors[j] = colors[j] - k * colors[j - 3u64]
+        }
+    }
+    for r in 0u64..count {
+        let i = count - 1u64 - r
+        for c in 0u64..3u64 {
+            let j = 3u64 * i + c
+            let tail = if r == 0u64 { 0.0 } else { side[i] * colors[j + 3u64] }
+            colors[j] = (colors[j] - tail) / diag[i]
+        }
+    }
+    for i in 0u64..colors.len() { colors[i] = std.f64.round(geom.clamp_f64(colors[i], 0.0, 255.0)) }
+    // Stops with no nearby samples would otherwise decay to black via the ridge term;
+    // copy the nearest supported stop's color instead.
+    for i in 0u64..count {
+        if supported[i] { continue }
+        let best: Option<u64> = .None
+        let best_dist = 1.0e30
+        for j in 0u64..count {
+            if !supported[j] { continue }
+            let dist = std.f64.abs(knots[j] - knots[i])
+            if dist < best_dist { best_dist = dist; best = .Some(j) }
+        }
+        if best is .Some(j) {
+            for c in 0u64..3u64 { colors[3u64 * i + c] = colors[3u64 * j + c] }
+        }
+    }
+    colors
+}
+
+@inline
+priv fn gf_color(knots: [f64], colors: [f64], t: f64) -> [f64; 3] {
+    let i = 0u64
+    while i + 2u64 < knots.len() && t > knots[i + 1u64] { i += 1u64 }
+    let u = geom.clamp_f64((t - knots[i]) / (knots[i + 1u64] - knots[i]), 0.0, 1.0)
+    let rgb = [0.0f64, 0.0, 0.0]
+    for c in 0u64..3u64 {
+        let j = i * 3u64 + c
+        rgb[c] = colors[j] + u * (colors[j + 3u64] - colors[j])
+    }
+    rgb
+}
+
+priv fn gf_loss(profile: GfProfile, knots: [f64]) -> f64 {
+    let colors = gf_colors(profile, knots)
+    let cost = 0.0
+    for b in 0u64..GF_BINS {
+        let w = profile.weights[b]
+        if w == 0.0 { continue }
+        let rgb = gf_color(knots, colors.view_of(), b.to_f64() / 255.0)
+        for c in 0u64..3u64 { cost += rgb[c] * (w * rgb[c] - 2.0 * profile.sums[b * 3u64 + c]) }
+    }
+    cost
+}
+
+// Coordinate descent on the profile only. Keep a bin between neighboring
+// knots. Two-stop radials can shrink the radius to fit a clamped outer color.
+priv fn gf_solve(profile: GfProfile, basis: GfBasis, count: u64) -> GfFit {
+    let knots: Vec<f64> = []
+    for i in 0u64..count { knots.push(i.to_f64() / (count - 1u64).to_f64()) }
+    let end = if basis.radial && count == 2u64 { count } else { count - 1u64 }
+    if end > 1u64 {
+        let score = gf_loss(profile, knots.view_of())
+        for step in [16.0f64, 8.0, 4.0, 2.0, 1.0, 1.0] {
+            for k in 1u64..end {
+                let start = knots[k]
+                let best = start
+                let limit = if k + 1u64 < count { knots[k + 1u64] - 1.0 / 255.0 } else { 1.0 }
+                let radius = if step == 16.0 { 16u64 } else { 3u64 }
+                for j in 0u64..(radius * 2u64 + 1u64) {
+                    if j == radius { continue }
+                    let t = start + (j.to_f64() - radius.to_f64()) * step / 255.0
+                    if t < knots[k - 1u64] + 1.0 / 255.0 || t > limit { continue }
+                    knots[k] = t
+                    let loss = gf_loss(profile, knots.view_of())
+                    if loss < score { best = t; score = loss }
+                }
+                knots[k] = best
+            }
+        }
+    }
+    let colors = gf_colors(profile, knots.view_of())
+    let b = basis
+    let last = knots[count - 1u64]
+    b.span *= last
+    for i in 0u64..count { knots[i] /= last }
+    GfFit { basis: b, knots: move knots, rgb: move colors, rmse: 0.0 }
+}
+
+@inline
+priv fn gf_apply(fit: GfFit, pt: geom.Pt, under: [f64; 3]) -> [f64; 3] {
+    let t = gf_position(pt, fit.basis) / fit.basis.span
+    let rgb = gf_color(fit.knots.view_of(), fit.rgb.view_of(), t)
+    if fit.opacity < 1.0 {
+        for c in 0u64..3u64 { rgb[c] = under[c] + fit.opacity * (rgb[c] - under[c]) }
+    }
+    rgb
+}
+
+// Project residuals onto new axes, then solve for straight colors at a few
+// fixed source-over opacities. Compare candidates after gamut clipping.
+priv fn gf_layer(samples: [GfSample], under: [GfSample], center: geom.Pt, kind: str, elliptical: bool, count: u64, auto: bool) -> GfFit {
+    let overlay = !under.is_empty()
+    let target: Vec<GfSample> = Vec.with_capacity(samples.len())
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if overlay {
+            for c in 0u64..3u64 { s.rgb[c] -= under[i].rgb[c] }
+        }
+        target.push(s)
+    }
+    let bases = gf_projections(target.view_of(), center, kind, elliptical)
+    let best = GfFit { basis: bases[0u64], knots: [], rgb: [], rmse: 1.0e30 }
+    let best_loss = 1.0e30
+    let opacities: Vec<f64> = if overlay { [0.08f64, 0.16, 0.32, 0.55, 0.8] } else { [1.0f64] }
+    for ai in 0u64..opacities.len() {
+        let opacity = opacities[ai]
+        if overlay {
+            for i in 0u64..samples.len() {
+                for c in 0u64..3u64 {
+                    let base = under[i].rgb[c]
+                    target[i].rgb[c] = base + (samples[i].rgb[c] - base) / opacity
+                }
+            }
+        }
+        for bi in 0u64..bases.len() {
+            let profile = gf_profile(target.view_of(), bases[bi])
+            let first = if auto { 2u64 } else { count }
+            let end = if auto { 6u64 } else { count + 1u64 }
+            for n in first..end {
+                let fit = gf_solve(profile, bases[bi], n)
+                fit.opacity = opacity
+                let sq = 0.0
+                for i in 0u64..samples.len() {
+                    let bg = if overlay { under[i].rgb } else { [0.0f64, 0.0, 0.0] }
+                    let rgb = gf_apply(fit, samples[i].pt, bg)
+                    for c in 0u64..3u64 {
+                        let e = rgb[c] - samples[i].rgb[c]
+                        sq += e * e
+                    }
+                }
+                fit.rmse = std.f64.sqrt(sq / (3.0 * samples.len().to_f64()))
+                let loss = fit.rmse + 0.2 * n.to_f64()
+                if loss < best_loss { best_loss = loss; best = move fit }
+            }
+        }
+    }
+    best
+}
+
+priv fn gf_handles(basis: GfBasis, offset: geom.Pt) -> str {
+    let a = basis.origin.add(offset)
+    let b = a.add(basis.axis.scale(basis.span))
+    if !basis.radial {
+        return "\"p0_px\":[${geom.fmt_num(a.x, 4u32)},${geom.fmt_num(a.y, 4u32)}],\"p1_px\":[${geom.fmt_num(b.x, 4u32)},${geom.fmt_num(b.y, 4u32)}]"
+    }
+    let center = "\"cx\":${geom.fmt_num(a.x, 4u32)},\"cy\":${geom.fmt_num(a.y, 4u32)}"
+    if basis.ratio > 0.96 { return "$center,\"r_px\":${geom.fmt_num(basis.span, 4u32)}" }
+    let angle = std.f64.atan2(basis.axis.y, basis.axis.x) / geom.DEG_TO_RAD
+    "$center,\"rx\":${geom.fmt_num(basis.span, 4u32)},\"ry\":${geom.fmt_num(basis.span * basis.ratio, 4u32)},\"rot_deg\":${geom.fmt_num(angle, 4u32)}"
+}
+
+priv fn gf_paint(fit: GfFit, offset: geom.Pt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let label = if fit.basis.radial { "radial" } else { "linear" }
+    let handles = gf_handles(fit.basis, offset)
+    out.push_str("{\"kind\":\"$label\",\"units\":\"parent_px\",\"color_space\":\"srgb\",$handles")
+    if fit.opacity < 1.0 {
+        out.push_str(",\"blend\":\"normal\",\"opacity\":")
+        doc.push_json_f64(mut out, fit.opacity)
+    }
+    out.push_str(",\"stops\":[")
+    for i in 0u64..fit.knots.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let j = i * 3u64
+        let color = geom.Color.from_u8(fit.rgb[j].to_u8(), fit.rgb[j + 1u64].to_u8(), fit.rgb[j + 2u64].to_u8(), 255u8)
+        out.push_str("{\"pos\":"); doc.push_json_f64(mut out, fit.knots[i])
+        out.push_str(",\"color\":"); doc.push_json_str(mut out, color.to_css_hex()); out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Shared by the inline RPC and local file reader; the latter already checked and applied the crop.
+pub fn fit_gradient_json(p: std.json.DocNode, rgba: [u8], w: u32, h: u32, crop: Option<(u32, u32, u32, u32)>) -> Result<str, str> {
+    let kind = if p.get("kind") is .Some(k) { k.as_str() ?? "" } else { "linear" }
+    if kind != "auto" && kind != "linear" && kind != "radial" { return .Err("kind must be linear, radial or auto") }
+    let auto = j_str(p, "stops") == .Some("auto")
+    let count = if auto { 3u64 } else if p.get("stops") is .Some(s) { s.as_u64() ?? 0u64 } else { 2u64 }
+    if count < 2u64 || count > 8u64 { return .Err("stops must be 2..8 or auto") }
+    let alpha = if p.get("min_alpha") is .Some(a) { a.as_u64() ?? 256u64 } else { 200u64 }
+    if alpha > 255u64 { return .Err("min_alpha must be 0..255") }
+    let offset = if crop is .Some((x, y, _, _)) { geom.Pt.new(x.to_f64(), y.to_f64()) } else { geom.Pt.zero() }
+    let pixels = w.to_u64() * h.to_u64()
+    if w == 0u32 || h == 0u32 || pixels > rgba.len() / 4u64 { return .Err("invalid image dimensions") }
+    let layers = if p.get("layers") is .Some(v) { v.as_u64() ?? 0u64 } else { 1u64 }
+    if layers < 1u64 || layers > 4u64 { return .Err("layers must be 1..4") }
+    if p.get("elliptical").is_some() && j_bool(p, "elliptical").is_none() { return .Err("elliptical must be boolean") }
+    let elliptical = j_bool(p, "elliptical") ?? true
+    let included = gf_region(p, offset, w.to_u64(), h.to_u64())?
+    let samples: Vec<GfSample> = []
+    let eligible = 0u64
+    for i in 0u64..pixels {
+        if rgba[4u64 * i + 3u64].to_u64() >= alpha && (included.is_empty() || included[i] != 0u8) { eligible += 1u64 }
+    }
+    if eligible < 2u64 { return .Err("fewer than two pixels meet min_alpha and the sampling region") }
+    // Sample one pixel per stratum, staggering columns on regular images.
+    let stride = (eligible + 8191u64) / 8192u64
+    let seen = 0u64
+    let next = 0u64
+    for i in 0u64..pixels {
+        let j = 4u64 * i
+        if rgba[j + 3u64].to_u64() < alpha || (!included.is_empty() && included[i] == 0u8) { continue }
+        seen += 1u64
+        if seen - 1u64 != next && seen != eligible { continue }
+        let k = samples.len() + 1u64
+        next = k * stride + ((k * 37u64 + k / 17u64) % stride)
+        let pt = geom.Pt.new((i % w.to_u64()).to_f64() + 0.5, (i / w.to_u64()).to_f64() + 0.5)
+        samples.push(GfSample { pt, rgb: [rgba[j].to_f64(), rgba[j + 1u64].to_f64(), rgba[j + 2u64].to_f64()] })
+    }
+    let center = geom.Pt.new(w.to_f64() * 0.5, h.to_f64() * 0.5)
+    let stack: Vec<GfFit> = []
+    let under: Vec<GfSample> = []
+    for i in 0u64..layers {
+        let fit = gf_layer(samples.view_of(), under.view_of(), center, kind, elliptical, count, auto)
+        if i > 0u64 && fit.rmse + 0.5 > stack[i - 1u64].rmse { break }
+        let done = i + 1u64 == layers || fit.rmse < 0.5
+        if !done {
+            if under.is_empty() { under = samples.clone() }
+            for j in 0u64..under.len() {
+                let rgb = gf_apply(fit, under[j].pt, under[j].rgb)
+                under[j].rgb = rgb
+            }
+        }
+        stack.push(move fit)
+        if done { break }
+    }
+    let sq = 0.0; let peak = 0.0
+    for i in 0u64..pixels {
+        let j = 4u64 * i
+        if rgba[j + 3u64].to_u64() < alpha || (!included.is_empty() && included[i] == 0u8) { continue }
+        let pt = geom.Pt.new((i % w.to_u64()).to_f64() + 0.5, (i / w.to_u64()).to_f64() + 0.5)
+        let rgb = [0.0f64, 0.0, 0.0]
+        for k in 0u64..stack.len() { rgb = gf_apply(stack[k], pt, rgb) }
+        for c in 0u64..3u64 {
+            let e = rgb[c] - rgba[j + c].to_f64()
+            sq += e * e; peak = geom.max_f64(peak, std.f64.abs(e))
+        }
+    }
+    let best = stack[0u64].basis
+    let label = if best.radial { "radial" } else { "linear" }
+    let handles = gf_handles(best, offset)
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"kind\":\"$label\",$handles")
+    if !best.radial {
+        let deg = std.f64.atan2(best.axis.x, -best.axis.y) / geom.DEG_TO_RAD
+        out.push_str(",\"angle_deg\":"); doc.push_json_f64(mut out, geom.round_dec(if deg < 0.0 { deg + 360.0 } else { deg }, 4u32))
+    }
+    out.push_str(",\"rmse\":"); doc.push_json_f64(mut out, geom.round_dec(std.f64.sqrt(sq / (3.0 * eligible.to_f64())), 4u32))
+    out.push_str(",\"max_err\":"); doc.push_json_f64(mut out, geom.round_dec(peak, 4u32))
+    let paint = gf_paint(stack[0u64], offset)
+    out.push_str(",\"fill\":"); out.push_str(paint)
+    if layers > 1u64 {
+        out.push_str(",\"fills\":["); out.push_str(paint)
+        for i in 1u64..stack.len() { out.push_byte(','); out.push_str(gf_paint(stack[i], offset)) }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+test "gradient fit uses crop coordinates and skips transparent pixels" {
+    let rgba: Vec<u8> = [1u8, 2u8, 3u8, 0u8, 255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8]
+    let .Ok(p) = (try std.json.Doc.parse("{}")) else { assert false; return }
+    let .Ok(js) = fit_gradient_json(p.root(), rgba.view_of(), 3u32, 1u32, .Some((10u32, 20u32, 3u32, 1u32))) else { assert false; return }
+    assert js.contains(r#""p0_px":[11.5,20.5]"#) && js.contains(r#""p1_px":[12.5,20.5]"#)
+    assert js.contains("#FF0000") && js.contains("#0000FF") && js.contains(r#""rmse":0"#)
+    assert required_scope("style.fit_gradient") == .Some(.Read)
+}
+
+test "gradient fit recovers a plateau knee and rotated ellipse in source space" {
+    let pixels = Vec.filled(128u64 * 128u64 * 4u64, 255u8)
+    let axis = gf_dir(30.0 * geom.DEG_TO_RAD)
+    for y in 0u64..128u64 {
+        for x in 0u64..128u64 {
+            let p = geom.Pt.new(x.to_f64() - 63.5, y.to_f64() - 63.5)
+            let u = p.dot(axis) / 90.0
+            let v = p.dot(axis.perp()) / 45.0
+            let r = std.f64.sqrt(u * u + v * v)
+            let value = std.f64.round(220.0 * geom.min_f64(r, 0.7)).to_u8()
+            let j = (y * 128u64 + x) * 4u64
+            for c in 0u64..3u64 { pixels[j + c] = if x < 25u64 { 0u8 } else { value } }
+        }
+    }
+    let .Ok(p) = (try std.json.Doc.parse(r#"{"kind":"radial","stops":3,"exclude_rects":[{"x":10,"y":20,"w":25,"h":128}],"mask_polygon":[[10,20],[138,20],[138,148],[10,148]]}"#)) else { assert false; return }
+    let .Ok(js) = fit_gradient_json(p.root(), pixels.view_of(), 128u32, 128u32, .Some((10u32, 20u32, 128u32, 128u32))) else { assert false; return }
+    let .Ok(res) = (try std.json.Doc.parse(js)) else { assert false; return }
+    let obj = res.root()
+    assert (j_f64(obj, "rmse") ?? 100.0) < 2.0
+    assert geom.approx_eq(j_f64(obj, "cx") ?? 0.0, 74.0, 1.0)
+    assert geom.approx_eq(j_f64(obj, "cy") ?? 0.0, 84.0, 1.0)
+    assert geom.approx_eq(j_f64(obj, "rot_deg") ?? 0.0, 30.0, 1.0)
+    assert geom.approx_eq((j_f64(obj, "ry") ?? 0.0) / (j_f64(obj, "rx") ?? 1.0), 0.5, 0.02)
+    let .Some(fill) = obj.get("fill") else { assert false; return }
+    let .Some(stops) = fill.get("stops") else { assert false; return }
+    let .Some(knee) = stops.at(1u64) else { assert false; return }
+    assert (j_f64(knee, "pos") ?? 1.0) < 0.45
+}
+
+test "gradient fit copies nearest supported stop color for unsupported stops" {
+    let profile = GfProfile {
+        sums: Vec.filled(GF_BINS * 3u64, 0.0),
+        weights: Vec.filled(GF_BINS, 0.0),
+    }
+    // Only bin 0 (red) and bin 255 (blue) have samples; interior stop at 0.25 has none.
+    profile.weights[0u64] = 1.0
+    profile.sums[0u64] = 240.0; profile.sums[1u64] = 20.0; profile.sums[2u64] = 10.0
+    profile.weights[255u64] = 1.0
+    profile.sums[255u64 * 3u64] = 10.0; profile.sums[255u64 * 3u64 + 1u64] = 30.0; profile.sums[255u64 * 3u64 + 2u64] = 250.0
+    let cols = gf_colors(profile, [0.0, 0.25, 0.8, 1.0])
+    assert cols[3u64] == 240.0 && cols[4u64] == 20.0 && cols[5u64] == 10.0
+    assert cols[6u64] == 10.0 && cols[7u64] == 30.0 && cols[8u64] == 250.0
+}

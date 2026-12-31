@@ -1,6 +1,8 @@
 /* Headless C11 host. Build with scripts/build-native-editor.{sh,ps1} --smoke.
- * Keep the workload in sync with wasm_bench.mjs. Times are wall milliseconds;
- * no drawing, image decoding, font measurement or GPU work runs on the host. */
+ * Pass --phase0 to also benchmark the built-in photo sample and a 2048x2048
+ * pixel-layer edit/undo cycle. Keep the workload in sync with wasm_bench.mjs.
+ * Times are wall milliseconds; no drawing, image decoding, font measurement
+ * or GPU work runs on the host. */
 #if defined(__linux__)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -15,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <sys/resource.h>
 #include <time.h>
 #endif
 
@@ -47,22 +50,48 @@ static double ms(void) {
 #endif
 }
 
+static uint64_t peak_rss_bytes(void) {
+#if defined(_WIN32)
+    return 0;
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0 || ru.ru_maxrss <= 0) return 0;
+#if defined(__APPLE__)
+    return (uint64_t)ru.ru_maxrss;
+#else
+    return (uint64_t)ru.ru_maxrss * 1024u;
+#endif
+#endif
+}
+
 typedef struct Counts {
-    uint64_t submits, commands, opcodes, uniforms;
+    uint64_t submits, bdgp_v1, bdgp_v2, commands, opcodes, uniforms;
     uint64_t buffers, buffer_bytes, textures, texture_bytes;
     uint64_t presents, canvas_bytes, measures;
     double now;
 } Counts;
 
+typedef struct BenchStat {
+    double p50;
+    double p95;
+} BenchStat;
+
 static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+static uint16_t le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
 static void submit(void *ctx, const uint8_t *cmds, size_t n, const uint8_t *ubo, size_t u) {
     Counts *c = ctx;
-    CHECK(n >= 16 && !memcmp(cmds, "BDGP\1\0", 6) && le32(cmds + 12) == n - 16);
+    CHECK(n >= 16 && !memcmp(cmds, "BDGP", 4) && le32(cmds + 12) == n - 16);
+    uint16_t ver = le16(cmds + 4);
+    CHECK(ver == 1 || ver == 2);
     CHECK(!u || ubo);
     c->submits++;
+    if (ver == 1) c->bdgp_v1++; else c->bdgp_v2++;
     c->commands += n;
     c->opcodes += le32(cmds + 8);
     c->uniforms += u;
@@ -150,6 +179,18 @@ static const char *after(const char *s, const char *key) {
     return p + strlen(key);
 }
 
+static uint64_t opt_u64(const char *s, const char *key) {
+    const char *p = strstr(s, key);
+    if (!p) return 0;
+    return (uint64_t)strtoull(p + strlen(key), NULL, 10);
+}
+
+static int opt_bool(const char *s, const char *key) {
+    const char *p = strstr(s, key);
+    if (!p) return 0;
+    return strncmp(p + strlen(key), "true", 4) == 0;
+}
+
 static const char *node_id(const char *s, char id[48]) {
     const char *p = after(s, "\"id\":\"");
     size_t len = strspn(p, "n_abcdef0123456789:");
@@ -192,7 +233,7 @@ static int compare(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-static double bench(enum Task task) {
+static BenchStat bench(enum Task task) {
     double times[SAMPLES];
     uint32_t n = 0;
     for (int i = 0; i < WARMUP + SAMPLES; i++) {
@@ -222,7 +263,11 @@ static double bench(enum Task task) {
         output[n] = 0;
     }
     qsort(times, SAMPLES, sizeof(*times), compare);
-    return times[SAMPLES / 2];
+    int p95_idx = (SAMPLES * 95 + 99) / 100 - 1;
+    if (p95_idx < 0) p95_idx = 0;
+    if (p95_idx >= SAMPLES) p95_idx = SAMPLES - 1;
+    BenchStat st = { times[SAMPLES / 2], times[p95_idx] };
+    return st;
 }
 
 static void stage(int from, int copies) {
@@ -232,11 +277,11 @@ static void stage(int from, int copies) {
         frame(1);
     }
     uint64_t before = count.submits;
-    double scene = bench(SCENE);
-    double pan = bench(PAN);
-    double zoom = bench(ZOOM);
-    double hover = bench(HOVER);
-    double stats = bench(STATS);
+    BenchStat scene = bench(SCENE);
+    BenchStat pan = bench(PAN);
+    BenchStat zoom = bench(ZOOM);
+    BenchStat hover = bench(HOVER);
+    BenchStat stats = bench(STATS);
     CHECK(count.submits - before >= 3 * (WARMUP + SAMPLES));
     unsigned long nodes = strtoul(after(json, "\"nodeCount\":"), NULL, 10);
     unsigned long shapes = strtoul(after(json, "\"shapes\":"), NULL, 10);
@@ -244,12 +289,70 @@ static void stage(int from, int copies) {
     CHECK(strspn(digest, "0123456789abcdef") == 16);
     CHECK(nodes == 465ul + 381ul * (copies - 1) && shapes == 311ul * copies);
     printf("%s{\"copies\":%d,\"nodes\":%lu,\"shapes\":%lu,\"digest\":\"%.16s\","
-           "\"clone_ms\":%.6f,\"scene_ms\":%.6f,\"pan_ms\":%.6f,\"zoom_ms\":%.6f,"
+           "\"clone_ms\":%.6f,\"scene_ms\":%.6f,\"scene_p95_ms\":%.6f,"
+           "\"pan_ms\":%.6f,\"pan_p95_ms\":%.6f,\"zoom_ms\":%.6f,\"zoom_p95_ms\":%.6f,"
            "\"hover_ms\":%.6f,\"stats_ms\":%.6f}",
-           copies == 1 ? "" : ",", copies, nodes, shapes, digest, clone_ms, scene, pan, zoom, hover, stats);
+           copies == 1 ? "" : ",", copies, nodes, shapes, digest, clone_ms,
+           scene.p50, scene.p95, pan.p50, pan.p95, zoom.p50, zoom.p95, hover.p50, stats.p50);
 }
 
-int main(void) {
+static void run_phase0_photo(void) {
+    static const uint8_t pinit[] = "{\"sample\":\"photo\",\"qa\":true,\"winW\":1474,\"winH\":1080,\"dpr\":2}";
+    uint32_t bits;
+    double t0 = ms();
+    CALL(handle = bw_open(pinit, sizeof(pinit) - 1));
+    double t1 = ms();
+    CHECK(handle);
+    mount();
+    CALL(bits = bd_init_gpu(handle, 1, 8192));
+    CHECK(bits & 1);
+    CALL(bits = bd_resize(handle, 1474, 1080, 0, 0, 1474, 1080, 2));
+    CHECK(bits & 1);
+    double t2 = ms();
+    frame(1);
+    double t3 = ms();
+    BenchStat scene = bench(SCENE);
+    BenchStat pan = bench(PAN);
+    BenchStat zoom = bench(ZOOM);
+    (void)bench(STATS);
+    unsigned long nodes = strtoul(after(json, "\"nodeCount\":"), NULL, 10);
+
+    double new_2k_ms = rpc("pixel.new_layer", "{\"name\":\"Bench2K\",\"w\":2048,\"h\":2048,\"fill\":\"#5a7896\"}");
+    char id[48], params[220];
+    node_id(after(json, "\"result\":"), id);
+    double edit_total_ms = 0;
+    for (int i = 0; i < 6; i++) {
+        snprintf(params, sizeof(params),
+            "{\"id\":\"%s\",\"kind\":\"photo-filter\",\"params\":{\"preset\":\"cooling-80\",\"density\":0.%d}}",
+            id, i + 1);
+        edit_total_ms += rpc("adjust.add", params);
+    }
+    double f0 = ms();
+    frame(1);
+    double frame_2k_ms = ms() - f0;
+    double undo_total_ms = 0;
+    for (int i = 0; i < 6; i++) {
+        undo_total_ms += rpc("history.undo", "{}");
+    }
+    CALL(bits = bw_close(handle));
+    CHECK(bits == 1);
+    printf(",\"phase0_photo\":{\"nodes\":%lu,\"open_ms\":%.6f,\"first_frame_ms\":%.6f,"
+           "\"scene_ms\":%.6f,\"scene_p95_ms\":%.6f,\"pan_ms\":%.6f,\"pan_p95_ms\":%.6f,"
+           "\"zoom_ms\":%.6f,\"zoom_p95_ms\":%.6f,\"layer_2k_ms\":%.6f,"
+           "\"adj6_total_ms\":%.6f,\"frame_2k_ms\":%.6f,\"undo6_total_ms\":%.6f}",
+           nodes, t1 - t0, t3 - t2, scene.p50, scene.p95, pan.p50, pan.p95,
+           zoom.p50, zoom.p95, new_2k_ms, edit_total_ms, frame_2k_ms, undo_total_ms);
+}
+
+int main(int argc, char **argv) {
+    int phase0 = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--phase0")) phase0 = 1;
+        else {
+            fprintf(stderr, "usage: %s [--phase0]\n", argv[0]);
+            return 2;
+        }
+    }
     static const uint8_t init[] = "{\"sample\":\"fieldnote\",\"qa\":true,\"winW\":1474,\"winH\":1080,\"dpr\":2}";
     CHECK(blood_thread_enter() == 0);
     CALL(bd_host_set_callbacks(&callbacks, &count));
@@ -267,6 +370,13 @@ int main(void) {
     double t3 = ms();
     frame(1);
     double t4 = ms();
+    uint32_t sn = 0;
+    CALL(sn = bd_stats_json(handle, output, sizeof(output) - 1));
+    CHECK(sn && sn < sizeof(output));
+    output[sn] = 0;
+    uint64_t save_reserve = opt_u64(json, "\"saveReserveBytes\":");
+    int is_desktop = opt_bool(json, "\"isDesktop\":");
+    int host_caps_ready = opt_bool(json, "\"hostCapsReady\":");
     double info = rpc("doc.info", "{}");
     CHECK(strstr(json, "\"id\":\"sample-fieldnote\""));
     rpc("tree.get", "{\"depth\":1}");
@@ -274,8 +384,10 @@ int main(void) {
     for (int i = 0; i < 4; i++) p = node_id(p, roots[i]);
     CHECK(!strstr(p, "\"id\":\""));
     printf("{\"runtime\":\"native\",\"samples\":%d,\"open_ms\":%.6f,\"mount_ms\":%.6f,"
-           "\"gpu_resize_ms\":%.6f,\"first_frame_ms\":%.6f,\"info_ms\":%.6f,\"stages\":[",
-           SAMPLES, t1-t0, t2-t1, t3-t2, t4-t3, info);
+           "\"gpu_resize_ms\":%.6f,\"first_frame_ms\":%.6f,\"info_ms\":%.6f,"
+           "\"save_reserve_bytes\":%" PRIu64 ",\"is_desktop\":%s,\"host_caps_ready\":%s,\"stages\":[",
+           SAMPLES, t1-t0, t2-t1, t3-t2, t4-t3, info,
+           save_reserve, is_desktop ? "true" : "false", host_caps_ready ? "true" : "false");
     stage(1, 1);
     stage(1, 10);
     stage(10, 40);
@@ -289,8 +401,20 @@ int main(void) {
     CHECK(strstr(json, "\"kind\":\"photo-filter\""));
     frame(1);
     CHECK(count.opcodes && count.buffers && count.textures && count.presents && count.measures);
+    Counts main_count = count;
     CALL(bits = bw_close(handle));
     CHECK(bits == 1);
+    printf("],\"photo_ms\":%.6f,\"submits\":%" PRIu64 ",\"bdgp_v1\":%" PRIu64 ",\"bdgp_v2\":%" PRIu64
+           ",\"bdgp_bytes\":%" PRIu64 ",\"opcodes\":%" PRIu64 ",\"ubo_bytes\":%" PRIu64
+           ",\"buffers\":%" PRIu64 ",\"buffer_bytes\":%" PRIu64 ",\"textures\":%" PRIu64
+           ",\"texture_bytes\":%" PRIu64 ",\"presents\":%" PRIu64 ",\"bwc2_bytes\":%" PRIu64
+           ",\"measures\":%" PRIu64,
+           photo, main_count.submits, main_count.bdgp_v1, main_count.bdgp_v2,
+           main_count.commands, main_count.opcodes, main_count.uniforms,
+           main_count.buffers, main_count.buffer_bytes, main_count.textures,
+           main_count.texture_bytes, main_count.presents, main_count.canvas_bytes,
+           main_count.measures);
+    if (phase0) run_phase0_photo();
     CALL(bd_host_set_callbacks(NULL, NULL));
     /* Exercise real clock and random defaults after unregistering the host. */
     static const uint8_t empty[] = "{\"sample\":\"blank\"}";
@@ -299,12 +423,6 @@ int main(void) {
     CALL(bits = bw_close(handle));
     CHECK(bits == 1 && blood_last_trap_code() == 0);
     blood_thread_leave();
-    printf("],\"photo_ms\":%.6f,\"submits\":%" PRIu64 ",\"bdgp_bytes\":%" PRIu64
-           ",\"opcodes\":%" PRIu64 ",\"ubo_bytes\":%" PRIu64 ",\"buffers\":%" PRIu64
-           ",\"buffer_bytes\":%" PRIu64 ",\"textures\":%" PRIu64 ",\"texture_bytes\":%" PRIu64
-           ",\"presents\":%" PRIu64 ",\"bwc2_bytes\":%" PRIu64 ",\"measures\":%" PRIu64 "}\n",
-           photo, count.submits, count.commands, count.opcodes, count.uniforms, count.buffers,
-           count.buffer_bytes, count.textures, count.texture_bytes, count.presents,
-           count.canvas_bytes, count.measures);
+    printf(",\"peak_rss_bytes\":%" PRIu64 "}\n", peak_rss_bytes());
     return 0;
 }

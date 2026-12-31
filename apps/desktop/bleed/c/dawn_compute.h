@@ -75,6 +75,63 @@ void     bd_dawn_cmp_pass_set_bg(uint64_t pass, uint32_t group_idx, uint64_t bg)
 void     bd_dawn_cmp_pass_dispatch(uint64_t pass, uint32_t gx, uint32_t gy, uint32_t gz);
 void     bd_dawn_cmp_pass_end(uint64_t pass);
 
+// ---- BDGP v2 explicit-layout compute extensions -----------------------------
+
+#define BD_DAWN_CMP_MAX_BINDINGS      16u
+
+#define BD_DAWN_CMP_KIND_UBO_RING     0u
+#define BD_DAWN_CMP_KIND_BUF          1u
+#define BD_DAWN_CMP_KIND_TEX_VIEW     2u
+#define BD_DAWN_CMP_KIND_STORAGE_TEX  3u
+#define BD_DAWN_CMP_KIND_SAMPLER      4u
+
+// Layout entry flags (bit 0 is shared: HAS_DYNAMIC_OFFSET for UBO_RING/BUF,
+// MULTISAMPLED for TEX_VIEW).
+#define BD_DAWN_CMP_FLAG_DYN_OFFSET   0x01u
+#define BD_DAWN_CMP_FLAG_MULTISAMPLED 0x01u
+#define BD_DAWN_CMP_FLAG_READ_ONLY    0x02u
+#define BD_DAWN_CMP_FLAG_READ_WRITE   0x04u
+#define BD_DAWN_CMP_FLAG_UNIFORM      0x08u
+
+typedef struct BdDawnBindEntry {
+    uint32_t binding;
+    uint32_t kind;   // BD_DAWN_CMP_KIND_*
+    uint64_t handle; // WGPUBuffer, WGPUTextureView, or WGPUSampler
+    uint64_t offset; // buffer offset (bytes)
+    uint64_t size;   // buffer size (bytes)
+} BdDawnBindEntry;
+
+// Creates a validated explicit compute WGPUBindGroupLayout from BDGP op 38
+// 5-byte entries: [binding:u8, kind:u8, dim:u8, sample_or_fmt:u8, flags:u8]*.
+// Rejects count > 16, duplicate bindings, unknown flags/sample types,
+// READ_ONLY|READ_WRITE together, and unsupported/DEPTH24PLUS storage formats.
+uint64_t bd_dawn_cmp_bgl_create(uint64_t inst, uint64_t dev,
+                                const uint8_t *entries, size_t entries_len,
+                                uint8_t *err_out, size_t err_cap,
+                                uint32_t *err_len_out);
+
+// Creates a validated compute pipeline with an explicit WGPUPipelineLayout
+// (never auto layout; rejects pl == 0).
+uint64_t bd_dawn_cmp_pipeline_create_ex(uint64_t inst, uint64_t dev,
+                                        uint64_t pl, uint64_t mod,
+                                        const uint8_t *entry, size_t entry_len,
+                                        uint8_t *err_out, size_t err_cap,
+                                        uint32_t *err_len_out);
+
+// Creates a compute bind group with up to 16 mixed buffer, texture view,
+// storage texture view, and sampler entries.
+uint64_t bd_dawn_cmp_bg_create_ex(uint64_t dev, uint64_t bgl,
+                                  const BdDawnBindEntry *entries, uint32_t count);
+
+// Flat LE byte-packed wrapper over bd_dawn_cmp_bg_create_ex (32 B per entry:
+// [binding:u32, kind:u32, handle:u64, offset:u64, size:u64]).
+uint64_t bd_dawn_cmp_bg_create_packed(uint64_t dev, uint64_t bgl,
+                                      const uint8_t *packed, size_t packed_len);
+
+void     bd_dawn_cmp_pass_set_bg_dyn(uint64_t pass, uint32_t group_idx, uint64_t bg,
+                                     const uint32_t *dyn_offs, size_t dyn_count);
+void     bd_dawn_cmp_pass_dispatch_indirect(uint64_t pass, uint64_t buf, uint64_t offset);
+
 // Waits for all submitted queue work to finish. Returns 1 on success, 0 on error.
 uint32_t bd_dawn_cmp_wait_idle(uint64_t inst, uint64_t dev, uint64_t queue);
 

@@ -4,6 +4,10 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <aclapi.h>
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
+#include <psapi.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -282,3 +286,77 @@ uint32_t bd_os_titlebar_poll(uint64_t ui_host, float *out, size_t cap) {
 void bd_os_titlebar_action(uint64_t ui_host) { (void)ui_host; }
 
 int32_t bd_os_next_open_path(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+
+uint32_t bd_os_menu_set(const uint8_t *json, size_t n) { (void)json; (void)n; return 0u; }
+
+uint32_t bd_os_menu_next(void) { return 0u; }
+
+int32_t bd_os_confirm_handoff(const uint8_t *name, size_t n) { (void)name; (void)n; return -1; }
+
+uint32_t bd_os_mem_info(uint64_t *total_out, uint64_t *avail_out, uint64_t *rss_out) {
+    if (total_out) *total_out = 0u;
+    if (avail_out) *avail_out = 0u;
+    if (rss_out) *rss_out = 0u;
+
+    MEMORYSTATUSEX ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.dwLength = (DWORD)sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms) || ms.ullTotalPhys == 0u) return 0u;
+
+    uint64_t total = (uint64_t)ms.ullTotalPhys;
+    uint64_t avail = (uint64_t)ms.ullAvailPhys;
+    if (avail > total) avail = total;
+
+    uint64_t rss = 0u;
+    // Resolve K32GetProcessMemoryInfo from kernel32.dll so callers do not need psapi.lib.
+    typedef BOOL (WINAPI *GetProcMemFn)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    GetProcMemFn get_mem = k32 ? (GetProcMemFn)(void *)GetProcAddress(k32, "K32GetProcessMemoryInfo") : NULL;
+    if (get_mem) {
+        PROCESS_MEMORY_COUNTERS pmc;
+        memset(&pmc, 0, sizeof(pmc));
+        pmc.cb = (DWORD)sizeof(pmc);
+        if (get_mem(GetCurrentProcess(), &pmc, (DWORD)sizeof(pmc))) {
+            rss = (uint64_t)pmc.WorkingSetSize;
+        }
+    }
+
+    if (total_out) *total_out = total;
+    if (avail_out) *avail_out = avail;
+    if (rss_out) *rss_out = rss;
+    return 1u;
+}
+
+uint32_t bd_os_disk_free(const uint8_t *path, size_t n, uint64_t *free_out, uint64_t *total_out) {
+    if (free_out) *free_out = 0u;
+    if (total_out) *total_out = 0u;
+    if (!path || n == 0u || n > 32768u || memchr(path, 0, n) != NULL) return 0u;
+
+    wchar_t *wpath = wide(path, n);
+    if (!wpath) return 0u;
+
+    ULARGE_INTEGER avail, total, total_free;
+    avail.QuadPart = 0u;
+    total.QuadPart = 0u;
+    total_free.QuadPart = 0u;
+    BOOL ok = GetDiskFreeSpaceExW(wpath, &avail, &total, &total_free);
+    if (!ok && GetLastError() == ERROR_DIRECTORY) {
+        // Match POSIX statvfs when given an existing file path by querying its parent directory.
+        DWORD attrs = GetFileAttributesW(wpath);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+            size_t len = wcslen(wpath);
+            while (len > 0u && wpath[len - 1u] != L'\\' && wpath[len - 1u] != L'/') len--;
+            if (len > 0u) {
+                // Retain the trailing separator (required by GetDiskFreeSpaceExW for drive roots and UNC shares).
+                wpath[len] = L'\0';
+                ok = GetDiskFreeSpaceExW(wpath, &avail, &total, &total_free);
+            }
+        }
+    }
+    free(wpath);
+    if (!ok) return 0u;
+
+    if (free_out) *free_out = (uint64_t)avail.QuadPart;
+    if (total_out) *total_out = (uint64_t)total.QuadPart;
+    return 1u;
+}

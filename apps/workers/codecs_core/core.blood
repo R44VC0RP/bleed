@@ -1,0 +1,2483 @@
+/// Pure sans-I/O `CodecsWorker` engine over `worker_proto.ByteStore` and
+/// `worker_proto.JobSink` (zero FFI, shared by `apps/workers/codecs` and `apps/server`).
+namespace worker_codecs_core
+
+// ---------------------------------------------------------------------------
+// Constants & error helpers
+// ---------------------------------------------------------------------------
+
+priv const CW_MAX_JOBS: u64 = 16u64
+priv const CW_CANCEL_RING: u64 = 16u64
+priv const CW_DEFAULT_PENDING_EMIT_BYTES: u64 = 16_777_216u64 // 16 MiB
+priv const CW_DEFAULT_STAGE_RAM_BYTES: u64 = 67_108_864u64    // 64 MiB
+priv const CW_SCRATCH_FETCH_BATCH: u64 = 16u64                // <= 16 MiB per batch
+priv const CW_MAX_EMPTY_LAYERS_PER_STEP: u64 = 16u64
+priv const CW_MAX_BLOB_ID: u32 = 0x7FFF_FFFFu32
+
+priv fn cw_copy_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 { b.push_bytes(src) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cw_emit_err(job_id: u32, status: u32, code: str, detail: str) needs { worker_proto.JobSink } {
+    let pl = worker_proto.encode_worker_err(status, code, detail)
+    let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, pl.view_of())
+}
+
+priv fn cw_emit_progress(job_id: u32, done: u32, total: u32) -> bool needs { worker_proto.JobSink } {
+    let t = if total == 0u32 { 1u32 } else { total }
+    let d = if done > t { t } else { done }
+    let pl = worker_proto.encode_progress(d, t)
+    worker_proto.JobSink.emit(worker_proto.BDW_EMIT_PROGRESS, job_id, pl.view_of()).is_ok_or_bp()
+}
+
+priv fn cw_psd_err_status(e: codec_psd.PsdError) -> u32 {
+    match e.kind {
+        .Io => if e.code == "psd.io_bad_fd" { worker_proto.WORKER_STATUS_NOT_FOUND } else { worker_proto.WORKER_STATUS_IO },
+        .ReadOnly | .SinkError | .SourceError => worker_proto.WORKER_STATUS_IO,
+        .LimitExceeded => if e.code == "psd.io_quota" { worker_proto.WORKER_STATUS_QUOTA } else { worker_proto.WORKER_STATUS_TOO_LARGE },
+        .DepthLimit | .Overflow => worker_proto.WORKER_STATUS_TOO_LARGE,
+        .BadSignature | .Unsupported | .Truncated | .Malformed
+        | .Compression | .NonFiniteFloat | .InvalidForeign => worker_proto.WORKER_STATUS_BAD_ARG,
+    }
+}
+
+priv fn cw_emit_psd_err(job_id: u32, e: codec_psd.PsdError, sink_status: u32) needs { worker_proto.JobSink } {
+    let st = if (e.kind is .SinkError) && sink_status != 0u32 { sink_status } else { cw_psd_err_status(e) }
+    cw_emit_err(job_id, st, e.code, e.detail)
+}
+
+priv fn cw_pending_cap(max_heap: u64) -> u64 {
+    if max_heap == 0u64 { return CW_DEFAULT_PENDING_EMIT_BYTES }
+    let q = max_heap / 8u64
+    if q < CW_DEFAULT_PENDING_EMIT_BYTES { q } else { CW_DEFAULT_PENDING_EMIT_BYTES }
+}
+
+priv fn cw_stage_ram_cap(max_heap: u64) -> u64 {
+    if max_heap == 0u64 { return CW_DEFAULT_STAGE_RAM_BYTES }
+    let h = max_heap / 2u64
+    if h < CW_DEFAULT_STAGE_RAM_BYTES { h } else { CW_DEFAULT_STAGE_RAM_BYTES }
+}
+
+priv fn cw_clamp_band_ram(requested: u64, max_heap: u64) -> u64 {
+    let base = if requested == 0u64 { codec_psd.PSD_DEFAULT_BAND_RAM_BYTES } else { requested }
+    if max_heap == 0u64 { return base }
+    let cap = max_heap / 4u64
+    let eff = if cap < 65_536u64 { 65_536u64 } else { cap }
+    if base < eff { base } else { eff }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded FIFO post-backpressure emit queue + `TileSink` / `BlobSink` layers
+// ---------------------------------------------------------------------------
+//
+// In `bd-wasm-worker.js`, `bdw_emit(SCRATCH_PUT)` posts the frame to
+// `scratchPort` BEFORE checking `inFlightScratchBytes > backpressureBytes`, so
+// `EmitStatus.Backpressure` means *this frame was accepted; pause before
+// sending more* (matching `EmitStatus.is_ok_or_bp()`). Once `bp_hit` becomes
+// true inside a synchronous `decode_psd_layer` or `inspect_psd` call, later
+// frames from that same call are buffered here in strict FIFO order (up to
+// `max_bytes`, flushing oldest-first if full so WASM RAM stays bounded) and
+// drained on subsequent `bdw_step` calls after the host clears backpressure.
+
+priv struct CwPendingFrame {
+    kind: u32
+    payload: Vec<u8>
+}
+
+priv struct CwEmitQueue {
+    frames: Vec<CwPendingFrame> = []
+    head: u64 = 0u64
+    bytes: u64 = 0u64
+    max_bytes: u64 = CW_DEFAULT_PENDING_EMIT_BYTES
+    bp_hit: bool = false
+    emitted_count: u64 = 0u64
+    last_err_status: u32 = 0u32
+}
+
+priv fn cw_eq_has_pending(q: CwEmitQueue) -> bool {
+    q.head < q.frames.len()
+}
+
+priv fn cw_eq_compact(mut q: CwEmitQueue) {
+    if q.head == 0u64 { return }
+    if q.head >= q.frames.len() {
+        q.frames = []
+        q.head = 0u64
+        q.bytes = 0u64
+        return
+    }
+    if q.head >= 64u64 && q.head * 2u64 >= q.frames.len() {
+        let rem = q.frames.len() - q.head
+        let next: Vec<CwPendingFrame> = Vec.with_capacity(rem)
+        for i in q.head..q.frames.len() {
+            let f = std.mem.replace(mut q.frames[i], CwPendingFrame { kind: 0u32, payload: [] })
+            next.push(move f)
+        }
+        q.frames = move next
+        q.head = 0u64
+    }
+}
+
+priv fn cw_eq_emit_one(
+    mut q: CwEmitQueue,
+    job_id: u32,
+    kind: u32,
+    payload: [u8],
+) -> Result<worker_proto.EmitStatus, str> needs { worker_proto.JobSink } {
+    let st = worker_proto.JobSink.emit(kind, job_id, payload)
+    match st {
+        .Ok => {
+            q.emitted_count = std.u64.saturating_add(q.emitted_count, 1u64)
+            .Ok(.Ok)
+        }
+        .Backpressure => {
+            q.emitted_count = std.u64.saturating_add(q.emitted_count, 1u64)
+            q.bp_hit = true
+            .Ok(.Backpressure)
+        }
+        .TooLarge => {
+            q.last_err_status = worker_proto.WORKER_STATUS_TOO_LARGE
+            .Err("host sink reported frame too large")
+        }
+        .Err => {
+            q.last_err_status = worker_proto.WORKER_STATUS_IO
+            .Err("host sink rejected frame")
+        }
+    }
+}
+
+priv fn cw_eq_send(
+    mut q: CwEmitQueue,
+    job_id: u32,
+    kind: u32,
+    move payload: Vec<u8>,
+) -> Result<worker_proto.EmitStatus, str> needs { worker_proto.JobSink } {
+    let flen = payload.len()
+    if !q.bp_hit && !cw_eq_has_pending(q) {
+        return cw_eq_emit_one(mut q, job_id, kind, payload.view_of())
+    }
+    // Preserve strict FIFO order while keeping queued RAM <= max_bytes.
+    while cw_eq_has_pending(q) && std.u64.saturating_add(q.bytes, flen) > q.max_bytes {
+        let old = std.mem.replace(mut q.frames[q.head], CwPendingFrame { kind: 0u32, payload: [] })
+        q.head += 1u64
+        q.bytes = std.u64.saturating_sub(q.bytes, old.payload.len())
+        let _ = cw_eq_emit_one(mut q, job_id, old.kind, old.payload.view_of())?
+    }
+    cw_eq_compact(mut q)
+    if std.u64.saturating_add(q.bytes, flen) <= q.max_bytes {
+        q.frames.push(CwPendingFrame { kind, payload: move payload })
+        q.bytes += flen
+        return .Ok(.Backpressure)
+    }
+    // Single frame larger than max_bytes (only possible under tiny max_heap_bytes).
+    cw_eq_emit_one(mut q, job_id, kind, payload.view_of())
+}
+
+/// Drains queued frames; returns `.Ok(true)` when empty and unpressured, or
+/// `.Ok(false)` when `Backpressure` was hit (caller yields `BDW_STEP_MORE`).
+priv fn cw_eq_drain(mut q: CwEmitQueue, job_id: u32) -> Result<bool, str> needs { worker_proto.JobSink } {
+    q.bp_hit = false
+    while q.head < q.frames.len() {
+        let f = std.mem.replace(mut q.frames[q.head], CwPendingFrame { kind: 0u32, payload: [] })
+        q.head += 1u64
+        q.bytes = std.u64.saturating_sub(q.bytes, f.payload.len())
+        let st = cw_eq_emit_one(mut q, job_id, f.kind, f.payload.view_of())?
+        if st is .Backpressure {
+            cw_eq_compact(mut q)
+            return .Ok(false)
+        }
+    }
+    cw_eq_compact(mut q)
+    .Ok(true)
+}
+
+/// Same `ScratchPut` wire encoding as `codec_psd.JobSinkTileLayer(job_id)`,
+/// extended with bounded FIFO queueing after `EmitStatus.Backpressure`.
+priv layer CwTileSinkLayer(job_id: u32, qh: u64): codec_psd.TileSink needs { worker_proto.JobSink } {
+    fn put_tile(hdr: worker_proto.ScratchPutHdr, bdt2: [u8]) -> Result<worker_proto.EmitStatus, str> {
+        let .Ok(frame) = worker_proto.encode_scratch_put(hdr, bdt2) else {
+            return .Err("failed to encode ScratchPut frame")
+        }
+        let .Some(q) = std.hot.try_box_take<CwEmitQueue>(qh) else {
+            return .Err("emit queue closed")
+        }
+        let r = cw_eq_send(mut q, job_id, worker_proto.BDW_EMIT_SCRATCH_PUT, move frame)
+        let _ = std.hot.try_box_put<CwEmitQueue>(qh, move q)
+        r
+    }
+}
+
+priv struct CwOpenBlob {
+    id: u32
+    kind: u8
+    expected: u64
+    written: u64 = 0u64
+    chunks_sent: u32 = 0u32
+    buf: std.bytes.Bytes
+}
+
+priv struct CwBlobSinkState {
+    job_id: u32
+    next_id: u32 = 1u32
+    pending: Vec<CwOpenBlob> = []
+    committed: Vec<worker_proto.PsdBlobEntry> = []
+    queue: CwEmitQueue
+}
+
+priv fn cw_find_open_blob(st: CwBlobSinkState, id: u64) -> Option<u64> {
+    if id == 0u64 || id > CW_MAX_BLOB_ID.to_u64() { return .None }
+    let id32 = id.to_u32()
+    for i in 0u64..st.pending.len() {
+        if st.pending[i].id == id32 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cw_emit_blob_chunk(
+    mut q: CwEmitQueue,
+    job_id: u32,
+    blob_id: u32,
+    chunk_idx: u32,
+    data: [u8],
+) -> Result<(), str> needs { worker_proto.JobSink } {
+    if data.len() == 0u64 { return .Ok(()) }
+    if blob_id > CW_MAX_BLOB_ID || chunk_idx > CW_MAX_BLOB_ID {
+        return .Err("passthrough blob index overflow")
+    }
+    let hdr = worker_proto.ScratchPutHdr {
+        surface_tag: worker_proto.PSD_BLOB_SURFACE_TAG,
+        mip: 0u8,
+        fmt: doc.PixelFormat.Mask8.to_u8(),
+        flags: worker_proto.SCRATCH_FLAG_BLOB_CHUNK,
+        tx: blob_id.to_i32(),
+        ty: chunk_idx.to_i32(),
+    }
+    let .Ok(frame) = worker_proto.encode_scratch_put(hdr, data) else {
+        return .Err("failed to encode passthrough blob ScratchPut")
+    }
+    let _ = cw_eq_send(mut q, job_id, worker_proto.BDW_EMIT_SCRATCH_PUT, move frame)?
+    .Ok(())
+}
+
+/// Streams `> 4 KiB` passthrough blobs into 1 MiB `BDW_EMIT_SCRATCH_PUT` chunks.
+/// Blobs `<= 1 MiB` stay buffered until `commit_blob` so aborts and SHA-256
+/// duplicates emit zero orphan scratch records; larger blobs stream in 1 MiB RAM.
+priv layer CwBlobSinkLayer(bh: u64): codec_psd.BlobSink needs { worker_proto.JobSink } {
+    fn begin_blob(kind: u8, total_len: u64) -> Result<u64, str> {
+        let .Some(st) = std.hot.try_box_take<CwBlobSinkState>(bh) else {
+            return .Err("blob sink closed")
+        }
+        if st.next_id > CW_MAX_BLOB_ID || st.committed.len() >= worker_proto.W3_MAX_PSD_BLOBS {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Err("passthrough blob count limit exceeded")
+        }
+        let max_chunks = worker_proto.W3_MAX_PSD_BLOB_CHUNKS
+        let max_blob = std.u64.saturating_mul(max_chunks, worker_proto.PSD_BLOB_CHUNK_BYTES)
+        if total_len > max_blob {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Err("passthrough blob exceeds chunk limit")
+        }
+        let id = st.next_id
+        st.next_id = id + 1u32
+        let cap = if total_len < worker_proto.PSD_BLOB_CHUNK_BYTES { total_len } else { worker_proto.PSD_BLOB_CHUNK_BYTES }
+        let reserve = codec_io.capped_reserve(cap, 1u64)
+        st.pending.push(CwOpenBlob { id, kind, expected: total_len, buf: std.bytes.Bytes.with_capacity(reserve) })
+        let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+        .Ok(id.to_u64())
+    }
+
+    fn write_blob_chunk(blob_id: u64, offset: u64, data: [u8]) -> Result<(), str> {
+        let .Some(st) = std.hot.try_box_take<CwBlobSinkState>(bh) else {
+            return .Err("blob sink closed")
+        }
+        let .Some(idx) = cw_find_open_blob(st, blob_id) else {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Err("unknown pending blob_id")
+        }
+        if offset != st.pending[idx].written {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Err("non-sequential passthrough blob chunk offset")
+        }
+        let end = std.u64.checked_add(offset, data.len()) catch {
+            _ => {
+                let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+                return .Err("passthrough blob offset overflow")
+            }
+        }
+        if end > st.pending[idx].expected {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Err("passthrough blob exceeds declared length")
+        }
+        let chunk_cap = worker_proto.PSD_BLOB_CHUNK_BYTES
+        let pos = 0u64
+        let job_id = st.job_id
+        let err_msg: Option<str> = .None
+        while pos < data.len() {
+            let cur_len = st.pending[idx].buf.len()
+            let room = chunk_cap - cur_len
+            let rem = data.len() - pos
+            let take = if rem < room { rem } else { room }
+            st.pending[idx].buf.push_bytes(data[pos..pos + take])
+            pos += take
+            st.pending[idx].written += take
+            // Flush a full 1 MiB chunk immediately only when more bytes remain.
+            if st.pending[idx].buf.len() == chunk_cap && st.pending[idx].written < st.pending[idx].expected {
+                let out = std.mem.replace(mut st.pending[idx].buf, std.bytes.Bytes.with_capacity(65_536u64))
+                let bid = st.pending[idx].id
+                let cidx = st.pending[idx].chunks_sent
+                match cw_emit_blob_chunk(mut st.queue, job_id, bid, cidx, out.view_of()) {
+                    .Ok(()) => { st.pending[idx].chunks_sent = cidx + 1u32 }
+                    .Err(m) => { err_msg = .Some(m); break }
+                }
+            }
+        }
+        let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+        match err_msg {
+            .Some(m) => .Err(m),
+            .None => .Ok(()),
+        }
+    }
+
+    fn commit_blob(blob_id: u64, sha256_hex: str, total_len: u64) -> Result<(), str> {
+        let .Some(st) = std.hot.try_box_take<CwBlobSinkState>(bh) else {
+            return .Err("blob sink closed")
+        }
+        let .Some(idx) = cw_find_open_blob(st, blob_id) else {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Err("unknown pending blob_id on commit")
+        }
+        let p = st.pending.swap_remove(idx) catch {
+            _ => {
+                let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+                return .Err("failed to remove pending blob")
+            }
+        }
+        if !codec_psd.is_valid_sha256_hex(sha256_hex) {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Err("invalid SHA-256 hex for passthrough blob")
+        }
+        if p.written != total_len || p.expected != total_len {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Err("passthrough blob length mismatch on commit")
+        }
+        // Deduplicate by SHA-256.
+        let dup = false
+        for i in 0u64..st.committed.len() {
+            if st.committed[i].sha256_hex == sha256_hex { dup = true; break }
+        }
+        if dup {
+            let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+            return .Ok(())
+        }
+        let chunks = p.chunks_sent
+        if p.buf.len() > 0u64 {
+            let job_id = st.job_id
+            if cw_emit_blob_chunk(mut st.queue, job_id, p.id, chunks, p.buf.view_of()) is .Err(m) {
+                let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+                return .Err(m)
+            }
+            chunks += 1u32
+        }
+        st.committed.push(worker_proto.PsdBlobEntry {
+            blob_id: p.id,
+            kind: p.kind,
+            sha256_hex: sha256_hex.clone(),
+            byte_len: total_len,
+            chunk_count: chunks,
+            chunk_bytes: worker_proto.PSD_BLOB_CHUNK_BYTES.to_u32(),
+        })
+        let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+        .Ok(())
+    }
+
+    fn abort_blob(blob_id: u64) {
+        let .Some(st) = std.hot.try_box_take<CwBlobSinkState>(bh) else { return }
+        if cw_find_open_blob(st, blob_id) is .Some(idx) {
+            let _ = st.pending.swap_remove(idx) catch { _ => CwOpenBlob { id: 0u32, kind: 0u8, expected: 0u64, buf: std.bytes.Bytes.new() } }
+        }
+        let _ = std.hot.try_box_put<CwBlobSinkState>(bh, move st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staged `TileSource` & `BlobSource` for `OP_CODECS_PSD_WRITE`
+// ---------------------------------------------------------------------------
+
+priv struct CwStagedRec {
+    scratch_id: u64
+    /// When `in_file == true`, bytes live in `scratch_file_id` at `[offset..offset+len]`.
+    in_file: bool = false
+    offset: u64 = 0u64
+    len: u64 = 0u64
+    data: Vec<u8> = []
+}
+
+priv struct CwWriteSources {
+    scratch_file_id: u32
+    tiles: Vec<worker_proto.PsdWriteTileRef>
+    blobs: Vec<worker_proto.PsdWriteBlobRef>
+    recs: Vec<CwStagedRec>
+}
+
+priv fn cw_find_rec(recs: [CwStagedRec], scratch_id: u64) -> Option<u64> {
+    for i in 0u64..recs.len() {
+        if recs[i].scratch_id == scratch_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cw_read_rec_all(src: CwWriteSources, scratch_id: u64) -> Result<Vec<u8>, str> needs { worker_proto.ByteStore } {
+    let .Some(ri) = cw_find_rec(src.recs.view_of(), scratch_id) else {
+        return .Err("missing staged scratch record")
+    }
+    if !src.recs[ri].in_file {
+        return .Ok(cw_copy_vec(src.recs[ri].data.view_of()))
+    }
+    let n = src.recs[ri].len
+    let off = src.recs[ri].offset
+    let out = Vec.zeroed_u8(n)
+    if n > 0u64 {
+        let sl = out.slice_mut(0u64, n)
+        if worker_proto.read_exact_at(src.scratch_file_id, off, mut sl) is .Err(_) {
+            return .Err("failed reading staged scratch tile from scratch_file_id")
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn cw_read_rec_slice(
+    src: CwWriteSources,
+    ri: u64,
+    local_off: u64,
+    mut dst: [u8],
+) -> Result<u64, str> needs { worker_proto.ByteStore } {
+    let rlen = src.recs[ri].len
+    if local_off >= rlen || dst.len() == 0u64 { return .Ok(0u64) }
+    let avail = rlen - local_off
+    let take = if dst.len() < avail { dst.len() } else { avail }
+    if !src.recs[ri].in_file {
+        let _ = std.slice.copy_bytes(mut dst[0u64..take], src.recs[ri].data.view_of()[local_off..local_off + take])
+        return .Ok(take)
+    }
+    let foff = std.u64.checked_add(src.recs[ri].offset, local_off) catch {
+        _ => return .Err("staged blob offset overflow")
+    }
+    if worker_proto.read_exact_at(src.scratch_file_id, foff, mut dst[0u64..take]) is .Err(_) {
+        return .Err("failed reading staged blob chunk from scratch_file_id")
+    }
+    .Ok(take)
+}
+
+priv layer CwTileSourceLayer(sh: u64): codec_psd.TileSource needs { worker_proto.ByteStore } {
+    fn get_tile(surface_tag: u32, tx: i32, ty: i32) -> Result<Option<Vec<u8>>, str> {
+        let .Some(src) = std.hot.try_box_take<CwWriteSources>(sh) else {
+            return .Err("tile source closed")
+        }
+        let found: Option<worker_proto.PsdWriteTileRef> = .None
+        for i in 0u64..src.tiles.len() {
+            let t = src.tiles[i]
+            if t.surface_tag == surface_tag && t.tx == tx && t.ty == ty {
+                found = .Some(t)
+                break
+            }
+        }
+        let res: Result<Option<Vec<u8>>, str> = match found {
+            .None => .Ok(.None),
+            .Some(t) => {
+                if t.file_id != 0u32 {
+                    let n = t.byte_len.to_u64()
+                    let buf = Vec.zeroed_u8(n)
+                    let sl = buf.slice_mut(0u64, n)
+                    match worker_proto.read_exact_at(t.file_id, t.file_offset, mut sl) {
+                        .Ok(()) => .Ok(.Some(move buf)),
+                        .Err(_) => .Err("failed reading tile from ByteStore"),
+                    }
+                } else {
+                    match cw_read_rec_all(src, t.scratch_id) {
+                        .Ok(b) => .Ok(.Some(move b)),
+                        .Err(m) => .Err(m),
+                    }
+                }
+            }
+        }
+        let _ = std.hot.try_box_put<CwWriteSources>(sh, move src)
+        res
+    }
+}
+
+priv layer CwBlobSourceLayer(sh: u64): codec_psd.BlobSource needs { worker_proto.ByteStore } {
+    fn blob_len(sha256_hex: str) -> Result<Option<u64>, str> {
+        let .Some(src) = std.hot.try_box_take<CwWriteSources>(sh) else {
+            return .Err("blob source closed")
+        }
+        let out: Option<u64> = .None
+        for i in 0u64..src.blobs.len() {
+            if src.blobs[i].sha256_hex == sha256_hex {
+                out = .Some(src.blobs[i].byte_len)
+                break
+            }
+        }
+        let _ = std.hot.try_box_put<CwWriteSources>(sh, move src)
+        .Ok(out)
+    }
+
+    fn read_blob_at(sha256_hex: str, offset: u64, mut dst: [u8]) -> Result<u64, str> {
+        let .Some(src) = std.hot.try_box_take<CwWriteSources>(sh) else {
+            return .Err("blob source closed")
+        }
+        let bi_opt: Option<u64> = .None
+        for i in 0u64..src.blobs.len() {
+            if src.blobs[i].sha256_hex == sha256_hex { bi_opt = .Some(i); break }
+        }
+        let .Some(bi) = bi_opt else {
+            let _ = std.hot.try_box_put<CwWriteSources>(sh, move src)
+            return .Err("passthrough blob not found")
+        }
+        let total = src.blobs[bi].byte_len
+        if offset >= total || dst.len() == 0u64 {
+            let _ = std.hot.try_box_put<CwWriteSources>(sh, move src)
+            return .Ok(0u64)
+        }
+        let avail = total - offset
+        let want = if dst.len() < avail { dst.len() } else { avail }
+        if src.blobs[bi].file_id != 0u32 {
+            let fid = src.blobs[bi].file_id
+            let foff = std.u64.checked_add(src.blobs[bi].file_offset, offset) catch {
+                _ => {
+                    let _ = std.hot.try_box_put<CwWriteSources>(sh, move src)
+                    return .Err("passthrough blob file offset overflow")
+                }
+            }
+            let r = worker_proto.read_exact_at(fid, foff, mut dst[0u64..want])
+            let _ = std.hot.try_box_put<CwWriteSources>(sh, move src)
+            return match r {
+                .Ok(()) => .Ok(want),
+                .Err(_) => .Err("failed reading passthrough blob from ByteStore"),
+            }
+        }
+        // Concatenate across staged scratch chunks.
+        let cur_off = 0u64
+        let done = 0u64
+        let err: Option<str> = .None
+        let cc = src.blobs[bi].chunk_scratch_ids.len()
+        for ci in 0u64..cc {
+            if done >= want { break }
+            let sid = src.blobs[bi].chunk_scratch_ids[ci]
+            let .Some(ri) = cw_find_rec(src.recs.view_of(), sid) else {
+                err = .Some("missing staged passthrough blob chunk")
+                break
+            }
+            let clen = src.recs[ri].len
+            let cend = std.u64.saturating_add(cur_off, clen)
+            let target = offset + done
+            if target >= cur_off && target < cend {
+                let local = target - cur_off
+                match cw_read_rec_slice(src, ri, local, mut dst[done..want]) {
+                    .Ok(got) => {
+                        if got == 0u64 { break }
+                        done += got
+                    }
+                    .Err(m) => { err = .Some(m); break }
+                }
+            }
+            cur_off = cend
+        }
+        let _ = std.hot.try_box_put<CwWriteSources>(sh, move src)
+        match err {
+            .Some(m) => .Err(m),
+            .None => .Ok(done),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire <-> `codec_psd` conversions
+// ---------------------------------------------------------------------------
+
+priv fn cw_make_read_opts(req: worker_proto.PsdReadReq, max_heap: u64) -> codec_psd.PsdReadOptions {
+    let opts = if (req.flags & worker_proto.PSD_READ_FLAG_DESKTOP_LIMITS) != 0u32 {
+        codec_psd.PsdReadOptions.desktop()
+    } else {
+        codec_psd.PsdReadOptions.browser()
+    }
+    opts.scratch_file_id = if req.scratch_file_id != 0u32 { .Some(req.scratch_file_id) } else { .None }
+    opts.storage_free_bytes = req.storage_free_bytes
+    opts.decode_layers = (req.flags & worker_proto.PSD_READ_FLAG_DECODE_LAYERS) != 0u32
+    opts.unmatte_composite = (req.flags & worker_proto.PSD_READ_FLAG_UNMATTE_COMPOSITE) != 0u32
+    opts.emit_default_solid_tiles = (req.flags & worker_proto.PSD_READ_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+    opts.retain_foreign = (req.flags & worker_proto.PSD_READ_FLAG_RETAIN_FOREIGN) != 0u32
+    opts.strict_groups = (req.flags & worker_proto.PSD_READ_FLAG_STRICT_GROUPS) != 0u32
+    opts.enforce_channel_ratio = (req.flags & worker_proto.PSD_READ_FLAG_ENFORCE_RATIO) != 0u32
+    opts.composite_mode = match req.composite_mode {
+        1u8 => .Always,
+        2u8 => .Never,
+        _ => .Auto,
+    }
+    opts.float_sanitize = match req.float_sanitize {
+        1u8 => .ClampNonFinite,
+        2u8 => .Preserve,
+        3u8 => .Reject,
+        _ => .ZeroNonFinite,
+    }
+    opts.bdt_codec = match req.bdt_codec {
+        0u8 => .Raw,
+        2u8 => .DeflateRaw,
+        4u8 => .Zstd,
+        _ => .Lz4Block,
+    }
+    opts.max_foreign_blocks = if req.max_foreign_blocks == 0u32 {
+        doc.MAX_FOREIGN_BLOCKS
+    } else {
+        req.max_foreign_blocks.to_u64()
+    }
+    opts.band_ram_bytes = cw_clamp_band_ram(req.band_ram_bytes, max_heap)
+    opts
+}
+
+priv fn cw_role_to_u8(r: codec_psd.PsdSurfaceRole) -> u8 {
+    match r {
+        .LayerColor => 0u8,
+        .LayerAlpha => 1u8,
+        .LayerMask => 2u8,
+        .LayerRealMask => 3u8,
+        .LayerPlate => 4u8,
+        .CompositeColor => 5u8,
+        .CompositeAlpha => 6u8,
+        .CompositePlate => 7u8,
+        .ExtraChannel => 8u8,
+    }
+}
+
+priv fn cw_role_from_u8(v: u8) -> codec_psd.PsdSurfaceRole {
+    match v {
+        1u8 => .LayerAlpha,
+        2u8 => .LayerMask,
+        3u8 => .LayerRealMask,
+        4u8 => .LayerPlate,
+        5u8 => .CompositeColor,
+        6u8 => .CompositeAlpha,
+        7u8 => .CompositePlate,
+        8u8 => .ExtraChannel,
+        _ => .LayerColor,
+    }
+}
+
+priv fn cw_comp_from_u8(v: u8) -> codec_psd.PsdCompression {
+    match v {
+        0u8 => .Raw,
+        2u8 => .Zip,
+        3u8 => .ZipPredict,
+        _ => .Rle,
+    }
+}
+
+priv fn cw_lis_to_u8(s: codec_psd.LayerInfoSource) -> u8 {
+    match s {
+        .None => 0u8,
+        .Section4 => 1u8,
+        .Layr => 2u8,
+        .Lr16 => 3u8,
+        .Lr32 => 4u8,
+    }
+}
+
+priv fn cw_knockout_to_u8(k: doc.Knockout) -> u8 {
+    match k { .None => 0u8, .Shallow => 1u8, .Deep => 2u8 }
+}
+
+priv fn cw_knockout_from_u8(v: u8) -> doc.Knockout {
+    match v { 1u8 => .Shallow, 2u8 => .Deep, _ => .None }
+}
+
+priv fn cw_mask_to_wire(m: codec_psd.PsdMaskRect) -> worker_proto.PsdMaskWire {
+    worker_proto.PsdMaskWire {
+        top: m.rect.top, left: m.rect.left, bottom: m.rect.bottom, right: m.rect.right,
+        default_color: m.default_color, flags: m.flags,
+    }
+}
+
+priv fn cw_mask_from_wire(m: worker_proto.PsdMaskWire) -> codec_psd.PsdMaskRect {
+    codec_psd.PsdMaskRect {
+        rect: codec_psd.PsdRect { top: m.top, left: m.left, bottom: m.bottom, right: m.right },
+        default_color: m.default_color,
+        flags: m.flags,
+    }
+}
+
+priv fn cw_layer_to_wire(d: codec_psd.PsdDocument, idx: u64) -> worker_proto.PsdLayerWire {
+    let l = d.layers[idx]
+    let fl: u16 = 0u16
+    if l.visible { fl = fl | worker_proto.PSD_LW_VISIBLE }
+    if l.clipped { fl = fl | worker_proto.PSD_LW_CLIPPED }
+    if l.has_transparency { fl = fl | worker_proto.PSD_LW_HAS_TRANSPARENCY }
+    if l.transparency_protected { fl = fl | worker_proto.PSD_LW_TRANS_PROTECTED }
+    if l.pixel_data_irrelevant { fl = fl | worker_proto.PSD_LW_PIXEL_IRRELEVANT }
+    if l.has_fill_opacity { fl = fl | worker_proto.PSD_LW_HAS_FILL_OPACITY }
+    if l.transparency_shapes_layer { fl = fl | worker_proto.PSD_LW_TSLY }
+    if l.blend_clipped { fl = fl | worker_proto.PSD_LW_CLBL }
+    if l.blend_interior_fx { fl = fl | worker_proto.PSD_LW_INFX }
+    if l.layer_mask_hides_fx { fl = fl | worker_proto.PSD_LW_LMGM }
+    if l.vector_mask_hides_fx { fl = fl | worker_proto.PSD_LW_VMGM }
+    let lid = match l.layer_id {
+        .Some(v) => { fl = fl | worker_proto.PSD_LW_HAS_LAYER_ID; v }
+        .None => 0u32,
+    }
+    let dk: u8 = 0u8
+    let dbm: u8 = 0u8
+    if l.divider is .Some(div) {
+        fl = fl | worker_proto.PSD_LW_HAS_DIVIDER
+        dk = div.kind.to_u32().to_u8()
+        if div.has_blend {
+            fl = fl | worker_proto.PSD_LW_DIVIDER_HAS_BLEND
+            let bm = div.blend_mode.to_u32()
+            dbm = if bm <= 27u32 { bm.to_u8() } else { 0u8 }
+        }
+    }
+    let mp: Option<worker_proto.PsdMaskWire> = match l.mask.primary {
+        .Some(m) => { fl = fl | worker_proto.PSD_LW_HAS_MASK; .Some(cw_mask_to_wire(m)) }
+        .None => .None,
+    }
+    let mr: Option<worker_proto.PsdMaskWire> = match l.mask.real {
+        .Some(m) => { fl = fl | worker_proto.PSD_LW_HAS_REAL_MASK; .Some(cw_mask_to_wire(m)) }
+        .None => .None,
+    }
+    let mpb = l.mask.params.param_bits() & 0x0Fu8
+    let uf = if std.f64.is_finite(l.mask.params.user_feather) { l.mask.params.user_feather } else { 0.0 }
+    let vf = if std.f64.is_finite(l.mask.params.vec_feather) { l.mask.params.vec_feather } else { 0.0 }
+    let pc = if l.plate_surface_tags.len() < worker_proto.W3_MAX_PSD_PLATES { l.plate_surface_tags.len() } else { worker_proto.W3_MAX_PSD_PLATES }
+    let plates: Vec<u32> = Vec.with_capacity(pc)
+    for i in 0u64..pc { plates.push(l.plate_surface_tags[i]) }
+    let brc = if l.blend_ranges.len() < worker_proto.W3_MAX_PSD_BLEND_RANGES { l.blend_ranges.len() } else { worker_proto.W3_MAX_PSD_BLEND_RANGES }
+    let brs: Vec<[u8; 8]> = Vec.with_capacity(brc)
+    for i in 0u64..brc {
+        let r = l.blend_ranges[i]
+        brs.push([r.src[0u64], r.src[1u64], r.src[2u64], r.src[3u64], r.dst[0u64], r.dst[1u64], r.dst[2u64], r.dst[3u64]])
+    }
+    let parent_idx = if idx < d.groups.parent_of.len() { d.groups.parent_of[idx] } else { -1i32 }
+    let depth_u32 = if idx < d.groups.depth_of.len() { d.groups.depth_of[idx] } else { 0u32 }
+    let depth = if depth_u32 > 65_535u32 { 65_535u16 } else { depth_u32.to_u16() }
+    let bm = l.blend_mode.to_u32()
+    worker_proto.PsdLayerWire {
+        layer_idx: idx.to_u32(),
+        node_id: l.node_id,
+        node_rev: l.node_rev,
+        top: l.rect.top,
+        left: l.rect.left,
+        bottom: l.rect.bottom,
+        right: l.rect.right,
+        name: worker_proto.w3_trunc_utf8(l.name, worker_proto.W3_MAX_PSD_NAME_BYTES),
+        blend_mode: if bm <= 27u32 { bm.to_u8() } else { 1u8 },
+        opacity: l.opacity,
+        fill_opacity: l.fill_opacity,
+        flags: fl,
+        knockout: cw_knockout_to_u8(l.knockout),
+        color_label: l.color_label.to_u16(),
+        locks_bits: l.locks.normalized().bits,
+        layer_id: lid,
+        divider_kind: dk,
+        divider_blend_mode: dbm,
+        parent_idx,
+        depth,
+        surface_tag: l.surface_tag,
+        alpha_surface_tag: l.alpha_surface_tag,
+        mask_surface_tag: l.mask_surface_tag,
+        real_mask_surface_tag: l.real_mask_surface_tag,
+        plate_surface_tags: move plates,
+        mask_primary: mp,
+        mask_real: mr,
+        mask_param_bits: mpb,
+        user_density: l.mask.params.user_density,
+        user_feather: uf,
+        vec_density: l.mask.params.vec_density,
+        vec_feather: vf,
+        blend_ranges: move brs,
+    }
+}
+
+priv fn cw_clamp_issue(it: doc.ImportIssue) -> doc.ImportIssue {
+    let ac = if it.args.len() < worker_proto.W3_MAX_ISSUE_ARGS { it.args.len() } else { worker_proto.W3_MAX_ISSUE_ARGS }
+    let args: Vec<str> = Vec.with_capacity(ac)
+    for i in 0u64..ac { args.push(worker_proto.w3_trunc_utf8(it.args[i], 256u64)) }
+    let nc = if it.nodes.len() < worker_proto.W3_MAX_ISSUE_NODES { it.nodes.len() } else { worker_proto.W3_MAX_ISSUE_NODES }
+    let nodes: Vec<geom.NodeId> = Vec.with_capacity(nc)
+    for i in 0u64..nc { nodes.push(it.nodes[i]) }
+    doc.ImportIssue {
+        severity: it.severity,
+        code: worker_proto.w3_trunc_utf8(it.code, 128u64),
+        block_tag: worker_proto.w3_trunc_utf8(it.block_tag, 32u64),
+        path: worker_proto.w3_trunc_utf8(it.path, 512u64),
+        args: move args,
+        nodes: move nodes,
+        count: it.count,
+    }
+}
+
+/// Stamps `NodeId(0, idx + 1)` on every layer (`W3.3b` invariant) BEFORE
+/// `codec_psd.collect_all_foreign_blocks` runs.
+priv fn cw_stamp_placeholder_node_ids(mut d: codec_psd.PsdDocument) {
+    for i in 0u64..d.layers.len() {
+        d.layers[i].node_id = worker_proto.psd_placeholder_node_id(i)
+    }
+}
+
+/// Collects and `RED-18`-filters all foreign blocks (never emits `rules.json`).
+priv fn cw_collect_safe_foreign(
+    d: codec_psd.PsdDocument,
+    mut dropped_blocks: u64,
+    mut dropped_bytes: u64,
+) -> Vec<doc.ForeignBlock> {
+    let all = codec_psd.collect_all_foreign_blocks(d)
+    let out: Vec<doc.ForeignBlock> = Vec.with_capacity(all.len())
+    for i in 0u64..all.len() {
+        let fb = std.mem.replace(mut all[i], doc.ForeignBlock {})
+        if codec_psd.is_red18_forbidden_name(fb.name) {
+            dropped_blocks = std.u64.saturating_add(dropped_blocks, 1u64)
+            dropped_bytes = std.u64.saturating_add(dropped_bytes, fb.byte_len)
+            continue
+        }
+        if fb.blob_hash.len() > 0u64 && !codec_psd.is_valid_sha256_hex(fb.blob_hash) {
+            dropped_blocks = std.u64.saturating_add(dropped_blocks, 1u64)
+            dropped_bytes = std.u64.saturating_add(dropped_bytes, fb.byte_len)
+            continue
+        }
+        if fb.inline_bytes.len() > doc.MAX_FOREIGN_INLINE_BYTES || out.len() >= doc.MAX_FOREIGN_BLOCKS {
+            dropped_blocks = std.u64.saturating_add(dropped_blocks, 1u64)
+            dropped_bytes = std.u64.saturating_add(dropped_bytes, fb.byte_len)
+            continue
+        }
+        fb.sig4 = worker_proto.w3_trunc_utf8(fb.sig4, 8u64)
+        fb.key4 = worker_proto.w3_trunc_utf8(fb.key4, 8u64)
+        fb.name = worker_proto.w3_trunc_utf8(fb.name, 512u64)
+        out.push(move fb)
+    }
+    out
+}
+
+priv fn cw_build_doc_res_base(
+    d: codec_psd.PsdDocument,
+    is_inspect: bool,
+    composite_decoded: bool,
+    used_scratch: bool,
+    total_emitted_tiles: u64,
+    move blobs: Vec<worker_proto.PsdBlobEntry>,
+    dropped_blocks: u64,
+    dropped_bytes: u64,
+    foreign_total: u32,
+) -> Result<worker_proto.PsdDocRes, str> {
+    if d.layers.len() > worker_proto.W3_MAX_PSD_LAYERS {
+        return .Err("layer count exceeds wire limit")
+    }
+    if d.surfaces.len() > worker_proto.W3_MAX_PSD_SURFACES {
+        return .Err("surface count exceeds wire limit")
+    }
+    let fl: u32 = 0u32
+    if is_inspect { fl = fl | worker_proto.PSD_DOC_FLAG_IS_INSPECT }
+    if d.has_real_merged_data { fl = fl | worker_proto.PSD_DOC_FLAG_HAS_REAL_MERGED }
+    if d.has_merged_transparency || d.composite_has_merged_alpha { fl = fl | worker_proto.PSD_DOC_FLAG_HAS_MERGED_TRANS }
+    if d.has_composite_section { fl = fl | worker_proto.PSD_DOC_FLAG_HAS_COMPOSITE }
+    if composite_decoded { fl = fl | worker_proto.PSD_DOC_FLAG_COMPOSITE_DECODED }
+    if d.groups.unbalanced { fl = fl | worker_proto.PSD_DOC_FLAG_GROUPS_UNBALANCED }
+    if used_scratch { fl = fl | worker_proto.PSD_DOC_FLAG_USED_SCRATCH }
+    let icc_off = 0u64
+    let icc_len = 0u64
+    if d.icc_span is .Some(sp) {
+        fl = fl | worker_proto.PSD_DOC_FLAG_HAS_ICC
+        icc_off = sp.data_offset
+        icc_len = sp.data_len
+    }
+    let idx_cnt = match d.indexed_count {
+        .Some(v) => { fl = fl | worker_proto.PSD_DOC_FLAG_HAS_INDEXED_COUNT; v }
+        .None => 0u16,
+    }
+    let pal = if d.indexed_rgb_planar.len() == 768u64 { cw_copy_vec(d.indexed_rgb_planar.view_of()) } else { [] }
+    let cmd = if d.color_mode_data.len() <= doc.MAX_COLOR_MODE_DATA_BYTES { cw_copy_vec(d.color_mode_data.view_of()) } else { [] }
+    let cpc = if d.composite_plate_tags.len() < worker_proto.W3_MAX_PSD_PLATES { d.composite_plate_tags.len() } else { worker_proto.W3_MAX_PSD_PLATES }
+    let cplates: Vec<u32> = Vec.with_capacity(cpc)
+    for i in 0u64..cpc { cplates.push(d.composite_plate_tags[i]) }
+    let ecc = if d.extra_channel_tags.len() < worker_proto.W3_MAX_PSD_PLATES { d.extra_channel_tags.len() } else { worker_proto.W3_MAX_PSD_PLATES }
+    let extras: Vec<u32> = Vec.with_capacity(ecc)
+    for i in 0u64..ecc { extras.push(d.extra_channel_tags[i]) }
+
+    let layers: Vec<worker_proto.PsdLayerWire> = Vec.with_capacity(d.layers.len())
+    for i in 0u64..d.layers.len() { layers.push(cw_layer_to_wire(d, i)) }
+
+    let surfaces: Vec<worker_proto.PsdSurfaceWire> = Vec.with_capacity(d.surfaces.len())
+    for i in 0u64..d.surfaces.len() {
+        let s = d.surfaces[i]
+        surfaces.push(worker_proto.PsdSurfaceWire {
+            surface_tag: s.surface_tag,
+            role: cw_role_to_u8(s.role),
+            layer_index: s.layer_index,
+            channel_index: s.channel_index,
+            width: s.width,
+            height: s.height,
+            format: s.format.to_u8(),
+            alpha_mode: s.alpha_mode.to_u8(),
+            default_px: s.default_px,
+            emitted_tiles: s.emitted_tiles,
+            solid_tiles: s.solid_tiles,
+            omitted_default_tiles: s.omitted_default_tiles,
+        })
+    }
+
+    let ic = if d.issues.len() < worker_proto.W3_MAX_ISSUES { d.issues.len() } else { worker_proto.W3_MAX_ISSUES }
+    let issues: Vec<doc.ImportIssue> = Vec.with_capacity(ic)
+    for i in 0u64..ic { issues.push(cw_clamp_issue(d.issues[i])) }
+
+    let mgd = if d.groups.max_depth_seen > 65_535u32 { 65_535u16 } else { d.groups.max_depth_seen.to_u16() }
+    .Ok(worker_proto.PsdDocRes {
+        flags: fl,
+        psd_version: d.header.version.to_u16(),
+        channels: d.header.channels,
+        width: d.header.width,
+        height: d.header.height,
+        depth: d.header.depth,
+        color_mode: d.header.color_mode.to_doc_mode().to_u8(),
+        layer_info_source: cw_lis_to_u8(d.layer_info_source),
+        composite_comp: d.composite_comp.to_u16().to_u8(),
+        max_group_depth: mgd,
+        indexed_count: idx_cnt,
+        indexed_transparent: d.indexed_transparent,
+        file_bytes: d.file_bytes,
+        estimated_uncompressed_bytes: d.estimated_uncompressed_bytes,
+        non_finite_float_count: d.non_finite_float_count,
+        icc_offset: icc_off,
+        icc_len,
+        composite_surface_tag: d.composite_surface_tag,
+        composite_alpha_surface_tag: d.composite_alpha_surface_tag,
+        total_emitted_tiles,
+        foreign_total_count: foreign_total,
+        foreign_chunk_count: 0u32,
+        foreign_dropped_blocks: dropped_blocks,
+        foreign_dropped_bytes: dropped_bytes,
+        indexed_rgb_planar: move pal,
+        color_mode_data: move cmd,
+        composite_plate_tags: move cplates,
+        extra_channel_tags: move extras,
+        layers: move layers,
+        surfaces: move surfaces,
+        blobs: move blobs,
+        foreign_blocks: [],
+        issues: move issues,
+    })
+}
+
+priv fn cw_layer_from_wire(lw: worker_proto.PsdLayerWire, idx: u64) -> codec_psd.PsdLayerMeta {
+    let bm = doc.BlendMode.from_u32(lw.blend_mode.to_u32())
+    let nid = if lw.node_id.peer == 0u64 && lw.node_id.seq == 0u64 {
+        worker_proto.psd_placeholder_node_id(idx)
+    } else {
+        lw.node_id
+    }
+    let visible = (lw.flags & worker_proto.PSD_LW_VISIBLE) != 0u16
+    let trans_prot = (lw.flags & worker_proto.PSD_LW_TRANS_PROTECTED) != 0u16
+    let px_irrel = (lw.flags & worker_proto.PSD_LW_PIXEL_IRRELEVANT) != 0u16
+    let raw_fl: u8 = (if trans_prot { codec_psd.LF_TRANSPARENCY_PROTECTED } else { 0u8 })
+        | (if !visible { codec_psd.LF_HIDDEN } else { 0u8 })
+        | (if px_irrel { codec_psd.LF_BIT4_USEFUL | codec_psd.LF_PIXEL_DATA_IRRELEVANT } else { 0u8 })
+    let div: Option<codec_psd.PsdSectionDivider> = if (lw.flags & worker_proto.PSD_LW_HAS_DIVIDER) != 0u16 {
+        let dk: codec_psd.PsdDividerKind = match codec_psd.PsdDividerKind.from_u32(lw.divider_kind.to_u32()) {
+            .Some(k) => k,
+            .None => .Other,
+        }
+        let hb = (lw.flags & worker_proto.PSD_LW_DIVIDER_HAS_BLEND) != 0u16
+        let dbm = doc.BlendMode.from_u32(lw.divider_blend_mode.to_u32())
+        .Some(codec_psd.PsdSectionDivider {
+            kind: dk,
+            has_blend: hb,
+            blend_mode: dbm,
+            blend_key: codec_psd.blend_mode_to_fourcc(dbm),
+        })
+    } else {
+        .None
+    }
+    let params = codec_psd.PsdMaskParams {
+        has_user_density: (lw.mask_param_bits & worker_proto.PSD_MP_USER_DENSITY) != 0u8,
+        user_density: lw.user_density,
+        has_user_feather: (lw.mask_param_bits & worker_proto.PSD_MP_USER_FEATHER) != 0u8,
+        user_feather: lw.user_feather,
+        has_vec_density: (lw.mask_param_bits & worker_proto.PSD_MP_VEC_DENSITY) != 0u8,
+        vec_density: lw.vec_density,
+        has_vec_feather: (lw.mask_param_bits & worker_proto.PSD_MP_VEC_FEATHER) != 0u8,
+        vec_feather: lw.vec_feather,
+    }
+    let mask = codec_psd.PsdMaskData {
+        primary: match lw.mask_primary { .Some(m) => .Some(cw_mask_from_wire(m)), .None => .None },
+        real: match lw.mask_real { .Some(m) => .Some(cw_mask_from_wire(m)), .None => .None },
+        params,
+    }
+    let brs: Vec<codec_psd.PsdBlendRange> = Vec.with_capacity(lw.blend_ranges.len())
+    for i in 0u64..lw.blend_ranges.len() {
+        let r = lw.blend_ranges[i]
+        brs.push(codec_psd.PsdBlendRange {
+            src: [r[0u64], r[1u64], r[2u64], r[3u64]],
+            dst: [r[4u64], r[5u64], r[6u64], r[7u64]],
+        })
+    }
+    let cl: doc.ColorLabel = match doc.ColorLabel.from_u16(lw.color_label) { .Some(c) => c, .None => .None }
+    let locks = (doc.LayerLocks { bits: lw.locks_bits }).normalized()
+    let ko = cw_knockout_from_u8(lw.knockout)
+    let tsly = (lw.flags & worker_proto.PSD_LW_TSLY) != 0u16
+    let clbl = (lw.flags & worker_proto.PSD_LW_CLBL) != 0u16
+    let infx = (lw.flags & worker_proto.PSD_LW_INFX) != 0u16
+    let lmgm = (lw.flags & worker_proto.PSD_LW_LMGM) != 0u16
+    let vmgm = (lw.flags & worker_proto.PSD_LW_VMGM) != 0u16
+    let has_fop = (lw.flags & worker_proto.PSD_LW_HAS_FILL_OPACITY) != 0u16 || lw.fill_opacity != 255u8
+    codec_psd.PsdLayerMeta {
+        node_id: nid,
+        node_rev: lw.node_rev,
+        rect: codec_psd.PsdRect { top: lw.top, left: lw.left, bottom: lw.bottom, right: lw.right },
+        name: lw.name.clone(),
+        has_unicode_name: !lw.name.is_empty(),
+        blend_mode: bm,
+        blend_key: codec_psd.blend_mode_to_fourcc(bm),
+        opacity: lw.opacity,
+        clipped: (lw.flags & worker_proto.PSD_LW_CLIPPED) != 0u16,
+        flags: raw_fl,
+        visible,
+        transparency_protected: trans_prot,
+        pixel_data_irrelevant: px_irrel,
+        mask: move mask,
+        blend_ranges: move brs,
+        has_transparency: (lw.flags & worker_proto.PSD_LW_HAS_TRANSPARENCY) != 0u16 || lw.alpha_surface_tag != 0u32,
+        has_mask_channel: lw.mask_primary is .Some(_),
+        has_real_mask_channel: lw.mask_real is .Some(_),
+        layer_id: if (lw.flags & worker_proto.PSD_LW_HAS_LAYER_ID) != 0u16 { .Some(lw.layer_id) } else { .None },
+        fill_opacity: lw.fill_opacity,
+        has_fill_opacity: has_fop,
+        transparency_shapes_layer: tsly,
+        has_tsly: !tsly,
+        knockout: ko,
+        has_knko: !(ko is .None),
+        blend_clipped: clbl,
+        has_clbl: !clbl,
+        blend_interior_fx: infx,
+        has_infx: infx,
+        layer_mask_hides_fx: lmgm,
+        has_lmgm: lmgm,
+        vector_mask_hides_fx: vmgm,
+        has_vmgm: vmgm,
+        color_label: cl,
+        color_label_raw: lw.color_label,
+        has_lclr: lw.color_label != 0u16,
+        protection_flags: codec_psd.layer_locks_to_lspf(locks),
+        locks,
+        has_lspf: locks.bits != 0u8,
+        divider: div,
+        surface_tag: lw.surface_tag,
+        alpha_surface_tag: lw.alpha_surface_tag,
+        mask_surface_tag: lw.mask_surface_tag,
+        real_mask_surface_tag: lw.real_mask_surface_tag,
+        plate_surface_tags: lw.plate_surface_tags.clone(),
+    }
+}
+
+priv fn cw_build_write_doc(
+    req: worker_proto.PsdWriteReq,
+    strict_foreign: bool,
+) -> Result<(codec_psd.PsdDocument, u32), (str, str)> {
+    let ver: codec_psd.PsdVersion = if req.psd_version == 2u16 { .V2 } else { .V1 }
+    let .Some(dm) = doc.ColorMode.from_u8(req.color_mode) else {
+        return .Err((worker_proto.ERR_WORKER_BAD_ARG, "invalid color_mode"))
+    }
+    let layers: Vec<codec_psd.PsdLayerMeta> = Vec.with_capacity(req.layers.len())
+    for i in 0u64..req.layers.len() {
+        layers.push(cw_layer_from_wire(req.layers[i], i))
+    }
+    let surfaces: Vec<codec_psd.PsdSurfaceDesc> = Vec.with_capacity(req.surfaces.len())
+    let max_tag = 0u32
+    for i in 0u64..req.surfaces.len() {
+        let s = req.surfaces[i]
+        let .Some(fmt) = doc.PixelFormat.from_u8(s.format) else {
+            return .Err((worker_proto.ERR_WORKER_BAD_ARG, "invalid surface PixelFormat"))
+        }
+        let .Some(am) = doc.AlphaMode.from_u8(s.alpha_mode) else {
+            return .Err((worker_proto.ERR_WORKER_BAD_ARG, "invalid surface AlphaMode"))
+        }
+        if s.surface_tag > max_tag { max_tag = s.surface_tag }
+        surfaces.push(codec_psd.PsdSurfaceDesc {
+            surface_tag: s.surface_tag,
+            role: cw_role_from_u8(s.role),
+            layer_index: s.layer_index,
+            channel_index: s.channel_index,
+            width: s.width,
+            height: s.height,
+            format: fmt,
+            alpha_mode: am,
+            default_px: s.default_px,
+            emitted_tiles: s.emitted_tiles,
+            solid_tiles: s.solid_tiles,
+            omitted_default_tiles: s.omitted_default_tiles,
+        })
+    }
+    let doc_fb: Vec<doc.ForeignBlock> = []
+    let skipped_extra: u32 = 0u32
+    for i in 0u64..req.foreign_blocks.len() {
+        let fb = req.foreign_blocks[i]
+        if codec_psd.is_red18_forbidden_name(fb.name) {
+            if strict_foreign {
+                return .Err((worker_proto.ERR_PSD_RED18_BLOCKED, "refusing to emit rules.json foreign block (RED-18)"))
+            }
+            skipped_extra += 1u32
+            continue
+        }
+        if fb.scope is .LayerAli {
+            let placed = false
+            for li in 0u64..layers.len() {
+                if layers[li].node_id == fb.owner {
+                    layers[li].foreign_blocks.push(codec_psd.clone_foreign_block(fb))
+                    placed = true
+                    break
+                }
+            }
+            if !placed {
+                if strict_foreign {
+                    return .Err(("psd.orphan_foreign", "LayerAli foreign block owner does not match any layer"))
+                }
+                skipped_extra += 1u32
+            }
+        } else {
+            doc_fb.push(codec_psd.clone_foreign_block(fb))
+        }
+    }
+    let has_mt = (req.flags & worker_proto.PSD_WRITE_FLAG_HAS_MERGED_TRANS) != 0u32
+    let d = codec_psd.PsdDocument {
+        header: codec_psd.PsdHeader {
+            version: ver,
+            channels: req.channels,
+            height: req.height,
+            width: req.width,
+            depth: req.depth,
+            color_mode: codec_psd.PsdColorMode.from_doc_mode(dm),
+        },
+        indexed_rgb_planar: cw_copy_vec(req.indexed_rgb_planar.view_of()),
+        indexed_count: if (req.flags & worker_proto.PSD_WRITE_FLAG_HAS_INDEXED_COUNT) != 0u32 { .Some(req.indexed_count) } else { .None },
+        indexed_transparent: req.indexed_transparent,
+        color_mode_data: cw_copy_vec(req.color_mode_data.view_of()),
+        has_merged_transparency: has_mt,
+        composite_has_merged_alpha: has_mt,
+        layers: move layers,
+        foreign_blocks: move doc_fb,
+        has_composite_section: true,
+        composite_surface_tag: req.composite_surface_tag,
+        composite_alpha_surface_tag: req.composite_alpha_surface_tag,
+        composite_plate_tags: req.composite_plate_tags.clone(),
+        extra_channel_tags: req.extra_channel_tags.clone(),
+        surfaces: move surfaces,
+        next_surface_tag: if max_tag == 0xFFFF_FFFFu32 { max_tag } else { max_tag + 1u32 },
+    }
+    .Ok((move d, skipped_extra))
+}
+
+priv fn cw_make_write_opts(req: worker_proto.PsdWriteReq, max_heap: u64) -> codec_psd.PsdWriteOptions {
+    codec_psd.PsdWriteOptions {
+        layer_compression: cw_comp_from_u8(req.layer_compression),
+        composite_compression: cw_comp_from_u8(req.composite_compression),
+        zlib_level: req.zlib_level,
+        include_composite: (req.flags & worker_proto.PSD_WRITE_FLAG_INCLUDE_COMPOSITE) != 0u32,
+        matte_composite: (req.flags & worker_proto.PSD_WRITE_FLAG_MATTE_COMPOSITE) != 0u32,
+        write_version_info: (req.flags & worker_proto.PSD_WRITE_FLAG_WRITE_VERSION_INFO) != 0u32,
+        auto_upgrade_psb: (req.flags & worker_proto.PSD_WRITE_FLAG_AUTO_UPGRADE_PSB) != 0u32,
+        for_share: (req.flags & worker_proto.PSD_WRITE_FLAG_FOR_SHARE) != 0u32,
+        keep_icc_on_share: (req.flags & worker_proto.PSD_WRITE_FLAG_KEEP_ICC_ON_SHARE) != 0u32,
+        strip_metadata: (req.flags & worker_proto.PSD_WRITE_FLAG_STRIP_METADATA) != 0u32,
+        doc_geom_edited: (req.flags & worker_proto.PSD_WRITE_FLAG_DOC_GEOM_EDITED) != 0u32,
+        check_node_rev: (req.flags & worker_proto.PSD_WRITE_FLAG_CHECK_NODE_REV) != 0u32,
+        verify_foreign_sha256: (req.flags & worker_proto.PSD_WRITE_FLAG_VERIFY_FOREIGN_SHA) != 0u32,
+        strict_foreign: (req.flags & worker_proto.PSD_WRITE_FLAG_STRICT_FOREIGN) != 0u32,
+        band_ram_bytes: cw_clamp_band_ram(req.band_ram_bytes, max_heap),
+        max_file_bytes: req.max_file_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cooperative job state machine (`CodecsWorker`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum CwOpenPhase {
+    Inspect
+    TaggedBlocks
+    Layers
+    Composite
+    Finish
+}
+
+priv struct CwOpenState {
+    req: worker_proto.PsdReadReq
+    opts: codec_psd.PsdReadOptions
+    phase: CwOpenPhase = .Inspect
+    doc_meta: Option<codec_psd.PsdDocument> = .None
+    next_layer: u64 = 0u64
+    want_comp: bool = false
+    comp_decoded: bool = false
+    used_scratch: bool = false
+    total_emitted_tiles: u64 = 0u64
+    total_steps: u32 = 1u32
+    blobs: Vec<worker_proto.PsdBlobEntry> = []
+    queue: CwEmitQueue
+    enrich_w4: bool = false
+    w4_flags: u32 = 0u32
+    next_blob_id: u32 = 1u32
+    w4_patterns: Vec<worker_proto.W4PatternWire> = []
+    w4_extra_blobs: Vec<worker_proto.PsdBlobEntry> = []
+    w4_icc_blob_id: u32 = 0u32
+    w4_icc_blob_hash: str = ""
+}
+
+priv struct CwWriteState {
+    req: worker_proto.PsdWriteReq
+    needed_ids: Vec<u64> = []
+    next_req_idx: u64 = 0u64
+    in_flight_ids: Vec<u64> = []
+    inbox: Vec<CwStagedRec> = []
+    recs: Vec<CwStagedRec> = []
+    ram_bytes: u64 = 0u64
+    ram_cap: u64 = CW_DEFAULT_STAGE_RAM_BYTES
+    scratch_cursor: u64 = 0u64
+    scratch_inited: bool = false
+    oom: bool = false
+}
+
+priv enum CwJobKind {
+    Inspect(worker_proto.PsdReadReq)
+    InspectW4(worker_proto.PsdReadReqW4)
+    Open(CwOpenState)
+    Write(CwWriteState)
+    RasterInspect(worker_proto.RasterReadReq)
+    RasterOpen(CwRasterOpenState)
+    RasterWrite(CwRasterWriteState)
+    PresetRead(CwPresetReadState)
+    PresetWrite(CwPresetWriteState)
+}
+
+priv struct CwJob {
+    job_id: u32
+    payload_bytes: u64
+    scratch_failed: bool = false
+    scratch_fail_status: u32 = 0u32
+    kind: CwJobKind
+}
+
+/// Stateful, sans-I/O `codecs` worker engine (`mod_id = 3`).
+pub struct CodecsWorker {
+    priv shell: worker_proto.WorkerShell
+    priv shell_ids: Vec<u32> = []
+    priv jobs: Vec<CwJob> = []
+    priv recent_cancelled: [u32; 16] = [0u32; 16]
+    priv cancel_cursor: u64 = 0u64
+}
+
+pub fn CodecsWorker.new(cfg: worker_proto.BdwInitCfg) -> CodecsWorker {
+    CodecsWorker { shell: worker_proto.WorkerShell.new(.Codecs, cfg) }
+}
+
+priv fn cw_job_live_bytes(j: CwJob) -> u64 {
+    match j.kind {
+        .Inspect(_) | .InspectW4(_) | .RasterInspect(_) => j.payload_bytes,
+        .Open(os) => std.u64.saturating_add(j.payload_bytes, os.queue.bytes),
+        .Write(ws) => std.u64.saturating_add(j.payload_bytes, ws.ram_bytes),
+        .RasterOpen(rs) => std.u64.saturating_add(j.payload_bytes, rs.queue.bytes),
+        .RasterWrite(ws) => std.u64.saturating_add(j.payload_bytes, ws.stage.ram_bytes),
+        .PresetRead(ps) => std.u64.saturating_add(j.payload_bytes, std.u64.saturating_add(ps.read_bytes, ps.queue.bytes)),
+        .PresetWrite(ws) => std.u64.saturating_add(j.payload_bytes, ws.stage.ram_bytes),
+    }
+}
+
+pub fn CodecsWorker.live_bytes(w: CodecsWorker) -> u64 {
+    let acc = w.shell.live_bytes()
+    for i in 0u64..w.jobs.len() {
+        acc = std.u64.saturating_add(acc, cw_job_live_bytes(w.jobs[i]))
+    }
+    acc
+}
+
+pub fn CodecsWorker.active_jobs(w: CodecsWorker) -> u64 {
+    w.shell.active_jobs() + w.jobs.len()
+}
+
+priv fn cw_find_job(w: CodecsWorker, job_id: u32) -> Option<u64> {
+    for i in 0u64..w.jobs.len() {
+        if w.jobs[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cw_has_shell_id(w: CodecsWorker, job_id: u32) -> bool {
+    for i in 0u64..w.shell_ids.len() {
+        if w.shell_ids[i] == job_id { return true }
+    }
+    false
+}
+
+priv fn cw_drop_shell_id(mut w: CodecsWorker, job_id: u32) {
+    for i in 0u64..w.shell_ids.len() {
+        if w.shell_ids[i] == job_id {
+            let _ = w.shell_ids.swap_remove(i) catch { _ => 0u32 }
+            return
+        }
+    }
+}
+
+priv fn cw_clear_cancelled(mut w: CodecsWorker, job_id: u32) -> bool {
+    let found = false
+    for i in 0u64..CW_CANCEL_RING {
+        if w.recent_cancelled[i] == job_id {
+            w.recent_cancelled[i] = 0u32
+            found = true
+        }
+    }
+    found
+}
+
+priv fn cw_record_cancelled(mut w: CodecsWorker, job_id: u32) {
+    w.recent_cancelled[w.cancel_cursor] = job_id
+    w.cancel_cursor = (w.cancel_cursor + 1u64) % CW_CANCEL_RING
+}
+
+priv fn cw_push_unique_u64(mut out: Vec<u64>, v: u64) {
+    if v == 0u64 { return }
+    for i in 0u64..out.len() {
+        if out[i] == v { return }
+    }
+    out.push(v)
+}
+
+priv fn cw_collect_needed_scratch(req: worker_proto.PsdWriteReq) -> Vec<u64> {
+    let raw_ids: Vec<u64> = []
+    for i in 0u64..req.tiles.len() {
+        if req.tiles[i].file_id == 0u32 && req.tiles[i].scratch_id != 0u64 {
+            raw_ids.push(req.tiles[i].scratch_id)
+        }
+    }
+    for i in 0u64..req.blobs.len() {
+        if req.blobs[i].file_id == 0u32 {
+            for k in 0u64..req.blobs[i].chunk_scratch_ids.len() {
+                raw_ids.push(req.blobs[i].chunk_scratch_ids[k])
+            }
+        }
+    }
+    if raw_ids.len() <= 1u64 { return raw_ids }
+    // Sort + dedup in O(N log N) so 100k-tile exports never go quadratic.
+    std.Vec.sort_by(mut raw_ids) { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let out: Vec<u64> = Vec.with_capacity(raw_ids.len())
+    let prev = 0u64
+    for i in 0u64..raw_ids.len() {
+        let v = raw_ids[i]
+        if v != 0u64 && v != prev {
+            out.push(v)
+            prev = v
+        }
+    }
+    out
+}
+
+priv fn cw_check_write_aliases(req: worker_proto.PsdWriteReq) -> bool {
+    if req.scratch_file_id != 0u32 && req.scratch_file_id == req.out_file_id { return false }
+    for i in 0u64..req.tiles.len() {
+        let fid = req.tiles[i].file_id
+        if fid != 0u32 && (fid == req.out_file_id || (req.scratch_file_id != 0u32 && fid == req.scratch_file_id)) {
+            return false
+        }
+    }
+    for i in 0u64..req.blobs.len() {
+        let fid = req.blobs[i].file_id
+        if fid != 0u32 && (fid == req.out_file_id || (req.scratch_file_id != 0u32 && fid == req.scratch_file_id)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn CodecsWorker.submit(
+    mut w: CodecsWorker,
+    job_id: u32,
+    op: u32,
+    flags: u32,
+    payload: [u8],
+) -> u32 needs { worker_proto.JobSink } {
+    if !worker_proto.is_codecs_w3_op(op) && !worker_proto.is_codecs_w4_op(op) {
+        if cw_find_job(w, job_id) is .Some(_) {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "duplicate job_id")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let rc = w.shell.submit(job_id, op, flags, payload)
+        if rc == worker_proto.WORKER_STATUS_OK {
+            let _ = cw_clear_cancelled(mut w, job_id)
+            w.shell_ids.push(job_id)
+        }
+        return rc
+    }
+    if job_id == 0u32 {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid job_id 0")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ worker_proto.BDWK_FLAG_MASK.to_u32())) != 0u32 {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "unknown submit flags")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if payload.len() > worker_proto.W3_MAX_FRAME_PAYLOAD_BYTES {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "submit payload exceeds frame limit")
+        return worker_proto.WORKER_STATUS_TOO_LARGE
+    }
+    if (cw_find_job(w, job_id) is .Some(_)) || cw_has_shell_id(w, job_id) {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "duplicate job_id")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if w.jobs.len() >= CW_MAX_JOBS {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "codecs job queue full")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+    let max_heap = w.shell.cfg.max_heap_bytes
+    if max_heap > 0u64 && std.u64.saturating_add(w.live_bytes(), payload.len()) > max_heap {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "codecs memory budget exceeded")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+
+    let kind: CwJobKind = if worker_proto.is_codecs_w4_op(op) {
+        match cw4_make_job_kind(op, payload, max_heap) {
+            .Ok(k) => move k,
+            .Err((code, msg)) => {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, code, msg)
+                return worker_proto.WORKER_STATUS_BAD_ARG
+            }
+        }
+    } else if op == worker_proto.OP_CODECS_PSD_INSPECT || op == worker_proto.OP_CODECS_PSD_OPEN {
+        let .Ok(req) = worker_proto.decode_psd_read_req(payload) else {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed PsdReadReq payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        if req.scratch_file_id != 0u32 && req.scratch_file_id == req.in_file_id {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PSD_ALIAS_FILE_ID, "scratch_file_id must differ from in_file_id")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        if op == worker_proto.OP_CODECS_PSD_INSPECT {
+            .Inspect(req)
+        } else {
+            let opts = cw_make_read_opts(req, max_heap)
+            let q = CwEmitQueue { max_bytes: cw_pending_cap(max_heap) }
+            .Open(CwOpenState { req, opts: move opts, queue: move q })
+        }
+    } else {
+        let .Ok(req) = worker_proto.decode_psd_write_req(payload) else {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed PsdWriteReq payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        if !cw_check_write_aliases(req) {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PSD_ALIAS_FILE_ID, "out_file_id/scratch_file_id aliases an input file_id")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let needed = cw_collect_needed_scratch(req)
+        let rcap = cw_stage_ram_cap(max_heap)
+        .Write(CwWriteState { req: move req, needed_ids: move needed, ram_cap: rcap })
+    }
+
+    let _ = cw_clear_cancelled(mut w, job_id)
+    w.jobs.push(CwJob { job_id, payload_bytes: payload.len(), kind: move kind })
+    worker_proto.WORKER_STATUS_OK
+}
+
+priv fn cw_run_inspect(
+    job_id: u32,
+    req: worker_proto.PsdReadReq,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let opts = cw_make_read_opts(req, max_heap)
+    opts.decode_layers = false
+    let res = provide { codec_psd.DiscardBlobSinkLayer } {
+        codec_psd.inspect_psd(req.in_file_id, opts)
+    }
+    let d = match res {
+        .Ok(v) => v,
+        .Err(e) => { cw_emit_psd_err(job_id, e, 0u32); return worker_proto.BDW_STEP_ERR }
+    }
+    cw_stamp_placeholder_node_ids(mut d)
+    let dropped_b = d.foreign_dropped_blocks
+    let dropped_n = d.foreign_dropped_bytes
+    let safe_fb = cw_collect_safe_foreign(d, mut dropped_b, mut dropped_n)
+    let .Ok(wire) = cw_build_doc_res_base(d, true, false, false, 0u64, [], dropped_b, dropped_n, safe_fb.len().to_u32()) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PSD_META_TOO_LARGE, "PSD metadata exceeds wire limit")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let .Ok(enc) = worker_proto.encode_psd_doc_res(wire) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PSD_META_TOO_LARGE, "encoded PsdDocRes exceeds 4 MiB frame cap")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+priv fn cw_finish_open(
+    job_id: u32,
+    mut os: CwOpenState,
+) -> u32 needs { worker_proto.JobSink } {
+    let .Some(d) = std.mem.replace(mut os.doc_meta, .None) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_WORKER_IO, "missing inspected PSD document")
+        return worker_proto.BDW_STEP_ERR
+    }
+    // Ensure placeholder NodeId(0, idx + 1) is stamped before collect_all_foreign_blocks.
+    cw_stamp_placeholder_node_ids(mut d)
+    let dropped_b = d.foreign_dropped_blocks
+    let dropped_n = d.foreign_dropped_bytes
+    let safe_fb = cw_collect_safe_foreign(d, mut dropped_b, mut dropped_n)
+    if os.enrich_w4 {
+        safe_fb = cw4_sanitize_foreign_blocks(move safe_fb, mut dropped_b, mut dropped_n)
+    }
+    let raw_blobs = std.mem.replace(mut os.blobs, [])
+    let blobs: Vec<worker_proto.PsdBlobEntry> = Vec.with_capacity(raw_blobs.len())
+    for bi in 0u64..raw_blobs.len() {
+        let be = std.mem.replace(mut raw_blobs[bi], worker_proto.PsdBlobEntry { blob_id: 0u32, kind: 0u8, sha256_hex: "", byte_len: 0u64, chunk_count: 0u32, chunk_bytes: 1u32 })
+        let used = os.enrich_w4 && cw4_psd_uses_blob(d, os.w4_extra_blobs.view_of(), be.sha256_hex)
+        if !used {
+            for fi in 0u64..safe_fb.len() {
+                if safe_fb[fi].blob_hash == be.sha256_hex { used = true; break }
+            }
+        }
+        if used { blobs.push(move be) }
+    }
+    if os.enrich_w4 {
+        if cw4_emit_psd_ext_chunks(job_id, d, os.w4_patterns.view_of(), os.w4_extra_blobs.view_of(), blobs.view_of(), os.w4_icc_blob_id, os.w4_icc_blob_hash) is .Err((st, code, m)) {
+            cw_emit_err(job_id, st, code, m)
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+    let .Ok(wire) = cw_build_doc_res_base(
+        d, false, os.comp_decoded, os.used_scratch, os.total_emitted_tiles,
+        move blobs, dropped_b, dropped_n, safe_fb.len().to_u32(),
+    ) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PSD_META_TOO_LARGE, "PSD metadata exceeds wire limit")
+        return worker_proto.BDW_STEP_ERR
+    }
+    if os.enrich_w4 {
+        cw4_sanitize_psd_doc_res(mut wire)
+    }
+    // Measure base size without foreign_blocks so we can spill overflow to BDW_EMIT_CHUNK.
+    let .Ok(base_enc) = worker_proto.encode_psd_doc_res(wire) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PSD_META_TOO_LARGE, "encoded PsdDocRes exceeds 4 MiB frame cap")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let acc = base_enc.len()
+    let target = worker_proto.W3_PSD_DONE_TARGET_BYTES
+    let chunk_target = worker_proto.W3_PSD_CHUNK_TARGET_BYTES
+    let spill: Vec<doc.ForeignBlock> = []
+    let spill_bytes = 8u64
+    let chunk_count = 0u32
+    let spilling = false
+    for i in 0u64..safe_fb.len() {
+        let fb = std.mem.replace(mut safe_fb[i], doc.ForeignBlock {})
+        let flen = worker_proto.foreign_block_wire_len(fb)
+        if !spilling && std.u64.saturating_add(acc, flen) <= target {
+            acc += flen
+            wire.foreign_blocks.push(move fb)
+        } else {
+            spilling = true
+            if !spill.is_empty() && std.u64.saturating_add(spill_bytes, flen) > chunk_target {
+                let .Ok(cb) = worker_proto.encode_psd_foreign_chunk(spill.view_of()) else {
+                    cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PSD_META_TOO_LARGE, "foreign block chunk exceeds frame cap")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                if !worker_proto.JobSink.emit(worker_proto.BDW_EMIT_CHUNK, job_id, cb.view_of()).is_ok_or_bp() {
+                    cw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "failed emitting foreign block chunk")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                chunk_count += 1u32
+                spill = []
+                spill_bytes = 8u64
+            }
+            spill_bytes += flen
+            spill.push(move fb)
+        }
+    }
+    if !spill.is_empty() {
+        let .Ok(cb) = worker_proto.encode_psd_foreign_chunk(spill.view_of()) else {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PSD_META_TOO_LARGE, "foreign block chunk exceeds frame cap")
+            return worker_proto.BDW_STEP_ERR
+        }
+        if !worker_proto.JobSink.emit(worker_proto.BDW_EMIT_CHUNK, job_id, cb.view_of()).is_ok_or_bp() {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "failed emitting foreign block chunk")
+            return worker_proto.BDW_STEP_ERR
+        }
+        chunk_count += 1u32
+    }
+    wire.foreign_chunk_count = chunk_count
+    let .Ok(enc) = worker_proto.encode_psd_doc_res(wire) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PSD_META_TOO_LARGE, "encoded PsdDocRes exceeds 4 MiB frame cap")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let _ = cw_emit_progress(job_id, os.total_steps, os.total_steps)
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+priv fn cw_step_open(
+    job_id: u32,
+    mut os: CwOpenState,
+    budget_ms: u32,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    // Always drain any queued post-backpressure frames before doing more work.
+    if cw_eq_has_pending(os.queue) {
+        match cw_eq_drain(mut os.queue, job_id) {
+            .Ok(true) => {}
+            .Ok(false) => return worker_proto.BDW_STEP_MORE,
+            .Err(m) => {
+                let st = if os.queue.last_err_status != 0u32 { os.queue.last_err_status } else { worker_proto.WORKER_STATUS_IO }
+                cw_emit_err(job_id, st, worker_proto.ERR_WORKER_SINK_FAILED, m)
+                return worker_proto.BDW_STEP_ERR
+            }
+        }
+    } else {
+        os.queue.bp_hit = false
+    }
+
+    let t0 = worker_proto.JobSink.now_ms()
+    match os.phase {
+        .Inspect => {
+            let q = std.mem.replace(mut os.queue, CwEmitQueue {})
+            let bs = CwBlobSinkState { job_id, queue: move q }
+            let .Ok(bh) = std.hot.try_box_new<CwBlobSinkState>(move bs) else {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "failed allocating blob sink slot")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let res = provide { CwBlobSinkLayer(bh) } {
+                codec_psd.inspect_psd(os.req.in_file_id, os.opts)
+            }
+            if std.hot.try_box_into_inner<CwBlobSinkState>(bh) is .Some(done_bs) {
+                os.next_blob_id = done_bs.next_id
+                os.blobs = move done_bs.committed
+                os.queue = move done_bs.queue
+            }
+            let d = match res {
+                .Ok(v) => v,
+                .Err(e) => {
+                    cw_emit_psd_err(job_id, e, os.queue.last_err_status)
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+            cw_stamp_placeholder_node_ids(mut d)
+            let want_comp = match os.opts.composite_mode {
+                .Always => true,
+                .Never => false,
+                .Auto => d.layers.is_empty() || (d.header.color_mode is .Multichannel) || !d.extra_channel_tags.is_empty(),
+            }
+            os.want_comp = want_comp && d.has_composite_section
+            let layer_steps = if os.opts.decode_layers { d.layers.len() } else { 0u64 }
+            let comp_step = if os.want_comp { 1u64 } else { 0u64 }
+            let tb_step = if os.enrich_w4 { 1u64 } else { 0u64 }
+            let tot = std.u64.saturating_add(1u64 + tb_step, std.u64.saturating_add(layer_steps, comp_step))
+            os.total_steps = if tot > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { tot.to_u32() }
+            if os.enrich_w4 {
+                os.phase = .TaggedBlocks
+            } else if os.opts.decode_layers && !d.layers.is_empty() {
+                os.phase = .Layers
+            } else if os.want_comp {
+                os.phase = .Composite
+            } else {
+                os.phase = .Finish
+            }
+            os.doc_meta = .Some(move d)
+            let _ = cw_emit_progress(job_id, 1u32, os.total_steps)
+            if (os.phase is .Finish) && !os.queue.bp_hit && !cw_eq_has_pending(os.queue) {
+                return cw_finish_open(job_id, mut os)
+            }
+            worker_proto.BDW_STEP_MORE
+        }
+        .TaggedBlocks => cw4_step_psd_tagged_blocks(job_id, mut os),
+        .Layers => {
+            let .Some(d) = std.mem.replace(mut os.doc_meta, .None) else {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_WORKER_IO, "missing PSD state")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let n_layers = d.layers.len()
+            let done_here = 0u64
+            let max_tiles = os.opts.decode_limits.max_tile_refs
+            while os.next_layer < n_layers {
+                if worker_proto.JobSink.is_cancelled(job_id) {
+                    return worker_proto.BDW_STEP_CANCELLED
+                }
+                let li = os.next_layer
+                let q = std.mem.replace(mut os.queue, CwEmitQueue {})
+                let .Ok(qh) = std.hot.try_box_new<CwEmitQueue>(move q) else {
+                    cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "failed allocating tile sink slot")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                let res = provide { CwTileSinkLayer(job_id, qh) } {
+                    codec_psd.decode_psd_layer(os.req.in_file_id, mut d, li, os.opts)
+                }
+                if std.hot.try_box_into_inner<CwEmitQueue>(qh) is .Some(done_q) {
+                    os.queue = move done_q
+                }
+                let stats = match res {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        cw_emit_psd_err(job_id, e, os.queue.last_err_status)
+                        return worker_proto.BDW_STEP_ERR
+                    }
+                }
+                os.next_layer = li + 1u64
+                done_here += 1u64
+                if stats.used_scratch { os.used_scratch = true }
+                os.total_emitted_tiles = std.u64.saturating_add(os.total_emitted_tiles, stats.emitted_tiles)
+                if max_tiles > 0u64 && os.total_emitted_tiles > max_tiles {
+                    cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, "psd.tile_limit", "cumulative decoded tiles exceed max_tile_refs")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                let prog = (1u64 + os.next_layer)
+                let _ = cw_emit_progress(job_id, if prog > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { prog.to_u32() }, os.total_steps)
+                // Yield after backpressure, after any non-empty pixel layer (so
+                // cancel is always responsive between layers), after budget, or
+                // after a bounded run of empty group/divider layers.
+                if stats.saw_backpressure || os.queue.bp_hit || cw_eq_has_pending(os.queue) { break }
+                if stats.emitted_tiles > 0u64 { break }
+                if budget_ms <= 1u32 || done_here >= CW_MAX_EMPTY_LAYERS_PER_STEP { break }
+                if worker_proto.JobSink.now_ms() - t0 >= budget_ms.to_f64() { break }
+            }
+            if os.next_layer >= n_layers {
+                os.phase = if os.want_comp { .Composite } else { .Finish }
+            }
+            os.doc_meta = .Some(move d)
+            worker_proto.BDW_STEP_MORE
+        }
+        .Composite => {
+            let .Some(d) = std.mem.replace(mut os.doc_meta, .None) else {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_WORKER_IO, "missing PSD state")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let q = std.mem.replace(mut os.queue, CwEmitQueue {})
+            let .Ok(qh) = std.hot.try_box_new<CwEmitQueue>(move q) else {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "failed allocating tile sink slot")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let res = provide { CwTileSinkLayer(job_id, qh) } {
+                codec_psd.decode_psd_composite(os.req.in_file_id, mut d, os.opts)
+            }
+            if std.hot.try_box_into_inner<CwEmitQueue>(qh) is .Some(done_q) {
+                os.queue = move done_q
+            }
+            let stats = match res {
+                .Ok(s) => s,
+                .Err(e) => {
+                    cw_emit_psd_err(job_id, e, os.queue.last_err_status)
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+            os.comp_decoded = true
+            if stats.used_scratch { os.used_scratch = true }
+            os.total_emitted_tiles = std.u64.saturating_add(os.total_emitted_tiles, stats.emitted_tiles)
+            let max_tiles = os.opts.decode_limits.max_tile_refs
+            if max_tiles > 0u64 && os.total_emitted_tiles > max_tiles {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, "psd.tile_limit", "cumulative decoded tiles exceed max_tile_refs")
+                return worker_proto.BDW_STEP_ERR
+            }
+            os.phase = .Finish
+            os.doc_meta = .Some(move d)
+            let _ = cw_emit_progress(job_id, os.total_steps, os.total_steps)
+            if stats.saw_backpressure || os.queue.bp_hit || cw_eq_has_pending(os.queue) {
+                return worker_proto.BDW_STEP_MORE
+            }
+            cw_finish_open(job_id, mut os)
+        }
+        .Finish => {
+            cw_finish_open(job_id, mut os)
+        }
+    }
+}
+
+priv fn cw_flush_write_inbox(mut ws: CwWriteState) -> Result<(), (u32, str, str)> needs { worker_proto.ByteStore } {
+    if ws.inbox.is_empty() { return .Ok(()) }
+    let items = std.mem.replace(mut ws.inbox, [])
+    let sfid = ws.req.scratch_file_id
+    if sfid != 0u32 && !ws.scratch_inited {
+        let rw = match worker_proto.ByteStore.is_writable(sfid) {
+            .Ok(v) => v,
+            .Err(ie) => return .Err((ie.to_worker_status(), "psd.io_error", "checking scratch_file_id writability")),
+        }
+        if !rw {
+            return .Err((worker_proto.WORKER_STATUS_IO, "psd.io_read_only", "scratch_file_id is read-only"))
+        }
+        if worker_proto.ByteStore.truncate(sfid, 0u64) is .Err(ie) {
+            return .Err((ie.to_worker_status(), "psd.io_error", "truncating scratch_file_id"))
+        }
+        ws.scratch_inited = true
+        ws.scratch_cursor = 0u64
+    }
+    for i in 0u64..items.len() {
+        let rec = std.mem.replace(mut items[i], CwStagedRec { scratch_id: 0u64 })
+        if rec.scratch_id == 0u64 { continue }
+        if cw_find_rec(ws.recs.view_of(), rec.scratch_id) is .Some(_) {
+            ws.ram_bytes = std.u64.saturating_sub(ws.ram_bytes, rec.data.len())
+            continue
+        }
+        if sfid != 0u32 {
+            let n = rec.data.len()
+            let off = ws.scratch_cursor
+            if n > 0u64 {
+                if worker_proto.write_all_at(sfid, off, rec.data.view_of()) is .Err(ie) {
+                    return .Err((ie.to_worker_status(), "psd.io_error", "spilling staged scratch record"))
+                }
+            }
+            ws.scratch_cursor = std.u64.saturating_add(off, n)
+            ws.ram_bytes = std.u64.saturating_sub(ws.ram_bytes, n)
+            ws.recs.push(CwStagedRec { scratch_id: rec.scratch_id, in_file: true, offset: off, len: n })
+        } else {
+            ws.recs.push(move rec)
+        }
+    }
+    .Ok(())
+}
+
+priv fn cw_step_write(
+    job_id: u32,
+    mut ws: CwWriteState,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if ws.oom {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "staged scratch bytes exceed worker RAM cap; pass scratch_file_id")
+        return worker_proto.BDW_STEP_ERR
+    }
+    if cw_flush_write_inbox(mut ws) is .Err((st, code, msg)) {
+        cw_emit_err(job_id, st, code, msg)
+        return worker_proto.BDW_STEP_ERR
+    }
+    // Check if any previously requested scratch IDs are still missing.
+    if !ws.in_flight_ids.is_empty() {
+        let missing: Vec<u64> = []
+        for i in 0u64..ws.in_flight_ids.len() {
+            let sid = ws.in_flight_ids[i]
+            if cw_find_rec(ws.recs.view_of(), sid) is .None { missing.push(sid) }
+        }
+        if !missing.is_empty() {
+            let .Ok(req_b) = worker_proto.encode_scratch_ids(missing.view_of()) else {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "scratch request overflow")
+                return worker_proto.BDW_STEP_ERR
+            }
+            if !worker_proto.JobSink.emit(worker_proto.BDW_EMIT_NEED_SCRATCH_REQ, job_id, req_b.view_of()).is_ok_or_bp() {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "failed emitting NeedScratchReq")
+                return worker_proto.BDW_STEP_ERR
+            }
+            ws.in_flight_ids = move missing
+            return worker_proto.BDW_STEP_NEED_SCRATCH
+        }
+        ws.in_flight_ids = []
+    }
+    // Request the next bounded batch of scratch IDs.
+    let total_need = ws.needed_ids.len()
+    let total_steps = if total_need > 0xFFFF_FFFEu64 { 0xFFFF_FFFFu32 } else { (total_need + 1u64).to_u32() }
+    if ws.next_req_idx < total_need {
+        let batch: Vec<u64> = []
+        while ws.next_req_idx < total_need && batch.len() < CW_SCRATCH_FETCH_BATCH {
+            let sid = ws.needed_ids[ws.next_req_idx]
+            ws.next_req_idx += 1u64
+            if cw_find_rec(ws.recs.view_of(), sid) is .None {
+                cw_push_unique_u64(mut batch, sid)
+            }
+        }
+        if !batch.is_empty() {
+            let done_n = ws.recs.len()
+            let _ = cw_emit_progress(job_id, if done_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { done_n.to_u32() }, total_steps)
+            let .Ok(req_b) = worker_proto.encode_scratch_ids(batch.view_of()) else {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "scratch request overflow")
+                return worker_proto.BDW_STEP_ERR
+            }
+            if !worker_proto.JobSink.emit(worker_proto.BDW_EMIT_NEED_SCRATCH_REQ, job_id, req_b.view_of()).is_ok_or_bp() {
+                cw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "failed emitting NeedScratchReq")
+                return worker_proto.BDW_STEP_ERR
+            }
+            ws.in_flight_ids = move batch
+            return worker_proto.BDW_STEP_NEED_SCRATCH
+        }
+    }
+
+    // All scratch records are staged; build PsdDocument and write.
+    let opts = cw_make_write_opts(ws.req, max_heap)
+    let (d, skipped_extra) = match cw_build_write_doc(ws.req, opts.strict_foreign) {
+        .Ok(pair) => pair,
+        .Err((code, msg)) => {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, code, msg)
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+    let out_fid = ws.req.out_file_id
+    let srcs = CwWriteSources {
+        scratch_file_id: ws.req.scratch_file_id,
+        tiles: std.mem.replace(mut ws.req.tiles, []),
+        blobs: std.mem.replace(mut ws.req.blobs, []),
+        recs: std.mem.replace(mut ws.recs, []),
+    }
+    ws.ram_bytes = 0u64
+    let .Ok(sh) = std.hot.try_box_new<CwWriteSources>(move srcs) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "failed allocating write source slot")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let wres = provide { CwTileSourceLayer(sh), CwBlobSourceLayer(sh) } {
+        codec_psd.write_psd(out_fid, d, opts)
+    }
+    let _ = std.hot.try_box_drop<CwWriteSources>(sh)
+    let sum = match wres {
+        .Ok(s) => s,
+        .Err(e) => { cw_emit_psd_err(job_id, e, 0u32); return worker_proto.BDW_STEP_ERR }
+    }
+    let rfl: u16 = (if sum.used_lr16_or_lr32 { worker_proto.PSD_WRITE_RES_FLAG_LR16_OR_LR32 } else { 0u16 })
+        | (if sum.wrote_real_composite { worker_proto.PSD_WRITE_RES_FLAG_REAL_COMPOSITE } else { 0u16 })
+    let out = worker_proto.PsdWriteRes {
+        psd_version: sum.version.to_u16(),
+        flags: rfl,
+        total_bytes: sum.total_bytes,
+        layer_count: sum.layer_count,
+        foreign_written: sum.foreign_written,
+        foreign_skipped: std.u32.saturating_add(sum.foreign_skipped, skipped_extra),
+    }
+    let .Ok(enc) = worker_proto.encode_psd_write_res(out) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_WORKER_IO, "failed encoding PsdWriteRes")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let _ = cw_emit_progress(job_id, total_steps, total_steps)
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+pub fn CodecsWorker.step(
+    mut w: CodecsWorker,
+    job_id: u32,
+    budget_ms: u32,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if cw_clear_cancelled(mut w, job_id) {
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    let .Some(idx) = cw_find_job(w, job_id) else {
+        let rc = w.shell.step(job_id, budget_ms)
+        if rc == worker_proto.BDW_STEP_DONE || rc == worker_proto.BDW_STEP_ERR || rc == worker_proto.BDW_STEP_CANCELLED {
+            cw_drop_shell_id(mut w, job_id)
+        }
+        return rc
+    }
+    let job = w.jobs.swap_remove(idx) catch { _ => return worker_proto.BDW_STEP_ERR }
+    if worker_proto.JobSink.is_cancelled(job_id) {
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    if job.scratch_failed {
+        let st = if job.scratch_fail_status != 0u32 { job.scratch_fail_status } else { worker_proto.WORKER_STATUS_IO }
+        cw_emit_err(job_id, st, worker_proto.ERR_WORKER_SCRATCH_FAILED, "scratch operation failed")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let max_heap = w.shell.cfg.max_heap_bytes
+    let pbytes = job.payload_bytes
+    match move job.kind {
+        .Inspect(req) => cw_run_inspect(job_id, req, max_heap),
+        .InspectW4(req) => cw4_run_psd_inspect_w4(job_id, req, max_heap),
+        .Open(os) => {
+            let rc = cw_step_open(job_id, mut os, budget_ms)
+            if rc == worker_proto.BDW_STEP_MORE {
+                w.jobs.push(CwJob { job_id, payload_bytes: pbytes, kind: .Open(move os) })
+            }
+            rc
+        }
+        .Write(ws) => {
+            let rc = cw_step_write(job_id, mut ws, max_heap)
+            if rc == worker_proto.BDW_STEP_MORE || rc == worker_proto.BDW_STEP_NEED_SCRATCH {
+                w.jobs.push(CwJob { job_id, payload_bytes: pbytes, kind: .Write(move ws) })
+            }
+            rc
+        }
+        .RasterInspect(req) => cw4_run_raster_inspect(job_id, req, max_heap),
+        .RasterOpen(rs) => {
+            let rc = cw4_step_raster_open(job_id, mut rs, max_heap, budget_ms)
+            if rc == worker_proto.BDW_STEP_MORE {
+                w.jobs.push(CwJob { job_id, payload_bytes: pbytes, kind: .RasterOpen(move rs) })
+            }
+            rc
+        }
+        .RasterWrite(ws) => {
+            let rc = cw4_step_raster_write(job_id, mut ws, max_heap)
+            if rc == worker_proto.BDW_STEP_MORE || rc == worker_proto.BDW_STEP_NEED_SCRATCH {
+                w.jobs.push(CwJob { job_id, payload_bytes: pbytes, kind: .RasterWrite(move ws) })
+            }
+            rc
+        }
+        .PresetRead(ps) => {
+            let rc = cw4_step_preset_read(job_id, mut ps, max_heap, budget_ms)
+            if rc == worker_proto.BDW_STEP_MORE {
+                w.jobs.push(CwJob { job_id, payload_bytes: pbytes, kind: .PresetRead(move ps) })
+            }
+            rc
+        }
+        .PresetWrite(ws) => {
+            let rc = cw4_step_preset_write(job_id, mut ws, max_heap)
+            if rc == worker_proto.BDW_STEP_MORE || rc == worker_proto.BDW_STEP_NEED_SCRATCH {
+                w.jobs.push(CwJob { job_id, payload_bytes: pbytes, kind: .PresetWrite(move ws) })
+            }
+            rc
+        }
+    }
+}
+
+pub fn CodecsWorker.feed(
+    mut w: CodecsWorker,
+    job_id: u32,
+    kind: u32,
+    payload: [u8],
+) -> u32 needs { worker_proto.JobSink } {
+    if worker_proto.validate_bdw_feed(kind, payload) is .Err(_) {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed bdw_feed payload")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    let .Some(idx) = cw_find_job(w, job_id) else {
+        return w.shell.feed(job_id, kind, payload)
+    }
+    if kind == worker_proto.BDW_FEED_SCRATCH_FAIL {
+        let st = match worker_proto.decode_feed_scratch_fail(payload) {
+            .Ok(f) => if f.status != 0u32 { f.status } else { worker_proto.WORKER_STATUS_IO },
+            .Err(_) => worker_proto.WORKER_STATUS_IO,
+        }
+        w.jobs[idx].scratch_failed = true
+        w.jobs[idx].scratch_fail_status = st
+        return worker_proto.WORKER_STATUS_OK
+    }
+    if kind == worker_proto.BDW_FEED_SCRATCH_DATA {
+        let .Ok(fd) = worker_proto.decode_feed_scratch_data(payload) else {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed SCRATCH_DATA payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let job = w.jobs.swap_remove(idx) catch { _ => return worker_proto.WORKER_STATUS_ERR }
+        let pbytes = job.payload_bytes
+        let sf = job.scratch_failed
+        let sfs = job.scratch_fail_status
+        let rc = worker_proto.WORKER_STATUS_OK
+        let next_kind: CwJobKind = match move job.kind {
+            .Write(ws) => {
+                if !ws.oom
+                    && (cw_find_rec(ws.recs.view_of(), fd.scratch_id) is .None)
+                    && (cw_find_rec(ws.inbox.view_of(), fd.scratch_id) is .None)
+                {
+                    let n = fd.bdt2.len()
+                    let cap = if ws.req.scratch_file_id != 0u32 {
+                        // Allow one full fetch batch in inbox before spilling in step().
+                        let bcap = CW_SCRATCH_FETCH_BATCH * worker_proto.MAX_BDT2_BYTES
+                        if bcap > ws.ram_cap { bcap } else { ws.ram_cap }
+                    } else {
+                        ws.ram_cap
+                    }
+                    if std.u64.saturating_add(ws.ram_bytes, n) > cap {
+                        ws.oom = true
+                    } else {
+                        ws.ram_bytes += n
+                        ws.inbox.push(CwStagedRec { scratch_id: fd.scratch_id, in_file: false, len: n, data: move fd.bdt2 })
+                    }
+                }
+                .Write(move ws)
+            }
+            .RasterWrite(ws) => {
+                cw4_stage_feed(mut ws.stage, fd.scratch_id, move fd.bdt2)
+                .RasterWrite(move ws)
+            }
+            .PresetWrite(ws) => {
+                cw4_stage_feed(mut ws.stage, fd.scratch_id, move fd.bdt2)
+                .PresetWrite(move ws)
+            }
+            other => {
+                rc = worker_proto.WORKER_STATUS_BAD_ARG
+                other
+            }
+        }
+        w.jobs.push(CwJob { job_id, payload_bytes: pbytes, scratch_failed: sf, scratch_fail_status: sfs, kind: move next_kind })
+        if rc != worker_proto.WORKER_STATUS_OK {
+            cw_emit_err(job_id, rc, worker_proto.ERR_WORKER_BAD_ARG, "unexpected SCRATCH_DATA for non-write job")
+        }
+        return rc
+    }
+    worker_proto.WORKER_STATUS_OK
+}
+
+pub fn CodecsWorker.cancel(mut w: CodecsWorker, job_id: u32) -> u32 {
+    if cw_find_job(w, job_id) is .Some(idx) {
+        let _ = w.jobs.swap_remove(idx) catch { _ => return worker_proto.WORKER_STATUS_NOT_FOUND }
+        cw_record_cancelled(mut w, job_id)
+        return worker_proto.WORKER_STATUS_OK
+    }
+    let rc = w.shell.cancel(job_id)
+    if rc == worker_proto.WORKER_STATUS_OK {
+        cw_drop_shell_id(mut w, job_id)
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv struct CwTestEvt {
+    kind: u32
+    job_id: u32
+    payload: Vec<u8>
+}
+
+priv struct CwTestSink {
+    now: f64 = 10.0
+    bp_remaining: u32 = 0u32
+    events: Vec<CwTestEvt> = []
+}
+
+priv layer CwTestSinkLayer(h: u64): worker_proto.JobSink {
+    fn now_ms() -> f64 {
+        let .Some(s) = std.hot.try_box_take<CwTestSink>(h) else { return 0.0 }
+        let t = s.now
+        s.now = t + 0.5
+        let _ = std.hot.try_box_put<CwTestSink>(h, move s)
+        t
+    }
+    fn rand_u64() -> u64 { 0xCAFE_BABE_0000_0001u64 }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        let .Some(s) = std.hot.try_box_take<CwTestSink>(h) else { return .Err }
+        s.events.push(CwTestEvt { kind, job_id, payload: cw_copy_vec(payload) })
+        let st: worker_proto.EmitStatus = if kind == worker_proto.BDW_EMIT_SCRATCH_PUT && s.bp_remaining > 0u32 {
+            s.bp_remaining -= 1u32
+            .Backpressure
+        } else {
+            .Ok
+        }
+        let _ = std.hot.try_box_put<CwTestSink>(h, move s)
+        st
+    }
+}
+
+priv fn cw_test_take_events(h: u64) -> Vec<CwTestEvt> {
+    let .Some(s) = std.hot.try_box_take<CwTestSink>(h) else { return [] }
+    let out = std.mem.replace(mut s.events, [])
+    let _ = std.hot.try_box_put<CwTestSink>(h, move s)
+    out
+}
+
+priv fn cw_test_make_psd(bs: worker_proto.MemByteStore, fid: u32, big_blob: [u8]) -> str {
+    let ts = codec_psd.MemTileStore.new()
+    let bl = codec_psd.MemBlobStore.new()
+    let .Ok(bhash) = bl.put(0u8, big_blob) else { assert false; return "" }
+    // 2 layers (4x4 RGBA8) + composite + 1 LayerAli foreign block on layer 1 + 1 >4KiB DocResource.
+    let raw0 = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    raw0[0u64] = 200u8; raw0[1u64] = 10u8; raw0[2u64] = 20u8; raw0[3u64] = 255u8
+    let raw1 = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    raw1[0u64] = 30u8; raw1[1u64] = 210u8; raw1[2u64] = 40u8; raw1[3u64] = 255u8
+    assert ts.put_raw(1u32, 0i32, 0i32, .Rgba8, .Straight, raw0.view_of()) is .Ok(())
+    assert ts.put_raw(2u32, 0i32, 0i32, .Rgba8, .Straight, raw1.view_of()) is .Ok(())
+    assert ts.put_raw(3u32, 0i32, 0i32, .Rgba8, .Opaque, raw0.view_of()) is .Ok(())
+    let l0 = codec_psd.PsdLayerMeta {
+        node_id: geom.NodeId { peer: 9u64, seq: 100u64 },
+        rect: codec_psd.PsdRect { top: 0i32, left: 0i32, bottom: 4i32, right: 4i32 },
+        name: "Bottom", has_transparency: true, surface_tag: 1u32,
+    }
+    let l1 = codec_psd.PsdLayerMeta {
+        node_id: geom.NodeId { peer: 9u64, seq: 200u64 },
+        rect: codec_psd.PsdRect { top: 0i32, left: 0i32, bottom: 4i32, right: 4i32 },
+        name: "Top", has_transparency: true, surface_tag: 2u32,
+        foreign_blocks: [doc.ForeignBlock {
+            scope: .LayerAli, sig4: "8BIM", key4: "zQ12",
+            policy: .KeepAlways, inline_bytes: [0x11u8, 0x22u8, 0x33u8, 0x44u8], byte_len: 4u64,
+        }],
+    }
+    let dm = codec_psd.PsdDocument {
+        header: codec_psd.PsdHeader { version: .V1, channels: 3u16, height: 4u32, width: 4u32, depth: 8u16, color_mode: .Rgb },
+        layers: [move l0, move l1],
+        composite_surface_tag: 3u32,
+        foreign_blocks: [doc.ForeignBlock {
+            scope: .DocResource, sig4: "8BIM", resource_id: 0x040Fu16,
+            name: "test-icc", policy: .KeepAlways, blob_hash: bhash.clone(), byte_len: big_blob.len(),
+        }],
+    }
+    assert bs.put_rw(fid, []) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSourceLayer(ts), codec_psd.MemBlobSourceLayer(bl) } {
+        assert codec_psd.write_psd(fid, dm, codec_psd.PsdWriteOptions {}) is .Ok(_)
+    }
+    assert ts.close() && bl.close()
+    bhash
+}
+
+test "worker_codecs.psd: common ops, inspect, cooperative open, W3.3b NodeId, >4KiB blob, backpressure, write, cancel, RED-18, malformed" {
+    let bs = worker_proto.MemByteStore.new()
+    let big = Vec.zeroed_u8(5000u64)
+    for i in 0u64..5000u64 { big[i] = (i % 251u64).to_u8() }
+    let bhash = cw_test_make_psd(bs, 1u32, big.view_of())
+    assert bs.put_ro(9u32, "not a psd file at all") is .Ok(())
+    assert bs.put_rw(2u32, []) is .Ok(()) // write output
+    assert bs.put_rw(3u32, []) is .Ok(()) // write scratch staging
+
+    let sh = std.hot.box_new<CwTestSink>(CwTestSink {})
+    let wk = CodecsWorker.new(worker_proto.BdwInitCfg {})
+
+    provide { worker_proto.MemByteStoreLayer(bs), CwTestSinkLayer(sh) } {
+        // 1. Common shell ops still work.
+        assert wk.submit(1u32, worker_proto.OP_ECHO, 0u32, "hi") == worker_proto.WORKER_STATUS_OK
+        assert wk.step(1u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let evs0 = cw_test_take_events(sh)
+        assert evs0.len() == 1u64 && evs0[0u64].kind == worker_proto.BDW_EMIT_DONE && evs0[0u64].payload.len() == 2u64
+
+        // 2. INSPECT emits 0 SCRATCH_PUTs and returns metadata + placeholder NodeIds.
+        let .Ok(ireq) = worker_proto.encode_psd_read_req(worker_proto.PsdReadReq { in_file_id: 1u32 }) else { assert false; return }
+        assert wk.submit(2u32, worker_proto.OP_CODECS_PSD_INSPECT, 0u32, ireq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(2u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let ievs = cw_test_take_events(sh)
+        assert ievs.len() == 1u64 && ievs[0u64].kind == worker_proto.BDW_EMIT_DONE
+        let .Ok(ires) = worker_proto.decode_psd_doc_res(ievs[0u64].payload.view_of()) else { assert false; return }
+        assert (ires.flags & worker_proto.PSD_DOC_FLAG_IS_INSPECT) != 0u32
+        assert ires.width == 4u32 && ires.height == 4u32 && ires.layers.len() == 2u64
+        assert ires.layers[0u64].node_id == geom.NodeId { peer: 0u64, seq: 1u64 }
+        assert ires.layers[1u64].node_id == geom.NodeId { peer: 0u64, seq: 2u64 }
+        assert ires.foreign_total_count == 2u32
+
+        // 3. OPEN with backpressure on first 2 SCRATCH_PUTs: yields cooperatively, emits progress, loses 0 frames.
+        if std.hot.try_box_take<CwTestSink>(sh) is .Some(st) {
+            st.bp_remaining = 2u32
+            let _ = std.hot.try_box_put<CwTestSink>(sh, move st)
+        }
+        let .Ok(oreq) = worker_proto.encode_psd_read_req(worker_proto.PsdReadReq {
+            in_file_id: 1u32, composite_mode: worker_proto.PSD_COMP_MODE_ALWAYS,
+        }) else { assert false; return }
+        assert wk.submit(3u32, worker_proto.OP_CODECS_PSD_OPEN, 0u32, oreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        let steps = 0u32
+        let rc = worker_proto.BDW_STEP_MORE
+        while rc == worker_proto.BDW_STEP_MORE && steps < 32u32 {
+            rc = wk.step(3u32, 40u32)
+            steps += 1u32
+        }
+        assert rc == worker_proto.BDW_STEP_DONE && steps >= 4u32
+        let oevs = cw_test_take_events(sh)
+        let scratch_store: Vec<(u64, Vec<u8>)> = []
+        let tile_refs: Vec<worker_proto.PsdWriteTileRef> = []
+        let blob_sids: Vec<u64> = []
+        let next_sid = 100u64
+        let prog_cnt = 0u32
+        let done_pl: Vec<u8> = []
+        for i in 0u64..oevs.len() {
+            let k = oevs[i].kind
+            if k == worker_proto.BDW_EMIT_PROGRESS {
+                prog_cnt += 1u32
+            } else if k == worker_proto.BDW_EMIT_SCRATCH_PUT {
+                let .Ok(sp) = worker_proto.decode_scratch_put(oevs[i].payload.view_of()) else { assert false; return }
+                let sid = next_sid
+                next_sid += 1u64
+                if (sp.header.flags & worker_proto.SCRATCH_FLAG_BLOB_CHUNK) != 0u16 {
+                    assert sp.header.surface_tag == worker_proto.PSD_BLOB_SURFACE_TAG
+                    assert sp.bdt2 == big
+                    blob_sids.push(sid)
+                } else {
+                    tile_refs.push(worker_proto.PsdWriteTileRef {
+                        surface_tag: sp.header.surface_tag, tx: sp.header.tx, ty: sp.header.ty, scratch_id: sid,
+                    })
+                }
+                scratch_store.push((sid, move sp.bdt2))
+            } else if k == worker_proto.BDW_EMIT_DONE {
+                done_pl = cw_copy_vec(oevs[i].payload.view_of())
+            }
+        }
+        assert prog_cnt >= 3u32
+        assert tile_refs.len() == 3u64 // 2 layers + 1 composite
+        assert blob_sids.len() == 1u64
+        let .Ok(ores) = worker_proto.decode_psd_doc_res(done_pl.view_of()) else { assert false; return }
+        assert ores.blobs.len() == 1u64 && ores.blobs[0u64].sha256_hex == bhash
+        // W3.3b: LayerAli block on layer index 1 carries owner NodeId(0, 2)!
+        let saw_l1_fb = false
+        for i in 0u64..ores.foreign_blocks.len() {
+            if ores.foreign_blocks[i].key4 == "zQ12" {
+                assert ores.foreign_blocks[i].owner == geom.NodeId { peer: 0u64, seq: 2u64 }
+                saw_l1_fb = true
+            }
+        }
+        assert saw_l1_fb
+
+        // 4. WRITE using NeedScratchReq + bdw_feed + scratch_file_id spill, plus RED-18 filtering.
+        let wfbs = std.mem.replace(mut ores.foreign_blocks, [])
+        wfbs.push(doc.ForeignBlock {
+            scope: .DocResource, sig4: "8BIM", resource_id: 0x0499u16,
+            name: "dir/RULES.JSON", inline_bytes: [1u8, 2u8], byte_len: 2u64,
+        })
+        let wreq = worker_proto.PsdWriteReq {
+            out_file_id: 2u32, scratch_file_id: 3u32,
+            width: ores.width, height: ores.height, channels: ores.channels, depth: ores.depth,
+            color_mode: ores.color_mode,
+            composite_surface_tag: ores.composite_surface_tag,
+            layers: std.mem.replace(mut ores.layers, []),
+            surfaces: std.mem.replace(mut ores.surfaces, []),
+            foreign_blocks: move wfbs,
+            tiles: move tile_refs,
+            blobs: [worker_proto.PsdWriteBlobRef { sha256_hex: bhash.clone(), byte_len: big.len(), chunk_scratch_ids: move blob_sids }],
+        }
+        let .Ok(wreqb) = worker_proto.encode_psd_write_req(wreq) else { assert false; return }
+        assert wk.submit(4u32, worker_proto.OP_CODECS_PSD_WRITE, 0u32, wreqb.view_of()) == worker_proto.WORKER_STATUS_OK
+        let wrc = wk.step(4u32, 40u32)
+        assert wrc == worker_proto.BDW_STEP_NEED_SCRATCH
+        let wevs = cw_test_take_events(sh)
+        for i in 0u64..wevs.len() {
+            if wevs[i].kind == worker_proto.BDW_EMIT_NEED_SCRATCH_REQ {
+                let .Ok(ids) = worker_proto.decode_scratch_ids(wevs[i].payload.view_of()) else { assert false; return }
+                for k in 0u64..ids.len() {
+                    let want = ids[k]
+                    for s in 0u64..scratch_store.len() {
+                        if scratch_store[s].0 == want {
+                            let .Ok(fp) = worker_proto.encode_feed_scratch_data(want, scratch_store[s].1.view_of()) else { assert false; return }
+                            assert wk.feed(4u32, worker_proto.BDW_FEED_SCRATCH_DATA, fp.view_of()) == worker_proto.WORKER_STATUS_OK
+                        }
+                    }
+                }
+            }
+        }
+        assert wk.step(4u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let wevs2 = cw_test_take_events(sh)
+        let wdone: Vec<u8> = []
+        for i in 0u64..wevs2.len() {
+            if wevs2[i].kind == worker_proto.BDW_EMIT_DONE { wdone = cw_copy_vec(wevs2[i].payload.view_of()) }
+        }
+        let .Ok(wres) = worker_proto.decode_psd_write_res(wdone.view_of()) else { assert false; return }
+        assert wres.total_bytes > 5000u64 && wres.layer_count == 2u32
+        assert wres.foreign_written == 2u32 && wres.foreign_skipped >= 1u32
+
+        // 5. Cancel between cooperative steps leaves 0 active jobs & 0 live bytes.
+        assert wk.submit(5u32, worker_proto.OP_CODECS_PSD_OPEN, 0u32, oreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(5u32, 40u32) == worker_proto.BDW_STEP_MORE
+        assert wk.cancel(5u32) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(5u32, 40u32) == worker_proto.BDW_STEP_CANCELLED
+        let _ = cw_test_take_events(sh)
+
+        // 6. Malformed PSD -> BDW_EMIT_ERR (W3E1), 0 traps.
+        let .Ok(breq) = worker_proto.encode_psd_read_req(worker_proto.PsdReadReq { in_file_id: 9u32 }) else { assert false; return }
+        assert wk.submit(6u32, worker_proto.OP_CODECS_PSD_OPEN, 0u32, breq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(6u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let bevs = cw_test_take_events(sh)
+        assert bevs.len() == 1u64 && bevs[0u64].kind == worker_proto.BDW_EMIT_ERR
+        let .Ok(werr) = worker_proto.decode_worker_err(bevs[0u64].payload.view_of()) else { assert false; return }
+        assert werr.status == worker_proto.WORKER_STATUS_BAD_ARG
+
+        // 7. Malformed submit payload -> BAD_ARG + W3E1.
+        assert wk.submit(7u32, worker_proto.OP_CODECS_PSD_OPEN, 0u32, [0xDEu8, 0xADu8]) == worker_proto.WORKER_STATUS_BAD_ARG
+        let _ = cw_test_take_events(sh)
+
+        assert wk.active_jobs() == 0u64 && wk.live_bytes() == 0u64
+    }
+    assert std.hot.try_box_drop<CwTestSink>(sh)
+    assert bs.close()
+}
+
+test "worker_codecs.psd_edge: mid-layer backpressure queue, strict RED-18, alias, file-span write, scratch_fail, shell ops" {
+    let bs = worker_proto.MemByteStore.new()
+    // 300x4 single-layer PSD => 2 horizontal BDT2 tiles in one decode_psd_layer call.
+    let ts = codec_psd.MemTileStore.new()
+    let t0 = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    t0[0u64] = 11u8; t0[3u64] = 255u8
+    let t1 = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    t1[0u64] = 22u8; t1[3u64] = 255u8
+    assert ts.put_raw(1u32, 0i32, 0i32, .Rgba8, .Straight, t0.view_of()) is .Ok(())
+    assert ts.put_raw(1u32, 1i32, 0i32, .Rgba8, .Straight, t1.view_of()) is .Ok(())
+    let dm = codec_psd.PsdDocument {
+        header: codec_psd.PsdHeader { version: .V1, channels: 3u16, height: 4u32, width: 300u32, depth: 8u16, color_mode: .Rgb },
+        layers: [codec_psd.PsdLayerMeta {
+            rect: codec_psd.PsdRect { top: 0i32, left: 0i32, bottom: 4i32, right: 300i32 },
+            name: "Wide", has_transparency: true, surface_tag: 1u32,
+        }],
+    }
+    assert bs.put_rw(1u32, []) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSourceLayer(ts), codec_psd.EmptyBlobSourceLayer } {
+        assert codec_psd.write_psd(1u32, dm, codec_psd.PsdWriteOptions { include_composite: false }) is .Ok(_)
+    }
+    assert ts.close()
+
+    let sh = std.hot.box_new<CwTestSink>(CwTestSink {})
+    let wk = CodecsWorker.new(worker_proto.BdwInitCfg {})
+    provide { worker_proto.MemByteStoreLayer(bs), CwTestSinkLayer(sh) } {
+        // Trigger Backpressure on tile 0; tile 1 must be queued and NOT emitted until next step!
+        if std.hot.try_box_take<CwTestSink>(sh) is .Some(st) {
+            st.bp_remaining = 1u32
+            let _ = std.hot.try_box_put<CwTestSink>(sh, move st)
+        }
+        let .Ok(oreq) = worker_proto.encode_psd_read_req(worker_proto.PsdReadReq {
+            in_file_id: 1u32, composite_mode: worker_proto.PSD_COMP_MODE_NEVER,
+        }) else { assert false; return }
+        assert wk.submit(10u32, worker_proto.OP_CODECS_PSD_OPEN, 0u32, oreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        // Step 1: inspect (0 tiles).
+        assert wk.step(10u32, 40u32) == worker_proto.BDW_STEP_MORE
+        let _ = cw_test_take_events(sh)
+        // Step 2: decode layer 0 (tile 0 emitted -> BP; tile 1 buffered in CwEmitQueue).
+        assert wk.step(10u32, 40u32) == worker_proto.BDW_STEP_MORE
+        let e2 = cw_test_take_events(sh)
+        let sp2 = 0u32
+        let tx_seen: Vec<i32> = []
+        let bdt0: Vec<u8> = []
+        for i in 0u64..e2.len() {
+            if e2[i].kind == worker_proto.BDW_EMIT_SCRATCH_PUT {
+                sp2 += 1u32
+                let .Ok(sp) = worker_proto.decode_scratch_put(e2[i].payload.view_of()) else { assert false; return }
+                tx_seen.push(sp.header.tx)
+                bdt0 = move sp.bdt2
+            }
+        }
+        assert sp2 == 1u32 && tx_seen[0u64] == 0i32
+        assert wk.live_bytes() > oreq.len() // tile 1 is buffered in worker queue
+
+        // Step 3: drains tile 1 and finishes with DONE (0 duplicates, 0 lost).
+        assert wk.step(10u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e3 = cw_test_take_events(sh)
+        let sp3 = 0u32
+        for i in 0u64..e3.len() {
+            if e3[i].kind == worker_proto.BDW_EMIT_SCRATCH_PUT {
+                sp3 += 1u32
+                let .Ok(sp) = worker_proto.decode_scratch_put(e3[i].payload.view_of()) else { assert false; return }
+                tx_seen.push(sp.header.tx)
+            }
+        }
+        assert sp3 == 1u32 && tx_seen.len() == 2u64 && tx_seen[1u64] == 1i32
+
+        // Strict RED-18 rejection on WRITE.
+        assert bs.put_rw(2u32, []) is .Ok(())
+        let .Ok(r18) = worker_proto.encode_psd_write_req(worker_proto.PsdWriteReq {
+            out_file_id: 2u32,
+            flags: worker_proto.PSD_WRITE_FLAGS_DEFAULT | worker_proto.PSD_WRITE_FLAG_STRICT_FOREIGN,
+            width: 4u32, height: 4u32, channels: 3u16, depth: 8u16,
+            foreign_blocks: [doc.ForeignBlock { scope: .DocResource, sig4: "8BIM", resource_id: 0x0499u16, name: "rules.json", inline_bytes: [1u8], byte_len: 1u64 }],
+        }) else { assert false; return }
+        assert wk.submit(11u32, worker_proto.OP_CODECS_PSD_WRITE, 0u32, r18.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(11u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let e11 = cw_test_take_events(sh)
+        let .Ok(we11) = worker_proto.decode_worker_err(e11[0u64].payload.view_of()) else { assert false; return }
+        assert we11.code == worker_proto.ERR_PSD_RED18_BLOCKED
+
+        // Direct ByteStore file-span WRITE + alias rejection.
+        assert bs.put_ro(4u32, bdt0.view_of()) is .Ok(())
+        let .Ok(alias_req) = worker_proto.encode_psd_write_req(worker_proto.PsdWriteReq {
+            out_file_id: 4u32, width: 4u32, height: 4u32, channels: 3u16, depth: 8u16,
+            composite_surface_tag: 1u32,
+            tiles: [worker_proto.PsdWriteTileRef { surface_tag: 1u32, tx: 0i32, ty: 0i32, file_id: 4u32, file_offset: 0u64, byte_len: bdt0.len().to_u32() }],
+        }) else { assert false; return }
+        assert wk.submit(12u32, worker_proto.OP_CODECS_PSD_WRITE, 0u32, alias_req.view_of()) == worker_proto.WORKER_STATUS_BAD_ARG
+        let _ = cw_test_take_events(sh)
+
+        let .Ok(fs_req) = worker_proto.encode_psd_write_req(worker_proto.PsdWriteReq {
+            out_file_id: 2u32, width: 4u32, height: 4u32, channels: 3u16, depth: 8u16,
+            composite_surface_tag: 1u32,
+            tiles: [worker_proto.PsdWriteTileRef { surface_tag: 1u32, tx: 0i32, ty: 0i32, file_id: 4u32, file_offset: 0u64, byte_len: bdt0.len().to_u32() }],
+        }) else { assert false; return }
+        assert wk.submit(13u32, worker_proto.OP_CODECS_PSD_WRITE, 0u32, fs_req.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(13u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let _ = cw_test_take_events(sh)
+
+        // SCRATCH_FAIL aborts in-flight OPEN with worker.scratch_failed.
+        assert wk.submit(14u32, worker_proto.OP_CODECS_PSD_OPEN, 0u32, oreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        let sf = worker_proto.encode_feed_scratch_fail(0u64, worker_proto.WORKER_STATUS_QUOTA)
+        assert wk.feed(14u32, worker_proto.BDW_FEED_SCRATCH_FAIL, sf.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(14u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let e14 = cw_test_take_events(sh)
+        let .Ok(we14) = worker_proto.decode_worker_err(e14[0u64].payload.view_of()) else { assert false; return }
+        assert we14.status == worker_proto.WORKER_STATUS_QUOTA && we14.code == worker_proto.ERR_WORKER_SCRATCH_FAILED
+
+        // Duplicate job_id across shell & domain rejected; OP_MEM_REPORT works.
+        assert wk.submit(15u32, worker_proto.OP_YIELD, 0u32, [2u8, 0u8, 0u8, 0u8]) == worker_proto.WORKER_STATUS_OK
+        assert wk.submit(15u32, worker_proto.OP_CODECS_PSD_INSPECT, 0u32, oreq.view_of()) == worker_proto.WORKER_STATUS_BAD_ARG
+        assert wk.step(15u32, 40u32) == worker_proto.BDW_STEP_MORE
+        assert wk.step(15u32, 40u32) == worker_proto.BDW_STEP_DONE
+        assert wk.submit(16u32, worker_proto.OP_MEM_REPORT, 0u32, []) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(16u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let _ = cw_test_take_events(sh)
+        assert wk.active_jobs() == 0u64 && wk.live_bytes() == 0u64
+    }
+    assert std.hot.try_box_drop<CwTestSink>(sh)
+    assert bs.close()
+}

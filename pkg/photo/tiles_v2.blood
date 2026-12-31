@@ -1,0 +1,3663 @@
+/// `TileArena`, `TileSurfaceV2`, CoW `TileTxV2` snapshots, and 2x2 mip-pyramid
+/// downsampling for all 19 `doc.PixelFormat`s (alongside v1 owned `tiles.blood`).
+///
+/// Key invariants:
+/// - `TileEntry` carries BOTH `refs` (total) and `live_refs` (non-undo).
+///   `TILE_FLAG_UNDO_ONLY` is set iff `live_refs == 0 && refs > 0`.
+/// - `BDS1` (the scratch worker / native scratch host) is the sole minter of
+///   `scratch_id`; `TileArena` never generates scratch IDs.
+/// - Only the top 1-2 derived mip levels may be pinned, under a global cap of
+///   `<= 8%` of `ram_budget_bytes`. Intermediate mips stay evictable.
+/// - Mip downsampling rebuilds strictly one level at a time and never silently
+///   stubs a `Paged`, `Fetching`, or `SourceRef` tile (returns `TileFault`).
+/// - `Lab8`, `Lab16U` (ICC.1 v4, neutral `0x8080`), and `Lab32F` mips are
+///   alpha-weighted so transparent pixels never bleed fringes.
+/// - Callers must call `release_surface` on every `TileSurfaceV2` (and
+///   `TileTxV2.release` on every `TileTxV2`); `TileArena.has_leaks()` verifies 0 leaks.
+namespace photo
+
+pub const MAX_MIP_LEVELS: u8 = 12u8 // levels 0..=11 (256 * 2^11 = 524,288 px)
+pub const TILE_HANDLE_NONE: u32 = 0xffff_ffffu32
+
+pub const TILE_FLAG_UNDO_ONLY: u16 = 1u16
+pub const TILE_FLAG_MIP_DERIVED: u16 = 2u16
+pub const TILE_FLAG_HAS_SCRATCH_COPY: u16 = 4u16
+pub const TILE_FLAG_MIP_PINNED: u16 = 8u16
+pub const TILE_FLAG_LINEAR: u16 = 16u16
+
+pub const PINNED_MIP_CAP_NUM: u64 = 8u64
+pub const PINNED_MIP_CAP_DEN: u64 = 100u64
+pub const SPILL_HIGH_WATER_PCT: u64 = 85u64
+pub const SPILL_LOW_WATER_PCT: u64 = 75u64
+pub const DEFAULT_MAX_TILE_UNDOS_V2: u64 = 256u64
+
+priv const TV_LRU_NONE: u8 = 0u8
+priv const TV_LRU_ACTIVE: u8 = 1u8
+priv const TV_LRU_UNDO: u8 = 2u8
+
+// ============================================================================
+// Core handles, locations, faults, and metadata types
+// ============================================================================
+
+/// Generational, copy-on-write handle into a `TileArena`.
+@derive(Copy, Eq, Hash, Show)
+pub struct TileHandle {
+    pub idx: u32
+    pub gen: u32
+}
+
+@inline(always)
+pub fn TileHandle.none() -> TileHandle {
+    TileHandle { idx: TILE_HANDLE_NONE, gen: 0u32 }
+}
+
+@inline(always)
+pub fn TileHandle.is_none(h: TileHandle) -> bool {
+    h.idx == TILE_HANDLE_NONE || h.gen == 0u32
+}
+
+/// Canonical storage state of a `TileEntry` (matches master plan §1.2).
+@derive(Copy, Eq, Show)
+pub enum TileLoc {
+    Solid { px: [u8; 16] }
+    Resident { chunk: u32, slot: u8, dirty_vs_scratch: bool }
+    Compressed { idx: u32, len: u32 }
+    Paged { scratch_id: u64, comp_bytes: u32 }
+    Fetching { scratch_id: u64, comp_bytes: u32, req_id: u32 }
+    SourceRef { decoder: u32, region_id: u32 }
+}
+
+/// Non-trapping fault returned when a tile cannot be accessed synchronously.
+@derive(Copy, Eq, Show)
+pub enum TileFault {
+    InvalidHandle
+    NotLiveRef
+    Paged { scratch_id: u64, comp_bytes: u32 }
+    Fetching { scratch_id: u64, comp_bytes: u32, req_id: u32 }
+    SourceRef { decoder: u32, region_id: u32 }
+    Pinned
+    OutOfMemory
+    DecodeFailed
+    EncodeFailed
+    FormatMismatch
+    InvalidLevel
+    CoordOverflow
+}
+
+/// One ref-counted tile slot inside `TileArena`.
+@derive(Copy, Eq, Show)
+pub struct TileEntry {
+    pub gen: u32
+    pub refs: u32
+    pub live_refs: u32
+    pub fmt: doc.PixelFormat
+    pub alpha_mode: doc.AlphaMode
+    pub mip_level: u8
+    pub pin_count: u16
+    pub flags: u16
+    pub slab_gen: u32
+    pub scratch_id: u64
+    pub scratch_bytes: u32
+    pub lru_prev: u32
+    pub lru_next: u32
+    pub lru_list: u8
+    pub loc: TileLoc
+}
+
+/// Eviction priority tier (lowest-cost / coldest first).
+@derive(Copy, Eq, Show)
+pub enum EvictKind {
+    /// 1st: `UNDO_ONLY` resident tile (`live_refs == 0 && refs > 0`).
+    UndoOnly
+    /// 2nd: unpinned `MIP_DERIVED` resident tile (drop with zero disk write).
+    DropMip
+    /// 3rd: clean live resident tile with `HAS_SCRATCH_COPY` (zero disk write).
+    DropClean
+    /// 4th: dirty live resident tile (encode `BDT2` LZ4 and spill / compress).
+    SpillDirty
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvictCandidate {
+    pub handle: TileHandle
+    pub kind: EvictKind
+    pub bytes: u64
+    pub has_scratch_copy: bool
+    pub scratch_id: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArenaStats {
+    pub live_entries: u64
+    pub live_surfaces: u64
+    pub slab_live_slots: u64
+    pub resident_bytes: u64
+    pub undo_resident_bytes: u64
+    pub compressed_bytes: u64
+    pub paged_bytes: u64
+    pub pinned_mip_bytes: u64
+    pub pinned_mip_cap_bytes: u64
+    pub committed_bytes: u64
+    pub total_allocs: u64
+    pub total_releases: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExtraChanKind {
+    Alpha
+    Spot
+    QuickMask
+    Depth
+    UserMask
+}
+
+pub struct ExtraChannel {
+    pub id: u64
+    pub kind: ExtraChanKind
+    pub name: str
+    pub plane_id: u64
+    pub preview_rgba: [u8; 4]
+    pub solidity_u16: u16
+    pub color_hint: [f32; 4]
+    pub visible: bool
+}
+
+/// One non-resident tile discovered by `TileSurfaceV2.ensure_resident`.
+@derive(Copy, Eq, Show)
+pub struct TileMiss {
+    pub level: u8
+    pub tx: i32
+    pub ty: i32
+    pub handle: TileHandle
+    pub fault: TileFault
+}
+
+/// Result of `TileSurfaceV2.ensure_resident`.
+pub struct ResidencyCheck {
+    pub ready: bool
+    pub misses: Vec<TileMiss>
+}
+
+/// Result of rebuilding dirty tiles at a single mip level.
+pub struct MipRebuildResult {
+    pub rebuilt: u64
+    pub remaining: u64
+    pub faults: Vec<TileMiss>
+}
+
+/// Nearest resident (or solid) ancestor mip tile for progressive fallback.
+@derive(Copy, Eq, Show)
+pub struct AncestorTile {
+    pub level: u8
+    pub tx: i32
+    pub ty: i32
+    pub handle: TileHandle
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+}
+
+// ============================================================================
+// Pure format & mip-level helpers
+// ============================================================================
+
+@inline(always) @overflow(wrap)
+priv fn tv_next_gen(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+@inline(always)
+priv fn tv_pct_u64(val: u64, num: u64, den: u64) -> u64 {
+    (val / den) * num + ((val % den) * num) / den
+}
+
+@inline(always)
+priv fn tv_pop_u32(mut v: Vec<u32>) -> Option<u32> {
+    let n = v.len()
+    if n == 0u64 { return .None }
+    let x = v[n - 1u64]
+    v.truncate(n - 1u64)
+    .Some(x)
+}
+
+/// Overflow-safe inclusive tile span `(tx0, ty0, tx1, ty1)` for a non-empty `IRect`.
+@inline
+priv fn tv_rect_tile_span(r: IRect) -> (i32, i32, i32, i32) {
+    let x0 = r.x.to_i64()
+    let y0 = r.y.to_i64()
+    let x1 = x0 + r.w.to_i64() - 1i64
+    let y1 = y0 + r.h.to_i64() - 1i64
+    (
+        (x0 >> 8i64).to_i32(),
+        (y0 >> 8i64).to_i32(),
+        (x1 >> 8i64).to_i32(),
+        (y1 >> 8i64).to_i32(),
+    )
+}
+
+/// Number of mip levels (`1..=12`, indices `0..=11`) for a `w x h` surface:
+/// `1 + ceil(log2(max(w, h) / 256))`, capped at `MAX_MIP_LEVELS`.
+pub fn mip_level_count(w: u32, h: u32) -> u8 {
+    let m = if w > h { w } else { h }
+    if m <= TILE_SIZE { return 1u8 }
+    let span: u64 = TILE_SIZE.to_u64()
+    let target = m.to_u64()
+    let levels: u8 = 1u8
+    while span < target && levels < MAX_MIP_LEVELS {
+        span = span << 1u64
+        levels += 1u8
+    }
+    levels
+}
+
+/// Returns `true` when `level` is one of the top 1-2 derived mip levels
+/// (`level >= 1` and `top_level - level <= 1`).
+@inline(always)
+pub fn is_top_mip_level(level: u8, top_level: u8) -> bool {
+    level >= 1u8 && top_level >= 1u8 && level <= top_level && (top_level - level) <= 1u8
+}
+
+/// Pixel format used for derived mip levels `L >= 1`.
+/// `Rgba16U` / `Rgba16F` / `Rgba32F` use `Rgba16F` (halving `Rgba32F` mip RAM
+/// while keeping HDR headroom); all other formats stay in their own format.
+@inline(always)
+pub fn mip_format(base: doc.PixelFormat) -> doc.PixelFormat {
+    match base {
+        .Rgba16U | .Rgba16F | .Rgba32F => .Rgba16F,
+        _ => base,
+    }
+}
+
+/// Returns whether mip `level` of a surface with `(base_fmt, base_linear)`
+/// stores linear-light values (always `true` for float RGB/Gray/Mask mips;
+/// `false` for `Lab*`, which is perceptual CIELAB).
+@inline(always)
+pub fn mip_is_linear(base_fmt: doc.PixelFormat, base_linear: bool, level: u8) -> bool {
+    let f = if level == 0u8 { base_fmt } else { mip_format(base_fmt) }
+    match f {
+        .Lab8 | .Lab16U | .Lab32F => false,
+        .Rgba16F | .Rgba32F | .Gray16F | .Gray32F | .Mask8 | .Mask16U | .Mask16F | .Mask32F => true,
+        _ => base_linear,
+    }
+}
+
+/// Neutral implicit `default_px` for absent tiles of `fmt`.
+/// `Lab8` uses `(0, 128, 128, 0)`; `Lab16U` uses ICC.1 v4 `(0, 0x8080, 0x8080, 0)`;
+/// `Bitmap1` uses `0x00` (white); `Cmyk*` uses `0` (0% ink); others all-zero.
+pub fn default_px_for(fmt: doc.PixelFormat) -> [u8; 16] {
+    let px = [0u8; 16]
+    if fmt is .Lab8 {
+        px[1] = 128u8
+        px[2] = 128u8
+    } else if fmt is .Lab16U {
+        px[2] = 0x80u8; px[3] = 0x80u8
+        px[4] = 0x80u8; px[5] = 0x80u8
+    }
+    px
+}
+
+@inline(always)
+priv fn tv_px_eq(a: [u8; 16], b: [u8; 16], unit: u64) -> bool {
+    for k in 0u64..unit {
+        if a[k] != b[k] { return false }
+    }
+    true
+}
+
+/// Converts a single solid pixel from `src_fmt` to `dst_fmt` (only called for
+/// `dst_fmt == src_fmt` or `Rgba16U`/`Rgba32F` -> `Rgba16F`).
+priv fn tv_convert_solid_px(
+    px: [u8; 16],
+    src_fmt: doc.PixelFormat,
+    dst_fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    src_linear: bool,
+) -> [u8; 16] {
+    if src_fmt == dst_fmt { return px }
+    let out = [0u8; 16]
+    let psl: [u8] = px
+    if src_fmt is .Rgba16U && dst_fmt is .Rgba16F {
+        let v = load_u16x4_as_f32x4(psl, 0u64)
+        let lin = if src_linear {
+            v
+        } else if alpha_mode is .Premultiplied {
+            f32x4_premul_rgba(f32x4_srgb_to_lin_rgba(f32x4_unpremul_rgba(v)))
+        } else {
+            f32x4_srgb_to_lin_rgba(v)
+        }
+        store_f32x4_as_f16x4_finite(lin, mut out, 0u64)
+        return out
+    }
+    if src_fmt is .Rgba32F && dst_fmt is .Rgba16F {
+        let v = load_f32x4_le(psl, 0u64)
+        store_f32x4_as_f16x4_finite(v, mut out, 0u64)
+        return out
+    }
+    px
+}
+
+// ============================================================================
+// TileArena (shared CoW tile store; BDS1 is the sole scratch_id minter)
+// ============================================================================
+
+/// Shared copy-on-write tile arena backed by a uniform 4 MiB `TileSlabPool`.
+/// Intentionally holds NO scratch ID counter: `BDS1` is the sole minter.
+pub struct TileArena {
+    pub pool: TileSlabPool
+    pub entries: Vec<TileEntry>
+    priv free_entries: Vec<u32>
+    priv comp_blobs: Vec<Vec<u8>>
+    priv comp_free: Vec<u32>
+    pub lru_head: u32
+    pub lru_tail: u32
+    pub undo_lru_head: u32
+    pub undo_lru_tail: u32
+    pub resident_bytes: u64
+    pub undo_resident_bytes: u64
+    pub compressed_bytes: u64
+    pub paged_bytes: u64
+    pub pinned_mip_bytes: u64
+    pub ram_budget_bytes: u64
+    pub undo_ram_budget_bytes: u64
+    pub undo_scratch_budget_bytes: u64
+    pub live_entries: u64
+    pub live_surfaces: u64
+    pub total_allocs: u64
+    pub total_releases: u64
+    priv pending_scratch_frees: Vec<u64>
+    priv bdt_scratch: BdtScratch
+}
+
+pub fn TileArena.new(ram_budget_bytes: u64, undo_ram_budget_bytes: u64) -> TileArena {
+    let default_scratch = if std.os.target() is .Wasm {
+        4_294_967_296u64 // 4 GiB
+    } else {
+        34_359_738_368u64 // 32 GiB
+    }
+    TileArena {
+        pool: TileSlabPool.with_budget(ram_budget_bytes),
+        entries: [],
+        free_entries: [],
+        comp_blobs: [],
+        comp_free: [],
+        lru_head: TILE_HANDLE_NONE,
+        lru_tail: TILE_HANDLE_NONE,
+        undo_lru_head: TILE_HANDLE_NONE,
+        undo_lru_tail: TILE_HANDLE_NONE,
+        resident_bytes: 0u64,
+        undo_resident_bytes: 0u64,
+        compressed_bytes: 0u64,
+        paged_bytes: 0u64,
+        pinned_mip_bytes: 0u64,
+        ram_budget_bytes,
+        undo_ram_budget_bytes,
+        undo_scratch_budget_bytes: default_scratch,
+        live_entries: 0u64,
+        live_surfaces: 0u64,
+        total_allocs: 0u64,
+        total_releases: 0u64,
+        pending_scratch_frees: [],
+        bdt_scratch: BdtScratch.new(),
+    }
+}
+
+pub fn TileArena.default_for_target() -> TileArena {
+    if std.os.target() is .Wasm {
+        TileArena.new(805_306_368u64, 134_217_728u64) // 768 MiB / 128 MiB
+    } else {
+        TileArena.new(1_073_741_824u64, 268_435_456u64) // 1 GiB / 256 MiB
+    }
+}
+
+/// Global byte cap for pinned top 1-2 mip levels (`<= 8%` of `ram_budget_bytes`).
+@inline(always)
+pub fn TileArena.pinned_mip_cap(a: TileArena) -> u64 {
+    tv_pct_u64(a.ram_budget_bytes, PINNED_MIP_CAP_NUM, PINNED_MIP_CAP_DEN)
+}
+
+/// Updates RAM and scratch budgets; unpins oldest pinned mips if `pinned_mip_bytes`
+/// now exceeds the new `8%` cap.
+pub fn TileArena.set_budgets(
+    mut a: TileArena,
+    ram_budget_bytes: u64,
+    undo_ram_budget_bytes: u64,
+    undo_scratch_budget_bytes: u64,
+) {
+    a.ram_budget_bytes = ram_budget_bytes
+    a.undo_ram_budget_bytes = undo_ram_budget_bytes
+    a.undo_scratch_budget_bytes = undo_scratch_budget_bytes
+    let _ = a.pool.set_max_free_chunks(default_slab_free_cap(ram_budget_bytes))
+    let cap = a.pinned_mip_cap()
+    if a.pinned_mip_bytes > cap {
+        let cur = a.lru_tail
+        while cur != TILE_HANDLE_NONE && a.pinned_mip_bytes > cap {
+            let prev = a.entries[cur.to_u64()].lru_prev
+            tv_clear_mip_pin(mut a, cur.to_u64())
+            cur = prev
+        }
+    }
+}
+
+// --- Intrusive O(1) doubly-linked LRU helpers (head = MRU, tail = LRU) ---
+
+priv fn tv_lru_unlink(mut a: TileArena, idx: u32) {
+    let iu = idx.to_u64()
+    let list = a.entries[iu].lru_list
+    if list == TV_LRU_NONE { return }
+    let prev = a.entries[iu].lru_prev
+    let next = a.entries[iu].lru_next
+    if prev != TILE_HANDLE_NONE {
+        a.entries[prev.to_u64()].lru_next = next
+    } else if list == TV_LRU_ACTIVE {
+        a.lru_head = next
+    } else {
+        a.undo_lru_head = next
+    }
+    if next != TILE_HANDLE_NONE {
+        a.entries[next.to_u64()].lru_prev = prev
+    } else if list == TV_LRU_ACTIVE {
+        a.lru_tail = prev
+    } else {
+        a.undo_lru_tail = prev
+    }
+    a.entries[iu].lru_prev = TILE_HANDLE_NONE
+    a.entries[iu].lru_next = TILE_HANDLE_NONE
+    a.entries[iu].lru_list = TV_LRU_NONE
+}
+
+priv fn tv_lru_push_front(mut a: TileArena, idx: u32, list: u8) {
+    if list == TV_LRU_NONE { return }
+    let iu = idx.to_u64()
+    if a.entries[iu].lru_list != TV_LRU_NONE {
+        tv_lru_unlink(mut a, idx)
+    }
+    let old_head = if list == TV_LRU_ACTIVE { a.lru_head } else { a.undo_lru_head }
+    a.entries[iu].lru_prev = TILE_HANDLE_NONE
+    a.entries[iu].lru_next = old_head
+    a.entries[iu].lru_list = list
+    if old_head != TILE_HANDLE_NONE {
+        a.entries[old_head.to_u64()].lru_prev = idx
+    } else if list == TV_LRU_ACTIVE {
+        a.lru_tail = idx
+    } else {
+        a.undo_lru_tail = idx
+    }
+    if list == TV_LRU_ACTIVE {
+        a.lru_head = idx
+    } else {
+        a.undo_lru_head = idx
+    }
+}
+
+@inline(always)
+priv fn tv_clear_mip_pin(mut a: TileArena, iu: u64) {
+    if (a.entries[iu].flags & TILE_FLAG_MIP_PINNED) == 0u16 { return }
+    a.entries[iu].flags = a.entries[iu].flags & (TILE_FLAG_MIP_PINNED ^ 0xffffu16)
+    if a.entries[iu].pin_count > 0u16 {
+        a.entries[iu].pin_count -= 1u16
+    }
+    let sz = a.entries[iu].fmt.tile_bytes()
+    if a.pinned_mip_bytes >= sz {
+        a.pinned_mip_bytes -= sz
+    } else {
+        a.pinned_mip_bytes = 0u64
+    }
+}
+
+@inline(always)
+priv fn tv_invalidate_scratch_copy(mut a: TileArena, iu: u64) {
+    let sid = a.entries[iu].scratch_id
+    if sid != 0u64 {
+        a.pending_scratch_frees.push(sid)
+        a.entries[iu].scratch_id = 0u64
+        a.entries[iu].scratch_bytes = 0u32
+    }
+    a.entries[iu].flags = a.entries[iu].flags & (TILE_FLAG_HAS_SCRATCH_COPY ^ 0xffffu16)
+}
+
+@inline(always)
+priv fn tv_slab_slot_of(e: TileEntry, chunk: u32, slot: u8) -> SlabSlot {
+    SlabSlot { chunk, slot, class: e.fmt.slab_class(), gen: e.slab_gen }
+}
+
+priv fn tv_store_comp_blob(mut a: TileArena, move blob: Vec<u8>) -> (u32, u32) {
+    let len = blob.len().to_u32()
+    a.compressed_bytes += blob.len()
+    if tv_pop_u32(mut a.comp_free) is .Some(ci) {
+        let _ = std.mem.replace(mut a.comp_blobs[ci.to_u64()], move blob)
+        (ci, len)
+    } else {
+        let ci = a.comp_blobs.len().to_u32()
+        a.comp_blobs.push(move blob)
+        (ci, len)
+    }
+}
+
+priv fn tv_free_comp_blob(mut a: TileArena, ci: u32, len: u32) {
+    let cu = ci.to_u64()
+    if cu < a.comp_blobs.len() {
+        let _ = std.mem.replace(mut a.comp_blobs[cu], Vec.new<u8>())
+        a.comp_free.push(ci)
+    }
+    let lu = len.to_u64()
+    if a.compressed_bytes >= lu {
+        a.compressed_bytes -= lu
+    } else {
+        a.compressed_bytes = 0u64
+    }
+}
+
+priv fn tv_insert_entry(
+    mut a: TileArena,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    mip_level: u8,
+    extra_flags: u16,
+    slab_gen: u32,
+    scratch_id: u64,
+    scratch_bytes: u32,
+    loc: TileLoc,
+    live: bool,
+) -> TileHandle {
+    let live_refs: u32 = if live { 1u32 } else { 0u32 }
+    let flags = extra_flags | (if live { 0u16 } else { TILE_FLAG_UNDO_ONLY })
+    let (idx, gen) = if tv_pop_u32(mut a.free_entries) is .Some(ri) {
+        let g = tv_next_gen(a.entries[ri.to_u64()].gen)
+        a.entries[ri.to_u64()] = TileEntry {
+            gen: g,
+            refs: 1u32,
+            live_refs,
+            fmt,
+            alpha_mode,
+            mip_level,
+            pin_count: 0u16,
+            flags,
+            slab_gen,
+            scratch_id,
+            scratch_bytes,
+            lru_prev: TILE_HANDLE_NONE,
+            lru_next: TILE_HANDLE_NONE,
+            lru_list: TV_LRU_NONE,
+            loc,
+        }
+        (ri, g)
+    } else {
+        let ni = a.entries.len().to_u32()
+        let g = 1u32
+        a.entries.push(TileEntry {
+            gen: g,
+            refs: 1u32,
+            live_refs,
+            fmt,
+            alpha_mode,
+            mip_level,
+            pin_count: 0u16,
+            flags,
+            slab_gen,
+            scratch_id,
+            scratch_bytes,
+            lru_prev: TILE_HANDLE_NONE,
+            lru_next: TILE_HANDLE_NONE,
+            lru_list: TV_LRU_NONE,
+            loc,
+        })
+        (ni, g)
+    }
+    if loc is .Resident {
+        let sz = fmt.tile_bytes()
+        a.resident_bytes += sz
+        if live {
+            tv_lru_push_front(mut a, idx, TV_LRU_ACTIVE)
+        } else {
+            a.undo_resident_bytes += sz
+            tv_lru_push_front(mut a, idx, TV_LRU_UNDO)
+        }
+    } else if loc is .Paged { comp_bytes, .. } {
+        a.paged_bytes += comp_bytes.to_u64()
+    } else if loc is .Fetching { comp_bytes, .. } {
+        a.paged_bytes += comp_bytes.to_u64()
+    }
+    a.live_entries += 1u64
+    a.total_allocs += 1u64
+    TileHandle { idx, gen }
+}
+
+priv fn tv_destroy_entry(mut a: TileArena, idx: u32) {
+    let iu = idx.to_u64()
+    tv_clear_mip_pin(mut a, iu)
+    let was_undo_list = a.entries[iu].lru_list == TV_LRU_UNDO
+    tv_lru_unlink(mut a, idx)
+    let e = a.entries[iu]
+    let sz = e.fmt.tile_bytes()
+    match e.loc {
+        .Resident { chunk, slot, .. } => {
+            let ss = tv_slab_slot_of(e, chunk, slot)
+            let _ = a.pool.free(ss)
+            a.resident_bytes -= sz
+            if was_undo_list {
+                a.undo_resident_bytes -= sz
+            }
+        }
+        .Compressed { idx: ci, len } => {
+            tv_free_comp_blob(mut a, ci, len)
+        }
+        .Paged { comp_bytes, .. } | .Fetching { comp_bytes, .. } => {
+            let cb = comp_bytes.to_u64()
+            if a.paged_bytes >= cb { a.paged_bytes -= cb } else { a.paged_bytes = 0u64 }
+        }
+        .Solid | .SourceRef => {}
+    }
+    tv_invalidate_scratch_copy(mut a, iu)
+    a.entries[iu].gen = tv_next_gen(e.gen)
+    a.entries[iu].refs = 0u32
+    a.entries[iu].live_refs = 0u32
+    a.entries[iu].pin_count = 0u16
+    a.entries[iu].flags = 0u16
+    a.entries[iu].slab_gen = 0u32
+    a.entries[iu].loc = .Solid { px: [0u8; 16] }
+    a.free_entries.push(idx)
+    a.live_entries -= 1u64
+    a.total_releases += 1u64
+}
+
+// --- Validation & inspection ---
+
+@inline(always)
+pub fn TileArena.is_valid(a: TileArena, h: TileHandle) -> bool {
+    if h.is_none() { return false }
+    let iu = h.idx.to_u64()
+    if iu >= a.entries.len() { return false }
+    a.entries[iu].gen == h.gen && a.entries[iu].refs > 0u32
+}
+
+pub fn TileArena.entry(a: TileArena, h: TileHandle) -> Option<TileEntry> {
+    if !a.is_valid(h) { return .None }
+    .Some(a.entries[h.idx.to_u64()])
+}
+
+pub fn TileArena.loc(a: TileArena, h: TileHandle) -> Option<TileLoc> {
+    if !a.is_valid(h) { return .None }
+    .Some(a.entries[h.idx.to_u64()].loc)
+}
+
+@inline(always)
+pub fn TileArena.is_undo_only(a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let e = a.entries[h.idx.to_u64()]
+    e.live_refs == 0u32 && e.refs > 0u32
+}
+
+@inline(always)
+pub fn TileArena.is_immediately_readable(a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let loc = a.entries[h.idx.to_u64()].loc
+    loc is .Resident || loc is .Solid
+}
+
+/// Drains `BDS1` scratch IDs whose owning tiles were freed or dirtied.
+pub fn TileArena.take_pending_scratch_frees(mut a: TileArena) -> Vec<u64> {
+    std.mem.replace(mut a.pending_scratch_frees, Vec.new<u64>())
+}
+
+// --- Allocation ---
+
+/// Allocates an inline `Solid` tile (0 slab bytes, 0 scratch bytes).
+pub fn TileArena.alloc_solid(
+    mut a: TileArena,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    px: [u8; 16],
+    live: bool,
+) -> TileHandle {
+    let norm = [0u8; 16]
+    let unit = fmt.solid_payload_bytes().to_u64()
+    for k in 0u64..unit { norm[k] = px[k] }
+    if fmt is .Bitmap1 {
+        norm[0] = if px[0] != 0u8 { 0xffu8 } else { 0x00u8 }
+    }
+    tv_insert_entry(mut a, fmt, alpha_mode, 0u8, 0u16, 0u32, 0u64, 0u32, .Solid { px: norm }, live)
+}
+
+/// Allocates a zero-initialized `Resident` tile in the 4 MiB slab pool.
+pub fn TileArena.alloc_resident(
+    mut a: TileArena,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    live: bool,
+) -> Result<TileHandle, TileFault> {
+    let .Ok(ss) = a.pool.alloc_for_format(fmt) else { return .Err(.OutOfMemory) }
+    let loc = TileLoc.Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+    .Ok(tv_insert_entry(mut a, fmt, alpha_mode, 0u8, 0u16, ss.gen, 0u64, 0u32, loc, live))
+}
+
+/// Allocates a `Resident` tile copied from exact-length `raw` bytes.
+pub fn TileArena.alloc_from_bytes(
+    mut a: TileArena,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    raw: [u8],
+    live: bool,
+) -> Result<TileHandle, TileFault> {
+    if raw.len() != fmt.tile_bytes() { return .Err(.FormatMismatch) }
+    let .Ok(ss) = a.pool.alloc_raw_for_format(fmt) else { return .Err(.OutOfMemory) }
+    let _ = a.pool.write_bytes(ss, 0u64, raw)
+    let loc = TileLoc.Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+    .Ok(tv_insert_entry(mut a, fmt, alpha_mode, 0u8, 0u16, ss.gen, 0u64, 0u32, loc, live))
+}
+
+/// Allocates a `Solid` tile if `raw` is uniform, otherwise a `Resident` tile.
+pub fn TileArena.alloc_from_bytes_compact(
+    mut a: TileArena,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    raw: [u8],
+    live: bool,
+) -> Result<TileHandle, TileFault> {
+    if raw.len() != fmt.tile_bytes() { return .Err(.FormatMismatch) }
+    if is_solid_tile(raw, fmt) is .Some(px) {
+        return .Ok(a.alloc_solid(fmt, alpha_mode, px, live))
+    }
+    a.alloc_from_bytes(fmt, alpha_mode, raw, live)
+}
+
+/// Registers a tile already stored in `BDS1` under a `BDS1`-minted `scratch_id`.
+pub fn TileArena.alloc_paged(
+    mut a: TileArena,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    scratch_id: u64,
+    comp_bytes: u32,
+    live: bool,
+) -> Result<TileHandle, TileFault> {
+    if scratch_id == 0u64 { return .Err(.InvalidHandle) }
+    let loc = TileLoc.Paged { scratch_id, comp_bytes }
+    .Ok(tv_insert_entry(
+        mut a, fmt, alpha_mode, 0u8, TILE_FLAG_HAS_SCRATCH_COPY,
+        0u32, scratch_id, comp_bytes, loc, live,
+    ))
+}
+
+/// Registers a lazy `SourceRef` tile resolved asynchronously by `codecs.wasm`.
+pub fn TileArena.alloc_source_ref(
+    mut a: TileArena,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    decoder: u32,
+    region_id: u32,
+    live: bool,
+) -> TileHandle {
+    let loc = TileLoc.SourceRef { decoder, region_id }
+    tv_insert_entry(mut a, fmt, alpha_mode, 0u8, 0u16, 0u32, 0u64, 0u32, loc, live)
+}
+
+/// Decodes a `BDT1` or `BDT2` blob into the arena (`Solid` stays inline with 0 slab bytes).
+pub fn TileArena.alloc_from_bdt(mut a: TileArena, blob: [u8], live: bool) -> Result<TileHandle, TileFault> {
+    let .Ok(solid_opt) = decode_bdt_solid_px(blob) else { return .Err(.DecodeFailed) }
+    if solid_opt is .Some((meta, px)) {
+        let extra = (if meta.is_linear() { TILE_FLAG_LINEAR } else { 0u16 })
+            | (if meta.is_mip_tile() { TILE_FLAG_MIP_DERIVED } else { 0u16 })
+        return .Ok(tv_insert_entry(
+            mut a, meta.fmt, meta.alpha_mode, meta.mip_level, extra,
+            0u32, 0u64, 0u32, .Solid { px }, live,
+        ))
+    }
+    let .Ok(meta) = parse_bdt_header(blob) else { return .Err(.DecodeFailed) }
+    let .Ok(ss) = a.pool.alloc_raw_for_format(meta.fmt) else { return .Err(.OutOfMemory) }
+    let .Some((cidx, off, sz)) = a.pool.locate(ss) else {
+        let _ = a.pool.free(ss)
+        return .Err(.InvalidHandle)
+    }
+    let sc = std.mem.replace(mut a.bdt_scratch, BdtScratch.new())
+    let dec_ok = {
+        let dst = a.pool.chunks[cidx].data.slice_mut(off, off + sz)
+        decode_tile_v2(blob, mut dst, mut sc).is_ok()
+    }
+    let _ = std.mem.replace(mut a.bdt_scratch, move sc)
+    if !dec_ok {
+        let _ = a.pool.free(ss)
+        return .Err(.DecodeFailed)
+    }
+    let extra = (if meta.is_linear() { TILE_FLAG_LINEAR } else { 0u16 })
+        | (if meta.is_mip_tile() { TILE_FLAG_MIP_DERIVED } else { 0u16 })
+    let loc = TileLoc.Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+    .Ok(tv_insert_entry(
+        mut a, meta.fmt, meta.alpha_mode, meta.mip_level, extra,
+        ss.gen, 0u64, 0u32, loc, live,
+    ))
+}
+
+/// Sets or clears the `TILE_FLAG_LINEAR` metadata bit on `h`.
+pub fn TileArena.set_linear(mut a: TileArena, h: TileHandle, linear: bool) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    if linear {
+        a.entries[iu].flags = a.entries[iu].flags | TILE_FLAG_LINEAR
+    } else {
+        a.entries[iu].flags = a.entries[iu].flags & (TILE_FLAG_LINEAR ^ 0xffffu16)
+    }
+    true
+}
+
+/// Marks `h` as a derived mip tile at `level` (`1..=11`).
+pub fn TileArena.mark_mip_derived(mut a: TileArena, h: TileHandle, level: u8) -> bool {
+    if !a.is_valid(h) || level == 0u8 || level >= MAX_MIP_LEVELS { return false }
+    let iu = h.idx.to_u64()
+    a.entries[iu].flags = a.entries[iu].flags | TILE_FLAG_MIP_DERIVED
+    a.entries[iu].mip_level = level
+    true
+}
+
+// --- Dual reference counting (refs + live_refs) ---
+
+/// Increments both `refs` and `live_refs`. Promotes `UNDO_ONLY` tiles back to
+/// the active LRU list.
+pub fn TileArena.retain_live(mut a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    if a.entries[iu].refs == std.u32.MAX || a.entries[iu].live_refs == std.u32.MAX {
+        return false
+    }
+    let was_undo_only = a.entries[iu].live_refs == 0u32
+    a.entries[iu].refs += 1u32
+    a.entries[iu].live_refs += 1u32
+    if was_undo_only {
+        a.entries[iu].flags = a.entries[iu].flags & (TILE_FLAG_UNDO_ONLY ^ 0xffffu16)
+        if a.entries[iu].loc is .Resident {
+            let sz = a.entries[iu].fmt.tile_bytes()
+            if a.undo_resident_bytes >= sz { a.undo_resident_bytes -= sz }
+            tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+        }
+    }
+    true
+}
+
+/// Increments `refs` only (for undo/redo snapshots). `live_refs` is unchanged.
+pub fn TileArena.retain_undo(mut a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    if a.entries[iu].refs == std.u32.MAX { return false }
+    a.entries[iu].refs += 1u32
+    true
+}
+
+/// Decrements both `refs` and `live_refs`. If `refs` hits `0`, frees backing;
+/// if `live_refs` hits `0` with `refs > 0`, marks `UNDO_ONLY` and moves to `undo_lru`.
+pub fn TileArena.release_live(mut a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    if a.entries[iu].live_refs == 0u32 { return false }
+    a.entries[iu].live_refs -= 1u32
+    a.entries[iu].refs -= 1u32
+    if a.entries[iu].refs == 0u32 {
+        tv_destroy_entry(mut a, h.idx)
+        return true
+    }
+    if a.entries[iu].live_refs == 0u32 {
+        tv_clear_mip_pin(mut a, iu)
+        a.entries[iu].flags = a.entries[iu].flags | TILE_FLAG_UNDO_ONLY
+        if a.entries[iu].loc is .Resident {
+            a.undo_resident_bytes += a.entries[iu].fmt.tile_bytes()
+            tv_lru_push_front(mut a, h.idx, TV_LRU_UNDO)
+        }
+    }
+    true
+}
+
+/// Decrements an undo reference (`refs` must exceed `live_refs`).
+pub fn TileArena.release_undo(mut a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    if a.entries[iu].refs <= a.entries[iu].live_refs { return false }
+    a.entries[iu].refs -= 1u32
+    if a.entries[iu].refs == 0u32 {
+        tv_destroy_entry(mut a, h.idx)
+    }
+    true
+}
+
+// --- Pinning (including <= 8% top 1-2 mip cap) & LRU touch ---
+
+pub fn TileArena.pin(mut a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    if a.entries[iu].pin_count == std.u16.MAX { return false }
+    a.entries[iu].pin_count += 1u16
+    true
+}
+
+pub fn TileArena.unpin(mut a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    let min_pins: u16 = if (a.entries[iu].flags & TILE_FLAG_MIP_PINNED) != 0u16 { 1u16 } else { 0u16 }
+    if a.entries[iu].pin_count <= min_pins { return false }
+    a.entries[iu].pin_count -= 1u16
+    true
+}
+
+pub fn TileArena.unpin_all(mut a: TileArena, handles: [TileHandle]) {
+    for i in 0u64..handles.len() {
+        let _ = a.unpin(handles[i])
+    }
+}
+
+/// Attempts to pin a resident `MIP_DERIVED` tile belonging to the top 1-2 mip
+/// levels under the global `<= 8%` `ram_budget_bytes` cap. Returns `false` if
+/// ineligible or if pinning would exceed the cap.
+pub fn TileArena.try_pin_mip(mut a: TileArena, h: TileHandle, level: u8, top_level: u8) -> bool {
+    if !is_top_mip_level(level, top_level) { return false }
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    if (e.flags & TILE_FLAG_MIP_DERIVED) == 0u16 { return false }
+    if e.live_refs == 0u32 { return false }
+    if !(e.loc is .Resident) { return false }
+    if (e.flags & TILE_FLAG_MIP_PINNED) != 0u16 { return true }
+    if e.pin_count == std.u16.MAX { return false }
+    let sz = e.fmt.tile_bytes()
+    let .Some(next_pinned) = doc.checked_add_u64(a.pinned_mip_bytes, sz) else { return false }
+    if next_pinned > a.pinned_mip_cap() { return false }
+    a.entries[iu].flags = e.flags | TILE_FLAG_MIP_PINNED
+    a.entries[iu].pin_count = e.pin_count + 1u16
+    a.pinned_mip_bytes = next_pinned
+    true
+}
+
+pub fn TileArena.unpin_mip(mut a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    if (a.entries[iu].flags & TILE_FLAG_MIP_PINNED) == 0u16 { return false }
+    tv_clear_mip_pin(mut a, iu)
+    true
+}
+
+/// Moves a resident tile to the MRU head of its LRU list.
+pub fn TileArena.touch(mut a: TileArena, h: TileHandle) {
+    if !a.is_valid(h) { return }
+    let list = a.entries[h.idx.to_u64()].lru_list
+    if list != TV_LRU_NONE {
+        tv_lru_push_front(mut a, h.idx, list)
+    }
+}
+
+// --- Read / CoW write access ---
+
+/// Borrows the raw bytes of a `Resident` tile (`.None` for `Solid`/non-resident/invalid).
+pub fn TileArena.read_slice(a: TileArena, h: TileHandle) -> Option<[u8]> from { a } {
+    if !a.is_valid(h) { return .None }
+    let e = a.entries[h.idx.to_u64()]
+    if e.loc is .Resident { chunk, slot, .. } {
+        return a.pool.read_slice(tv_slab_slot_of(e, chunk, slot))
+    }
+    .None
+}
+
+/// Borrows the in-RAM `BDT2` payload of a Tier D `Compressed` tile without mutating `a`.
+pub fn TileArena.compressed_slice(a: TileArena, h: TileHandle) -> Option<[u8]> from { a } {
+    if !a.is_valid(h) { return .None }
+    let e = a.entries[h.idx.to_u64()]
+    if e.loc is .Compressed { idx: ci, .. } {
+        let cu = ci.to_u64()
+        if cu < a.comp_blobs.len() { return .Some(a.comp_blobs[cu].view_of()) }
+    }
+    .None
+}
+
+/// Copies the full decoded tile bytes of `h` into `dst` (handles `Resident`,
+/// `Solid`, and Tier D `Compressed`; returns `TileFault` for `Paged`/`Fetching`/`SourceRef`).
+pub fn TileArena.read_into(mut a: TileArena, h: TileHandle, mut dst: [u8]) -> Result<(), TileFault> {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let e = a.entries[h.idx.to_u64()]
+    if dst.len() != e.fmt.tile_bytes() { return .Err(.FormatMismatch) }
+    match e.loc {
+        .Solid { px } => {
+            if !fill_solid_tile(mut dst, e.fmt, px) { return .Err(.DecodeFailed) }
+            .Ok(())
+        }
+        .Resident { chunk, slot, .. } => {
+            let ss = tv_slab_slot_of(e, chunk, slot)
+            if !a.pool.read_bytes(ss, 0u64, mut dst) { return .Err(.InvalidHandle) }
+            a.touch(h)
+            .Ok(())
+        }
+        .Compressed { idx: ci, .. } => {
+            let cu = ci.to_u64()
+            if cu >= a.comp_blobs.len() { return .Err(.InvalidHandle) }
+            let sc = std.mem.replace(mut a.bdt_scratch, BdtScratch.new())
+            let ok = decode_tile_v2(a.comp_blobs[cu].view_of(), mut dst, mut sc).is_ok()
+            let _ = std.mem.replace(mut a.bdt_scratch, move sc)
+            if ok { .Ok(()) } else { .Err(.DecodeFailed) }
+        }
+        .Paged { scratch_id, comp_bytes } => .Err(.Paged { scratch_id, comp_bytes }),
+        .Fetching { scratch_id, comp_bytes, req_id } => .Err(.Fetching { scratch_id, comp_bytes, req_id }),
+        .SourceRef { decoder, region_id } => .Err(.SourceRef { decoder, region_id }),
+    }
+}
+
+priv fn tv_decode_comp_into_slot(mut a: TileArena, ci: u32, ss: SlabSlot) -> bool {
+    let cu = ci.to_u64()
+    if cu >= a.comp_blobs.len() { return false }
+    let .Some((cidx, off, sz)) = a.pool.locate(ss) else { return false }
+    let blob = std.mem.replace(mut a.comp_blobs[cu], Vec.new<u8>())
+    let sc = std.mem.replace(mut a.bdt_scratch, BdtScratch.new())
+    let ok = {
+        let dst = a.pool.chunks[cidx].data.slice_mut(off, off + sz)
+        decode_tile_v2(blob.view_of(), mut dst, mut sc).is_ok()
+    }
+    let _ = std.mem.replace(mut a.bdt_scratch, move sc)
+    let _ = std.mem.replace(mut a.comp_blobs[cu], move blob)
+    ok
+}
+
+/// Ensures the caller's **live** reference `h` points to a uniquely owned
+/// (`refs == 1`), `Resident`, dirty tile. Copies pixel bytes only when
+/// `refs > 1` (or materializes `Solid` / `Compressed`). Never traps on paged tiles.
+pub fn TileArena.make_unique(mut a: TileArena, h: TileHandle) -> Result<TileHandle, TileFault> {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    if e.live_refs == 0u32 { return .Err(.NotLiveRef) }
+
+    match e.loc {
+        .Paged { scratch_id, comp_bytes } => return .Err(.Paged { scratch_id, comp_bytes }),
+        .Fetching { scratch_id, comp_bytes, req_id } => return .Err(.Fetching { scratch_id, comp_bytes, req_id }),
+        .SourceRef { decoder, region_id } => return .Err(.SourceRef { decoder, region_id }),
+        _ => {}
+    }
+
+    let unit = e.fmt.solid_payload_bytes().to_u64()
+    if e.refs == 1u32 {
+        match e.loc {
+            .Resident { chunk, slot, .. } => {
+                tv_invalidate_scratch_copy(mut a, iu)
+                a.entries[iu].loc = .Resident { chunk, slot, dirty_vs_scratch: true }
+                tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+                return .Ok(h)
+            }
+            .Solid { px } => {
+                let .Ok(ss) = a.pool.alloc_raw_for_format(e.fmt) else { return .Err(.OutOfMemory) }
+                let pat: [u8] = px
+                let _ = a.pool.fill_slot_pattern(ss, pat[0u64..unit])
+                tv_invalidate_scratch_copy(mut a, iu)
+                a.entries[iu].slab_gen = ss.gen
+                a.entries[iu].loc = .Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+                a.resident_bytes += e.fmt.tile_bytes()
+                tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+                return .Ok(h)
+            }
+            .Compressed { idx: ci, len } => {
+                let .Ok(ss) = a.pool.alloc_raw_for_format(e.fmt) else { return .Err(.OutOfMemory) }
+                if !tv_decode_comp_into_slot(mut a, ci, ss) {
+                    let _ = a.pool.free(ss)
+                    return .Err(.DecodeFailed)
+                }
+                tv_free_comp_blob(mut a, ci, len)
+                tv_invalidate_scratch_copy(mut a, iu)
+                a.entries[iu].slab_gen = ss.gen
+                a.entries[iu].loc = .Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+                a.resident_bytes += e.fmt.tile_bytes()
+                tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+                return .Ok(h)
+            }
+            _ => return .Err(.InvalidHandle),
+        }
+    }
+
+    // Shared (refs > 1): allocate a fresh slab slot and copy-on-write.
+    let .Ok(dst_ss) = a.pool.alloc_raw_for_format(e.fmt) else { return .Err(.OutOfMemory) }
+    let copied = match e.loc {
+        .Resident { chunk, slot, .. } => {
+            a.pool.copy_slot(tv_slab_slot_of(e, chunk, slot), dst_ss)
+        }
+        .Solid { px } => {
+            let pat: [u8] = px
+            a.pool.fill_slot_pattern(dst_ss, pat[0u64..unit])
+        }
+        .Compressed { idx: ci, .. } => {
+            tv_decode_comp_into_slot(mut a, ci, dst_ss)
+        }
+        _ => false,
+    }
+    if !copied {
+        let _ = a.pool.free(dst_ss)
+        return .Err(.DecodeFailed)
+    }
+    let keep_flags = e.flags & (TILE_FLAG_LINEAR | TILE_FLAG_MIP_DERIVED)
+    let new_loc = TileLoc.Resident { chunk: dst_ss.chunk, slot: dst_ss.slot, dirty_vs_scratch: true }
+    let new_h = tv_insert_entry(
+        mut a, e.fmt, e.alpha_mode, e.mip_level, keep_flags,
+        dst_ss.gen, 0u64, 0u32, new_loc, true,
+    )
+    // Release caller's live ref on the old entry (flips to UNDO_ONLY if only undo refs remain).
+    let _ = a.release_live(h)
+    .Ok(new_h)
+}
+
+/// Borrows a mutable byte slice for a uniquely owned (`refs == 1`), `Resident`
+/// tile (call `make_unique` first). Marks the tile dirty vs scratch.
+pub fn TileArena.write_slice(mut a: TileArena, h: TileHandle) -> Result<[u8], TileFault> from { a } {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    if e.live_refs == 0u32 || e.refs != 1u32 { return .Err(.NotLiveRef) }
+    match e.loc {
+        .Resident { chunk, slot, .. } => {
+            tv_invalidate_scratch_copy(mut a, iu)
+            a.entries[iu].loc = .Resident { chunk, slot, dirty_vs_scratch: true }
+            tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+            let ss = tv_slab_slot_of(e, chunk, slot)
+            let .Some(sl) = a.pool.write_slice(ss) else { return .Err(.InvalidHandle) }
+            .Ok(sl)
+        }
+        .Paged { scratch_id, comp_bytes } => .Err(.Paged { scratch_id, comp_bytes }),
+        .Fetching { scratch_id, comp_bytes, req_id } => .Err(.Fetching { scratch_id, comp_bytes, req_id }),
+        .SourceRef { decoder, region_id } => .Err(.SourceRef { decoder, region_id }),
+        .Solid | .Compressed => .Err(.InvalidHandle),
+    }
+}
+
+/// Performs CoW `make_unique(h)` and runs `f` over the resulting mutable tile slice,
+/// returning the (possibly new) `TileHandle`.
+pub fn TileArena.with_write_tile(
+    mut a: TileArena,
+    h: TileHandle,
+    f: |mut [u8]| -> (),
+) -> Result<TileHandle, TileFault> {
+    let uh = a.make_unique(h)?
+    let e = a.entries[uh.idx.to_u64()]
+    if e.loc is .Resident { chunk, slot, .. } {
+        let ss = tv_slab_slot_of(e, chunk, slot)
+        if !a.pool.with_slot_mut(ss, f) { return .Err(.InvalidHandle) }
+        return .Ok(uh)
+    }
+    .Err(.InvalidHandle)
+}
+
+/// Performs CoW `make_unique(h)` and writes `src` at byte offset `off`.
+pub fn TileArena.write_bytes(
+    mut a: TileArena,
+    h: TileHandle,
+    off: u64,
+    src: [u8],
+) -> Result<TileHandle, TileFault> {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let sz = a.entries[h.idx.to_u64()].fmt.tile_bytes()
+    if off > sz || src.len() > sz - off { return .Err(.FormatMismatch) }
+    let uh = a.make_unique(h)?
+    let e = a.entries[uh.idx.to_u64()]
+    if e.loc is .Resident { chunk, slot, .. } {
+        let ss = tv_slab_slot_of(e, chunk, slot)
+        if !a.pool.write_bytes(ss, off, src) { return .Err(.FormatMismatch) }
+        return .Ok(uh)
+    }
+    .Err(.InvalidHandle)
+}
+
+// --- Fast, borrow-conflict-free per-tile accessors (used by TileSurface/MaskSurface) ---
+
+/// Resolved read location for a `Resident` or `Solid` `Rgba8`/`Mask8` tile.
+/// Valid across other slab allocations in the same `TileArena` (chunk indices and
+/// live slot offsets never move) until the tile itself is freed or evicted.
+@derive(Copy, Eq, Show)
+pub struct TileReadLoc {
+    priv chunk: u64
+    priv off: u64
+    priv kind: u8 // 0 = unavailable, 1 = resident, 2 = solid
+    priv px: [u8; 4]
+}
+
+@inline(always)
+pub fn TileReadLoc.none() -> TileReadLoc {
+    TileReadLoc { chunk: 0u64, off: 0u64, kind: 0u8, px: [0u8; 4] }
+}
+
+@inline(always)
+pub fn TileReadLoc.solid_u8(v: u8) -> TileReadLoc {
+    TileReadLoc { chunk: 0u64, off: 0u64, kind: 2u8, px: [v, v, v, v] }
+}
+
+@inline(always)
+pub fn TileReadLoc.is_valid(l: TileReadLoc) -> bool { l.kind != 0u8 }
+
+/// Resolved write location for a uniquely owned (`refs == 1 && live_refs == 1`),
+/// `Resident` tile. Only constructible via `TileArena.write_loc` after `make_unique`.
+@derive(Copy, Eq, Show)
+pub struct TileWriteLoc {
+    priv chunk: u64
+    priv off: u64
+    priv len: u64
+    priv valid: bool
+}
+
+@inline(always)
+pub fn TileWriteLoc.none() -> TileWriteLoc {
+    TileWriteLoc { chunk: 0u64, off: 0u64, len: 0u64, valid: false }
+}
+
+@inline(always)
+pub fn TileWriteLoc.is_valid(l: TileWriteLoc) -> bool { l.valid }
+
+/// Allocates an uninitialized `Resident` tile (caller must overwrite all bytes).
+pub fn TileArena.alloc_raw_resident(
+    mut a: TileArena,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    live: bool,
+) -> Result<TileHandle, TileFault> {
+    let .Ok(ss) = a.pool.alloc_raw_for_format(fmt) else { return .Err(.OutOfMemory) }
+    let loc = TileLoc.Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+    .Ok(tv_insert_entry(mut a, fmt, alpha_mode, 0u8, 0u16, ss.gen, 0u64, 0u32, loc, live))
+}
+
+/// Allocates a `Resident` `Mask8` tile filled with `val`.
+pub fn TileArena.alloc_filled_mask8(mut a: TileArena, val: u8, live: bool) -> Result<TileHandle, TileFault> {
+    if val == 0u8 {
+        return a.alloc_resident(.Mask8, .Opaque, live)
+    }
+    let .Ok(ss) = a.pool.alloc_raw_for_format(.Mask8) else { return .Err(.OutOfMemory) }
+    let _ = a.pool.fill_slot(ss, val)
+    let loc = TileLoc.Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+    .Ok(tv_insert_entry(mut a, .Mask8, .Opaque, 0u8, 0u16, ss.gen, 0u64, 0u32, loc, live))
+}
+
+/// Returns `true` iff `h` is a valid, uniquely owned (`refs == 1 && live_refs == 1`), `Resident` tile.
+@inline(always)
+pub fn TileArena.is_unique_resident(a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let e = a.entries[h.idx.to_u64()]
+    e.refs == 1u32 && e.live_refs == 1u32 && (e.loc is .Resident)
+}
+
+/// Returns the inline solid pixel bytes if `h` is a `Solid` tile.
+@inline
+pub fn TileArena.solid_px(a: TileArena, h: TileHandle) -> Option<[u8; 16]> {
+    if !a.is_valid(h) { return .None }
+    if a.entries[h.idx.to_u64()].loc is .Solid { px } { return .Some(px) }
+    .None
+}
+
+/// Resolves `h` to a `TileReadLoc` for fast per-pixel reads without holding a slice borrow.
+@inline
+pub fn TileArena.read_loc(a: TileArena, h: TileHandle) -> TileReadLoc {
+    if !a.is_valid(h) { return TileReadLoc.none() }
+    let e = a.entries[h.idx.to_u64()]
+    match e.loc {
+        .Resident { chunk, slot, .. } => {
+            let .Some((cidx, off, _sz)) = a.pool.locate(tv_slab_slot_of(e, chunk, slot)) else {
+                return TileReadLoc.none()
+            }
+            TileReadLoc { chunk: cidx, off, kind: 1u8, px: [0u8; 4] }
+        }
+        .Solid { px } => {
+            if e.fmt.solid_payload_bytes() == 1u32 {
+                TileReadLoc { chunk: 0u64, off: 0u64, kind: 2u8, px: [px[0], px[0], px[0], px[0]] }
+            } else {
+                TileReadLoc { chunk: 0u64, off: 0u64, kind: 2u8, px: [px[0], px[1], px[2], px[3]] }
+            }
+        }
+        _ => TileReadLoc.none(),
+    }
+}
+
+/// Resolves a uniquely owned (`refs == 1 && live_refs == 1`), `Resident` tile to a
+/// `TileWriteLoc`, invalidating any clean scratch copy and marking it dirty.
+@inline
+pub fn TileArena.write_loc(mut a: TileArena, h: TileHandle) -> TileWriteLoc {
+    if !a.is_valid(h) { return TileWriteLoc.none() }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    if e.live_refs != 1u32 || e.refs != 1u32 { return TileWriteLoc.none() }
+    if e.loc is .Resident { chunk, slot, .. } {
+        let .Some((cidx, off, sz)) = a.pool.locate(tv_slab_slot_of(e, chunk, slot)) else {
+            return TileWriteLoc.none()
+        }
+        tv_invalidate_scratch_copy(mut a, iu)
+        a.entries[iu].loc = .Resident { chunk, slot, dirty_vs_scratch: true }
+        tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+        return TileWriteLoc { chunk: cidx, off, len: sz, valid: true }
+    }
+    TileWriteLoc.none()
+}
+
+@inline(always)
+pub fn TileArena.get_u8(a: TileArena, l: TileReadLoc, i: u64) -> u8 {
+    if l.kind == 1u8 { a.pool.chunks[l.chunk].data[l.off + i] }
+    else if l.kind == 2u8 { l.px[i & 3u64] }
+    else { 0u8 }
+}
+
+@inline(always)
+pub fn TileArena.get_rgba8(a: TileArena, l: TileReadLoc, off: u64) -> (u8, u8, u8, u8) {
+    if l.kind == 1u8 {
+        let b = l.off + off
+        let d = a.pool.chunks[l.chunk].data.view_of()
+        (d[b], d[b + 1u64], d[b + 2u64], d[b + 3u64])
+    } else if l.kind == 2u8 {
+        (l.px[0], l.px[1], l.px[2], l.px[3])
+    } else {
+        (0u8, 0u8, 0u8, 0u8)
+    }
+}
+
+@inline(always)
+pub fn TileArena.get_u8_w(a: TileArena, l: TileWriteLoc, i: u64) -> u8 {
+    if !l.valid { return 0u8 }
+    a.pool.chunks[l.chunk].data[l.off + i]
+}
+
+@inline(always)
+pub fn TileArena.set_u8(mut a: TileArena, l: TileWriteLoc, i: u64, v: u8) {
+    if !l.valid { return }
+    a.pool.chunks[l.chunk].data[l.off + i] = v
+}
+
+@inline(always)
+pub fn TileArena.get_rgba8_w(a: TileArena, l: TileWriteLoc, off: u64) -> (u8, u8, u8, u8) {
+    if !l.valid { return (0u8, 0u8, 0u8, 0u8) }
+    let b = l.off + off
+    let d = a.pool.chunks[l.chunk].data.view_of()
+    (d[b], d[b + 1u64], d[b + 2u64], d[b + 3u64])
+}
+
+@inline(always)
+pub fn TileArena.set_rgba8(mut a: TileArena, l: TileWriteLoc, off: u64, r: u8, g: u8, b: u8, al: u8) {
+    if !l.valid { return }
+    let o = l.off + off
+    a.pool.chunks[l.chunk].data[o] = r
+    a.pool.chunks[l.chunk].data[o + 1u64] = g
+    a.pool.chunks[l.chunk].data[o + 2u64] = b
+    a.pool.chunks[l.chunk].data[o + 3u64] = al
+}
+
+@inline(always)
+pub fn TileArena.set_rgb8(mut a: TileArena, l: TileWriteLoc, off: u64, r: u8, g: u8, b: u8) {
+    if !l.valid { return }
+    let o = l.off + off
+    a.pool.chunks[l.chunk].data[o] = r
+    a.pool.chunks[l.chunk].data[o + 1u64] = g
+    a.pool.chunks[l.chunk].data[o + 2u64] = b
+}
+
+@inline
+pub fn TileArena.copy_into_w(mut a: TileArena, l: TileWriteLoc, dst_off: u64, src: [u8], src_off: u64, n: u64) {
+    if !l.valid || n == 0u64 || dst_off > l.len || n > l.len - dst_off { return }
+    a.pool.chunks[l.chunk].data.copy_from_slice(l.off + dst_off, src, src_off, n)
+}
+
+@inline
+pub fn TileArena.fill_w(mut a: TileArena, l: TileWriteLoc, dst_off: u64, n: u64, val: u8) {
+    if !l.valid || n == 0u64 || dst_off > l.len || n > l.len - dst_off { return }
+    let o = l.off + dst_off
+    let sl = a.pool.chunks[l.chunk].data.slice_mut(o, o + n)
+    std.slice.fill(mut sl, val)
+}
+
+/// Copies `n` bytes from `src_l[src_off..]` to a distinct `dst_l[dst_off..]` inside the same arena.
+pub fn TileArena.copy_tile_span(
+    mut a: TileArena,
+    src_l: TileReadLoc,
+    src_off: u64,
+    dst_l: TileWriteLoc,
+    dst_off: u64,
+    n: u64,
+) {
+    if !dst_l.valid || n == 0u64 || dst_off > dst_l.len || n > dst_l.len - dst_off { return }
+    if src_l.kind == 2u8 {
+        let do_base = dst_l.off + dst_off
+        if src_l.px[0] == src_l.px[1] && src_l.px[0] == src_l.px[2] && src_l.px[0] == src_l.px[3] {
+            let sl = a.pool.chunks[dst_l.chunk].data.slice_mut(do_base, do_base + n)
+            std.slice.fill(mut sl, src_l.px[0])
+        } else {
+            for i in 0u64..n {
+                a.pool.chunks[dst_l.chunk].data[do_base + i] = src_l.px[(src_off + i) & 3u64]
+            }
+        }
+        return
+    }
+    if src_l.kind != 1u8 { return }
+    let so = src_l.off + src_off
+    let do_ = dst_l.off + dst_off
+    let sc = src_l.chunk
+    let dc = dst_l.chunk
+    if sc == dc && so == do_ { return }
+    let i: u64 = 0u64
+    if sc == dc && do_ > so && do_ < so + n {
+        let k = n
+        while k > 0u64 {
+            k -= 1u64
+            let v = a.pool.chunks[sc].data[so + k]
+            a.pool.chunks[dc].data[do_ + k] = v
+        }
+        return
+    }
+    while i + 8u64 <= n {
+        let w = std.bytes.load_u64_le(a.pool.chunks[sc].data.view_of(), so + i)
+        let dsl = a.pool.chunks[dc].data.slice_mut(do_ + i, do_ + i + 8u64)
+        std.bytes.store_u64_le_slice(mut dsl, 0u64, w)
+        i += 8u64
+    }
+    while i < n {
+        let v = a.pool.chunks[sc].data[so + i]
+        a.pool.chunks[dc].data[do_ + i] = v
+        i += 1u64
+    }
+}
+
+@inline(always)
+pub fn TileArena.read_u8(a: TileArena, h: TileHandle, i: u64) -> u8 {
+    a.get_u8(a.read_loc(h), i)
+}
+
+@inline(always)
+pub fn TileArena.read_rgba8(a: TileArena, h: TileHandle, off: u64) -> (u8, u8, u8, u8) {
+    a.get_rgba8(a.read_loc(h), off)
+}
+
+/// Returns `true` iff every byte of a `Resident` or `Solid` tile equals `val`.
+pub fn TileArena.tile_is_all_byte(a: TileArena, h: TileHandle, val: u8) -> bool {
+    if !a.is_valid(h) { return false }
+    let e = a.entries[h.idx.to_u64()]
+    match e.loc {
+        .Solid { px } => {
+            let unit = e.fmt.solid_payload_bytes().to_u64()
+            for k in 0u64..unit {
+                if px[k] != val { return false }
+            }
+            true
+        }
+        .Resident { chunk, slot, .. } => {
+            if a.pool.read_slice(tv_slab_slot_of(e, chunk, slot)) is .Some(sl) {
+                tl_is_all_byte(sl, val)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Materializes a `Resident` or `Solid` tile into an owned `Vec<u8>` without mutating `a`.
+pub fn TileArena.tile_to_vec(a: TileArena, h: TileHandle) -> Option<Vec<u8>> {
+    if !a.is_valid(h) { return .None }
+    let e = a.entries[h.idx.to_u64()]
+    let sz = e.fmt.tile_bytes()
+    match e.loc {
+        .Resident { chunk, slot, .. } => {
+            let .Some(sl) = a.pool.read_slice(tv_slab_slot_of(e, chunk, slot)) else { return .None }
+            let out = Vec.zeroed_u8(sz)
+            out.copy_from_slice(0u64, sl, 0u64, sz)
+            .Some(move out)
+        }
+        .Solid { px } => {
+            let out = Vec.zeroed_u8(sz)
+            let ok = { let d = out.view_of_mut(); fill_solid_tile(mut d, e.fmt, px) }
+            if ok { .Some(move out) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Compares two tiles in the same arena for byte equality (O(1) when handles match).
+pub fn TileArena.tiles_eq(a: TileArena, h1: TileHandle, h2: TileHandle) -> bool {
+    if h1 == h2 { return true }
+    arena_tiles_eq(a, h1, a, h2)
+}
+
+/// Compares two tiles across (possibly distinct) arenas for byte equality.
+pub fn arena_tiles_eq(a1: TileArena, h1: TileHandle, a2: TileArena, h2: TileHandle) -> bool {
+    if !a1.is_valid(h1) || !a2.is_valid(h2) { return false }
+    let e1 = a1.entries[h1.idx.to_u64()]
+    let e2 = a2.entries[h2.idx.to_u64()]
+    if e1.fmt != e2.fmt { return false }
+    if e1.loc is .Solid { px: p1 } && e2.loc is .Solid { px: p2 } {
+        let unit = e1.fmt.solid_payload_bytes().to_u64()
+        for k in 0u64..unit { if p1[k] != p2[k] { return false } }
+        return true
+    }
+    if a1.read_slice(h1) is .Some(s1) && a2.read_slice(h2) is .Some(s2) {
+        return std.bytes.eq(s1, s2)
+    }
+    if a1.tile_to_vec(h1) is .Some(v1) && a2.tile_to_vec(h2) is .Some(v2) {
+        return std.bytes.eq(v1.view_of(), v2.view_of())
+    }
+    false
+}
+
+/// Copies a tile entry from `src_a` into an independent `dst_a`, returning the new handle
+/// (or `TileHandle.none()` if invalid or allocation fails).
+pub fn TileArena.clone_handle_into(src_a: TileArena, h: TileHandle, mut dst_a: TileArena, live: bool) -> TileHandle {
+    if !src_a.is_valid(h) { return TileHandle.none() }
+    let e = src_a.entries[h.idx.to_u64()]
+    let nh = match e.loc {
+        .Solid { px } => dst_a.alloc_solid(e.fmt, e.alpha_mode, px, live),
+        .Resident { chunk, slot, .. } => {
+            let .Some(sl) = src_a.pool.read_slice(tv_slab_slot_of(e, chunk, slot)) else { return TileHandle.none() }
+            match dst_a.alloc_from_bytes(e.fmt, e.alpha_mode, sl, live) {
+                .Ok(x) => x,
+                .Err(_) => TileHandle.none(),
+            }
+        }
+        .Compressed { idx: ci, .. } => {
+            let cu = ci.to_u64()
+            if cu >= src_a.comp_blobs.len() { return TileHandle.none() }
+            let blob = src_a.comp_blobs[cu].clone()
+            let blen = blob.len().to_u32()
+            let dci = if tv_pop_u32(mut dst_a.comp_free) is .Some(ri) {
+                let _ = std.mem.replace(mut dst_a.comp_blobs[ri.to_u64()], move blob)
+                ri
+            } else {
+                let ni = dst_a.comp_blobs.len().to_u32()
+                dst_a.comp_blobs.push(move blob)
+                ni
+            }
+            dst_a.compressed_bytes += blen.to_u64()
+            tv_insert_entry(mut dst_a, e.fmt, e.alpha_mode, e.mip_level, 0u16, 0u32, 0u64, 0u32, .Compressed { idx: dci, len: blen }, live)
+        }
+        .Paged { scratch_id, comp_bytes } => dst_a.alloc_paged(e.fmt, e.alpha_mode, scratch_id, comp_bytes, live).ok() ?? TileHandle.none(),
+        .Fetching { scratch_id, comp_bytes, .. } => dst_a.alloc_paged(e.fmt, e.alpha_mode, scratch_id, comp_bytes, live).ok() ?? TileHandle.none(),
+        .SourceRef { decoder, region_id } => dst_a.alloc_source_ref(e.fmt, e.alpha_mode, decoder, region_id, live),
+    }
+    if !nh.is_none() && (e.flags & TILE_FLAG_LINEAR) != 0u16 {
+        let _ = dst_a.set_linear(nh, true)
+    }
+    nh
+}
+
+// --- Tier D in-RAM compression & BDS1 scratch paging transitions ---
+
+/// Encodes a `Resident` (or `Solid`) tile to a `BDT2` blob using the scratch
+/// policy (`Solid -> Lz4Block -> Raw`).
+pub fn TileArena.encode_for_spill(mut a: TileArena, h: TileHandle) -> Result<Vec<u8>, TileFault> {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let e = a.entries[h.idx.to_u64()]
+    let linear = (e.flags & TILE_FLAG_LINEAR) != 0u16
+    let mip_tile = (e.flags & TILE_FLAG_MIP_DERIVED) != 0u16
+    let ml = if mip_tile { e.mip_level } else { 0u8 }
+    match e.loc {
+        .Solid { px } => {
+            let .Ok(b) = encode_bdt2_solid(e.fmt, e.alpha_mode, px, linear, mip_tile, ml) else {
+                return .Err(.EncodeFailed)
+            }
+            .Ok(move b)
+        }
+        .Resident { chunk, slot, .. } => {
+            let ss = tv_slab_slot_of(e, chunk, slot)
+            let .Some((cidx, off, sz)) = a.pool.locate(ss) else { return .Err(.InvalidHandle) }
+            let opts = BdtEncodeOpts {
+                fmt: e.fmt,
+                alpha_mode: e.alpha_mode,
+                codec: .Lz4Block,
+                filter: default_bdt_filter(e.fmt),
+                linear,
+                mip_tile,
+                mip_level: ml,
+                deflate_level: 6u8,
+                allow_solid: true,
+                allow_raw_fallback: true,
+            }
+            let sc = std.mem.replace(mut a.bdt_scratch, BdtScratch.new())
+            let res = {
+                let raw = a.pool.chunks[cidx].data.view_of()[off..(off + sz)]
+                encode_bdt2_with_scratch(raw, opts, mut sc)
+            }
+            let _ = std.mem.replace(mut a.bdt_scratch, move sc)
+            let .Ok(blob) = move res else { return .Err(.EncodeFailed) }
+            .Ok(move blob)
+        }
+        .Compressed { idx: ci, .. } => {
+            let cu = ci.to_u64()
+            if cu >= a.comp_blobs.len() { return .Err(.InvalidHandle) }
+            .Ok(a.comp_blobs[cu].clone())
+        }
+        .Paged { scratch_id, comp_bytes } => .Err(.Paged { scratch_id, comp_bytes }),
+        .Fetching { scratch_id, comp_bytes, req_id } => .Err(.Fetching { scratch_id, comp_bytes, req_id }),
+        .SourceRef { decoder, region_id } => .Err(.SourceRef { decoder, region_id }),
+    }
+}
+
+/// Tier D (ram-only): compresses an unpinned `Resident` tile into an in-RAM
+/// `BDT2` LZ4 blob (or collapses uniform tiles directly to `TileLoc.Solid`).
+/// Returns the retained compressed byte length (`0` when collapsed to `Solid`).
+pub fn TileArena.compress_in_ram(mut a: TileArena, h: TileHandle) -> Result<u32, TileFault> {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    if e.pin_count > 0u16 { return .Err(.Pinned) }
+    let .Resident { chunk, slot, .. } = e.loc else { return .Err(.InvalidHandle) }
+    let blob = a.encode_for_spill(h)?
+    let ss = tv_slab_slot_of(e, chunk, slot)
+    let was_undo = a.entries[iu].lru_list == TV_LRU_UNDO
+    let sz = e.fmt.tile_bytes()
+    if decode_bdt_solid_px(blob.view_of()) is .Ok(.Some((_m, px))) {
+        tv_lru_unlink(mut a, h.idx)
+        let _ = a.pool.free(ss)
+        a.resident_bytes -= sz
+        if was_undo { a.undo_resident_bytes -= sz }
+        a.entries[iu].slab_gen = 0u32
+        a.entries[iu].loc = .Solid { px }
+        return .Ok(0u32)
+    }
+    let (ci, clen) = tv_store_comp_blob(mut a, move blob)
+    tv_lru_unlink(mut a, h.idx)
+    let _ = a.pool.free(ss)
+    a.resident_bytes -= sz
+    if was_undo { a.undo_resident_bytes -= sz }
+    a.entries[iu].slab_gen = 0u32
+    a.entries[iu].loc = .Compressed { idx: ci, len: clen }
+    .Ok(clen)
+}
+
+/// Restores a Tier D `Compressed` tile back to `Resident`.
+pub fn TileArena.decompress_in_ram(mut a: TileArena, h: TileHandle) -> Result<(), TileFault> {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    let .Compressed { idx: ci, len } = e.loc else { return .Ok(()) }
+    let .Ok(ss) = a.pool.alloc_raw_for_format(e.fmt) else { return .Err(.OutOfMemory) }
+    if !tv_decode_comp_into_slot(mut a, ci, ss) {
+        let _ = a.pool.free(ss)
+        return .Err(.DecodeFailed)
+    }
+    tv_free_comp_blob(mut a, ci, len)
+    let dirty = (e.flags & TILE_FLAG_HAS_SCRATCH_COPY) == 0u16
+    a.entries[iu].slab_gen = ss.gen
+    a.entries[iu].loc = .Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: dirty }
+    let sz = e.fmt.tile_bytes()
+    a.resident_bytes += sz
+    if e.live_refs > 0u32 {
+        tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+    } else {
+        a.undo_resident_bytes += sz
+        tv_lru_push_front(mut a, h.idx, TV_LRU_UNDO)
+    }
+    .Ok(())
+}
+
+/// Records a `BDS1`-minted clean scratch copy on a `Resident` tile without evicting it.
+pub fn TileArena.mark_scratch_copy(mut a: TileArena, h: TileHandle, scratch_id: u64, comp_bytes: u32) -> bool {
+    if scratch_id == 0u64 || !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    let .Resident { chunk, slot, .. } = a.entries[iu].loc else { return false }
+    if a.entries[iu].scratch_id != 0u64 && a.entries[iu].scratch_id != scratch_id {
+        a.pending_scratch_frees.push(a.entries[iu].scratch_id)
+    }
+    a.entries[iu].scratch_id = scratch_id
+    a.entries[iu].scratch_bytes = comp_bytes
+    a.entries[iu].flags = a.entries[iu].flags | TILE_FLAG_HAS_SCRATCH_COPY
+    a.entries[iu].loc = .Resident { chunk, slot, dirty_vs_scratch: false }
+    true
+}
+
+/// Evicts an unpinned `Resident` or `Compressed` tile to `Paged` under a
+/// `BDS1`-minted `scratch_id`.
+pub fn TileArena.evict_to_paged(mut a: TileArena, h: TileHandle, scratch_id: u64, comp_bytes: u32) -> bool {
+    if scratch_id == 0u64 || !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    if e.pin_count > 0u16 { return false }
+    match e.loc {
+        .Resident { chunk, slot, .. } => {
+            let was_undo = e.lru_list == TV_LRU_UNDO
+            tv_lru_unlink(mut a, h.idx)
+            let _ = a.pool.free(tv_slab_slot_of(e, chunk, slot))
+            let sz = e.fmt.tile_bytes()
+            a.resident_bytes -= sz
+            if was_undo { a.undo_resident_bytes -= sz }
+        }
+        .Compressed { idx: ci, len } => {
+            tv_free_comp_blob(mut a, ci, len)
+        }
+        _ => return false,
+    }
+    if e.scratch_id != 0u64 && e.scratch_id != scratch_id {
+        a.pending_scratch_frees.push(e.scratch_id)
+    }
+    a.entries[iu].slab_gen = 0u32
+    a.entries[iu].scratch_id = scratch_id
+    a.entries[iu].scratch_bytes = comp_bytes
+    a.entries[iu].flags = e.flags | TILE_FLAG_HAS_SCRATCH_COPY
+    a.entries[iu].loc = .Paged { scratch_id, comp_bytes }
+    a.paged_bytes += comp_bytes.to_u64()
+    true
+}
+
+/// Drops the slab slot of an unpinned clean `Resident` tile that already has a
+/// `BDS1` scratch copy (zero disk write).
+pub fn TileArena.drop_clean_to_paged(mut a: TileArena, h: TileHandle) -> bool {
+    if !a.is_valid(h) { return false }
+    let e = a.entries[h.idx.to_u64()]
+    if e.pin_count > 0u16 || (e.flags & TILE_FLAG_HAS_SCRATCH_COPY) == 0u16 || e.scratch_id == 0u64 {
+        return false
+    }
+    let .Resident { dirty_vs_scratch, .. } = e.loc else { return false }
+    if dirty_vs_scratch { return false }
+    a.evict_to_paged(h, e.scratch_id, e.scratch_bytes)
+}
+
+/// Transitions `Paged` -> `Fetching` with caller-assigned `req_id`.
+pub fn TileArena.begin_fetch(mut a: TileArena, h: TileHandle, req_id: u32) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    let .Paged { scratch_id, comp_bytes } = a.entries[iu].loc else { return false }
+    a.entries[iu].loc = .Fetching { scratch_id, comp_bytes, req_id }
+    true
+}
+
+/// Reverts `Fetching` -> `Paged` on a failed/canceled scratch read (matching `req_id`).
+pub fn TileArena.fail_fetch(mut a: TileArena, h: TileHandle, req_id: u32) -> bool {
+    if !a.is_valid(h) { return false }
+    let iu = h.idx.to_u64()
+    let .Fetching { scratch_id, comp_bytes, req_id: cur } = a.entries[iu].loc else { return false }
+    if cur != req_id { return false }
+    a.entries[iu].loc = .Paged { scratch_id, comp_bytes }
+    true
+}
+
+/// Completes a scratch page-in (`Fetching` matching `req_id` -> `Resident` or `Solid`).
+pub fn TileArena.complete_fetch(
+    mut a: TileArena,
+    h: TileHandle,
+    req_id: u32,
+    bdt_blob: [u8],
+) -> Result<(), TileFault> {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    let .Fetching { scratch_id, comp_bytes, req_id: cur } = e.loc else {
+        return .Err(.InvalidHandle)
+    }
+    if cur != req_id { return .Err(.InvalidHandle) }
+    let .Ok(meta) = parse_bdt_header(bdt_blob) else { return .Err(.DecodeFailed) }
+    if meta.fmt != e.fmt { return .Err(.FormatMismatch) }
+    let cb = comp_bytes.to_u64()
+
+    if meta.codec is .Solid {
+        let .Ok(.Some((_m, px))) = decode_bdt_solid_px(bdt_blob) else { return .Err(.DecodeFailed) }
+        if a.paged_bytes >= cb { a.paged_bytes -= cb } else { a.paged_bytes = 0u64 }
+        a.entries[iu].loc = .Solid { px }
+        return .Ok(())
+    }
+
+    let .Ok(ss) = a.pool.alloc_raw_for_format(e.fmt) else { return .Err(.OutOfMemory) }
+    let .Some((cidx, off, sz)) = a.pool.locate(ss) else {
+        let _ = a.pool.free(ss)
+        return .Err(.InvalidHandle)
+    }
+    let sc = std.mem.replace(mut a.bdt_scratch, BdtScratch.new())
+    let ok = {
+        let dst = a.pool.chunks[cidx].data.slice_mut(off, off + sz)
+        decode_tile_v2(bdt_blob, mut dst, mut sc).is_ok()
+    }
+    let _ = std.mem.replace(mut a.bdt_scratch, move sc)
+    if !ok {
+        let _ = a.pool.free(ss)
+        return .Err(.DecodeFailed)
+    }
+    if a.paged_bytes >= cb { a.paged_bytes -= cb } else { a.paged_bytes = 0u64 }
+    a.entries[iu].slab_gen = ss.gen
+    a.entries[iu].scratch_id = scratch_id
+    a.entries[iu].scratch_bytes = comp_bytes
+    a.entries[iu].flags = e.flags | TILE_FLAG_HAS_SCRATCH_COPY
+    a.entries[iu].loc = .Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: false }
+    a.resident_bytes += sz
+    if e.live_refs > 0u32 {
+        tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+    } else {
+        a.undo_resident_bytes += sz
+        tv_lru_push_front(mut a, h.idx, TV_LRU_UNDO)
+    }
+    .Ok(())
+}
+
+/// Resolves a lazy `SourceRef` tile with decoded raw bytes (`Solid` if uniform).
+pub fn TileArena.resolve_source_ref(mut a: TileArena, h: TileHandle, raw: [u8]) -> Result<(), TileFault> {
+    if !a.is_valid(h) { return .Err(.InvalidHandle) }
+    let iu = h.idx.to_u64()
+    let e = a.entries[iu]
+    if !(e.loc is .SourceRef) { return .Err(.InvalidHandle) }
+    if raw.len() != e.fmt.tile_bytes() { return .Err(.FormatMismatch) }
+    if is_solid_tile(raw, e.fmt) is .Some(px) {
+        a.entries[iu].loc = .Solid { px }
+        return .Ok(())
+    }
+    let .Ok(ss) = a.pool.alloc_raw_for_format(e.fmt) else { return .Err(.OutOfMemory) }
+    let _ = a.pool.write_bytes(ss, 0u64, raw)
+    a.entries[iu].slab_gen = ss.gen
+    a.entries[iu].loc = .Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+    let sz = e.fmt.tile_bytes()
+    a.resident_bytes += sz
+    if e.live_refs > 0u32 {
+        tv_lru_push_front(mut a, h.idx, TV_LRU_ACTIVE)
+    } else {
+        a.undo_resident_bytes += sz
+        tv_lru_push_front(mut a, h.idx, TV_LRU_UNDO)
+    }
+    .Ok(())
+}
+
+// --- LRU eviction candidate selection ---
+
+@inline(always)
+pub fn TileArena.needs_spill(a: TileArena) -> bool {
+    a.resident_bytes > tv_pct_u64(a.ram_budget_bytes, SPILL_HIGH_WATER_PCT, 100u64)
+}
+
+@inline(always)
+pub fn TileArena.over_budget(a: TileArena) -> bool {
+    a.resident_bytes > a.ram_budget_bytes
+}
+
+/// Selects up to `max_count` unpinned `Resident` eviction candidates summing to
+/// at least `target_bytes` (when available), in strict priority order:
+/// 1. `UndoOnly` (oldest on `undo_lru`)
+/// 2. `DropMip` (oldest unpinned `MIP_DERIVED` on `lru`)
+/// 3. `DropClean` (oldest clean `HAS_SCRATCH_COPY` non-mip on `lru`)
+/// 4. `SpillDirty` (oldest dirty non-mip on `lru`)
+pub fn TileArena.select_eviction_candidates(
+    a: TileArena,
+    target_bytes: u64,
+    max_count: u64,
+) -> Vec<EvictCandidate> {
+    let out: Vec<EvictCandidate> = []
+    if target_bytes == 0u64 || max_count == 0u64 { return out }
+    let got: u64 = 0u64
+
+    // Pass 1: UNDO_ONLY (cold LRU).
+    let cur = a.undo_lru_tail
+    while cur != TILE_HANDLE_NONE && got < target_bytes && out.len() < max_count {
+        let e = a.entries[cur.to_u64()]
+        if e.pin_count == 0u16 && e.loc is .Resident {
+            let sz = e.fmt.tile_bytes()
+            let has_sc = (e.flags & TILE_FLAG_HAS_SCRATCH_COPY) != 0u16 && e.scratch_id != 0u64
+            out.push(EvictCandidate {
+                handle: TileHandle { idx: cur, gen: e.gen },
+                kind: .UndoOnly,
+                bytes: sz,
+                has_scratch_copy: has_sc,
+                scratch_id: e.scratch_id,
+            })
+            got += sz
+        }
+        cur = e.lru_prev
+    }
+
+    // Passes 2..4 over active LRU (tail = oldest).
+    for pass in 0u64..3u64 {
+        if got >= target_bytes || out.len() >= max_count { break }
+        let c = a.lru_tail
+        while c != TILE_HANDLE_NONE && got < target_bytes && out.len() < max_count {
+            let e = a.entries[c.to_u64()]
+            if e.pin_count == 0u16 {
+                if e.loc is .Resident { dirty_vs_scratch, .. } {
+                    let is_mip = (e.flags & TILE_FLAG_MIP_DERIVED) != 0u16
+                    let has_sc = (e.flags & TILE_FLAG_HAS_SCRATCH_COPY) != 0u16 && e.scratch_id != 0u64
+                    let is_clean = has_sc && !dirty_vs_scratch
+                    let matched: Option<EvictKind> = if pass == 0u64 && is_mip {
+                        .Some(.DropMip)
+                    } else if pass == 1u64 && !is_mip && is_clean {
+                        .Some(.DropClean)
+                    } else if pass == 2u64 && !is_mip && !is_clean {
+                        .Some(.SpillDirty)
+                    } else {
+                        .None
+                    }
+                    if matched is .Some(kind) {
+                        let sz = e.fmt.tile_bytes()
+                        out.push(EvictCandidate {
+                            handle: TileHandle { idx: c, gen: e.gen },
+                            kind,
+                            bytes: sz,
+                            has_scratch_copy: has_sc,
+                            scratch_id: e.scratch_id,
+                        })
+                        got += sz
+                    }
+                }
+            }
+            c = e.lru_prev
+        }
+    }
+    out
+}
+
+pub fn TileArena.next_eviction_candidate(a: TileArena) -> Option<EvictCandidate> {
+    let v = a.select_eviction_candidates(1u64, 1u64)
+    if v.is_empty() { .None } else { .Some(v[0]) }
+}
+
+// --- Debug leak counter & invariant checker ---
+
+@inline(always)
+pub fn TileArena.leak_count(a: TileArena) -> u64 {
+    a.live_entries
+}
+
+@inline(always)
+pub fn TileArena.has_leaks(a: TileArena) -> bool {
+    a.live_entries != 0u64
+        || a.live_surfaces != 0u64
+        || a.resident_bytes != 0u64
+        || a.undo_resident_bytes != 0u64
+        || a.compressed_bytes != 0u64
+        || a.paged_bytes != 0u64
+        || a.pinned_mip_bytes != 0u64
+        || a.total_allocs != a.total_releases
+        || a.pool.has_leaks()
+}
+
+pub fn TileArena.stats(a: TileArena) -> ArenaStats {
+    ArenaStats {
+        live_entries: a.live_entries,
+        live_surfaces: a.live_surfaces,
+        slab_live_slots: a.pool.live_slots,
+        resident_bytes: a.resident_bytes,
+        undo_resident_bytes: a.undo_resident_bytes,
+        compressed_bytes: a.compressed_bytes,
+        paged_bytes: a.paged_bytes,
+        pinned_mip_bytes: a.pinned_mip_bytes,
+        pinned_mip_cap_bytes: a.pinned_mip_cap(),
+        committed_bytes: a.pool.committed_bytes,
+        total_allocs: a.total_allocs,
+        total_releases: a.total_releases,
+    }
+}
+
+priv fn tv_check_lru(a: TileArena, head: u32, tail: u32, list_id: u8, expected_cnt: u64) -> bool {
+    if head == TILE_HANDLE_NONE {
+        return tail == TILE_HANDLE_NONE && expected_cnt == 0u64
+    }
+    let prev = TILE_HANDLE_NONE
+    let cur = head
+    let cnt: u64 = 0u64
+    while cur != TILE_HANDLE_NONE {
+        let cu = cur.to_u64()
+        if cu >= a.entries.len() || cnt > a.entries.len() { return false }
+        let e = a.entries[cu]
+        if e.lru_list != list_id || e.lru_prev != prev { return false }
+        prev = cur
+        cur = e.lru_next
+        cnt += 1u64
+    }
+    prev == tail && cnt == expected_cnt
+}
+
+/// Checks all `TileArena` and `TileSlabPool` invariants (refcounts, `UNDO_ONLY`,
+/// `<= 8%` pinned mip cap, LRU links, and exact byte accounting).
+pub fn TileArena.check_invariants(a: TileArena) -> bool {
+    if !a.pool.check_invariants() { return false }
+    if a.pinned_mip_bytes > a.pinned_mip_cap() { return false }
+    let live: u64 = 0u64
+    let res_b: u64 = 0u64
+    let undo_b: u64 = 0u64
+    let comp_b: u64 = 0u64
+    let paged_b: u64 = 0u64
+    let pin_mip_b: u64 = 0u64
+    let act_cnt: u64 = 0u64
+    let undo_cnt: u64 = 0u64
+    for i in 0u64..a.entries.len() {
+        let e = a.entries[i]
+        if e.refs == 0u32 {
+            if e.live_refs != 0u32 || e.lru_list != TV_LRU_NONE { return false }
+            continue
+        }
+        if e.live_refs > e.refs { return false }
+        let is_uo = (e.flags & TILE_FLAG_UNDO_ONLY) != 0u16
+        if is_uo != (e.live_refs == 0u32) { return false }
+        live += 1u64
+        let sz = e.fmt.tile_bytes()
+        if (e.flags & TILE_FLAG_MIP_PINNED) != 0u16 {
+            if e.pin_count == 0u16 || !(e.loc is .Resident) || e.live_refs == 0u32 { return false }
+            pin_mip_b += sz
+        }
+        match e.loc {
+            .Resident { chunk, slot, .. } => {
+                if !a.pool.is_live(tv_slab_slot_of(e, chunk, slot)) { return false }
+                res_b += sz
+                if e.live_refs > 0u32 {
+                    if e.lru_list != TV_LRU_ACTIVE { return false }
+                    act_cnt += 1u64
+                } else {
+                    if e.lru_list != TV_LRU_UNDO { return false }
+                    undo_b += sz
+                    undo_cnt += 1u64
+                }
+            }
+            .Compressed { len, .. } => {
+                if e.lru_list != TV_LRU_NONE { return false }
+                comp_b += len.to_u64()
+            }
+            .Paged { comp_bytes, .. } | .Fetching { comp_bytes, .. } => {
+                if e.lru_list != TV_LRU_NONE { return false }
+                paged_b += comp_bytes.to_u64()
+            }
+            .Solid | .SourceRef => {
+                if e.lru_list != TV_LRU_NONE { return false }
+            }
+        }
+    }
+    live == a.live_entries
+        && live + a.free_entries.len() == a.entries.len()
+        && res_b == a.resident_bytes
+        && res_b == a.pool.live_bytes
+        && undo_b == a.undo_resident_bytes
+        && comp_b == a.compressed_bytes
+        && paged_b == a.paged_bytes
+        && pin_mip_b == a.pinned_mip_bytes
+        && tv_check_lru(a, a.lru_head, a.lru_tail, TV_LRU_ACTIVE, act_cnt)
+        && tv_check_lru(a, a.undo_lru_head, a.undo_lru_tail, TV_LRU_UNDO, undo_cnt)
+}
+
+// ============================================================================
+// 2x2 Mip-Pyramid Downsampling (all 19 PixelFormats; alpha-weighted Lab*)
+// ============================================================================
+
+@inline(always)
+priv fn tv_load_rgba8_premul_lin(src: [u8], at: u64, am: doc.AlphaMode, linear: bool) -> simd<f32, 4> {
+    if am is .Opaque {
+        if linear {
+            std.simd.f32x4.from_array([
+                src[at].to_f32() * INV_255_F32,
+                src[at + 1u64].to_f32() * INV_255_F32,
+                src[at + 2u64].to_f32() * INV_255_F32,
+                1.0f32,
+            ])
+        } else {
+            std.simd.f32x4.from_array([
+                color.from_srgb_u8(src[at]),
+                color.from_srgb_u8(src[at + 1u64]),
+                color.from_srgb_u8(src[at + 2u64]),
+                1.0f32,
+            ])
+        }
+    } else if am is .Premultiplied {
+        let v = load_u8x4_as_f32x4(src, at)
+        if linear { v } else { f32x4_premul_rgba(f32x4_srgb_to_lin_rgba(f32x4_unpremul_rgba(v))) }
+    } else {
+        let v = if linear { load_u8x4_as_f32x4(src, at) } else { load_rgba8_srgb_lin(src, at) }
+        f32x4_premul_rgba(v)
+    }
+}
+
+@inline(always)
+priv fn tv_store_rgba8_from_premul_lin(pm: simd<f32, 4>, mut dst: [u8], at: u64, am: doc.AlphaMode, linear: bool) {
+    if am is .Opaque {
+        if linear { store_f32x4_as_u8x4(pm, mut dst, at) } else { store_rgba8_srgb_lin(pm, mut dst, at) }
+        dst[at + 3u64] = 255u8
+    } else if am is .Premultiplied {
+        if linear {
+            store_f32x4_as_u8x4(pm, mut dst, at)
+        } else {
+            let s = f32x4_premul_rgba(f32x4_lin_to_srgb_rgba(f32x4_unpremul_rgba(pm)))
+            store_f32x4_as_u8x4(s, mut dst, at)
+        }
+    } else {
+        let st = f32x4_unpremul_rgba(pm)
+        if linear { store_f32x4_as_u8x4(st, mut dst, at) } else { store_rgba8_srgb_lin(st, mut dst, at) }
+    }
+}
+
+@inline(always)
+priv fn tv_to_premul(v: simd<f32, 4>, am: doc.AlphaMode) -> simd<f32, 4> {
+    if am is .Opaque {
+        let xs = std.simd.f32x4.to_array(v)
+        std.simd.f32x4.from_array([xs[0], xs[1], xs[2], 1.0f32])
+    } else if am is .Premultiplied {
+        v
+    } else {
+        f32x4_premul_rgba(v)
+    }
+}
+
+@inline(always)
+priv fn tv_from_premul(pm: simd<f32, 4>, am: doc.AlphaMode) -> simd<f32, 4> {
+    if am is .Opaque {
+        let xs = std.simd.f32x4.to_array(pm)
+        std.simd.f32x4.from_array([xs[0], xs[1], xs[2], 1.0f32])
+    } else if am is .Premultiplied {
+        pm
+    } else {
+        f32x4_unpremul_rgba(pm)
+    }
+}
+
+@inline(always)
+priv fn tv_majority4_u8(a: u8, b: u8, c: u8, d: u8) -> u8 {
+    // Picks the most frequent palette index; ties break to top-left `a`.
+    let ca = 1u32 + (if b == a { 1u32 } else { 0u32 }) + (if c == a { 1u32 } else { 0u32 }) + (if d == a { 1u32 } else { 0u32 })
+    if ca >= 2u32 { return a }
+    let cb = 1u32 + (if c == b { 1u32 } else { 0u32 }) + (if d == b { 1u32 } else { 0u32 })
+    if cb >= 2u32 { return b }
+    if c == d { return c }
+    a
+}
+
+@inline(always)
+priv fn tv_bm_bit(src: [u8], row_off: u64, x: u64) -> u32 {
+    let b = src[row_off + (x >> 3u64)]
+    let shift = (7u64 - (x & 7u64)).to_u8()
+    ((b >> shift) & 1u8).to_u32()
+}
+
+/// Fills one 128x128 quadrant `(dx0, dy0)` (`0` or `128`) of a 256x256 `dst`
+/// tile with a solid pixel `px` in `dst_fmt`.
+priv fn tv_fill_quadrant_solid(mut dst: Vec<u8>, dst_fmt: doc.PixelFormat, dx0: u64, dy0: u64, px: [u8; 16]) {
+    if dst_fmt is .Bitmap1 {
+        let bx0 = dx0 >> 3u64 // 0 or 16
+        let val = if px[0] != 0u8 { 0xffu8 } else { 0x00u8 }
+        for dy in 0u64..128u64 {
+            let off = (dy0 + dy) * 32u64 + bx0
+            let row_sl = dst.slice_mut(off, off + 16u64)
+            std.slice.fill(mut row_sl, val)
+        }
+        return
+    }
+    let unit = dst_fmt.solid_payload_bytes().to_u64()
+    let row_bytes = 256u64 * unit
+    let q_bytes = 128u64 * unit
+    let pat: [u8] = px
+    for dy in 0u64..128u64 {
+        let off = (dy0 + dy) * row_bytes + dx0 * unit
+        let row_sl = dst.slice_mut(off, off + q_bytes)
+        sb_fill_pattern(mut row_sl, pat[0u64..unit])
+    }
+}
+
+/// Downsamples one full 256x256 `src` tile (`src_fmt`) by 2x2 into the 128x128
+/// quadrant starting at `(dx0, dy0)` (`0` or `128`) of a 256x256 `dst` tile
+/// (`dst_fmt = mip_format(src_fmt)`). Returns `false` on mismatched sizes/formats.
+pub fn downsample_quadrant_2x2(
+    src: [u8],
+    src_fmt: doc.PixelFormat,
+    mut dst: [u8],
+    dst_fmt: doc.PixelFormat,
+    dx0: u64,
+    dy0: u64,
+    alpha_mode: doc.AlphaMode,
+    src_linear: bool,
+) -> bool {
+    if src.len() != src_fmt.tile_bytes() || dst.len() != dst_fmt.tile_bytes() { return false }
+    if dst_fmt != mip_format(src_fmt) { return false }
+    if (dx0 != 0u64 && dx0 != 128u64) || (dy0 != 0u64 && dy0 != 128u64) { return false }
+    let q = std.simd.f32x4.splat(0.25f32)
+
+    match src_fmt {
+        .Rgba8 => {
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 1024u64
+                let r1 = r0 + 1024u64
+                let dr = (dy0 + dy) * 1024u64 + dx0 * 4u64
+                for dx in 0u64..128u64 {
+                    let sx = dx * 8u64
+                    let p0 = tv_load_rgba8_premul_lin(src, r0 + sx, alpha_mode, src_linear)
+                    let p1 = tv_load_rgba8_premul_lin(src, r0 + sx + 4u64, alpha_mode, src_linear)
+                    let p2 = tv_load_rgba8_premul_lin(src, r1 + sx, alpha_mode, src_linear)
+                    let p3 = tv_load_rgba8_premul_lin(src, r1 + sx + 4u64, alpha_mode, src_linear)
+                    let avg = ((p0 + p1) + (p2 + p3)) * q
+                    tv_store_rgba8_from_premul_lin(avg, mut dst, dr + dx * 4u64, alpha_mode, src_linear)
+                }
+            }
+        }
+        .Rgba16U => {
+            // Outputs linear Rgba16F.
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 2048u64
+                let r1 = r0 + 2048u64
+                let dr = (dy0 + dy) * 2048u64 + dx0 * 8u64
+                for dx in 0u64..128u64 {
+                    let sx = dx * 16u64
+                    let offs: [u64; 4] = [r0 + sx, r0 + sx + 8u64, r1 + sx, r1 + sx + 8u64]
+                    let acc = std.simd.f32x4.splat(0.0f32)
+                    for k in 0u64..4u64 {
+                        let v = load_u16x4_as_f32x4(src, offs[k])
+                        let lin = if src_linear {
+                            tv_to_premul(v, alpha_mode)
+                        } else if alpha_mode is .Premultiplied {
+                            f32x4_premul_rgba(f32x4_srgb_to_lin_rgba(f32x4_unpremul_rgba(v)))
+                        } else {
+                            tv_to_premul(f32x4_srgb_to_lin_rgba(v), alpha_mode)
+                        }
+                        acc = acc + lin
+                    }
+                    let out = tv_from_premul(acc * q, alpha_mode)
+                    store_f32x4_as_f16x4_finite(out, mut dst, dr + dx * 8u64)
+                }
+            }
+        }
+        .Rgba16F => {
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 2048u64
+                let r1 = r0 + 2048u64
+                let dr = (dy0 + dy) * 2048u64 + dx0 * 8u64
+                for dx in 0u64..128u64 {
+                    let sx = dx * 16u64
+                    let p0 = tv_to_premul(f32x4_sanitize_clamp(load_f16x4_as_f32x4(src, r0 + sx), F16_MAX_FINITE), alpha_mode)
+                    let p1 = tv_to_premul(f32x4_sanitize_clamp(load_f16x4_as_f32x4(src, r0 + sx + 8u64), F16_MAX_FINITE), alpha_mode)
+                    let p2 = tv_to_premul(f32x4_sanitize_clamp(load_f16x4_as_f32x4(src, r1 + sx), F16_MAX_FINITE), alpha_mode)
+                    let p3 = tv_to_premul(f32x4_sanitize_clamp(load_f16x4_as_f32x4(src, r1 + sx + 8u64), F16_MAX_FINITE), alpha_mode)
+                    let out = tv_from_premul(((p0 + p1) + (p2 + p3)) * q, alpha_mode)
+                    store_f32x4_as_f16x4_finite(out, mut dst, dr + dx * 8u64)
+                }
+            }
+        }
+        .Rgba32F => {
+            // Outputs linear Rgba16F (halves 32F mip RAM while keeping HDR headroom).
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 4096u64
+                let r1 = r0 + 4096u64
+                let dr = (dy0 + dy) * 2048u64 + dx0 * 8u64
+                for dx in 0u64..128u64 {
+                    let sx = dx * 32u64
+                    let p0 = tv_to_premul(f32x4_sanitize_clamp(load_f32x4_le(src, r0 + sx), F16_MAX_FINITE), alpha_mode)
+                    let p1 = tv_to_premul(f32x4_sanitize_clamp(load_f32x4_le(src, r0 + sx + 16u64), F16_MAX_FINITE), alpha_mode)
+                    let p2 = tv_to_premul(f32x4_sanitize_clamp(load_f32x4_le(src, r1 + sx), F16_MAX_FINITE), alpha_mode)
+                    let p3 = tv_to_premul(f32x4_sanitize_clamp(load_f32x4_le(src, r1 + sx + 16u64), F16_MAX_FINITE), alpha_mode)
+                    let out = tv_from_premul(((p0 + p1) + (p2 + p3)) * q, alpha_mode)
+                    store_f32x4_as_f16x4_finite(out, mut dst, dr + dx * 8u64)
+                }
+            }
+        }
+        .Lab8 => {
+            // Alpha-weighted CIELAB (a*, b* offset +128 is affine -> exact in u32).
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 1024u64
+                let r1 = r0 + 1024u64
+                let dr = (dy0 + dy) * 1024u64 + dx0 * 4u64
+                for dx in 0u64..128u64 {
+                    let o0 = r0 + dx * 8u64
+                    let o1 = o0 + 4u64
+                    let o2 = r1 + dx * 8u64
+                    let o3 = o2 + 4u64
+                    let doff = dr + dx * 4u64
+                    if alpha_mode is .Straight {
+                        let a0 = src[o0 + 3u64].to_u32()
+                        let a1 = src[o1 + 3u64].to_u32()
+                        let a2 = src[o2 + 3u64].to_u32()
+                        let a3 = src[o3 + 3u64].to_u32()
+                        let ws = a0 + a1 + a2 + a3
+                        if ws == 0u32 {
+                            dst[doff] = 0u8; dst[doff + 1u64] = 128u8; dst[doff + 2u64] = 128u8; dst[doff + 3u64] = 0u8
+                        } else {
+                            let half = ws >> 1u32
+                            dst[doff] = ((src[o0].to_u32() * a0 + src[o1].to_u32() * a1 + src[o2].to_u32() * a2 + src[o3].to_u32() * a3 + half) / ws).to_u8()
+                            dst[doff + 1u64] = ((src[o0 + 1u64].to_u32() * a0 + src[o1 + 1u64].to_u32() * a1 + src[o2 + 1u64].to_u32() * a2 + src[o3 + 1u64].to_u32() * a3 + half) / ws).to_u8()
+                            dst[doff + 2u64] = ((src[o0 + 2u64].to_u32() * a0 + src[o1 + 2u64].to_u32() * a1 + src[o2 + 2u64].to_u32() * a2 + src[o3 + 2u64].to_u32() * a3 + half) / ws).to_u8()
+                            dst[doff + 3u64] = ((ws + 2u32) >> 2u32).to_u8()
+                        }
+                    } else {
+                        for c in 0u64..3u64 {
+                            dst[doff + c] = ((src[o0 + c].to_u32() + src[o1 + c].to_u32() + src[o2 + c].to_u32() + src[o3 + c].to_u32() + 2u32) >> 2u32).to_u8()
+                        }
+                        dst[doff + 3u64] = if alpha_mode is .Opaque {
+                            255u8
+                        } else {
+                            ((src[o0 + 3u64].to_u32() + src[o1 + 3u64].to_u32() + src[o2 + 3u64].to_u32() + src[o3 + 3u64].to_u32() + 2u32) >> 2u32).to_u8()
+                        }
+                    }
+                }
+            }
+        }
+        .Lab16U => {
+            // Alpha-weighted ICC.1 v4 16-bit CIELAB (neutral a*=b*=0 -> 0x8080).
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 2048u64
+                let r1 = r0 + 2048u64
+                let dr = (dy0 + dy) * 2048u64 + dx0 * 8u64
+                for dx in 0u64..128u64 {
+                    let o0 = r0 + dx * 16u64
+                    let o1 = o0 + 8u64
+                    let o2 = r1 + dx * 16u64
+                    let o3 = o2 + 8u64
+                    let doff = dr + dx * 8u64
+                    if alpha_mode is .Straight {
+                        let a0 = std.bytes.load_u16_le(src, o0 + 6u64).to_u64()
+                        let a1 = std.bytes.load_u16_le(src, o1 + 6u64).to_u64()
+                        let a2 = std.bytes.load_u16_le(src, o2 + 6u64).to_u64()
+                        let a3 = std.bytes.load_u16_le(src, o3 + 6u64).to_u64()
+                        let ws = a0 + a1 + a2 + a3
+                        if ws == 0u64 {
+                            std.bytes.store_u16_le_slice(mut dst, doff, 0u16)
+                            std.bytes.store_u16_le_slice(mut dst, doff + 2u64, 0x8080u16)
+                            std.bytes.store_u16_le_slice(mut dst, doff + 4u64, 0x8080u16)
+                            std.bytes.store_u16_le_slice(mut dst, doff + 6u64, 0u16)
+                        } else {
+                            let half = ws >> 1u64
+                            for c in 0u64..3u64 {
+                                let co = c * 2u64
+                                let s = std.bytes.load_u16_le(src, o0 + co).to_u64() * a0
+                                    + std.bytes.load_u16_le(src, o1 + co).to_u64() * a1
+                                    + std.bytes.load_u16_le(src, o2 + co).to_u64() * a2
+                                    + std.bytes.load_u16_le(src, o3 + co).to_u64() * a3
+                                std.bytes.store_u16_le_slice(mut dst, doff + co, ((s + half) / ws).to_u16())
+                            }
+                            std.bytes.store_u16_le_slice(mut dst, doff + 6u64, ((ws + 2u64) >> 2u64).to_u16())
+                        }
+                    } else {
+                        for c in 0u64..3u64 {
+                            let co = c * 2u64
+                            let s = std.bytes.load_u16_le(src, o0 + co).to_u32()
+                                + std.bytes.load_u16_le(src, o1 + co).to_u32()
+                                + std.bytes.load_u16_le(src, o2 + co).to_u32()
+                                + std.bytes.load_u16_le(src, o3 + co).to_u32()
+                            std.bytes.store_u16_le_slice(mut dst, doff + co, ((s + 2u32) >> 2u32).to_u16())
+                        }
+                        let ao: u16 = if alpha_mode is .Opaque {
+                            65535u16
+                        } else {
+                            let s = std.bytes.load_u16_le(src, o0 + 6u64).to_u32()
+                                + std.bytes.load_u16_le(src, o1 + 6u64).to_u32()
+                                + std.bytes.load_u16_le(src, o2 + 6u64).to_u32()
+                                + std.bytes.load_u16_le(src, o3 + 6u64).to_u32()
+                            ((s + 2u32) >> 2u32).to_u16()
+                        }
+                        std.bytes.store_u16_le_slice(mut dst, doff + 6u64, ao)
+                    }
+                }
+            }
+        }
+        .Lab32F => {
+            // Alpha-weighted float CIELAB (L* in [0,100], a*,b* in [-128,127]).
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 4096u64
+                let r1 = r0 + 4096u64
+                let dr = (dy0 + dy) * 4096u64 + dx0 * 16u64
+                for dx in 0u64..128u64 {
+                    let sx = dx * 32u64
+                    let p0 = f32x4_sanitize(load_f32x4_le(src, r0 + sx))
+                    let p1 = f32x4_sanitize(load_f32x4_le(src, r0 + sx + 16u64))
+                    let p2 = f32x4_sanitize(load_f32x4_le(src, r1 + sx))
+                    let p3 = f32x4_sanitize(load_f32x4_le(src, r1 + sx + 16u64))
+                    let out = tv_from_premul(
+                        ((tv_to_premul(p0, alpha_mode) + tv_to_premul(p1, alpha_mode))
+                            + (tv_to_premul(p2, alpha_mode) + tv_to_premul(p3, alpha_mode))) * q,
+                        alpha_mode,
+                    )
+                    store_f32x4_le(out, mut dst, dr + dx * 16u64)
+                }
+            }
+        }
+        .Cmyk8 => {
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 1024u64
+                let r1 = r0 + 1024u64
+                let dr = (dy0 + dy) * 1024u64 + dx0 * 4u64
+                for dx in 0u64..128u64 {
+                    let o0 = r0 + dx * 8u64
+                    let o1 = o0 + 4u64
+                    let o2 = r1 + dx * 8u64
+                    let o3 = o2 + 4u64
+                    let doff = dr + dx * 4u64
+                    for c in 0u64..4u64 {
+                        dst[doff + c] = ((src[o0 + c].to_u32() + src[o1 + c].to_u32() + src[o2 + c].to_u32() + src[o3 + c].to_u32() + 2u32) >> 2u32).to_u8()
+                    }
+                }
+            }
+        }
+        .Cmyk16U => {
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 2048u64
+                let r1 = r0 + 2048u64
+                let dr = (dy0 + dy) * 2048u64 + dx0 * 8u64
+                for dx in 0u64..128u64 {
+                    let o0 = r0 + dx * 16u64
+                    let o1 = o0 + 8u64
+                    let o2 = r1 + dx * 16u64
+                    let o3 = o2 + 8u64
+                    let doff = dr + dx * 8u64
+                    for c in 0u64..4u64 {
+                        let co = c * 2u64
+                        let s = std.bytes.load_u16_le(src, o0 + co).to_u32()
+                            + std.bytes.load_u16_le(src, o1 + co).to_u32()
+                            + std.bytes.load_u16_le(src, o2 + co).to_u32()
+                            + std.bytes.load_u16_le(src, o3 + co).to_u32()
+                        std.bytes.store_u16_le_slice(mut dst, doff + co, ((s + 2u32) >> 2u32).to_u16())
+                    }
+                }
+            }
+        }
+        .Gray8 | .Mask8 => {
+            let use_srgb = src_fmt is .Gray8 && !src_linear
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 256u64
+                let r1 = r0 + 256u64
+                let dr = (dy0 + dy) * 256u64 + dx0
+                for dx in 0u64..128u64 {
+                    let sx = dx * 2u64
+                    let v0 = src[r0 + sx]
+                    let v1 = src[r0 + sx + 1u64]
+                    let v2 = src[r1 + sx]
+                    let v3 = src[r1 + sx + 1u64]
+                    dst[dr + dx] = if use_srgb {
+                        lin_to_srgb_u8((color.from_srgb_u8(v0) + color.from_srgb_u8(v1) + color.from_srgb_u8(v2) + color.from_srgb_u8(v3)) * 0.25f32)
+                    } else {
+                        ((v0.to_u32() + v1.to_u32() + v2.to_u32() + v3.to_u32() + 2u32) >> 2u32).to_u8()
+                    }
+                }
+            }
+        }
+        .Gray16U | .Mask16U => {
+            let use_srgb = src_fmt is .Gray16U && !src_linear
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 512u64
+                let r1 = r0 + 512u64
+                let dr = (dy0 + dy) * 512u64 + dx0 * 2u64
+                for dx in 0u64..128u64 {
+                    let sx = dx * 4u64
+                    let v0 = std.bytes.load_u16_le(src, r0 + sx)
+                    let v1 = std.bytes.load_u16_le(src, r0 + sx + 2u64)
+                    let v2 = std.bytes.load_u16_le(src, r1 + sx)
+                    let v3 = std.bytes.load_u16_le(src, r1 + sx + 2u64)
+                    let out: u16 = if use_srgb {
+                        let avg = (srgb_to_lin_f32(u16_to_f32(v0))
+                            + srgb_to_lin_f32(u16_to_f32(v1))
+                            + srgb_to_lin_f32(u16_to_f32(v2))
+                            + srgb_to_lin_f32(u16_to_f32(v3))) * 0.25f32
+                        f32_to_u16(lin_to_srgb_f32(avg))
+                    } else {
+                        ((v0.to_u32() + v1.to_u32() + v2.to_u32() + v3.to_u32() + 2u32) >> 2u32).to_u16()
+                    }
+                    std.bytes.store_u16_le_slice(mut dst, dr + dx * 2u64, out)
+                }
+            }
+        }
+        .Gray16F | .Mask16F => {
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 512u64
+                let r1 = r0 + 512u64
+                let dr = (dy0 + dy) * 512u64 + dx0 * 2u64
+                for dx in 0u64..128u64 {
+                    let sx = dx * 4u64
+                    let v0 = f32_sanitize_clamp(f16_to_f32(std.bytes.load_u16_le(src, r0 + sx)), F16_MAX_FINITE)
+                    let v1 = f32_sanitize_clamp(f16_to_f32(std.bytes.load_u16_le(src, r0 + sx + 2u64)), F16_MAX_FINITE)
+                    let v2 = f32_sanitize_clamp(f16_to_f32(std.bytes.load_u16_le(src, r1 + sx)), F16_MAX_FINITE)
+                    let v3 = f32_sanitize_clamp(f16_to_f32(std.bytes.load_u16_le(src, r1 + sx + 2u64)), F16_MAX_FINITE)
+                    std.bytes.store_u16_le_slice(mut dst, dr + dx * 2u64, f32_to_f16_finite((v0 + v1 + v2 + v3) * 0.25f32))
+                }
+            }
+        }
+        .Gray32F | .Mask32F => {
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 1024u64
+                let r1 = r0 + 1024u64
+                let dr = (dy0 + dy) * 1024u64 + dx0 * 4u64
+                for dx in 0u64..128u64 {
+                    let sx = dx * 8u64
+                    let v0 = f32_sanitize(std.f32.from_bits(std.bytes.load_u32_le(src, r0 + sx)))
+                    let v1 = f32_sanitize(std.f32.from_bits(std.bytes.load_u32_le(src, r0 + sx + 4u64)))
+                    let v2 = f32_sanitize(std.f32.from_bits(std.bytes.load_u32_le(src, r1 + sx)))
+                    let v3 = f32_sanitize(std.f32.from_bits(std.bytes.load_u32_le(src, r1 + sx + 4u64)))
+                    let avg = (v0 + v1 + v2 + v3) * 0.25f32
+                    std.bytes.store_u32_le_slice(mut dst, dr + dx * 4u64, std.f32.to_bits(avg))
+                }
+            }
+        }
+        .Indexed8 => {
+            // Palette indices cannot be averaged; pick 2x2 majority (tie -> top-left).
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 256u64
+                let r1 = r0 + 256u64
+                let dr = (dy0 + dy) * 256u64 + dx0
+                for dx in 0u64..128u64 {
+                    let sx = dx * 2u64
+                    dst[dr + dx] = tv_majority4_u8(src[r0 + sx], src[r0 + sx + 1u64], src[r1 + sx], src[r1 + sx + 1u64])
+                }
+            }
+        }
+        .Bitmap1 => {
+            // 1-bit MSB-first (0 = white, 1 = black); 2x2 majority (>= 2 black -> 1).
+            let bx0 = dx0 >> 3u64
+            for dy in 0u64..128u64 {
+                let r0 = (dy * 2u64) * 32u64
+                let r1 = r0 + 32u64
+                let dr = (dy0 + dy) * 32u64 + bx0
+                for db in 0u64..16u64 {
+                    let out_b: u8 = 0u8
+                    for bit in 0u64..8u64 {
+                        let sx = (db * 8u64 + bit) * 2u64
+                        let cnt = tv_bm_bit(src, r0, sx)
+                            + tv_bm_bit(src, r0, sx + 1u64)
+                            + tv_bm_bit(src, r1, sx)
+                            + tv_bm_bit(src, r1, sx + 1u64)
+                        if cnt >= 2u32 {
+                            out_b = out_b | (1u8 << (7u64 - bit).to_u8())
+                        }
+                    }
+                    dst[dr + db] = out_b
+                }
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// TileSurfaceV2 (sparse CoW mip-mapped raster surface)
+// ============================================================================
+
+/// Sparse 256x256 CoW raster surface backed by `TileArena` (all 19 `PixelFormat`s).
+/// Must be explicitly released via `release_surface` when no longer needed.
+pub struct TileSurfaceV2 {
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    pub fmt: doc.PixelFormat
+    pub alpha_mode: doc.AlphaMode
+    pub linear: bool
+    pub color_space_id: u32
+    pub default_px: [u8; 16]
+    pub alpha_plane_id: u64
+    pub mips: Vec<Map<u64, TileHandle>>
+    pub dirty_mips: Vec<Set<u64>>
+    pub removed: Vec<(u8, TileCoord)>
+    pub extra_channels: Vec<ExtraChannel>
+    pub rev: u64
+    pub transient: bool = false
+    pub released: bool = false
+}
+
+/// Returns the default alpha/mask coverage of absent tiles as `u8` (`0..=255`).
+/// For `Mask*` formats this decodes channel 0; for inline-alpha formats it decodes
+/// the alpha channel; for opaque formats without inline alpha it returns `255`.
+pub fn TileSurfaceV2.default_alpha_u8(s: TileSurfaceV2) -> u8 {
+    let px: [u8] = s.default_px
+    match s.fmt {
+        .Mask8 => px[0u64],
+        .Mask16U => f32_to_u8(u16_to_f32(std.bytes.load_u16_le(px, 0u64))),
+        .Mask16F => f32_to_u8(f16_to_f32(std.bytes.load_u16_le(px, 0u64))),
+        .Mask32F => f32_to_u8(std.f32.from_bits(std.bytes.load_u32_le(px, 0u64))),
+        .Rgba8 | .Lab8 => px[3u64],
+        .Rgba16U | .Lab16U => f32_to_u8(u16_to_f32(std.bytes.load_u16_le(px, 6u64))),
+        .Rgba16F => f32_to_u8(f16_to_f32(std.bytes.load_u16_le(px, 6u64))),
+        .Rgba32F | .Lab32F => f32_to_u8(std.f32.from_bits(std.bytes.load_u32_le(px, 12u64))),
+        _ => 255u8,
+    }
+}
+
+pub fn TileSurfaceV2.new(
+    mut arena: TileArena,
+    id: u64,
+    width: u32,
+    height: u32,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+) -> TileSurfaceV2 {
+    let linear = fmt.is_float() && !(fmt is .Lab32F)
+    TileSurfaceV2.with_linear(mut arena, id, width, height, fmt, alpha_mode, linear)
+}
+
+pub fn TileSurfaceV2.with_linear(
+    mut arena: TileArena,
+    id: u64,
+    width: u32,
+    height: u32,
+    fmt: doc.PixelFormat,
+    alpha_mode: doc.AlphaMode,
+    linear: bool,
+) -> TileSurfaceV2 {
+    let n_levels = mip_level_count(width, height).to_u64()
+    let mips: Vec<Map<u64, TileHandle>> = Vec.with_capacity(n_levels)
+    let dirty_mips: Vec<Set<u64>> = Vec.with_capacity(n_levels)
+    for _l in 0u64..n_levels {
+        mips.push(Map.new<u64, TileHandle>())
+        dirty_mips.push(Set.new<u64>())
+    }
+    arena.live_surfaces += 1u64
+    TileSurfaceV2 {
+        id,
+        width,
+        height,
+        fmt,
+        alpha_mode,
+        linear,
+        color_space_id: 0u32,
+        default_px: default_px_for(fmt),
+        alpha_plane_id: 0u64,
+        mips: move mips,
+        dirty_mips: move dirty_mips,
+        removed: [],
+        extra_channels: [],
+        rev: 0u64,
+    }
+}
+
+/// Releases every live `TileHandle` held by `s` (all mip levels) and decrements
+/// `arena.live_surfaces`. Idempotent if called more than once.
+pub fn TileSurfaceV2.release_surface(mut s: TileSurfaceV2, mut arena: TileArena) {
+    if s.released { return }
+    for l in 0u64..s.mips.len() {
+        let vals = s.mips[l].values()
+        for i in 0u64..vals.len() {
+            let _ = arena.release_live(vals[i])
+        }
+        s.mips[l].clear()
+        s.dirty_mips[l].clear()
+    }
+    s.removed.clear()
+    s.released = true
+    if arena.live_surfaces > 0u64 {
+        arena.live_surfaces -= 1u64
+    }
+}
+
+/// Free-function alias for `TileSurfaceV2.release_surface`.
+pub fn release_surface(mut arena: TileArena, mut s: TileSurfaceV2) {
+    s.release_surface(mut arena)
+}
+
+@inline(always)
+pub fn TileSurfaceV2.top_mip_level(s: TileSurfaceV2) -> u8 {
+    if s.mips.is_empty() { 0u8 } else { (s.mips.len() - 1u64).to_u8() }
+}
+
+@inline(always)
+pub fn TileSurfaceV2.level_format(s: TileSurfaceV2, level: u8) -> doc.PixelFormat {
+    if level == 0u8 { s.fmt } else { mip_format(s.fmt) }
+}
+
+@inline(always)
+pub fn TileSurfaceV2.level_default_px(s: TileSurfaceV2, level: u8) -> [u8; 16] {
+    if level == 0u8 {
+        s.default_px
+    } else {
+        tv_convert_solid_px(s.default_px, s.fmt, mip_format(s.fmt), s.alpha_mode, s.linear)
+    }
+}
+
+/// O(tile_count) copy-on-write clone (0 pixel bytes copied). Shares all `L0`
+/// and built mip handles via `retain_live`. Caller must call `release_surface`.
+pub fn TileSurfaceV2.clone_surface(s: TileSurfaceV2, mut arena: TileArena, new_id: u64) -> TileSurfaceV2 {
+    let out = TileSurfaceV2.with_linear(mut arena, new_id, s.width, s.height, s.fmt, s.alpha_mode, s.linear)
+    out.color_space_id = s.color_space_id
+    out.default_px = s.default_px
+    out.alpha_plane_id = s.alpha_plane_id
+    out.transient = s.transient
+    let nl = if s.mips.len() < out.mips.len() { s.mips.len() } else { out.mips.len() }
+    for l in 0u64..nl {
+        let keys = s.mips[l].keys_view()
+        let vals = s.mips[l].values_view()
+        for i in 0u64..keys.len() {
+            let h = vals[i]
+            if arena.retain_live(h) {
+                out.mips[l].insert(keys[i], h)
+            }
+        }
+        let ditems = s.dirty_mips[l].items_view()
+        for i in 0u64..ditems.len() {
+            let _ = out.dirty_mips[l].insert(ditems[i])
+        }
+    }
+    out
+}
+
+/// Lazily marks `(tx, ty)` dirty at `L = 0` and `(tx >> l, ty >> l)` at all
+/// ancestor mip levels `l = 1..k` (does not rebuild synchronously).
+pub fn TileSurfaceV2.mark_dirty(mut s: TileSurfaceV2, tx: i32, ty: i32) {
+    let nl = s.dirty_mips.len()
+    for l in 0u64..nl {
+        let sh = l.to_i32()
+        let _ = s.dirty_mips[l].insert(tile_key(tx >> sh, ty >> sh))
+    }
+    s.rev += 1u64
+}
+
+@inline(always)
+pub fn TileSurfaceV2.get_tile(s: TileSurfaceV2, level: u8, tx: i32, ty: i32) -> Option<TileHandle> {
+    let lu = level.to_u64()
+    if lu >= s.mips.len() { return .None }
+    s.mips[lu].lookup(tile_key(tx, ty))
+}
+
+@inline(always)
+pub fn TileSurfaceV2.has_tile(s: TileSurfaceV2, tx: i32, ty: i32) -> bool {
+    !s.mips.is_empty() && s.mips[0].contains(tile_key(tx, ty))
+}
+
+/// Installs `h` at `L = 0` `(tx, ty)`, taking ownership of one live ref on `h`
+/// and releasing any previously stored tile handle.
+pub fn TileSurfaceV2.put_tile_handle(
+    mut s: TileSurfaceV2,
+    mut arena: TileArena,
+    tx: i32,
+    ty: i32,
+    h: TileHandle,
+) -> bool {
+    if s.released || s.mips.is_empty() || !arena.is_valid(h) { return false }
+    if arena.entries[h.idx.to_u64()].fmt != s.fmt { return false }
+    let k = tile_key(tx, ty)
+    let _ = arena.set_linear(h, s.linear)
+    if s.mips[0].lookup(k) is .Some(old) {
+        s.mips[0].insert(k, h)
+        let _ = arena.release_live(old)
+    } else {
+        s.mips[0].insert(k, h)
+    }
+    s.mark_dirty(tx, ty)
+    true
+}
+
+/// Allocates and stores a `Solid` tile at `L = 0` `(tx, ty)`.
+pub fn TileSurfaceV2.put_solid_tile(
+    mut s: TileSurfaceV2,
+    mut arena: TileArena,
+    tx: i32,
+    ty: i32,
+    px: [u8; 16],
+) -> TileHandle {
+    if s.released || s.mips.is_empty() { return TileHandle.none() }
+    let h = arena.alloc_solid(s.fmt, s.alpha_mode, px, true)
+    let _ = s.put_tile_handle(mut arena, tx, ty, h)
+    h
+}
+
+/// Allocates and stores a tile from exact-length `raw` bytes at `L = 0` `(tx, ty)`.
+/// Collapses uniform tiles to inline `TileLoc.Solid`.
+pub fn TileSurfaceV2.put_tile_bytes(
+    mut s: TileSurfaceV2,
+    mut arena: TileArena,
+    tx: i32,
+    ty: i32,
+    raw: [u8],
+) -> Result<TileHandle, TileFault> {
+    if s.released { return .Err(.InvalidHandle) }
+    let h = arena.alloc_from_bytes_compact(s.fmt, s.alpha_mode, raw, true)?
+    let _ = s.put_tile_handle(mut arena, tx, ty, h)
+    .Ok(h)
+}
+
+/// Removes the `L = 0` tile at `(tx, ty)`, releasing its live ref and
+/// invalidating ancestor mips.
+pub fn TileSurfaceV2.remove_tile(mut s: TileSurfaceV2, mut arena: TileArena, tx: i32, ty: i32) -> bool {
+    if s.released || s.mips.is_empty() { return false }
+    let k = tile_key(tx, ty)
+    let .Some(old) = s.mips[0].remove(k) else { return false }
+    let _ = arena.release_live(old)
+    s.removed.push((0u8, TileCoord { tx, ty }))
+    let _ = s.dirty_mips[0].remove(k)
+    for l in 1u64..s.dirty_mips.len() {
+        let sh = l.to_i32()
+        let _ = s.dirty_mips[l].insert(tile_key(tx >> sh, ty >> sh))
+    }
+    s.rev += 1u64
+    true
+}
+
+/// Drops a derived mip tile (`level >= 1`) under memory pressure and marks it
+/// dirty for lazy rebuild later.
+pub fn TileSurfaceV2.drop_mip_tile(
+    mut s: TileSurfaceV2,
+    mut arena: TileArena,
+    level: u8,
+    tx: i32,
+    ty: i32,
+) -> bool {
+    let lu = level.to_u64()
+    if s.released || level == 0u8 || lu >= s.mips.len() { return false }
+    let k = tile_key(tx, ty)
+    let .Some(old) = s.mips[lu].remove(k) else { return false }
+    let _ = arena.release_live(old)
+    let _ = s.dirty_mips[lu].insert(k)
+    s.removed.push((level, TileCoord { tx, ty }))
+    true
+}
+
+/// Ensures `L = 0` `(tx, ty)` exists and is a uniquely owned, `Resident`, dirty
+/// tile (allocating filled with `default_px` if absent, or CoW-copying if shared).
+pub fn TileSurfaceV2.ensure_tile_writable(
+    mut s: TileSurfaceV2,
+    mut arena: TileArena,
+    tx: i32,
+    ty: i32,
+) -> Result<TileHandle, TileFault> {
+    if s.released || s.mips.is_empty() { return .Err(.InvalidHandle) }
+    let k = tile_key(tx, ty)
+    if s.mips[0].lookup(k) is .Some(h) {
+        let uh = arena.make_unique(h)?
+        if uh != h {
+            s.mips[0].insert(k, uh)
+        }
+        s.mark_dirty(tx, ty)
+        return .Ok(uh)
+    }
+    let .Ok(ss) = arena.pool.alloc_raw_for_format(s.fmt) else { return .Err(.OutOfMemory) }
+    let unit = s.fmt.solid_payload_bytes().to_u64()
+    let pat: [u8] = s.default_px
+    let _ = arena.pool.fill_slot_pattern(ss, pat[0u64..unit])
+    let extra = if s.linear { TILE_FLAG_LINEAR } else { 0u16 }
+    let loc = TileLoc.Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+    let h = tv_insert_entry(mut arena, s.fmt, s.alpha_mode, 0u8, extra, ss.gen, 0u64, 0u32, loc, true)
+    s.mips[0].insert(k, h)
+    s.mark_dirty(tx, ty)
+    .Ok(h)
+}
+
+/// Async paging gate: checks every tile overlapping `rect` (in `level`'s pixel
+/// coordinates). Transparently decompresses Tier D `Compressed` tiles; collects
+/// all `Paged` / `Fetching` / `SourceRef` misses without trapping or stubbing.
+pub fn TileSurfaceV2.ensure_resident(
+    s: TileSurfaceV2,
+    mut arena: TileArena,
+    rect: IRect,
+    level: u8,
+) -> ResidencyCheck {
+    let misses: Vec<TileMiss> = []
+    let lu = level.to_u64()
+    if rect.is_empty() || lu >= s.mips.len() || s.mips[lu].is_empty() {
+        return ResidencyCheck { ready: true, misses: move misses }
+    }
+    let (tx0, ty0, tx1, ty1) = tv_rect_tile_span(rect)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            if s.mips[lu].lookup(tile_key(tx, ty)) is .Some(h) {
+                match arena.loc(h) {
+                    .Some(.Resident) => { arena.touch(h) }
+                    .Some(.Solid) => {}
+                    .Some(.Compressed) => {
+                        if arena.decompress_in_ram(h) is .Err(fault) {
+                            misses.push(TileMiss { level, tx, ty, handle: h, fault })
+                        }
+                    }
+                    .Some(.Paged { scratch_id, comp_bytes }) => {
+                        misses.push(TileMiss { level, tx, ty, handle: h, fault: .Paged { scratch_id, comp_bytes } })
+                    }
+                    .Some(.Fetching { scratch_id, comp_bytes, req_id }) => {
+                        misses.push(TileMiss { level, tx, ty, handle: h, fault: .Fetching { scratch_id, comp_bytes, req_id } })
+                    }
+                    .Some(.SourceRef { decoder, region_id }) => {
+                        misses.push(TileMiss { level, tx, ty, handle: h, fault: .SourceRef { decoder, region_id } })
+                    }
+                    .None => {
+                        misses.push(TileMiss { level, tx, ty, handle: h, fault: .InvalidHandle })
+                    }
+                }
+            }
+            if tx == std.i32.MAX { break }
+            tx += 1i32
+        }
+        if ty == std.i32.MAX { break }
+        ty += 1i32
+    }
+    let ready = misses.is_empty()
+    ResidencyCheck { ready, misses: move misses }
+}
+
+/// Pins all present tiles overlapping `rect` at `level`; release with `arena.unpin_all`.
+pub fn TileSurfaceV2.pin_rect(
+    s: TileSurfaceV2,
+    mut arena: TileArena,
+    rect: IRect,
+    level: u8,
+) -> Vec<TileHandle> {
+    let out: Vec<TileHandle> = []
+    let lu = level.to_u64()
+    if rect.is_empty() || lu >= s.mips.len() || s.mips[lu].is_empty() { return out }
+    let (tx0, ty0, tx1, ty1) = tv_rect_tile_span(rect)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            if s.mips[lu].lookup(tile_key(tx, ty)) is .Some(h) {
+                if arena.pin(h) { out.push(h) }
+            }
+            if tx == std.i32.MAX { break }
+            tx += 1i32
+        }
+        if ty == std.i32.MAX { break }
+        ty += 1i32
+    }
+    out
+}
+
+/// Finds the nearest `Resident` or `Solid` ancestor mip tile above `(level, tx, ty)`
+/// together with its normalized `[u0, v0, u1, v1]` sub-UV rectangle.
+pub fn TileSurfaceV2.find_resident_ancestor(
+    s: TileSurfaceV2,
+    arena: TileArena,
+    level: u8,
+    tx: i32,
+    ty: i32,
+) -> Option<AncestorTile> {
+    let nl = s.mips.len()
+    let start = level.to_u64() + 1u64
+    for lu in start..nl {
+        let d = (lu - level.to_u64()).to_u32()
+        let ds = d.to_i32()
+        let atx = tx >> ds
+        let aty = ty >> ds
+        if s.mips[lu].lookup(tile_key(atx, aty)) is .Some(h) {
+            if arena.is_immediately_readable(h) {
+                let span = 1u32 << d
+                let mask = (span - 1u32).to_i32()
+                let ox = (tx & mask).to_f32()
+                let oy = (ty & mask).to_f32()
+                let inv = 1.0f32 / span.to_f32()
+                return .Some(AncestorTile {
+                    level: lu.to_u8(),
+                    tx: atx,
+                    ty: aty,
+                    handle: h,
+                    u0: ox * inv,
+                    v0: oy * inv,
+                    u1: (ox + 1.0f32) * inv,
+                    v1: (oy + 1.0f32) * inv,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Rebuilds a single derived mip tile `(level, tx, ty)` strictly from `level - 1`.
+/// Returns `.Err(TileFault)` without clearing the dirty flag if any child is
+/// `Paged`, `Fetching`, or `SourceRef`. Automatically applies `try_pin_mip` for
+/// the top 1-2 mip levels under the global `<= 8%` cap.
+pub fn TileSurfaceV2.rebuild_mip_tile(
+    mut s: TileSurfaceV2,
+    mut arena: TileArena,
+    level: u8,
+    tx: i32,
+    ty: i32,
+) -> Result<bool, TileFault> {
+    let lu = level.to_u64()
+    if s.released || level == 0u8 || lu >= s.mips.len() { return .Err(.InvalidLevel) }
+    let cx64 = tx.to_i64() * 2i64
+    let cy64 = ty.to_i64() * 2i64
+    if cx64 < -2147483648i64 || cx64 + 1i64 > 2147483647i64
+        || cy64 < -2147483648i64 || cy64 + 1i64 > 2147483647i64
+    {
+        return .Err(.CoordOverflow)
+    }
+    let cx0 = cx64.to_i32()
+    let cy0 = cy64.to_i32()
+    let cl = level - 1u8
+    let clu = cl.to_u64()
+    let cfmt = s.level_format(cl)
+    let pfmt = s.level_format(level)
+    let c_lin = mip_is_linear(s.fmt, s.linear, cl)
+    let p_lin = mip_is_linear(s.fmt, s.linear, level)
+    let c_def = s.level_default_px(cl)
+    let p_def = s.level_default_px(level)
+    let p_unit = pfmt.solid_payload_bytes().to_u64()
+
+    // Pass 1: inspect all 4 children; fail before allocating if any is non-resident.
+    let chs: [TileHandle; 4] = [TileHandle.none(); 4]
+    let c_is_solid: [bool; 4] = [false; 4]
+    let c_solid_px: [[u8; 16]; 4] = [[0u8; 16]; 4]
+    let all_solid = true
+    for qi in 0u64..4u64 {
+        let qx = (qi & 1u64).to_i32()
+        let qy = (qi >> 1u64).to_i32()
+        if s.mips[clu].lookup(tile_key(cx0 + qx, cy0 + qy)) is .Some(ch) {
+            chs[qi] = ch
+            match arena.loc(ch) {
+                .Some(.Solid { px }) => {
+                    c_is_solid[qi] = true
+                    c_solid_px[qi] = tv_convert_solid_px(px, cfmt, pfmt, s.alpha_mode, c_lin)
+                }
+                .Some(.Resident) | .Some(.Compressed) => {
+                    all_solid = false
+                }
+                .Some(.Paged { scratch_id, comp_bytes }) => {
+                    return .Err(.Paged { scratch_id, comp_bytes })
+                }
+                .Some(.Fetching { scratch_id, comp_bytes, req_id }) => {
+                    return .Err(.Fetching { scratch_id, comp_bytes, req_id })
+                }
+                .Some(.SourceRef { decoder, region_id }) => {
+                    return .Err(.SourceRef { decoder, region_id })
+                }
+                .None => return .Err(.InvalidHandle),
+            }
+        } else {
+            c_is_solid[qi] = true
+            c_solid_px[qi] = tv_convert_solid_px(c_def, cfmt, pfmt, s.alpha_mode, c_lin)
+        }
+    }
+
+    let pk = tile_key(tx, ty)
+    let extra = TILE_FLAG_MIP_DERIVED | (if p_lin { TILE_FLAG_LINEAR } else { 0u16 })
+
+    // O(1) fast path: 4 identical solid children -> sparse absent or inline Solid parent.
+    if all_solid
+        && tv_px_eq(c_solid_px[0], c_solid_px[1], p_unit)
+        && tv_px_eq(c_solid_px[0], c_solid_px[2], p_unit)
+        && tv_px_eq(c_solid_px[0], c_solid_px[3], p_unit)
+    {
+        if tv_px_eq(c_solid_px[0], p_def, p_unit) {
+            if s.mips[lu].remove(pk) is .Some(old) {
+                let _ = arena.release_live(old)
+                s.removed.push((level, TileCoord { tx, ty }))
+            }
+        } else {
+            let nh = tv_insert_entry(
+                mut arena, pfmt, s.alpha_mode, level, extra,
+                0u32, 0u64, 0u32, .Solid { px: c_solid_px[0] }, true,
+            )
+            if s.mips[lu].lookup(pk) is .Some(old) {
+                s.mips[lu].insert(pk, nh)
+                let _ = arena.release_live(old)
+            } else {
+                s.mips[lu].insert(pk, nh)
+            }
+        }
+        let _ = s.dirty_mips[lu].remove(pk)
+        return .Ok(true)
+    }
+
+    // Pass 2: downsample each 256x256 child into its 128x128 quadrant.
+    let parent_buf = Vec.zeroed_u8(pfmt.tile_bytes())
+    let tmp_child: Vec<u8> = []
+    for qi in 0u64..4u64 {
+        let dx0 = (qi & 1u64) * 128u64
+        let dy0 = (qi >> 1u64) * 128u64
+        if c_is_solid[qi] {
+            tv_fill_quadrant_solid(mut parent_buf, pfmt, dx0, dy0, c_solid_px[qi])
+        } else {
+            let ch = chs[qi]
+            if arena.loc(ch) is .Some(.Resident) {
+                let .Some(csrc) = arena.read_slice(ch) else { return .Err(.InvalidHandle) }
+                let psl = parent_buf.view_of_mut()
+                let _ = downsample_quadrant_2x2(csrc, cfmt, mut psl, pfmt, dx0, dy0, s.alpha_mode, c_lin)
+            } else {
+                if tmp_child.len() != cfmt.tile_bytes() {
+                    tmp_child.resize_u8(cfmt.tile_bytes(), 0u8)
+                }
+                {
+                    let tsl = tmp_child.view_of_mut()
+                    arena.read_into(ch, mut tsl)?
+                }
+                let psl = parent_buf.view_of_mut()
+                let _ = downsample_quadrant_2x2(tmp_child.view_of(), cfmt, mut psl, pfmt, dx0, dy0, s.alpha_mode, c_lin)
+            }
+        }
+    }
+
+    // Collapse uniform result to Solid (or absent if equal to default_px).
+    if is_solid_tile(parent_buf.view_of(), pfmt) is .Some(spx) {
+        if tv_px_eq(spx, p_def, p_unit) {
+            if s.mips[lu].remove(pk) is .Some(old) {
+                let _ = arena.release_live(old)
+                s.removed.push((level, TileCoord { tx, ty }))
+            }
+        } else {
+            let nh = tv_insert_entry(
+                mut arena, pfmt, s.alpha_mode, level, extra,
+                0u32, 0u64, 0u32, .Solid { px: spx }, true,
+            )
+            if s.mips[lu].lookup(pk) is .Some(old) {
+                s.mips[lu].insert(pk, nh)
+                let _ = arena.release_live(old)
+            } else {
+                s.mips[lu].insert(pk, nh)
+            }
+        }
+        let _ = s.dirty_mips[lu].remove(pk)
+        return .Ok(true)
+    }
+
+    let .Ok(ss) = arena.pool.alloc_raw_for_format(pfmt) else { return .Err(.OutOfMemory) }
+    let _ = arena.pool.write_bytes(ss, 0u64, parent_buf.view_of())
+    let loc = TileLoc.Resident { chunk: ss.chunk, slot: ss.slot, dirty_vs_scratch: true }
+    let nh = tv_insert_entry(mut arena, pfmt, s.alpha_mode, level, extra, ss.gen, 0u64, 0u32, loc, true)
+    if s.mips[lu].lookup(pk) is .Some(old) {
+        s.mips[lu].insert(pk, nh)
+        let _ = arena.release_live(old)
+    } else {
+        s.mips[lu].insert(pk, nh)
+    }
+    let top = s.top_mip_level()
+    let _ = arena.try_pin_mip(nh, level, top)
+    let _ = s.dirty_mips[lu].remove(pk)
+    .Ok(true)
+}
+
+/// Rebuilds up to `max_tiles` dirty tiles at **one** mip level (`level >= 1`).
+pub fn TileSurfaceV2.rebuild_mip_level(
+    mut s: TileSurfaceV2,
+    mut arena: TileArena,
+    level: u8,
+    max_tiles: u64,
+) -> MipRebuildResult {
+    let faults: Vec<TileMiss> = []
+    let lu = level.to_u64()
+    if s.released || level == 0u8 || lu >= s.mips.len() {
+        return MipRebuildResult { rebuilt: 0u64, remaining: 0u64, faults: move faults }
+    }
+    let keys = s.dirty_mips[lu].items()
+    let rebuilt: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if rebuilt >= max_tiles { break }
+        let (tx, ty) = unpack_tile_key(keys[i])
+        match s.rebuild_mip_tile(mut arena, level, tx, ty) {
+            .Ok(_) => { rebuilt += 1u64 }
+            .Err(fault) => {
+                let h = s.mips[lu].lookup(keys[i]) ?? TileHandle.none()
+                faults.push(TileMiss { level, tx, ty, handle: h, fault })
+            }
+        }
+    }
+    MipRebuildResult { rebuilt, remaining: s.dirty_mips[lu].len(), faults: move faults }
+}
+
+/// Convenience `Rgba8` pixel read (returns `default_px` for absent tiles).
+pub fn TileSurfaceV2.get_px_rgba8(
+    s: TileSurfaceV2,
+    arena: TileArena,
+    x: i32,
+    y: i32,
+) -> Result<(u8, u8, u8, u8), TileFault> {
+    if !(s.fmt is .Rgba8) { return .Err(.FormatMismatch) }
+    let (tx, lx) = px_to_tile(x)
+    let (ty, ly) = px_to_tile(y)
+    let .Some(h) = s.get_tile(0u8, tx, ty) else {
+        return .Ok((s.default_px[0], s.default_px[1], s.default_px[2], s.default_px[3]))
+    }
+    match arena.loc(h) {
+        .Some(.Solid { px }) => .Ok((px[0], px[1], px[2], px[3])),
+        .Some(.Resident) => {
+            let .Some(sl) = arena.read_slice(h) else { return .Err(.InvalidHandle) }
+            let off = (ly.to_u64() * 256u64 + lx.to_u64()) * 4u64
+            .Ok((sl[off], sl[off + 1u64], sl[off + 2u64], sl[off + 3u64]))
+        }
+        .Some(.Paged { scratch_id, comp_bytes }) => .Err(.Paged { scratch_id, comp_bytes }),
+        .Some(.Fetching { scratch_id, comp_bytes, req_id }) => .Err(.Fetching { scratch_id, comp_bytes, req_id }),
+        .Some(.SourceRef { decoder, region_id }) => .Err(.SourceRef { decoder, region_id }),
+        .Some(.Compressed) | .None => .Err(.InvalidHandle),
+    }
+}
+
+/// Convenience `Rgba8` CoW pixel write.
+pub fn TileSurfaceV2.set_px_rgba8(
+    mut s: TileSurfaceV2,
+    mut arena: TileArena,
+    x: i32,
+    y: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> Result<(), TileFault> {
+    if !(s.fmt is .Rgba8) { return .Err(.FormatMismatch) }
+    let (tx, lx) = px_to_tile(x)
+    let (ty, ly) = px_to_tile(y)
+    let h = s.ensure_tile_writable(mut arena, tx, ty)?
+    let off = (ly.to_u64() * 256u64 + lx.to_u64()) * 4u64
+    let px: [u8; 4] = [r, g, b, a]
+    let uh = arena.write_bytes(h, off, px)?
+    if uh != h {
+        s.mips[0].insert(tile_key(tx, ty), uh)
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// CoW undo / RPC transaction snapshot (TileTxV2 & begin_tx)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SavedTileV2 {
+    pub tx: i32
+    pub ty: i32
+    /// `TileHandle.none()` means the tile was absent before the transaction.
+    pub handle: TileHandle
+}
+
+/// O(tile_count) copy-on-write snapshot/undo record holding **undo** references
+/// (`refs` only, not `live_refs`). Once a surface CoW-replaces a tile, the
+/// saved handle automatically becomes `UNDO_ONLY` and moves to `undo_lru`.
+pub struct TileTxV2 {
+    pub surface_id: u64
+    pub prev_w: u32
+    pub prev_h: u32
+    pub full_snapshot: bool
+    pub saved: Vec<SavedTileV2>
+    priv seen: Set<u64>
+}
+
+/// Starts an empty incremental CoW transaction for `s`.
+pub fn begin_tx(s: TileSurfaceV2) -> TileTxV2 {
+    TileTxV2 {
+        surface_id: s.id,
+        prev_w: s.width,
+        prev_h: s.height,
+        full_snapshot: false,
+        saved: [],
+        seen: Set.new<u64>(),
+    }
+}
+
+pub fn TileTxV2.begin(s: TileSurfaceV2) -> TileTxV2 {
+    begin_tx(s)
+}
+
+/// Captures a full-surface CoW snapshot of `s`'s `L = 0` tiles in O(tiles)
+/// with 0 pixel bytes copied. Newly inserted tiles are also tracked on
+/// `commit_diff` / `apply_swap` / `rollback`.
+pub fn TileTxV2.snapshot_all(s: TileSurfaceV2, mut arena: TileArena) -> TileTxV2 {
+    let tx = begin_tx(s)
+    tx.full_snapshot = true
+    if !s.mips.is_empty() {
+        let keys = s.mips[0].keys_view()
+        let vals = s.mips[0].values_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let h = vals[i]
+            if tx.seen.insert(k) && arena.retain_undo(h) {
+                let (x, y) = unpack_tile_key(k)
+                tx.saved.push(SavedTileV2 { tx: x, ty: y, handle: h })
+            }
+        }
+    }
+    tx
+}
+
+/// Idempotently captures `L = 0` `(x, y)` before mutation (0 pixel bytes copied).
+pub fn TileTxV2.capture_tile(mut tx: TileTxV2, s: TileSurfaceV2, mut arena: TileArena, x: i32, y: i32) {
+    let k = tile_key(x, y)
+    if !tx.seen.insert(k) { return }
+    let h = if !s.mips.is_empty() {
+        s.mips[0].lookup(k) ?? TileHandle.none()
+    } else {
+        TileHandle.none()
+    }
+    if !h.is_none() {
+        let _ = arena.retain_undo(h)
+    }
+    tx.saved.push(SavedTileV2 { tx: x, ty: y, handle: h })
+}
+
+/// Idempotently captures all `L = 0` tiles overlapping `rect`.
+pub fn TileTxV2.capture_rect(mut tx: TileTxV2, s: TileSurfaceV2, mut arena: TileArena, rect: IRect) {
+    if rect.is_empty() { return }
+    let (tx0, ty0, tx1, ty1) = tv_rect_tile_span(rect)
+    let y = ty0
+    while y <= ty1 {
+        let x = tx0
+        while x <= tx1 {
+            tx.capture_tile(s, mut arena, x, y)
+            if x == std.i32.MAX { break }
+            x += 1i32
+        }
+        if y == std.i32.MAX { break }
+        y += 1i32
+    }
+}
+
+/// Shrinks a transaction to only tiles whose handle actually changed relative
+/// to `s`, releasing undo refs on untouched tiles (and recording newly added
+/// tiles as absent-before when `full_snapshot` is set).
+pub fn TileTxV2.commit_diff(mut tx: TileTxV2, s: TileSurfaceV2, mut arena: TileArena) {
+    let old = std.mem.replace(mut tx.saved, Vec.new<SavedTileV2>())
+    let kept: Vec<SavedTileV2> = []
+    let new_seen = Set.new<u64>()
+    for i in 0u64..old.len() {
+        let st = old[i]
+        let k = tile_key(st.tx, st.ty)
+        let cur = if !s.mips.is_empty() { s.mips[0].lookup(k) ?? TileHandle.none() } else { TileHandle.none() }
+        if cur == st.handle {
+            if !st.handle.is_none() { let _ = arena.release_undo(st.handle) }
+        } else {
+            let _ = new_seen.insert(k)
+            kept.push(st)
+        }
+    }
+    if tx.full_snapshot && !s.mips.is_empty() {
+        let keys = s.mips[0].keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if !tx.seen.contains(k) {
+                let (x, y) = unpack_tile_key(k)
+                let _ = new_seen.insert(k)
+                kept.push(SavedTileV2 { tx: x, ty: y, handle: TileHandle.none() })
+            }
+        }
+    }
+    tx.saved = move kept
+    tx.seen = move new_seen
+    tx.full_snapshot = false
+}
+
+/// Swaps saved `TileHandle`s into `s` in O(saved) with **no blocking read**
+/// (works on `Paged` tiles too) and returns the inverse redo `TileTxV2`.
+pub fn TileTxV2.apply_swap(mut tx: TileTxV2, mut s: TileSurfaceV2, mut arena: TileArena) -> TileTxV2 {
+    if tx.full_snapshot && !s.mips.is_empty() {
+        let keys = s.mips[0].keys()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if tx.seen.insert(k) {
+                let (x, y) = unpack_tile_key(k)
+                tx.saved.push(SavedTileV2 { tx: x, ty: y, handle: TileHandle.none() })
+            }
+        }
+        tx.full_snapshot = false
+    }
+    let redo = begin_tx(s)
+    let items = std.mem.replace(mut tx.saved, Vec.new<SavedTileV2>())
+    tx.seen.clear()
+    for i in 0u64..items.len() {
+        let st = items[i]
+        let k = tile_key(st.tx, st.ty)
+        let cur = if !s.mips.is_empty() { s.mips[0].lookup(k) ?? TileHandle.none() } else { TileHandle.none() }
+        // Retain before release so refs never transiently drop to zero.
+        if !cur.is_none() {
+            let _ = arena.retain_undo(cur)
+        }
+        if !st.handle.is_none() {
+            let _ = arena.retain_live(st.handle)
+            s.mips[0].insert(k, st.handle)
+            let _ = arena.release_undo(st.handle)
+            s.mark_dirty(st.tx, st.ty)
+        } else if !cur.is_none() {
+            let _ = s.mips[0].remove(k)
+            s.removed.push((0u8, TileCoord { tx: st.tx, ty: st.ty }))
+            let _ = s.dirty_mips[0].remove(k)
+            for l in 1u64..s.dirty_mips.len() {
+                let sh = l.to_i32()
+                let _ = s.dirty_mips[l].insert(tile_key(st.tx >> sh, st.ty >> sh))
+            }
+        }
+        if !cur.is_none() {
+            let _ = arena.release_live(cur)
+        }
+        let _ = redo.seen.insert(k)
+        redo.saved.push(SavedTileV2 { tx: st.tx, ty: st.ty, handle: cur })
+    }
+    s.width = tx.prev_w
+    s.height = tx.prev_h
+    s.rev += 1u64
+    redo
+}
+
+/// Restores `s` to the snapshot and discards the displaced state (zero leaks).
+pub fn TileTxV2.rollback(mut tx: TileTxV2, mut s: TileSurfaceV2, mut arena: TileArena) {
+    let redo = tx.apply_swap(mut s, mut arena)
+    redo.release(mut arena)
+}
+
+/// Releases all undo references held by `tx` (idempotent).
+pub fn TileTxV2.release(mut tx: TileTxV2, mut arena: TileArena) {
+    let items = std.mem.replace(mut tx.saved, Vec.new<SavedTileV2>())
+    tx.seen.clear()
+    tx.full_snapshot = false
+    for i in 0u64..items.len() {
+        if !items[i].handle.is_none() {
+            let _ = arena.release_undo(items[i].handle)
+        }
+    }
+}
+
+@inline(always)
+pub fn TileTxV2.is_empty(tx: TileTxV2) -> bool {
+    tx.saved.is_empty()
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "tiles_v2 CoW refs/live_refs, UNDO_ONLY, begin_tx/snapshot_all, and zero leaks" {
+    let arena = TileArena.new(64u64 * 1_048_576u64, 16u64 * 1_048_576u64)
+    let s = TileSurfaceV2.new(mut arena, 1u64, 512u32, 512u32, .Rgba8, .Straight)
+    assert s.set_px_rgba8(mut arena, 10i32, 20i32, 200u8, 100u8, 50u8, 255u8).is_ok()
+    let .Some(h0) = s.get_tile(0u8, 0i32, 0i32) else { assert false; return }
+    assert arena.resident_bytes == 262_144u64
+    let .Some(e0) = arena.entry(h0) else { assert false; return }
+    assert e0.refs == 1u32 && e0.live_refs == 1u32 && !arena.is_undo_only(h0)
+
+    // CoW clone: 0 pixel bytes copied, refs=2, live_refs=2.
+    let s2 = s.clone_surface(mut arena, 2u64)
+    assert arena.resident_bytes == 262_144u64
+    let .Some(e1) = arena.entry(h0) else { assert false; return }
+    assert e1.refs == 2u32 && e1.live_refs == 2u32
+
+    // Mutating clone triggers CoW; original untouched.
+    assert s2.set_px_rgba8(mut arena, 10i32, 20i32, 1u8, 2u8, 3u8, 255u8).is_ok()
+    assert arena.resident_bytes == 2u64 * 262_144u64
+    assert s.get_px_rgba8(arena, 10i32, 20i32) == .Ok((200u8, 100u8, 50u8, 255u8))
+    assert s2.get_px_rgba8(arena, 10i32, 20i32) == .Ok((1u8, 2u8, 3u8, 255u8))
+    release_surface(mut arena, mut s2)
+    release_surface(mut arena, mut s2) // idempotent
+    assert arena.resident_bytes == 262_144u64
+
+    // Full-surface CoW snapshot: holds undo ref only (refs=2, live_refs=1).
+    let tx = TileTxV2.snapshot_all(s, mut arena)
+    let .Some(e2) = arena.entry(h0) else { assert false; return }
+    assert e2.refs == 2u32 && e2.live_refs == 1u32 && !arena.is_undo_only(h0)
+    assert arena.resident_bytes == 262_144u64
+
+    // Mutate (0,0) and add a brand-new tile (1,1).
+    assert s.set_px_rgba8(mut arena, 10i32, 20i32, 9u8, 8u8, 7u8, 255u8).is_ok()
+    assert s.set_px_rgba8(mut arena, 300i32, 300i32, 42u8, 43u8, 44u8, 255u8).is_ok()
+    // Old h0 now has refs=1, live_refs=0 => UNDO_ONLY on undo_lru!
+    assert arena.is_undo_only(h0)
+    assert arena.undo_resident_bytes == 262_144u64
+    assert arena.check_invariants()
+
+    // Undo restores (0,0) (promoting h0 back to live!) and removes newly added (1,1).
+    tx.commit_diff(s, mut arena)
+    let redo = tx.apply_swap(mut s, mut arena)
+    assert !arena.is_undo_only(h0)
+    assert s.get_px_rgba8(arena, 10i32, 20i32) == .Ok((200u8, 100u8, 50u8, 255u8))
+    assert !s.has_tile(1i32, 1i32)
+    assert arena.undo_resident_bytes == 2u64 * 262_144u64
+    assert arena.check_invariants()
+
+    // Redo re-applies both edits; then rollback via begin_tx.
+    let undo2 = redo.apply_swap(mut s, mut arena)
+    assert s.get_px_rgba8(arena, 300i32, 300i32) == .Ok((42u8, 43u8, 44u8, 255u8))
+    undo2.rollback(mut s, mut arena)
+    assert !s.has_tile(1i32, 1i32)
+    assert s.get_px_rgba8(arena, 10i32, 20i32) == .Ok((200u8, 100u8, 50u8, 255u8))
+
+    // Incremental begin_tx + rollback.
+    let itx = begin_tx(s)
+    itx.capture_tile(s, mut arena, 0i32, 0i32)
+    itx.capture_tile(s, mut arena, 0i32, 0i32) // idempotent
+    assert s.set_px_rgba8(mut arena, 0i32, 0i32, 77u8, 0u8, 0u8, 255u8).is_ok()
+    itx.rollback(mut s, mut arena)
+    assert s.get_px_rgba8(arena, 0i32, 0i32) == .Ok((0u8, 0u8, 0u8, 0u8))
+
+    release_surface(mut arena, mut s)
+    assert arena.leak_count() == 0u64 && !arena.has_leaks() && arena.check_invariants()
+}
+
+test "tiles_v2 <= 8% pinned top 1-2 mip cap, eviction priority, Tier D compress, and paging" {
+    // 10 MiB budget -> 8% cap = 838,860 B -> fits at most 3 x 256 KiB (786,432 B), NOT 4 (1,048,576 B)!
+    let budget = 10u64 * 1_048_576u64
+    let arena = TileArena.new(budget, 2u64 * 1_048_576u64)
+    assert arena.pinned_mip_cap() == 838_860u64
+    assert mip_level_count(256u32, 256u32) == 1u8
+    assert mip_level_count(257u32, 256u32) == 2u8
+    assert mip_level_count(11_547u32, 8_660u32) == 7u8 // L0..L6
+    assert mip_level_count(300_000u32, 300_000u32) == 12u8 // L0..L11
+
+    let mips: Vec<TileHandle> = []
+    for _i in 0u64..4u64 {
+        let .Ok(h) = arena.alloc_resident(.Rgba8, .Straight, true) else { assert false; return }
+        assert arena.mark_mip_derived(h, 5u8)
+        mips.push(h)
+    }
+    // Intermediate level (L4 when top=6) and L0 are NEVER pinned.
+    assert !arena.try_pin_mip(mips[0], 0u8, 6u8)
+    assert !arena.try_pin_mip(mips[0], 4u8, 6u8)
+    // Top 2 levels (L5, L6 when top=6) pin up to 3 tiles (786,432 <= 838,860); 4th rejected!
+    assert arena.try_pin_mip(mips[0], 6u8, 6u8)
+    assert arena.try_pin_mip(mips[1], 5u8, 6u8)
+    assert arena.try_pin_mip(mips[2], 5u8, 6u8)
+    assert !arena.try_pin_mip(mips[3], 6u8, 6u8)
+    assert arena.pinned_mip_bytes == 3u64 * 262_144u64
+    assert arena.pinned_mip_bytes <= arena.pinned_mip_cap()
+
+    // Shrinking budget to 4 MiB (cap = 335,544 B) automatically unpins down to 1 tile (262,144 B).
+    arena.set_budgets(4u64 * 1_048_576u64, 1_048_576u64, 64u64 * 1_048_576u64)
+    assert arena.pinned_mip_bytes == 262_144u64
+    assert arena.check_invariants()
+
+    // Eviction priority: UndoOnly -> DropMip -> DropClean -> SpillDirty (never pinned!).
+    let .Ok(h_dirty) = arena.alloc_resident(.Mask8, .Opaque, true) else { assert false; return }
+    let .Ok(h_clean) = arena.alloc_resident(.Mask8, .Opaque, true) else { assert false; return }
+    assert arena.mark_scratch_copy(h_clean, 1001u64, 4096u32) // BDS1-minted ID
+    let .Ok(h_undo) = arena.alloc_resident(.Mask8, .Opaque, false) else { assert false; return }
+    let cands = arena.select_eviction_candidates(100u64 * 1_048_576u64, 16u64)
+    assert cands.len() == 6u64 // 1 undo + 3 unpinned mips + 1 clean + 1 dirty (1 pinned mip skipped!)
+    assert cands[0].kind is .UndoOnly && cands[0].handle == h_undo
+    assert cands[1].kind is .DropMip && cands[2].kind is .DropMip && cands[3].kind is .DropMip
+    assert cands[4].kind is .DropClean && cands[4].handle == h_clean
+    assert cands[5].kind is .SpillDirty && cands[5].handle == h_dirty
+
+    // Tier D in-RAM compress & decompress (non-solid + solid collapse).
+    let pat = bd_test_pattern(.Mask8)
+    let .Ok(h_comp) = arena.alloc_from_bytes(.Mask8, .Opaque, pat.view_of(), true) else { assert false; return }
+    let .Ok(clen) = arena.compress_in_ram(h_comp) else { assert false; return }
+    assert clen > 0u32 && clen.to_u64() < 65_536u64
+    assert arena.loc(h_comp) is .Some(.Compressed)
+    let readback = Vec.zeroed_u8(65_536u64)
+    { let rsl = readback.view_of_mut(); assert arena.read_into(h_comp, mut rsl).is_ok() }
+    assert std.slice.eq(readback.view_of(), pat.view_of())
+    assert arena.decompress_in_ram(h_comp).is_ok()
+    assert arena.loc(h_comp) is .Some(.Resident)
+
+    // Paging round-trip using BDS1-minted scratch_id (4242) + SourceRef + ensure_resident.
+    let .Ok(spill_blob) = arena.encode_for_spill(h_comp) else { assert false; return }
+    assert arena.evict_to_paged(h_comp, 4242u64, spill_blob.len().to_u32())
+    let h_src = arena.alloc_source_ref(.Mask8, .Opaque, 7u32, 99u32, true)
+    let surf = TileSurfaceV2.new(mut arena, 9u64, 512u32, 256u32, .Mask8, .Opaque)
+    assert surf.put_tile_handle(mut arena, 0i32, 0i32, h_comp)
+    assert surf.put_tile_handle(mut arena, 1i32, 0i32, h_src)
+    let chk = surf.ensure_resident(mut arena, IRect.new(0i32, 0i32, 512i32, 256i32), 0u8)
+    assert !chk.ready && chk.misses.len() == 2u64
+    assert arena.begin_fetch(h_comp, 11u32)
+    assert arena.fail_fetch(h_comp, 11u32)
+    assert arena.begin_fetch(h_comp, 12u32)
+    assert arena.complete_fetch(h_comp, 99u32, spill_blob.view_of()).is_err() // wrong req_id
+    assert arena.complete_fetch(h_comp, 12u32, spill_blob.view_of()).is_ok()
+    assert arena.resolve_source_ref(h_src, pat.view_of()).is_ok()
+    let chk2 = surf.ensure_resident(mut arena, IRect.new(0i32, 0i32, 512i32, 256i32), 0u8)
+    assert chk2.ready && chk2.misses.is_empty()
+    assert arena.drop_clean_to_paged(h_comp)
+    assert arena.loc(h_comp) is .Some(.Paged)
+
+    // Clean up everything and confirm pending_scratch_frees & 0 leaks.
+    release_surface(mut arena, mut surf)
+    for i in 0u64..mips.len() { assert arena.release_live(mips[i]) }
+    assert arena.release_live(h_dirty)
+    assert arena.release_live(h_clean)
+    assert arena.release_undo(h_undo)
+    let frees = arena.take_pending_scratch_frees()
+    assert frees.len() == 2u64 // 4242 and 1001
+    assert !arena.has_leaks() && arena.check_invariants()
+}
+
+test "tiles_v2 alpha-weighted Lab8/Lab16U/Lab32F and sRGB/CMYK/Gray/Bitmap1/Indexed8 mips" {
+    // 1. Lab8: 1 opaque saturated pixel (L=200, a=220, b=40, A=200) + 3 transparent
+    //    garbage pixels (L=0, a=0, b=255, A=0) MUST yield (200, 220, 40, 50), NO fringe!
+    let l8_src = Vec.zeroed_u8(262_144u64)
+    l8_src[0] = 200u8; l8_src[1] = 220u8; l8_src[2] = 40u8; l8_src[3] = 200u8
+    l8_src[4] = 0u8;   l8_src[5] = 0u8;   l8_src[6] = 255u8; l8_src[7] = 0u8
+    let l8_dst = Vec.zeroed_u8(262_144u64)
+    { let d = l8_dst.view_of_mut(); assert downsample_quadrant_2x2(l8_src.view_of(), .Lab8, mut d, .Lab8, 0u64, 0u64, .Straight, false) }
+    assert l8_dst[0] == 200u8 && l8_dst[1] == 220u8 && l8_dst[2] == 40u8 && l8_dst[3] == 50u8
+    // All-transparent 2x2 block at (2, 0) -> neutral (0, 128, 128, 0).
+    assert l8_dst[4] == 0u8 && l8_dst[5] == 128u8 && l8_dst[6] == 128u8 && l8_dst[7] == 0u8
+
+    // 2. Lab16U: ICC v4 neutral 0x8080 on transparent, alpha-weighted on partial.
+    let l16_src = Vec.zeroed_u8(524_288u64)
+    {
+        let s = l16_src.view_of_mut()
+        std.bytes.store_u16_le_slice(mut s, 0u64, 40000u16)
+        std.bytes.store_u16_le_slice(mut s, 2u64, 50000u16)
+        std.bytes.store_u16_le_slice(mut s, 4u64, 10000u16)
+        std.bytes.store_u16_le_slice(mut s, 6u64, 60000u16)
+        // Neighbor has A=20000 (1/3 weight of pixel 0): weighted L = (40000*3 + 20000*1)/4 = 35000.
+        std.bytes.store_u16_le_slice(mut s, 8u64, 20000u16)
+        std.bytes.store_u16_le_slice(mut s, 10u64, 10000u16)
+        std.bytes.store_u16_le_slice(mut s, 12u64, 50000u16)
+        std.bytes.store_u16_le_slice(mut s, 14u64, 20000u16)
+    }
+    let l16_dst = Vec.zeroed_u8(524_288u64)
+    { let d = l16_dst.view_of_mut(); assert downsample_quadrant_2x2(l16_src.view_of(), .Lab16U, mut d, .Lab16U, 0u64, 0u64, .Straight, false) }
+    assert std.bytes.load_u16_le(l16_dst.view_of(), 0u64) == 35000u16
+    assert std.bytes.load_u16_le(l16_dst.view_of(), 2u64) == 40000u16
+    assert std.bytes.load_u16_le(l16_dst.view_of(), 4u64) == 20000u16
+    assert std.bytes.load_u16_le(l16_dst.view_of(), 6u64) == 20000u16
+    assert std.bytes.load_u16_le(l16_dst.view_of(), 10u64) == 0x8080u16
+    assert std.bytes.load_u16_le(l16_dst.view_of(), 12u64) == 0x8080u16
+
+    // 3. Lab32F: alpha-weighted with NaN sanitization.
+    let l32_src = Vec.zeroed_u8(1_048_576u64)
+    {
+        let s = l32_src.view_of_mut()
+        store_f32x4_le(std.simd.f32x4.from_array([80.0f32, -40.0f32, 60.0f32, 1.0f32]), mut s, 0u64)
+        store_f32x4_le(std.simd.f32x4.from_array([std.f32.NAN, 120.0f32, -120.0f32, 0.0f32]), mut s, 16u64)
+    }
+    let l32_dst = Vec.zeroed_u8(1_048_576u64)
+    { let d = l32_dst.view_of_mut(); assert downsample_quadrant_2x2(l32_src.view_of(), .Lab32F, mut d, .Lab32F, 0u64, 0u64, .Straight, false) }
+    let l32_out = std.simd.f32x4.to_array(load_f32x4_le(l32_dst.view_of(), 0u64))
+    assert std.f32.abs(l32_out[0] - 80.0f32) < 1.0e-5f32
+    assert std.f32.abs(l32_out[1] - (-40.0f32)) < 1.0e-5f32
+    assert std.f32.abs(l32_out[2] - 60.0f32) < 1.0e-5f32
+    assert std.f32.abs(l32_out[3] - 0.25f32) < 1.0e-5f32
+
+    // 4. Rgba8 sRGB: 2 white + 2 black -> linear 0.5 -> sRGB ~188 (NOT 128!).
+    let r8_src = Vec.zeroed_u8(262_144u64)
+    r8_src[0] = 255u8; r8_src[1] = 255u8; r8_src[2] = 255u8; r8_src[3] = 255u8
+    r8_src[4] = 255u8; r8_src[5] = 255u8; r8_src[6] = 255u8; r8_src[7] = 255u8
+    r8_src[1024u64 + 3u64] = 255u8; r8_src[1028u64 + 3u64] = 255u8
+    let r8_dst = Vec.zeroed_u8(262_144u64)
+    { let d = r8_dst.view_of_mut(); assert downsample_quadrant_2x2(r8_src.view_of(), .Rgba8, mut d, .Rgba8, 0u64, 0u64, .Straight, false) }
+    assert r8_dst[0] >= 187u8 && r8_dst[0] <= 189u8 && r8_dst[3] == 255u8
+
+    // 5. Cmyk8, Bitmap1, Indexed8, and Gray8 linear vs sRGB.
+    let cm_src = Vec.zeroed_u8(262_144u64)
+    cm_src[0] = 100u8; cm_src[4] = 200u8; cm_src[1024] = 100u8; cm_src[1028] = 0u8
+    let cm_dst = Vec.zeroed_u8(262_144u64)
+    { let d = cm_dst.view_of_mut(); assert downsample_quadrant_2x2(cm_src.view_of(), .Cmyk8, mut d, .Cmyk8, 128u64, 128u64, .Opaque, false) }
+    assert cm_dst[(128u64 * 256u64 + 128u64) * 4u64] == 100u8
+
+    let bm_src = Vec.zeroed_u8(8_192u64)
+    bm_src[0] = 0b1100_1000u8 // block0: 2 black, block1: 0, block2: 1, block3: 0
+    bm_src[32] = 0b0010_1000u8 // block0: +0=2(1), block1: +1=1(0), block2: +1=2(1), block3: +0=0(0)
+    let bm_dst = Vec.zeroed_u8(8_192u64)
+    { let d = bm_dst.view_of_mut(); assert downsample_quadrant_2x2(bm_src.view_of(), .Bitmap1, mut d, .Bitmap1, 0u64, 0u64, .Opaque, false) }
+    assert bm_dst[0] == 0b1010_0000u8
+
+    let ix_src = Vec.zeroed_u8(65_536u64)
+    ix_src[0] = 3u8; ix_src[1] = 9u8; ix_src[256] = 9u8; ix_src[257] = 7u8
+    let ix_dst = Vec.zeroed_u8(65_536u64)
+    { let d = ix_dst.view_of_mut(); assert downsample_quadrant_2x2(ix_src.view_of(), .Indexed8, mut d, .Indexed8, 0u64, 0u64, .Opaque, false) }
+    assert ix_dst[0] == 9u8
+
+    let g8_src = Vec.zeroed_u8(65_536u64)
+    g8_src[0] = 255u8; g8_src[1] = 255u8 // 2 white + 2 black
+    let g8_srgb = Vec.zeroed_u8(65_536u64)
+    let g8_lin = Vec.zeroed_u8(65_536u64)
+    { let d = g8_srgb.view_of_mut(); assert downsample_quadrant_2x2(g8_src.view_of(), .Gray8, mut d, .Gray8, 0u64, 0u64, .Opaque, false) }
+    { let d = g8_lin.view_of_mut(); assert downsample_quadrant_2x2(g8_src.view_of(), .Gray8, mut d, .Gray8, 0u64, 0u64, .Opaque, true) }
+    assert g8_srgb[0] >= 187u8 && g8_srgb[0] <= 189u8
+    assert g8_lin[0] == 128u8
+
+    // 6. End-to-end surface mip rebuild (solid O(1) fast path + resident + ancestor fallback).
+    let arena = TileArena.new(64u64 * 1_048_576u64, 8u64 * 1_048_576u64)
+    let s = TileSurfaceV2.new(mut arena, 5u64, 1024u32, 1024u32, .Rgba32F, .Straight) // L0..L2
+    assert s.top_mip_level() == 2u8
+    assert s.level_format(1u8) is .Rgba16F
+    let hdr_px = [0u8; 16]
+    store_f32x4_le(std.simd.f32x4.from_array([2.0f32, 0.5f32, 0.0f32, 1.0f32]), mut hdr_px, 0u64)
+    let _ = s.put_solid_tile(mut arena, 0i32, 0i32, hdr_px)
+    let _ = s.put_solid_tile(mut arena, 1i32, 0i32, hdr_px)
+    let _ = s.put_solid_tile(mut arena, 0i32, 1i32, hdr_px)
+    let _ = s.put_solid_tile(mut arena, 1i32, 1i32, hdr_px)
+    let r1 = s.rebuild_mip_level(mut arena, 1u8, 16u64)
+    assert r1.rebuilt == 1u64 && r1.remaining == 0u64 && r1.faults.is_empty()
+    let .Some(m1) = s.get_tile(1u8, 0i32, 0i32) else { assert false; return }
+    assert arena.loc(m1) is .Some(.Solid) && arena.resident_bytes == 0u64 // O(1) solid!
+    let r2 = s.rebuild_mip_level(mut arena, 2u8, 16u64)
+    assert r2.rebuilt == 1u64 && r2.remaining == 0u64
+    let .Some(anc) = s.find_resident_ancestor(arena, 0u8, 1i32, 0i32) else { assert false; return }
+    assert anc.level == 1u8 && anc.tx == 0i32 && anc.ty == 0i32
+    assert anc.u0 == 0.5f32 && anc.u1 == 1.0f32 && anc.v0 == 0.0f32 && anc.v1 == 0.5f32
+
+    release_surface(mut arena, mut s)
+    assert !arena.has_leaks() && arena.check_invariants()
+}

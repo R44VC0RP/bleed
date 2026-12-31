@@ -1,0 +1,1279 @@
+/// Lazy WASM catalog worker `cdylib` (`apps/workers/catalog` -> `/wasm/catalog.wasm`).
+///
+/// Profile `catalog`: imports a subset of the 6 `env.bdw_*` + 11 `env.cat_fs_*`
+/// symbols (17 max, zero `libc`/WASI); exports the 7 `bdw_*` entry points plus
+/// Blood runtime exports (`memory`, `blood_alloc`, `blood_free`,
+/// `__blood_last_trap_ptr`, and optional `__wasm_call_ctors`).
+///
+/// Holds `linear struct Catalog` (wrapping `bsqlite.Database`) inside a
+/// `std.hot` box keyed by `h: u64` (`0` = failure). Opens databases via
+/// `Database.open_writer_with_key(path, "/cat/tmp", key)` or
+/// `open_writer_trusted_with_key` (never `open_rw_*`, which spills into the
+/// parent directory), with `SipKey` mixed from `bdw_rand_u64` and `cfg.sip_seed`.
+///
+/// Exposes the 6 universal shell ops via `worker_proto.WorkerShell` plus
+/// strictly parameterized catalog spike ops under `OP_CATALOG_BASE`
+/// (`0x0004_0000`). No arbitrary SQL is accepted from callers; W6 adds the full
+/// library schema.
+namespace worker_catalog
+
+// ---------------------------------------------------------------------------
+// Catalog spike opcodes (`OP_CATALOG_BASE = 0x0004_0000`)
+// ---------------------------------------------------------------------------
+
+pub const OP_CAT_OPEN: u32 = 0x0004_0001u32
+pub const OP_CAT_STATUS: u32 = 0x0004_0002u32
+pub const OP_CAT_CLOSE: u32 = 0x0004_0003u32
+pub const OP_CAT_CHECKPOINT: u32 = 0x0004_0004u32
+pub const OP_CAT_INTEGRITY: u32 = 0x0004_0005u32
+pub const OP_CAT_PUT_ITEMS: u32 = 0x0004_0006u32
+pub const OP_CAT_QUERY_ITEMS: u32 = 0x0004_0007u32
+pub const OP_CAT_DELETE_ITEM: u32 = 0x0004_0008u32
+pub const OP_CAT_SPILL_SMOKE: u32 = 0x0004_0009u32
+pub const OP_CAT_SET_META: u32 = 0x0004_000au32
+pub const OP_CAT_GET_META: u32 = 0x0004_000bu32
+pub const OP_CAT_FS_PROBE: u32 = 0x0004_000cu32
+
+/// Requested / active catalog storage modes.
+pub const CAT_MODE_AUTO: u8 = 0u8
+pub const CAT_MODE_EXCLUSIVE_WAL: u8 = 1u8
+pub const CAT_MODE_ROLLBACK: u8 = 2u8
+pub const CAT_MODE_MEMORY: u8 = 3u8
+
+/// `OP_CAT_OPEN` request `open_flags` bits.
+pub const CAT_OPEN_FLAG_TRUSTED: u8 = 1u8
+pub const CAT_OPEN_FLAG_SYNC_FULL: u8 = 2u8
+pub const CAT_OPEN_FLAG_MASK: u8 = 3u8
+
+/// `OP_CAT_OPEN` / `OP_CAT_STATUS` response `fallback_mask` bits.
+pub const CAT_FB_WAL_FAILED: u8 = 1u8
+pub const CAT_FB_ROLLBACK_FAILED: u8 = 2u8
+
+/// `OP_CAT_OPEN` / `OP_CAT_STATUS` response `flags` bits.
+pub const CAT_ST_HAS_SHM: u8 = 1u8
+pub const CAT_ST_TRUSTED: u8 = 2u8
+pub const CAT_ST_REOPENED: u8 = 4u8
+pub const CAT_ST_SYNC_FULL: u8 = 8u8
+pub const CAT_ST_POISONED: u8 = 16u8
+pub const CAT_ST_IN_TX: u8 = 32u8
+
+/// `OP_CAT_CHECKPOINT` kind values.
+pub const CAT_CKPT_PASSIVE: u8 = 0u8
+pub const CAT_CKPT_FULL: u8 = 1u8
+pub const CAT_CKPT_RESTART: u8 = 2u8
+pub const CAT_CKPT_TRUNCATE: u8 = 3u8
+
+/// `OP_CAT_QUERY_ITEMS` flag bits.
+pub const CAT_QUERY_INCLUDE_BLOB: u32 = 1u32
+pub const CAT_QUERY_ORDER_BY_NAME: u32 = 2u32
+pub const CAT_QUERY_FLAG_MASK: u32 = 3u32
+
+/// Hard bounds for parameterized spike ops.
+priv const MAX_CAT_JOBS: u64 = 32u64
+priv const MAX_DB_PATH_BYTES: u64 = 256u64
+priv const MAX_PUT_BATCH: u32 = 4096u32
+priv const MAX_ITEM_NAME_BYTES: u64 = 1024u64
+priv const MAX_ITEM_BLOB_BYTES: u64 = 1_048_576u64
+priv const MAX_QUERY_LIMIT: u32 = 1000u32
+priv const MAX_SPILL_ROWS: u32 = 4000u32
+priv const MAX_SPILL_PAD: u32 = 1024u32
+priv const MAX_META_KEY_BYTES: u64 = 128u64
+priv const MAX_META_VAL_BYTES: u64 = 4096u64
+priv const CAT_CANCEL_RING: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// `BdWorkerHost` imports & `worker_proto` layers
+// ---------------------------------------------------------------------------
+
+extern service BdWorkerHost {
+    fn now_ms() -> f64 = "bdw_now_ms"
+    fn rand_u64() -> u64 = "bdw_rand_u64"
+    fn file_read_at(file_id: u32, offset: u64, mut dst: [u8]) -> i32 = "bdw_file_read_at"
+    fn file_write_at(file_id: u32, offset: u64, src: [u8]) -> i32 = "bdw_file_write_at"
+    fn file_ctl(file_id: u32, op: u32, arg: u64) -> i64 = "bdw_file_ctl"
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> u32 = "bdw_emit"
+}
+
+priv layer WasmByteStore: worker_proto.ByteStore needs { BdWorkerHost } {
+    fn size(file_id: u32) -> Result<u64, worker_proto.IoErr> {
+        let r = BdWorkerHost.file_ctl(file_id, worker_proto.FILE_CTL_SIZE, 0u64)
+        if r < 0i64 { .Err(worker_proto.IoErr.from_file_ctl(r)) } else { .Ok(r.to_u64()) }
+    }
+    fn read_at(file_id: u32, offset: u64, mut dst: [u8]) -> Result<u64, worker_proto.IoErr> {
+        if dst.len() == 0u64 { return .Ok(0u64) }
+        let take = if dst.len() > worker_proto.MAX_IO_CHUNK_BYTES { worker_proto.MAX_IO_CHUNK_BYTES } else { dst.len() }
+        let n = BdWorkerHost.file_read_at(file_id, offset, mut dst[0u64..take])
+        if n < 0i32 { return .Err(worker_proto.IoErr.from_file_err(n)) }
+        let got = n.to_u64()
+        if got > take { .Err(.Io) } else { .Ok(got) }
+    }
+    fn write_at(file_id: u32, offset: u64, src: [u8]) -> Result<u64, worker_proto.IoErr> {
+        if src.len() == 0u64 { return .Ok(0u64) }
+        let take = if src.len() > worker_proto.MAX_IO_CHUNK_BYTES { worker_proto.MAX_IO_CHUNK_BYTES } else { src.len() }
+        let n = BdWorkerHost.file_write_at(file_id, offset, src[0u64..take])
+        if n < 0i32 { return .Err(worker_proto.IoErr.from_file_err(n)) }
+        let wrote = n.to_u64()
+        if wrote > take { .Err(.Io) } else { .Ok(wrote) }
+    }
+    fn truncate(file_id: u32, len: u64) -> Result<(), worker_proto.IoErr> {
+        let r = BdWorkerHost.file_ctl(file_id, worker_proto.FILE_CTL_TRUNC, len)
+        if r < 0i64 { .Err(worker_proto.IoErr.from_file_ctl(r)) } else { .Ok(()) }
+    }
+    fn flush(file_id: u32) -> Result<(), worker_proto.IoErr> {
+        let r = BdWorkerHost.file_ctl(file_id, worker_proto.FILE_CTL_FLUSH, 0u64)
+        if r < 0i64 { .Err(worker_proto.IoErr.from_file_ctl(r)) } else { .Ok(()) }
+    }
+    fn is_writable(file_id: u32) -> Result<bool, worker_proto.IoErr> {
+        let r = BdWorkerHost.file_ctl(file_id, worker_proto.FILE_CTL_RW, 0u64)
+        if r < 0i64 { .Err(worker_proto.IoErr.from_file_ctl(r)) } else { .Ok(r != 0i64) }
+    }
+}
+
+priv layer WasmJobSink: worker_proto.JobSink needs { BdWorkerHost } {
+    fn now_ms() -> f64 { BdWorkerHost.now_ms() }
+    fn rand_u64() -> u64 { BdWorkerHost.rand_u64() }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        worker_proto.EmitStatus.from_u32(BdWorkerHost.emit(kind, job_id, payload))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linear `Catalog` wrapper & `std.hot` worker box
+// ---------------------------------------------------------------------------
+
+/// Active storage mode of an opened `Catalog`.
+@derive(Copy, Eq, Show)
+pub enum CatalogMode {
+    ExclusiveWal
+    Rollback
+    Memory
+}
+
+pub fn CatalogMode.to_u8(m: CatalogMode) -> u8 {
+    match m {
+        .ExclusiveWal => CAT_MODE_EXCLUSIVE_WAL,
+        .Rollback => CAT_MODE_ROLLBACK,
+        .Memory => CAT_MODE_MEMORY,
+    }
+}
+
+pub fn CatalogMode.is_persistent(m: CatalogMode) -> bool {
+    !(m is .Memory)
+}
+
+/// Linear owner of one `bsqlite.Database` connection and its session metadata.
+pub linear struct Catalog {
+    priv db: bsqlite.Database
+    priv mode: CatalogMode
+    priv path: str
+    priv fallback_mask: u8
+    priv trusted: bool
+    priv sync_full: bool
+    priv reopened: bool
+    priv cache_kib: u32
+}
+
+pub fn Catalog.close(move c: Catalog) needs { std.sys.Fs } {
+    let Catalog { db, .. } = move c
+    bsqlite.Database.close(move db)
+}
+
+priv struct CatJob {
+    job_id: u32
+    op: u32
+    payload: Vec<u8>
+}
+
+/// Stateful worker box stored in `std.hot` across `bdw_*` calls.
+/// `cat` holds 0 or 1 `Catalog` via `Vec.new_linear` so the multi-kilobyte
+/// `bsqlite.Database` lives on the heap and does not copy on take/put.
+priv linear struct CatalogWorkerBox {
+    shell: worker_proto.WorkerShell
+    fs: OpfsHandle
+    cat: Vec<Catalog>
+    jobs: Vec<CatJob>
+    job_bytes: u64
+    recent_cancelled: [u32; 16]
+    cancel_cursor: u64
+}
+
+priv fn close_catalog_slot(mut slot: Vec<Catalog>) needs { std.sys.Fs } {
+    while !slot.is_empty_linear() {
+        let c = slot.pop_linear() catch { std.NotFound { .. } => break }
+        Catalog.close(move c)
+    }
+}
+
+priv fn drop_worker_box(move bx: CatalogWorkerBox) needs { CatFsBackend } {
+    let CatalogWorkerBox { fs, cat, .. } = move bx
+    provide { OpfsFs(fs) } {
+        for c in move cat {
+            Catalog.close(move c)
+        }
+    }
+    fs.close()
+}
+
+// ---------------------------------------------------------------------------
+// Error formatting & small binary helpers
+// ---------------------------------------------------------------------------
+
+priv fn fmt_bsq_err(e: bsqlite.Error, poisoned: bool) -> str {
+    let tag = match e {
+        .Full => "FULL: ",
+        .Busy => "BUSY: ",
+        .Io => "IO: ",
+        .Corrupt | .InvalidHeader | .Truncated => "CORRUPT: ",
+        .Unsupported => "UNSUPPORTED: ",
+        .NotFound => "NOT_FOUND: ",
+        .Usage | .Sql { .. } | .Ambiguous | .Mismatch | .IntegerOverflow => "BAD_ARG: ",
+        .ResourceLimit => "TOO_LARGE: ",
+        .Constraint => "CONSTRAINT: ",
+        .Transaction => "TX: ",
+        .BrokenPipe => "IO: ",
+    }
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str(tag)
+    out.push_str(bsqlite.error_text(e))
+    if poisoned {
+        out.push_str(" (poisoned)")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn copy_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 { b.push_bytes(src) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn is_catalog_op(op: u32) -> bool {
+    op >= OP_CAT_OPEN && op <= OP_CAT_FS_PROBE
+}
+
+priv fn derive_sip_key(seed: [u8; 16], r0: u64, r1: u64) -> std.crypto.SipKey {
+    let s0 = std.bytes.load_u64_le(seed, 0u64) ^ r0
+    let s1 = std.bytes.load_u64_le(seed, 8u64) ^ r1
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u64_le(s0)
+    b.push_u64_le(s1)
+    let v = b.view_of()
+    let key: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { key[i] = v[i] }
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// Validates a caller-supplied catalog DB path: must be `/cat/<leaf>` (single
+/// leaf under `/cat/`, never `/cat/tmp`, no `..`, no NUL, no slashes in leaf).
+pub fn validate_db_path(raw: [u8]) -> Result<str, str> {
+    if raw.len() == 0u64 { return .Ok(CAT_DEFAULT_DB_PATH.clone()) }
+    if raw.len() > MAX_DB_PATH_BYTES { return .Err("BAD_ARG: database path too long") }
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == 0u8 || c < 0x20u8 || c == 0x7fu8 || c == '\\' {
+            return .Err("BAD_ARG: invalid byte in database path")
+        }
+    }
+    let s = try { std.text.from_utf8_slice(raw)?.clone() } catch {
+        _ => return .Err("BAD_ARG: database path is not valid UTF-8"),
+    }
+    if !s.starts_with("/cat/") {
+        return .Err("BAD_ARG: database path must live directly under /cat/")
+    }
+    let leaf: [u8] = raw[5u64..raw.len()]
+    if leaf.len() == 0u64 {
+        return .Err("BAD_ARG: missing database filename")
+    }
+    if leaf.eq(b".") || leaf.eq(b"..") || leaf.eq(b"tmp") {
+        return .Err("BAD_ARG: reserved database filename")
+    }
+    if s.ends_with("-wal") || s.ends_with("-journal") || s.ends_with("-shm") {
+        return .Err("BAD_ARG: sidecar filename cannot be opened as a database")
+    }
+    for i in 0u64..leaf.len() {
+        if leaf[i] == '/' {
+            return .Err("BAD_ARG: nested database path is not allowed")
+        }
+    }
+    .Ok(s)
+}
+
+priv fn choose_cache_kib(max_heap_bytes: u64) -> u32 {
+    if max_heap_bytes == 0u64 { return 32_768u32 }
+    let quarter_kib = max_heap_bytes / 4096u64
+    if quarter_kib < 1024u64 { return 1024u32 }
+    if quarter_kib > 32_768u64 { return 32_768u32 }
+    quarter_kib.to_u32()
+}
+
+priv fn query_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    let .Some(cell) = rs.cell(0u64, 0u64) else { fail bsqlite.Error.Corrupt }
+    match cell {
+        .Int(v) => v,
+        _ => fail bsqlite.Error.Corrupt,
+    }
+}
+
+priv fn query_text_eq(mut db: bsqlite.Database, sql: str, want: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    let .Some(cell) = rs.cell(0u64, 0u64) else { return false }
+    let w: [u8] = want
+    match cell {
+        .Text(b) => b.view_of().eq(w),
+        _ => false,
+    }
+}
+
+priv fn query_first_text(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    let .Some(cell) = rs.cell(0u64, 0u64) else { return "" }
+    match cell {
+        .Text(b) => std.text.from_utf8_lossy(b.view_of()),
+        _ => "",
+    }
+}
+
+priv fn ensure_spike_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let has_meta = query_i64(mut db, "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'catalog_meta'")?
+    let has_items = query_i64(mut db, "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'spike_items'")?
+    if has_meta > 0i64 && has_items > 0i64 { return }
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS catalog_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS spike_items (id INTEGER PRIMARY KEY, rating INTEGER NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL, updated_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_spike_items_rating ON spike_items(rating);")?
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO catalog_meta (k, v) VALUES (?1, ?2)",
+        [bsqlite.OwnedVal.text("schema_ver"), bsqlite.OwnedVal.text("0")],
+    )?
+}
+
+priv fn apply_cache_pragma(mut db: bsqlite.Database, cache_kib: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "PRAGMA cache_size = -$cache_kib"
+    let _ = db.exec(sql)?
+}
+
+priv fn open_file_catalog(
+    path: str,
+    mode: CatalogMode,
+    trusted: bool,
+    sync_full: bool,
+    wall_ns: i64,
+    tz_s: i32,
+    cache_kib: u32,
+    key: std.crypto.SipKey,
+    fallback_mask: u8,
+) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    try {
+        std.sys.Fs.make_dir_all(CAT_ROOT_DIR)?
+        std.sys.Fs.make_dir_all(CAT_TMP_DIR)?
+    } catch {
+        e => {
+            match e.kind {
+                .Other { code } => {
+                    if code == std.os.ENOSYS || code == std.os.ENOTSUP {
+                        fail bsqlite.Error.Unsupported
+                    }
+                    if code == std.os.ENOSPC || code == target_edquot_errno() {
+                        fail bsqlite.Error.Full
+                    }
+                    fail bsqlite.Error.Io
+                }
+                _ => fail bsqlite.Error.Io,
+            }
+        }
+    }
+    let existed = match (try std.sys.Fs.exists(path)) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let db = if trusted {
+        bsqlite.Database.open_writer_trusted_with_key(path, CAT_TMP_DIR, key)?
+    } else {
+        bsqlite.Database.open_writer_with_key(path, CAT_TMP_DIR, key)?
+    }
+    errdefer bsqlite.Database.close(move db)
+    if wall_ns != 0i64 { db.set_clock_wall_ns(wall_ns) }
+    db.set_zone_offset_s(tz_s.to_i64())
+    let _ = db.exec("PRAGMA trusted_schema = OFF")?
+    let pages = query_i64(mut db, "PRAGMA page_count")?
+    if pages == 0i64 {
+        let _ = db.exec("PRAGMA page_size = 4096")?
+    }
+    let _ = db.exec("PRAGMA locking_mode = EXCLUSIVE")?
+    if mode is .ExclusiveWal {
+        if !query_text_eq(mut db, "PRAGMA journal_mode = WAL", "wal")? {
+            fail bsqlite.Error.Unsupported
+        }
+        let _ = db.exec("PRAGMA wal_autocheckpoint = 2000")?
+    } else {
+        if !query_text_eq(mut db, "PRAGMA journal_mode = DELETE", "delete")? {
+            fail bsqlite.Error.Unsupported
+        }
+    }
+    if sync_full {
+        let _ = db.exec("PRAGMA synchronous = FULL")?
+    } else {
+        let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    }
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
+    apply_cache_pragma(mut db, cache_kib)?
+    ensure_spike_schema(mut db)?
+    Catalog {
+        db: move db,
+        mode,
+        path: path.clone(),
+        fallback_mask,
+        trusted,
+        sync_full,
+        reopened: existed && pages > 0i64,
+        cache_kib,
+    }
+}
+
+priv fn open_memory_catalog(
+    wall_ns: i64,
+    tz_s: i32,
+    cache_kib: u32,
+    key: std.crypto.SipKey,
+    fallback_mask: u8,
+) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw_with_key(key)?
+    errdefer bsqlite.Database.close(move db)
+    if wall_ns != 0i64 { db.set_clock_wall_ns(wall_ns) }
+    db.set_zone_offset_s(tz_s.to_i64())
+    let _ = db.exec("PRAGMA trusted_schema = OFF")?
+    let _ = db.exec("PRAGMA page_size = 4096")?
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
+    apply_cache_pragma(mut db, cache_kib)?
+    ensure_spike_schema(mut db)?
+    Catalog {
+        db: move db,
+        mode: .Memory,
+        path: ":memory:",
+        fallback_mask,
+        trusted: false,
+        sync_full: false,
+        reopened: false,
+        cache_kib,
+    }
+}
+
+priv fn encode_status_closed() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.resize(24u64, 0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_status_open(mut c: Catalog) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let poisoned = c.db.is_poisoned()
+    let in_tx = c.db.is_in_transaction()
+    let has_shm = if c.mode.is_persistent() {
+        let shm_path = "${c.path}-shm"
+        match (try std.sys.Fs.exists(shm_path)) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+    } else {
+        false
+    }
+    let page_size = 0u32
+    let page_count = 0u64
+    let item_count = 0u64
+    if !poisoned {
+        let ps = try query_i64(mut c.db, "PRAGMA page_size")
+        let pc = try query_i64(mut c.db, "PRAGMA page_count")
+        let ic = try query_i64(mut c.db, "SELECT COUNT(*) FROM spike_items")
+        match (ps, pc, ic) {
+            (.Ok(a), .Ok(b), .Ok(d)) => {
+                if a > 0i64 { page_size = a.to_u32() }
+                if b > 0i64 { page_count = b.to_u64() }
+                if d > 0i64 { item_count = d.to_u64() }
+            }
+            (.Err(e), _, _) => return .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+            (_, .Err(e), _) => return .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+            (_, _, .Err(e)) => return .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+        }
+    }
+    let flags = 0u8
+    if has_shm { flags = flags | CAT_ST_HAS_SHM }
+    if c.trusted { flags = flags | CAT_ST_TRUSTED }
+    if c.reopened { flags = flags | CAT_ST_REOPENED }
+    if c.sync_full { flags = flags | CAT_ST_SYNC_FULL }
+    if poisoned { flags = flags | CAT_ST_POISONED }
+    if in_tx { flags = flags | CAT_ST_IN_TX }
+
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_byte(c.mode.to_u8())
+    out.push_byte(if c.mode.is_persistent() { 1u8 } else { 0u8 })
+    out.push_byte(c.fallback_mask)
+    out.push_byte(flags)
+    out.push_u32_le(page_size)
+    out.push_u64_le(page_count)
+    out.push_u64_le(item_count)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn run_checkpoint(mut c: Catalog, kind: u8) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let sql = match kind {
+        CAT_CKPT_PASSIVE => "PRAGMA wal_checkpoint(PASSIVE)",
+        CAT_CKPT_FULL => "PRAGMA wal_checkpoint(FULL)",
+        CAT_CKPT_RESTART => "PRAGMA wal_checkpoint(RESTART)",
+        CAT_CKPT_TRUNCATE => "PRAGMA wal_checkpoint(TRUNCATE)",
+        _ => return .Err("BAD_ARG: unknown checkpoint mode"),
+    }
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if !(c.mode is .ExclusiveWal) {
+        out.push_u64_le(0u64)
+        out.push_u64_le(0u64)
+        out.push_u64_le(0u64)
+        return .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+    let rs = match (try c.db.query(sql)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+    }
+    let busy = match rs.cell(0u64, 0u64) { .Some(.Int(v)) => v, _ => 0i64 }
+    let log_f = match rs.cell(0u64, 1u64) { .Some(.Int(v)) => v, _ => 0i64 }
+    let ckpt_f = match rs.cell(0u64, 2u64) { .Some(.Int(v)) => v, _ => 0i64 }
+    out.push_u64_le(busy.to_u64())
+    out.push_u64_le(log_f.to_u64())
+    out.push_u64_le(ckpt_f.to_u64())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn rollback_if_open(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if !db.is_poisoned() && db.is_in_transaction() {
+        let rb = try db.exec("ROLLBACK")
+        if rb is .Err(_) { () }
+    }
+}
+
+priv fn exec_cat_open(
+    mut slot: Vec<Catalog>,
+    fs: OpfsHandle,
+    cfg: worker_proto.BdwInitCfg,
+    payload: [u8],
+    r0: u64,
+    r1: u64,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let req_mode = CAT_MODE_AUTO
+    let open_flags = 0u8
+    let wall_ns = 0i64
+    let tz_s = 0i32
+    let path = CAT_DEFAULT_DB_PATH.clone()
+    if payload.len() > 0u64 {
+        if payload.len() < 16u64 { return .Err("BAD_ARG: truncated OP_CAT_OPEN payload") }
+        req_mode = payload[0u64]
+        open_flags = payload[1u64]
+        let path_len = std.bytes.load_u16_le(payload, 2u64).to_u64()
+        wall_ns = std.bytes.load_i64_le(payload, 4u64)
+        tz_s = std.bytes.load_u32_le(payload, 12u64).to_i32()
+        if 16u64 + path_len != payload.len() {
+            return .Err("BAD_ARG: OP_CAT_OPEN path length mismatch")
+        }
+        if req_mode > CAT_MODE_MEMORY {
+            return .Err("BAD_ARG: unknown catalog mode")
+        }
+        if (open_flags & (0xffu8 ^ CAT_OPEN_FLAG_MASK)) != 0u8 {
+            return .Err("BAD_ARG: unknown OP_CAT_OPEN flags")
+        }
+        if req_mode != CAT_MODE_MEMORY {
+            let .Ok(vp) = validate_db_path(payload[16u64..payload.len()]) else {
+                return .Err("BAD_ARG: invalid database path")
+            }
+            path = vp
+        }
+    }
+
+    close_catalog_slot(mut slot)
+    let trusted = (open_flags & CAT_OPEN_FLAG_TRUSTED) != 0u8
+    let sync_full = (open_flags & CAT_OPEN_FLAG_SYNC_FULL) != 0u8
+    let cache_kib = choose_cache_kib(cfg.max_heap_bytes)
+    let key = derive_sip_key(cfg.sip_seed, r0, r1)
+    fs.clear_last_errno()
+
+    let opened: Result<Catalog, bsqlite.Error> = match req_mode {
+        CAT_MODE_EXCLUSIVE_WAL => try open_file_catalog(path, .ExclusiveWal, trusted, sync_full, wall_ns, tz_s, cache_kib, key, 0u8),
+        CAT_MODE_ROLLBACK => try open_file_catalog(path, .Rollback, trusted, sync_full, wall_ns, tz_s, cache_kib, key, 0u8),
+        CAT_MODE_MEMORY => try open_memory_catalog(wall_ns, tz_s, cache_kib, key, 0u8),
+        _ => {
+            // Auto gate: exclusive WAL -> rollback journal (on Unsupported) -> Memory (only when OPFS is unavailable).
+            // Never silently fall back to ephemeral Memory on Full/EDQUOT, Busy, or Corrupt.
+            match move (try open_file_catalog(path, .ExclusiveWal, trusted, sync_full, wall_ns, tz_s, cache_kib, key, 0u8)) {
+                .Ok(c) => .Ok(move c),
+                .Err(e1) => {
+                    if !(e1 is .Unsupported) {
+                        .Err(e1)
+                    } else {
+                        let fb1 = CAT_FB_WAL_FAILED
+                        let le = fs.last_errno()
+                        if le == CAT_ENOSYS || le == CAT_ENOTSUP {
+                            try open_memory_catalog(wall_ns, tz_s, cache_kib, key, fb1 | CAT_FB_ROLLBACK_FAILED)
+                        } else {
+                            match move (try open_file_catalog(path, .Rollback, trusted, sync_full, wall_ns, tz_s, cache_kib, key, fb1)) {
+                                .Ok(c2) => .Ok(move c2),
+                                .Err(e2) => {
+                                    if e2 is .Unsupported {
+                                        try open_memory_catalog(wall_ns, tz_s, cache_kib, key, fb1 | CAT_FB_ROLLBACK_FAILED)
+                                    } else {
+                                        .Err(e2)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match move opened {
+        .Ok(c) => {
+            let cat = move c
+            let st = encode_status_open(mut cat)
+            slot.push_linear(move cat)
+            st
+        }
+        .Err(e) => .Err(fmt_bsq_err(e, false)),
+    }
+}
+
+priv fn exec_cat_put_items(mut c: Catalog, payload: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if payload.len() < 12u64 { return .Err("BAD_ARG: truncated OP_CAT_PUT_ITEMS payload") }
+    let wall_ns = std.bytes.load_i64_le(payload, 0u64)
+    let count = std.bytes.load_u32_le(payload, 8u64)
+    if count > MAX_PUT_BATCH { return .Err("TOO_LARGE: batch exceeds 4096 items") }
+
+    // Pre-validate the entire payload before opening a transaction.
+    let pos = 12u64
+    for _i in 0u32..count {
+        if payload.len() - pos < 26u64 { return .Err("BAD_ARG: truncated item header") }
+        let name_len = std.bytes.load_u16_le(payload, pos + 20u64).to_u64()
+        let blob_len = std.bytes.load_u32_le(payload, pos + 22u64).to_u64()
+        if name_len > MAX_ITEM_NAME_BYTES { return .Err("TOO_LARGE: item name too long") }
+        if blob_len > MAX_ITEM_BLOB_BYTES { return .Err("TOO_LARGE: item payload too large") }
+        pos += 26u64
+        if payload.len() - pos < name_len { return .Err("BAD_ARG: truncated item name") }
+        let name_ok = (try std.text.from_utf8_slice(payload[pos..pos + name_len])).is_ok()
+        if !name_ok { return .Err("BAD_ARG: item name is not valid UTF-8") }
+        pos += name_len
+        if payload.len() - pos < blob_len { return .Err("BAD_ARG: truncated item blob") }
+        pos += blob_len
+    }
+    if pos != payload.len() { return .Err("BAD_ARG: trailing bytes in OP_CAT_PUT_ITEMS") }
+
+    if wall_ns != 0i64 { c.db.set_clock_wall_ns(wall_ns) }
+    let ran: Result<u64, bsqlite.Error> = try {
+        let _ = c.db.exec("BEGIN")?
+        let cur = 12u64
+        let written = 0u64
+        for _i in 0u32..count {
+            let id = std.bytes.load_i64_le(payload, cur)
+            let rating = std.bytes.load_u32_le(payload, cur + 8u64).to_i32().to_i64()
+            let updated_ms = std.bytes.load_i64_le(payload, cur + 12u64)
+            let name_len = std.bytes.load_u16_le(payload, cur + 20u64).to_u64()
+            let blob_len = std.bytes.load_u32_le(payload, cur + 22u64).to_u64()
+            cur += 26u64
+            let name_s = std.text.from_utf8_lossy(payload[cur..cur + name_len])
+            cur += name_len
+            let blob_s = payload[cur..cur + blob_len]
+            cur += blob_len
+            let _ = c.db.exec_params(
+                "INSERT INTO spike_items (id, rating, name, payload, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET rating = excluded.rating, name = excluded.name, payload = excluded.payload, updated_ms = excluded.updated_ms",
+                [
+                    bsqlite.OwnedVal.Int(id),
+                    bsqlite.OwnedVal.Int(rating),
+                    bsqlite.OwnedVal.text(name_s),
+                    bsqlite.OwnedVal.blob(blob_s),
+                    bsqlite.OwnedVal.Int(updated_ms),
+                ],
+            )?
+            written += 1u64
+        }
+        let _ = c.db.exec("COMMIT")?
+        written
+    }
+    match ran {
+        .Ok(n) => {
+            let out = std.bytes.Bytes.with_capacity(8u64)
+            out.push_u64_le(n)
+            .Ok(std.bytes.Bytes.into_vec(move out))
+        }
+        .Err(e) => {
+            rollback_if_open(mut c.db)
+            .Err(fmt_bsq_err(e, c.db.is_poisoned()))
+        }
+    }
+}
+
+priv fn exec_cat_query_items(mut c: Catalog, payload: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if payload.len() != 20u64 { return .Err("BAD_ARG: OP_CAT_QUERY_ITEMS requires 20 bytes") }
+    let min_rating = std.bytes.load_u32_le(payload, 0u64).to_i32().to_i64()
+    let after_id = std.bytes.load_i64_le(payload, 4u64)
+    let raw_limit = std.bytes.load_u32_le(payload, 12u64)
+    let flags = std.bytes.load_u32_le(payload, 16u64)
+    if (flags & (0xffff_ffffu32 ^ CAT_QUERY_FLAG_MASK)) != 0u32 {
+        return .Err("BAD_ARG: unknown OP_CAT_QUERY_ITEMS flags")
+    }
+    let limit = if raw_limit == 0u32 { 100u32 } else if raw_limit > MAX_QUERY_LIMIT { MAX_QUERY_LIMIT } else { raw_limit }
+    let include_blob = (flags & CAT_QUERY_INCLUDE_BLOB) != 0u32
+    let order_by_name = (flags & CAT_QUERY_ORDER_BY_NAME) != 0u32
+
+    let ran: Result<Vec<u8>, bsqlite.Error> = try {
+        let cnt_rs = c.db.query_params(
+            "SELECT COUNT(*) FROM spike_items WHERE rating >= ?1 AND id > ?2",
+            [bsqlite.OwnedVal.Int(min_rating), bsqlite.OwnedVal.Int(after_id)],
+        )?
+        let total = match cnt_rs.cell(0u64, 0u64) {
+            .Some(.Int(v)) => if v < 0i64 { 0u64 } else { v.to_u64() },
+            _ => 0u64,
+        }
+        let sql = if order_by_name {
+            if include_blob {
+                "SELECT id, rating, updated_ms, name, payload FROM spike_items WHERE rating >= ?1 AND id > ?2 ORDER BY name ASC, id ASC LIMIT ?3"
+            } else {
+                "SELECT id, rating, updated_ms, name, length(payload) FROM spike_items WHERE rating >= ?1 AND id > ?2 ORDER BY name ASC, id ASC LIMIT ?3"
+            }
+        } else if include_blob {
+            "SELECT id, rating, updated_ms, name, payload FROM spike_items WHERE rating >= ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
+        } else {
+            "SELECT id, rating, updated_ms, name, length(payload) FROM spike_items WHERE rating >= ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
+        }
+        let rs = c.db.query_params(
+            sql,
+            [bsqlite.OwnedVal.Int(min_rating), bsqlite.OwnedVal.Int(after_id), bsqlite.OwnedVal.Int(limit.to_i64())],
+        )?
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_u64_le(total)
+        out.push_u32_le(0u32)
+        let emitted = 0u32
+        for i in 0u64..rs.len() {
+            let id = match rs.cell(i, 0u64) { .Some(.Int(v)) => v, _ => fail bsqlite.Error.Corrupt }
+            let rating = match rs.cell(i, 1u64) { .Some(.Int(v)) => v.to_i32(), _ => fail bsqlite.Error.Corrupt }
+            let updated_ms = match rs.cell(i, 2u64) { .Some(.Int(v)) => v, _ => fail bsqlite.Error.Corrupt }
+            let name_b: [u8] = match rs.cell(i, 3u64) { .Some(.Text(b)) => b.view_of(), _ => fail bsqlite.Error.Corrupt }
+            let blob_b: [u8] = if include_blob {
+                match rs.cell(i, 4u64) { .Some(.Blob(b)) => b.view_of(), _ => [] }
+            } else {
+                []
+            }
+            let blob_len_field = if include_blob {
+                blob_b.len().to_u32()
+            } else {
+                match rs.cell(i, 4u64) { .Some(.Int(v)) => if v < 0i64 { 0u32 } else { v.to_u32() }, _ => 0u32 }
+            }
+            if name_b.len() > 65535u64 { fail bsqlite.Error.ResourceLimit }
+            let rec_bytes = 26u64 + name_b.len() + blob_b.len()
+            if out.len() + rec_bytes > worker_proto.MAX_FRAME_BYTES - 64u64 {
+                break
+            }
+            out.push_u64_le(id.to_u64())
+            out.push_u32_le(rating.to_u32())
+            out.push_u64_le(updated_ms.to_u64())
+            out.push_u16_le(name_b.len().to_u16())
+            out.push_u32_le(blob_len_field)
+            if name_b.len() > 0u64 { out.push_bytes(name_b) }
+            if blob_b.len() > 0u64 { out.push_bytes(blob_b) }
+            emitted += 1u32
+        }
+        out.put_u32_le(8u64, emitted)
+        std.bytes.Bytes.into_vec(move out)
+    }
+    match ran {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+    }
+}
+
+priv fn exec_cat_delete_item(mut c: Catalog, payload: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if payload.len() != 8u64 { return .Err("BAD_ARG: OP_CAT_DELETE_ITEM requires 8 bytes") }
+    let id = std.bytes.load_i64_le(payload, 0u64)
+    match (try c.db.exec_params("DELETE FROM spike_items WHERE id = ?1", [bsqlite.OwnedVal.Int(id)])) {
+        .Ok(n) => {
+            let out = std.bytes.Bytes.with_capacity(8u64)
+            out.push_u64_le(if n < 0i64 { 0u64 } else { n.to_u64() })
+            .Ok(std.bytes.Bytes.into_vec(move out))
+        }
+        .Err(e) => .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+    }
+}
+
+priv fn exec_cat_spill_smoke(mut c: Catalog, payload: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if payload.len() != 9u64 { return .Err("BAD_ARG: OP_CAT_SPILL_SMOKE requires 9 bytes") }
+    let rows = std.bytes.load_u32_le(payload, 0u64)
+    let pad_bytes = std.bytes.load_u32_le(payload, 4u64)
+    let commit = payload[8u64]
+    if rows == 0u32 || rows > MAX_SPILL_ROWS { return .Err("BAD_ARG: spill rows out of range") }
+    if pad_bytes > MAX_SPILL_PAD { return .Err("BAD_ARG: spill pad_bytes out of range") }
+    if commit > 1u8 { return .Err("BAD_ARG: spill commit flag must be 0 or 1") }
+
+    let pad: Vec<u8> = Vec.filled<u8>(pad_bytes.to_u64(), 0x5au8)
+    let ran: Result<(u64, u64), bsqlite.Error> = try {
+        let _ = c.db.exec("PRAGMA cache_size = 10")?
+        let _ = c.db.exec("BEGIN")?
+        let i = 0u32
+        while i < rows {
+            let id = 1_000_000i64 + i.to_i64()
+            let rating = (i % 6u32).to_i64()
+            let name = "spill-$i"
+            let _ = c.db.exec_params(
+                "INSERT INTO spike_items (id, rating, name, payload, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET rating = excluded.rating, name = excluded.name, payload = excluded.payload, updated_ms = excluded.updated_ms",
+                [
+                    bsqlite.OwnedVal.Int(id),
+                    bsqlite.OwnedVal.Int(rating),
+                    bsqlite.OwnedVal.text(name),
+                    bsqlite.OwnedVal.blob(pad.view_of()),
+                    bsqlite.OwnedVal.Int(id),
+                ],
+            )?
+            i += 1u32
+        }
+        if commit == 1u8 {
+            let _ = c.db.exec("COMMIT")?
+        } else {
+            let _ = c.db.exec("ROLLBACK")?
+        }
+        let cnt = query_i64(mut c.db, "SELECT COUNT(*) FROM spike_items")?
+        (rows.to_u64(), if cnt < 0i64 { 0u64 } else { cnt.to_u64() })
+    }
+    if ran is .Err(_) {
+        rollback_if_open(mut c.db)
+    }
+    if !c.db.is_poisoned() {
+        let cr = try apply_cache_pragma(mut c.db, c.cache_kib)
+        if cr is .Err(_) { () }
+    }
+    match ran {
+        .Ok((done, cnt)) => {
+            let out = std.bytes.Bytes.with_capacity(16u64)
+            out.push_u64_le(done)
+            out.push_u64_le(cnt)
+            .Ok(std.bytes.Bytes.into_vec(move out))
+        }
+        .Err(e) => .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+    }
+}
+
+priv fn exec_cat_set_meta(mut c: Catalog, payload: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if payload.len() < 4u64 { return .Err("BAD_ARG: truncated OP_CAT_SET_META payload") }
+    let klen = std.bytes.load_u16_le(payload, 0u64).to_u64()
+    let vlen = std.bytes.load_u16_le(payload, 2u64).to_u64()
+    if klen == 0u64 || klen > MAX_META_KEY_BYTES { return .Err("BAD_ARG: invalid meta key length") }
+    if vlen > MAX_META_VAL_BYTES { return .Err("TOO_LARGE: meta value too long") }
+    if 4u64 + klen + vlen != payload.len() { return .Err("BAD_ARG: OP_CAT_SET_META length mismatch") }
+    let k = try { std.text.from_utf8_slice(payload[4u64..4u64 + klen])?.clone() } catch {
+        _ => return .Err("BAD_ARG: meta key is not valid UTF-8"),
+    }
+    let v = try { std.text.from_utf8_slice(payload[4u64 + klen..payload.len()])?.clone() } catch {
+        _ => return .Err("BAD_ARG: meta value is not valid UTF-8"),
+    }
+    match (try c.db.exec_params(
+        "INSERT INTO catalog_meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.text(v)],
+    )) {
+        .Ok(_) => .Ok([]),
+        .Err(e) => .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+    }
+}
+
+priv fn exec_cat_get_meta(mut c: Catalog, payload: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if payload.len() == 0u64 || payload.len() > MAX_META_KEY_BYTES {
+        return .Err("BAD_ARG: invalid meta key length")
+    }
+    let k = try { std.text.from_utf8_slice(payload)?.clone() } catch {
+        _ => return .Err("BAD_ARG: meta key is not valid UTF-8"),
+    }
+    let rs = match (try c.db.query_params("SELECT v FROM catalog_meta WHERE k = ?1", [bsqlite.OwnedVal.text(k)])) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+    }
+    if rs.is_empty() {
+        return .Ok([0u8])
+    }
+    let vb: [u8] = match rs.cell(0u64, 0u64) {
+        .Some(.Text(b)) => b.view_of(),
+        _ => return .Err("CORRUPT: catalog_meta value is not text"),
+    }
+    let out = std.bytes.Bytes.with_capacity(1u64 + vb.len())
+    out.push_byte(1u8)
+    if vb.len() > 0u64 { out.push_bytes(vb) }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn exec_cat_op(
+    mut bx: CatalogWorkerBox,
+    op: u32,
+    payload: [u8],
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, worker_proto.JobSink } {
+    if op == OP_CAT_FS_PROBE {
+        if payload.len() != 0u64 { return .Err("BAD_ARG: OP_CAT_FS_PROBE takes empty payload") }
+        return match run_opfs_probe() {
+            .Ok((passed, last_ino)) => {
+                let out = std.bytes.Bytes.with_capacity(12u64)
+                out.push_u32_le(passed)
+                out.push_u64_le(last_ino)
+                .Ok(std.bytes.Bytes.into_vec(move out))
+            }
+            .Err(msg) => .Err("IO: opfs probe failed: $msg"),
+        }
+    }
+    if op == OP_CAT_OPEN {
+        let r0 = worker_proto.JobSink.rand_u64()
+        let r1 = worker_proto.JobSink.rand_u64()
+        return exec_cat_open(mut bx.cat, bx.fs, bx.shell.cfg, payload, r0, r1)
+    }
+    if op == OP_CAT_STATUS {
+        if payload.len() != 0u64 { return .Err("BAD_ARG: OP_CAT_STATUS takes empty payload") }
+        if bx.cat.is_empty_linear() { return .Ok(encode_status_closed()) }
+        let c = bx.cat.pop_linear() catch { std.NotFound { .. } => return .Ok(encode_status_closed()) }
+        let res = encode_status_open(mut c)
+        bx.cat.push_linear(move c)
+        return res
+    }
+    if op == OP_CAT_CLOSE {
+        if payload.len() > 1u64 { return .Err("BAD_ARG: OP_CAT_CLOSE takes 0 or 1 byte") }
+        let ckpt = if payload.len() == 1u64 { payload[0u64] } else { 0u8 }
+        if ckpt > 3u8 { return .Err("BAD_ARG: unknown close checkpoint mode") }
+        let was_open = !bx.cat.is_empty_linear()
+        if was_open {
+            let c = bx.cat.pop_linear() catch { std.NotFound { .. } => return .Ok([0u8, 0u8, 0u8, 0u8]) }
+            if ckpt > 0u8 && !c.db.is_poisoned() {
+                let kind = match ckpt {
+                    1u8 => CAT_CKPT_PASSIVE,
+                    2u8 => CAT_CKPT_FULL,
+                    _ => CAT_CKPT_TRUNCATE,
+                }
+                let _ = run_checkpoint(mut c, kind)
+            }
+            Catalog.close(move c)
+        }
+        return .Ok([if was_open { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8])
+    }
+
+    if bx.cat.is_empty_linear() {
+        return .Err("CLOSED: catalog is not open")
+    }
+    let c = bx.cat.pop_linear() catch { std.NotFound { .. } => return .Err("CLOSED: catalog is not open") }
+    let res: Result<Vec<u8>, str> = if c.db.is_poisoned() {
+        .Err("IO: catalog connection is poisoned; close and reopen")
+    } else {
+        match op {
+            OP_CAT_CHECKPOINT => {
+                if payload.len() > 1u64 {
+                    .Err("BAD_ARG: OP_CAT_CHECKPOINT takes 0 or 1 byte")
+                } else {
+                    let kind = if payload.len() == 1u64 { payload[0u64] } else { CAT_CKPT_PASSIVE }
+                    run_checkpoint(mut c, kind)
+                }
+            }
+            OP_CAT_INTEGRITY => {
+                if payload.len() != 0u64 {
+                    .Err("BAD_ARG: OP_CAT_INTEGRITY takes empty payload")
+                } else {
+                    match (try query_first_text(mut c.db, "PRAGMA integrity_check")) {
+                        .Ok(msg) => {
+                            let ok = msg == "ok"
+                            let out = std.bytes.Bytes.with_capacity(8u64 + msg.len())
+                            out.push_byte(if ok { 1u8 } else { 0u8 })
+                            out.push_byte(0u8)
+                            out.push_byte(0u8)
+                            out.push_byte(0u8)
+                            out.push_u32_le(msg.len().to_u32())
+                            out.push_str(msg)
+                            .Ok(std.bytes.Bytes.into_vec(move out))
+                        }
+                        .Err(e) => .Err(fmt_bsq_err(e, c.db.is_poisoned())),
+                    }
+                }
+            }
+            OP_CAT_PUT_ITEMS => exec_cat_put_items(mut c, payload),
+            OP_CAT_QUERY_ITEMS => exec_cat_query_items(mut c, payload),
+            OP_CAT_DELETE_ITEM => exec_cat_delete_item(mut c, payload),
+            OP_CAT_SPILL_SMOKE => exec_cat_spill_smoke(mut c, payload),
+            OP_CAT_SET_META => exec_cat_set_meta(mut c, payload),
+            OP_CAT_GET_META => exec_cat_get_meta(mut c, payload),
+            _ => .Err("BAD_ARG: unsupported catalog opcode"),
+        }
+    }
+    bx.cat.push_linear(move c)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Catalog job queue helpers (dispatches common ops to `WorkerShell`)
+// ---------------------------------------------------------------------------
+
+priv fn find_cat_job(bx: CatalogWorkerBox, job_id: u32) -> Option<u64> {
+    for i in 0u64..bx.jobs.len() {
+        if bx.jobs[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn clear_cat_cancelled(mut bx: CatalogWorkerBox, job_id: u32) -> bool {
+    let found = false
+    for i in 0u64..CAT_CANCEL_RING {
+        if bx.recent_cancelled[i] == job_id {
+            bx.recent_cancelled[i] = 0u32
+            found = true
+        }
+    }
+    found
+}
+
+priv fn record_cat_cancelled(mut bx: CatalogWorkerBox, job_id: u32) {
+    bx.recent_cancelled[bx.cancel_cursor] = job_id
+    bx.cancel_cursor = (bx.cancel_cursor + 1u64) % CAT_CANCEL_RING
+}
+
+priv fn remove_cat_job(mut bx: CatalogWorkerBox, idx: u64) -> Option<CatJob> {
+    let job = bx.jobs.swap_remove(idx) catch { std.NotFound { .. } => return .None }
+    bx.job_bytes = std.u64.saturating_sub(bx.job_bytes, job.payload.len())
+    .Some(move job)
+}
+
+priv fn submit_box(mut bx: CatalogWorkerBox, job_id: u32, op: u32, flags: u32, payload: [u8]) -> u32 needs { worker_proto.JobSink } {
+    if !is_catalog_op(op) {
+        if find_cat_job(bx, job_id) is .Some(_) {
+            let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, "BAD_ARG: duplicate job_id")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        return bx.shell.submit(job_id, op, flags, payload)
+    }
+    if job_id == 0u32 {
+        let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, "BAD_ARG: invalid job_id 0")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if (flags & (0xffff_ffffu32 ^ worker_proto.BDWK_FLAG_MASK.to_u32())) != 0u32 {
+        let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, "BAD_ARG: unknown submit flags")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if payload.len() > worker_proto.MAX_FRAME_BYTES {
+        let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, "TOO_LARGE: submit payload exceeds frame limit")
+        return worker_proto.WORKER_STATUS_TOO_LARGE
+    }
+    if find_cat_job(bx, job_id) is .Some(_) {
+        let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, "BAD_ARG: duplicate job_id")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if bx.jobs.len() >= MAX_CAT_JOBS {
+        let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, "OOM: catalog job queue full")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+    let next_bytes = std.u64.checked_add(bx.job_bytes, payload.len()) catch {
+        std.Overflow { .. } => {
+            let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, "OOM: catalog memory budget overflow")
+            return worker_proto.WORKER_STATUS_OOM
+        }
+    }
+    let next_live = std.u64.saturating_add(next_bytes, bx.shell.live_bytes())
+    if bx.shell.cfg.max_heap_bytes > 0u64 && next_live > bx.shell.cfg.max_heap_bytes {
+        let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, "OOM: catalog memory budget exceeded")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+    let _ = clear_cat_cancelled(mut bx, job_id)
+    bx.jobs.push(CatJob { job_id, op, payload: copy_vec(payload) })
+    bx.job_bytes = next_bytes
+    worker_proto.WORKER_STATUS_OK
+}
+
+priv fn step_box(mut bx: CatalogWorkerBox, job_id: u32, budget_ms: u32) -> u32 needs { CatFsBackend, worker_proto.ByteStore, worker_proto.JobSink } {
+    if clear_cat_cancelled(mut bx, job_id) {
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    let .Some(idx) = find_cat_job(bx, job_id) else {
+        return bx.shell.step(job_id, budget_ms)
+    }
+    let .Some(job) = remove_cat_job(mut bx, idx) else {
+        return worker_proto.BDW_STEP_ERR
+    }
+    let fs = bx.fs
+    let outcome = provide { OpfsFs(fs) } {
+        exec_cat_op(mut bx, job.op, job.payload.view_of())
+    }
+    match outcome {
+        .Ok(bytes) => {
+            let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, bytes.view_of())
+            if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+        }
+        .Err(msg) => {
+            let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, msg)
+            worker_proto.BDW_STEP_ERR
+        }
+    }
+}
+
+priv fn cancel_box(mut bx: CatalogWorkerBox, job_id: u32) -> u32 {
+    if find_cat_job(bx, job_id) is .Some(idx) {
+        let _ = remove_cat_job(mut bx, idx)
+        record_cat_cancelled(mut bx, job_id)
+        return worker_proto.WORKER_STATUS_OK
+    }
+    bx.shell.cancel(job_id)
+}
+
+priv fn restore_or_drop_box(h: u64, move bx: CatalogWorkerBox) needs { CatFsBackend } {
+    if std.hot.try_box_put<CatalogWorkerBox>(h, move bx) is .Some(leftover) {
+        drop_worker_box(move leftover)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported `bdw_*` ABI (7 functions)
+// ---------------------------------------------------------------------------
+
+@export("bdw_abi_version")
+pub fn bdw_abi_version() -> u32 {
+    worker_proto.BDW_ABI_VERSION
+}
+
+@export("bdw_init")
+pub fn bdw_init(cfg: [u8]) -> u64 {
+    let .Ok(parsed) = worker_proto.decode_init_cfg(cfg) else { return 0u64 }
+    let r = provide { BdWorkerHost } { BdWorkerHost.rand_u64() }
+    let seed = std.bytes.load_u64_le(parsed.sip_seed, 0u64) ^ r
+    let .Some(fs) = OpfsHandle.new(seed) else { return 0u64 }
+    let bx = CatalogWorkerBox {
+        shell: worker_proto.WorkerShell.new(.Catalog, parsed),
+        fs,
+        cat: Vec.new_linear<Catalog>(),
+        jobs: [],
+        job_bytes: 0u64,
+        recent_cancelled: [0u32; 16],
+        cancel_cursor: 0u64,
+    }
+    match move std.hot.try_box_new<CatalogWorkerBox>(move bx) {
+        .Ok(h) => h,
+        .Err(leftover) => {
+            provide { CatHost } {
+                provide { WasmCatFsBackend } {
+                    drop_worker_box(move leftover)
+                }
+            }
+            0u64
+        }
+    }
+}
+
+@export("bdw_close")
+pub fn bdw_close(h: u64) {
+    if std.hot.try_box_into_inner<CatalogWorkerBox>(h) is .Some(bx) {
+        provide { CatHost } {
+            provide { WasmCatFsBackend } {
+                drop_worker_box(move bx)
+            }
+        }
+    }
+}
+
+@export("bdw_submit")
+pub fn bdw_submit(h: u64, job_id: u32, op: u32, flags: u32, payload: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<CatalogWorkerBox>(h) else { return worker_proto.WORKER_STATUS_CLOSED }
+    let rc = provide { BdWorkerHost } {
+        provide { WasmJobSink } {
+            submit_box(mut bx, job_id, op, flags, payload)
+        }
+    }
+    provide { CatHost } {
+        provide { WasmCatFsBackend } {
+            restore_or_drop_box(h, move bx)
+        }
+    }
+    rc
+}
+
+@export("bdw_step")
+pub fn bdw_step(h: u64, job_id: u32, budget_ms: u32) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<CatalogWorkerBox>(h) else { return worker_proto.BDW_STEP_ERR }
+    let rc = provide { BdWorkerHost, CatHost } {
+        provide { WasmByteStore, WasmJobSink, WasmCatFsBackend } {
+            step_box(mut bx, job_id, budget_ms)
+        }
+    }
+    provide { CatHost } {
+        provide { WasmCatFsBackend } {
+            restore_or_drop_box(h, move bx)
+        }
+    }
+    rc
+}
+
+@export("bdw_feed")
+pub fn bdw_feed(h: u64, job_id: u32, kind: u32, payload: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<CatalogWorkerBox>(h) else { return worker_proto.WORKER_STATUS_CLOSED }
+    let rc = if find_cat_job(bx, job_id) is .Some(_) {
+        worker_proto.WORKER_STATUS_BAD_ARG
+    } else {
+        provide { BdWorkerHost } {
+            provide { WasmJobSink } {
+                bx.shell.feed(job_id, kind, payload)
+            }
+        }
+    }
+    provide { CatHost } {
+        provide { WasmCatFsBackend } {
+            restore_or_drop_box(h, move bx)
+        }
+    }
+    rc
+}
+
+@export("bdw_cancel")
+pub fn bdw_cancel(h: u64, job_id: u32) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<CatalogWorkerBox>(h) else { return worker_proto.WORKER_STATUS_CLOSED }
+    let rc = cancel_box(mut bx, job_id)
+    provide { CatHost } {
+        provide { WasmCatFsBackend } {
+            restore_or_drop_box(h, move bx)
+        }
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "worker_catalog: validate_db_path enforces single /cat/ leaf" {
+    assert validate_db_path([]) == .Ok("/cat/catalog.db")
+    assert validate_db_path(b"/cat/catalog.db") == .Ok("/cat/catalog.db")
+    assert validate_db_path(b"/cat/test-1.db") == .Ok("/cat/test-1.db")
+    assert validate_db_path(b"/etc/passwd") is .Err(_)
+    assert validate_db_path(b"/cat/") is .Err(_)
+    assert validate_db_path(b"/cat/..") is .Err(_)
+    assert validate_db_path(b"/cat/.") is .Err(_)
+    assert validate_db_path(b"/cat/tmp") is .Err(_)
+    assert validate_db_path(b"/cat/tmp/a.db") is .Err(_)
+    assert validate_db_path(b"/cat/sub/a.db") is .Err(_)
+    assert validate_db_path(b"/cat/a\\b.db") is .Err(_)
+    assert validate_db_path(b"/cat/a\0b.db") is .Err(_)
+    assert validate_db_path(b"/cat/catalog.db-wal") is .Err(_)
+    assert validate_db_path(b"/cat/catalog.db-journal") is .Err(_)
+    assert validate_db_path(b"/cat/catalog.db-shm") is .Err(_)
+}
+
+test "worker_catalog: bsqlite memory & MemFs WAL/rollback smoke" {
+    provide { std.sys.MemFs } {
+        let key = derive_sip_key([1u8; 16], 0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00u64)
+        let mc = open_memory_catalog(1_767_139_200_000_000_000i64, 0i32, 4096u32, key, 0u8)?
+        defer Catalog.close(move mc)
+        assert mc.mode is .Memory
+        assert query_first_text(mut mc.db, "PRAGMA integrity_check")? == "ok"
+
+        {
+            let wc = open_file_catalog("/cat/catalog.db", .ExclusiveWal, false, false, 1_767_139_200_000_000_000i64, 0i32, 4096u32, key, 0u8)?
+            defer Catalog.close(move wc)
+            let _ = wc.db.exec_params(
+                "INSERT INTO spike_items (id, rating, name, payload, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [bsqlite.OwnedVal.Int(1), bsqlite.OwnedVal.Int(5), bsqlite.OwnedVal.text("a.dng"), bsqlite.OwnedVal.blob(b"xyz"), bsqlite.OwnedVal.Int(100)],
+            )?
+            assert query_i64(mut wc.db, "SELECT COUNT(*) FROM spike_items")? == 1i64
+            assert run_checkpoint(mut wc, CAT_CKPT_TRUNCATE) is .Ok(_)
+            assert query_first_text(mut wc.db, "PRAGMA integrity_check")? == "ok"
+        }
+
+        let rc = open_file_catalog("/cat/rb.db", .Rollback, false, false, 0i64, 0i32, 4096u32, key, 0u8)?
+        defer Catalog.close(move rc)
+        assert rc.mode is .Rollback
+        assert query_first_text(mut rc.db, "PRAGMA integrity_check")? == "ok"
+    }
+}

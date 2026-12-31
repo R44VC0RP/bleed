@@ -1,0 +1,1571 @@
+/// Unified async job store (`u32` worker ID <-> `job_<16hex>` opaque RPC ID),
+/// owner-isolated `job.{list,status,wait,cancel,result}` RPCs, bounded retention,
+/// and commit-time session/scope/`doc_gen`/`catalog_grant`/optimistic-rev/rules
+/// re-verification (C-M17, RED-21). Pure Blood (`caps: []`, zero FFI).
+namespace agent
+
+/// Maximum concurrent active jobs across a tab/process.
+pub const JOB_MAX_ACTIVE: u64 = 32u64
+
+/// Maximum concurrent active jobs owned by a single session ID.
+pub const JOB_MAX_ACTIVE_PER_SID: u64 = 8u64
+
+/// Maximum retained terminal jobs (LRU-evicted by `updated_ms`).
+pub const JOB_MAX_TERMINAL: u64 = 256u64
+
+/// Retention TTL for terminal jobs (15 minutes).
+pub const JOB_TERMINAL_TTL_MS: u64 = 900_000u64
+
+/// Maximum encoded `result_json` retained per completed job (1 MiB).
+pub const JOB_MAX_RESULT_BYTES: u64 = 1_048_576u64
+
+/// Default inline-fast-path wait budget for `A`-flagged commands (ms).
+pub const JOB_SYNC_BUDGET_DEFAULT_MS: u32 = 2_000u32
+
+/// Maximum inline-fast-path wait budget (ms).
+pub const JOB_SYNC_BUDGET_MAX_MS: u32 = 25_000u32
+
+/// Default `job.wait` long-poll timeout (ms).
+pub const JOB_WAIT_DEFAULT_MS: u32 = 20_000u32
+
+/// Minimum `job.wait` long-poll timeout (ms).
+pub const JOB_WAIT_MIN_MS: u32 = 100u32
+
+/// Maximum `job.wait` long-poll timeout (ms).
+pub const JOB_WAIT_MAX_MS: u32 = 25_000u32
+
+/// Suggested polling interval (ms) for detached callers.
+pub const JOB_POLL_AFTER_MS: u32 = 500u32
+
+/// Prefix for opaque RPC job identifiers (`"job_"` + 16 lowercase hex chars).
+pub const JOB_ID_PREFIX: str = "job_"
+
+/// Exact byte length of an opaque RPC job identifier.
+pub const JOB_ID_LEN: u64 = 20u64
+
+/// Execution lane for an RPC command or deferred job.
+@derive(Copy, Eq, Show)
+pub enum WorkerLane {
+    Inline
+    Photo
+    Raw
+    Codec
+    Vector
+    Catalog
+    Ml
+    HostIo
+}
+
+pub fn WorkerLane.tag(l: WorkerLane) -> str {
+    match l {
+        .Inline => "inline",
+        .Photo => "photo",
+        .Raw => "raw",
+        .Codec => "codec",
+        .Vector => "vector",
+        .Catalog => "catalog",
+        .Ml => "ml",
+        .HostIo => "host_io",
+    }
+}
+
+pub fn WorkerLane.worker_mod(l: WorkerLane) -> Option<worker_proto.WorkerMod> {
+    match l {
+        .Photo => .Some(.Photo),
+        .Raw => .Some(.Raw),
+        .Codec => .Some(.Codecs),
+        .Vector => .Some(.Vector),
+        .Catalog => .Some(.Catalog),
+        .Ml => .Some(.Ml),
+        .Inline | .HostIo => .None,
+    }
+}
+
+/// Lifecycle state of an async job (§1.7).
+@derive(Copy, Eq, Show)
+pub enum JobState {
+    Queued
+    Running
+    WaitingInput
+    Succeeded
+    Failed
+    Cancelled
+}
+
+pub fn JobState.tag(s: JobState) -> str {
+    match s {
+        .Queued => "queued",
+        .Running => "running",
+        .WaitingInput => "waiting_input",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn JobState.from_tag(s: str) -> Option<JobState> {
+    let lo = std.text.ascii_lower_str(s.trim())
+    match lo {
+        "queued" => .Some(.Queued),
+        "running" => .Some(.Running),
+        "waiting_input" => .Some(.WaitingInput),
+        "succeeded" => .Some(.Succeeded),
+        "failed" => .Some(.Failed),
+        "cancelled" | "canceled" => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+pub fn JobState.is_terminal(s: JobState) -> bool {
+    match s {
+        .Succeeded | .Failed | .Cancelled => true,
+        .Queued | .Running | .WaitingInput => false,
+    }
+}
+
+pub fn JobState.is_active(s: JobState) -> bool {
+    !s.is_terminal()
+}
+
+/// Captured node revision for optimistic concurrency checks at commit time.
+@derive(Copy, Eq, Show)
+pub struct JobNodeRev {
+    pub id: geom.NodeId
+    pub rev: u64
+}
+
+/// Captured pixel/mask surface revision for optimistic concurrency checks at commit time.
+@derive(Copy, Eq, Show)
+pub struct JobSurfaceRev {
+    pub id: u64
+    pub rev: u64
+}
+
+/// Public error returned by `JobStore` and commit-time gate helpers.
+@derive(Eq, Show)
+pub struct JobErr {
+    pub code: str
+    pub message: str
+    pub details_json: str = ""
+}
+
+priv fn job_err_to_rpc(e: JobErr) -> RpcErr {
+    RpcErr { code: e.code.clone(), message: e.message.clone(), details_json: e.details_json.clone() }
+}
+
+/// Outbound deferred job emitted onto `AgentCtx.pending_jobs` for the host to dispatch.
+@derive(Eq, Show)
+pub struct PendingJob {
+    pub worker_id: u32
+    pub job_id: str
+    pub cmd: str
+    pub lane: WorkerLane
+    pub owner_sid: str
+    /// Caller's `agent_peer` at enqueue time (preserves undo ownership for unregistered/local-QA async jobs).
+    pub agent_peer: u64 = 0u64
+    pub owner_scope: Scope
+    pub required_scope: Scope
+    pub doc_gen: u64
+    pub catalog_id: str = ""
+    pub base_rev: u64
+    pub turn_id: u64
+    pub params_json: str
+    pub sync_budget_ms: u32
+    pub is_mutating: bool
+    pub detach: bool = false
+    pub checked_paths: Vec<CheckedPath> = []
+    pub allow_overwrite: bool = false
+    /// RED-18: hosts MUST ignore `rules.json` inside any imported or foreign archive.
+    pub ignore_rules_json: bool = true
+}
+
+/// Outbound long-poll wait request queued on `AgentCtx.pending_job_wait` by `job.wait`.
+@derive(Eq, Show)
+pub struct PendingJobWait {
+    pub worker_id: u32
+    pub job_id: str
+    pub owner_sid: str
+    pub timeout_ms: u32
+}
+
+/// Parameters for `JobStore.enqueue`.
+@derive(Eq, Show)
+pub struct JobSubmit {
+    pub cmd: str
+    pub lane: WorkerLane
+    pub owner_sid: str
+    pub owner_registered: bool = false
+    pub agent_peer: u64 = 0u64
+    pub owner_scope: Scope
+    pub required_scope: Scope
+    pub doc_gen: u64
+    pub catalog_id: str = ""
+    pub base_rev: u64
+    pub turn_id: u64 = 0u64
+    pub params_json: str = "{}"
+    pub sync_budget_ms: u32 = JOB_SYNC_BUDGET_DEFAULT_MS
+    pub detach: bool = false
+    pub is_mutating: bool = false
+    pub phase: str = ""
+    pub touched_nodes: Vec<JobNodeRev> = []
+    pub touched_surfaces: Vec<JobSurfaceRev> = []
+    pub checked_paths: Vec<CheckedPath> = []
+    pub allow_overwrite: bool = false
+    pub ignore_rules_json: bool = true
+}
+
+/// Persisted in-memory record for one active or recently finished job.
+@derive(Eq, Show)
+pub struct JobRecord {
+    pub worker_id: u32
+    pub job_id: str
+    pub cmd: str
+    pub lane: WorkerLane
+    pub state: JobState
+    pub owner_sid: str
+    pub owner_registered: bool = false
+    pub agent_peer: u64 = 0u64
+    pub owner_scope: Scope
+    pub required_scope: Scope
+    pub is_mutating: bool = false
+    pub doc_gen: u64
+    pub catalog_id: str = ""
+    pub base_rev: u64
+    pub turn_id: u64 = 0u64
+    pub touched_nodes: Vec<JobNodeRev> = []
+    pub touched_surfaces: Vec<JobSurfaceRev> = []
+    pub phase: str = ""
+    pub pct: u8 = 0u8
+    pub done: u64 = 0u64
+    pub total: u64 = 0u64
+    pub created_ms: u64 = 0u64
+    pub updated_ms: u64 = 0u64
+    pub expires_ms: u64 = 0u64
+    pub result_json: str = ""
+    pub error_code: str = ""
+    pub error_msg: str = ""
+    pub prompt_json: str = ""
+}
+
+/// Bounded in-memory async job registry mapping `u32` worker IDs <-> `job_<16hex>`.
+pub struct JobStore {
+    pub records: Vec<JobRecord> = []
+    pub by_worker: Map<u64, str> = Map.new()
+    pub by_job_id: Map<str, u32> = Map.new()
+    pub next_worker_id: u32 = 1u32
+    pub seq: u64 = 1u64
+    pub seed_lo: u64 = 0x9e37_79b9_7f4a_7c15u64
+    pub seed_hi: u64 = 0xbf58_476d_1ce4_e5b9u64
+}
+
+pub fn JobStore.new() -> JobStore {
+    JobStore {}
+}
+
+/// Seeds the opaque job-ID mixer with host-supplied CSPRNG words.
+pub fn JobStore.seed(mut js: JobStore, seed_lo: u64, seed_hi: u64) {
+    if seed_lo != 0u64 || seed_hi != 0u64 {
+        js.seed_lo = seed_lo
+        js.seed_hi = seed_hi
+    }
+}
+
+/// Returns `true` iff `id` matches `job_<16 lowercase hex>`.
+pub fn is_valid_job_id(id: str) -> bool {
+    if id.len() != JOB_ID_LEN || !id.starts_with(JOB_ID_PREFIX) { return false }
+    std.enc.is_lower_hex(id[4u64..JOB_ID_LEN])
+}
+
+/// Clamps an optional `sync_budget_ms` into `0..=JOB_SYNC_BUDGET_MAX_MS`.
+pub fn clamp_sync_budget_ms(raw: Option<u32>, detach: bool) -> u32 {
+    if detach { return 0u32 }
+    let v = raw ?? JOB_SYNC_BUDGET_DEFAULT_MS
+    if v > JOB_SYNC_BUDGET_MAX_MS { JOB_SYNC_BUDGET_MAX_MS } else { v }
+}
+
+/// Clamps an optional `job.wait` `timeout_ms` into `100..=25_000`.
+pub fn clamp_job_wait_ms(raw: Option<u32>) -> u32 {
+    let v = raw ?? JOB_WAIT_DEFAULT_MS
+    if v < JOB_WAIT_MIN_MS {
+        JOB_WAIT_MIN_MS
+    } else if v > JOB_WAIT_MAX_MS {
+        JOB_WAIT_MAX_MS
+    } else {
+        v
+    }
+}
+
+priv fn job_push_u64_le(mut b: std.bytes.Bytes, v: u64) {
+    for i in 0u64..8u64 {
+        b.push_byte(((v >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn job_alloc_worker_id(mut js: JobStore) -> Option<u32> {
+    let cand = if js.next_worker_id == 0u32 { 1u32 } else { js.next_worker_id }
+    let tries: u32 = 0u32
+    while tries < 1_024u32 {
+        if cand != 0u32 && !js.by_worker.contains(cand.to_u64()) {
+            js.next_worker_id = if cand == std.u32.MAX { 1u32 } else { cand + 1u32 }
+            return .Some(cand)
+        }
+        cand = if cand == std.u32.MAX { 1u32 } else { cand + 1u32 }
+        tries += 1u32
+    }
+    .None
+}
+
+priv fn job_mint_id(mut js: JobStore, worker_id: u32, now_ms: u64, owner_sid: str, cmd: str) -> str {
+    let tries: u32 = 0u32
+    while tries < 64u32 {
+        let s = js.seq
+        js.seq = if js.seq == std.u64.MAX { 1u64 } else { js.seq + 1u64 }
+        let buf = std.bytes.Bytes.with_capacity(48u64 + owner_sid.len() + cmd.len())
+        buf.push_str("bd-job-v1:")
+        job_push_u64_le(mut buf, js.seed_lo)
+        job_push_u64_le(mut buf, js.seed_hi)
+        job_push_u64_le(mut buf, s)
+        job_push_u64_le(mut buf, worker_id.to_u64())
+        job_push_u64_le(mut buf, now_ms)
+        buf.push_str(owner_sid)
+        buf.push_byte(0u8)
+        buf.push_str(cmd)
+        let digest = std.crypto.sha256(buf.view_of())
+        let hex = std.enc.hex_32(digest)
+        let id = "$JOB_ID_PREFIX${hex[0u64..16u64]}"
+        if !js.by_job_id.contains_str(id) {
+            return id
+        }
+        tries += 1u32
+    }
+    let fallback = std.bytes.Bytes.with_capacity(24u64)
+    job_push_u64_le(mut fallback, js.seq)
+    job_push_u64_le(mut fallback, worker_id.to_u64())
+    let hex = std.enc.hex_32(std.crypto.sha256(fallback.view_of()))
+    "$JOB_ID_PREFIX${hex[0u64..16u64]}"
+}
+
+pub fn JobStore.len(js: JobStore) -> u64 {
+    js.records.len()
+}
+
+pub fn JobStore.active_count(js: JobStore) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..js.records.len() {
+        if js.records[i].state.is_active() { n += 1u64 }
+    }
+    n
+}
+
+pub fn JobStore.active_count_for(js: JobStore, owner_sid: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..js.records.len() {
+        if js.records[i].state.is_active() && js.records[i].owner_sid == owner_sid {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn JobStore.terminal_count(js: JobStore) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..js.records.len() {
+        if js.records[i].state.is_terminal() { n += 1u64 }
+    }
+    n
+}
+
+/// Maps a `u32` worker ID to its opaque `job_<16hex>` string.
+pub fn JobStore.job_id_for(js: JobStore, worker_id: u32) -> Option<str> {
+    if worker_id == 0u32 { return .None }
+    js.by_worker.lookup(worker_id.to_u64())
+}
+
+/// Maps an opaque `job_<16hex>` string to its `u32` worker ID.
+pub fn JobStore.worker_id_for(js: JobStore, job_id: str) -> Option<u32> {
+    if !is_valid_job_id(job_id) { return .None }
+    js.by_job_id.lookup_str(job_id)
+}
+
+pub fn JobStore.find_index(js: JobStore, job_id: str) -> Option<u64> {
+    if !is_valid_job_id(job_id) { return .None }
+    if !js.by_job_id.contains_str(job_id) { return .None }
+    for i in 0u64..js.records.len() {
+        if js.records[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn JobStore.find_by_worker(js: JobStore, worker_id: u32) -> Option<u64> {
+    if worker_id == 0u32 { return .None }
+    if !js.by_worker.contains(worker_id.to_u64()) { return .None }
+    for i in 0u64..js.records.len() {
+        if js.records[i].worker_id == worker_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn JobStore.get(js: JobStore, job_id: str) -> Option<JobRecord> {
+    let .Some(i) = js.find_index(job_id) else { return .None }
+    .Some(js.records[i].clone())
+}
+
+priv fn job_visible_to(rec: JobRecord, owner_sid: str, doc_gen: u64, active_catalog_id: str) -> bool {
+    if rec.owner_sid != owner_sid { return false }
+    if !rec.catalog_id.is_empty() {
+        return active_catalog_id.is_empty() || rec.catalog_id == active_catalog_id
+    }
+    rec.doc_gen == doc_gen
+}
+
+/// Owner- and document-scoped lookup. Never leaks existence of another session's job.
+pub fn JobStore.get_for_owner(
+    js: JobStore,
+    job_id: str,
+    owner_sid: str,
+    doc_gen: u64,
+    active_catalog_id: str = "",
+) -> Option<JobRecord> {
+    let .Some(i) = js.find_index(job_id) else { return .None }
+    if !job_visible_to(js.records[i], owner_sid, doc_gen, active_catalog_id) { return .None }
+    .Some(js.records[i].clone())
+}
+
+priv fn job_remove_at(mut js: JobStore, idx: u64) {
+    let wid = js.records[idx].worker_id
+    let jid = js.records[idx].job_id.clone()
+    let _ = js.by_worker.remove(wid.to_u64())
+    let _ = js.by_job_id.remove(jid)
+    let _ = try std.Vec.swap_remove(mut js.records, idx)
+}
+
+/// Removes terminal jobs whose `expires_ms <= now_ms`.
+pub fn JobStore.prune_expired(mut js: JobStore, now_ms: u64) -> u64 {
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < js.records.len() {
+        if js.records[i].state.is_terminal() && js.records[i].expires_ms <= now_ms {
+            job_remove_at(mut js, i)
+            removed += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Evicts oldest terminal records (by `updated_ms`) until `terminal_count <= JOB_MAX_TERMINAL`.
+pub fn JobStore.evict_terminal_lru(mut js: JobStore) {
+    while js.terminal_count() > JOB_MAX_TERMINAL {
+        let oldest_idx: Option<u64> = .None
+        let oldest_ms: u64 = std.u64.MAX
+        let oldest_wid: u32 = std.u32.MAX
+        for i in 0u64..js.records.len() {
+            let r = js.records[i]
+            if !r.state.is_terminal() { continue }
+            if oldest_idx is .None || r.updated_ms < oldest_ms || (r.updated_ms == oldest_ms && r.worker_id < oldest_wid) {
+                oldest_idx = .Some(i)
+                oldest_ms = r.updated_ms
+                oldest_wid = r.worker_id
+            }
+        }
+        let .Some(oi) = oldest_idx else { break }
+        job_remove_at(mut js, oi)
+    }
+}
+
+/// Enqueues a new job, enforcing `JOB_MAX_ACTIVE` (32) and `JOB_MAX_ACTIVE_PER_SID` (8).
+pub fn JobStore.enqueue(mut js: JobStore, move sub: JobSubmit, now_ms: u64) -> Result<PendingJob, JobErr> {
+    let _ = js.prune_expired(now_ms)
+    if js.active_count() >= JOB_MAX_ACTIVE {
+        return .Err(JobErr {
+            code: "job_queue_full",
+            message: "Too many active jobs (limit $JOB_MAX_ACTIVE). Wait for or cancel a running job.",
+        })
+    }
+    if js.active_count_for(sub.owner_sid) >= JOB_MAX_ACTIVE_PER_SID {
+        return .Err(JobErr {
+            code: "job_queue_full",
+            message: "Too many active jobs for this session (limit $JOB_MAX_ACTIVE_PER_SID).",
+        })
+    }
+    let .Some(wid) = job_alloc_worker_id(mut js) else {
+        return .Err(JobErr { code: "job_queue_full", message: "Could not allocate a worker job ID." })
+    }
+    let jid = job_mint_id(mut js, wid, now_ms, sub.owner_sid, sub.cmd)
+    let budget = clamp_sync_budget_ms(.Some(sub.sync_budget_ms), sub.detach)
+    let rec = JobRecord {
+        worker_id: wid,
+        job_id: jid.clone(),
+        cmd: sub.cmd.clone(),
+        lane: sub.lane,
+        state: .Queued,
+        owner_sid: sub.owner_sid.clone(),
+        owner_registered: sub.owner_registered,
+        agent_peer: sub.agent_peer,
+        owner_scope: sub.owner_scope,
+        required_scope: sub.required_scope,
+        is_mutating: sub.is_mutating,
+        doc_gen: sub.doc_gen,
+        catalog_id: sub.catalog_id.clone(),
+        base_rev: sub.base_rev,
+        turn_id: sub.turn_id,
+        touched_nodes: sub.touched_nodes,
+        touched_surfaces: sub.touched_surfaces,
+        phase: sub.phase,
+        pct: 0u8,
+        done: 0u64,
+        total: 0u64,
+        created_ms: now_ms,
+        updated_ms: now_ms,
+        expires_ms: 0u64,
+    }
+    js.by_worker.insert(wid.to_u64(), jid.clone())
+    js.by_job_id.insert(jid.clone(), wid)
+    js.records.push(move rec)
+    .Ok(PendingJob {
+        worker_id: wid,
+        job_id: jid,
+        cmd: sub.cmd,
+        lane: sub.lane,
+        owner_sid: sub.owner_sid,
+        agent_peer: sub.agent_peer,
+        owner_scope: sub.owner_scope,
+        required_scope: sub.required_scope,
+        doc_gen: sub.doc_gen,
+        catalog_id: sub.catalog_id,
+        base_rev: sub.base_rev,
+        turn_id: sub.turn_id,
+        params_json: sub.params_json,
+        sync_budget_ms: budget,
+        is_mutating: sub.is_mutating,
+        detach: sub.detach,
+        checked_paths: sub.checked_paths,
+        allow_overwrite: sub.allow_overwrite,
+        ignore_rules_json: sub.ignore_rules_json,
+    })
+}
+
+pub fn JobStore.mark_running(mut js: JobStore, worker_id: u32, phase: str, now_ms: u64) -> bool {
+    let .Some(i) = js.find_by_worker(worker_id) else { return false }
+    if js.records[i].state.is_terminal() { return false }
+    js.records[i].state = .Running
+    if !phase.is_empty() { js.records[i].phase = truncate_utf8(phase, 128u64) }
+    js.records[i].prompt_json = ""
+    js.records[i].updated_ms = now_ms
+    true
+}
+
+pub fn JobStore.update_progress(
+    mut js: JobStore,
+    worker_id: u32,
+    phase: str,
+    pct: u8,
+    done: u64,
+    total: u64,
+    now_ms: u64,
+) -> bool {
+    let .Some(i) = js.find_by_worker(worker_id) else { return false }
+    if js.records[i].state.is_terminal() { return false }
+    js.records[i].state = .Running
+    if !phase.is_empty() { js.records[i].phase = truncate_utf8(phase, 128u64) }
+    js.records[i].pct = if pct > 100u8 { 100u8 } else { pct }
+    js.records[i].done = done
+    js.records[i].total = total
+    js.records[i].updated_ms = now_ms
+    true
+}
+
+pub fn JobStore.mark_waiting_input(mut js: JobStore, worker_id: u32, prompt_json: str, now_ms: u64) -> bool {
+    let .Some(i) = js.find_by_worker(worker_id) else { return false }
+    if js.records[i].state.is_terminal() { return false }
+    if prompt_json.len() > 65_536u64 { return false }
+    js.records[i].state = .WaitingInput
+    js.records[i].prompt_json = prompt_json.clone()
+    js.records[i].updated_ms = now_ms
+    true
+}
+
+pub fn JobStore.mark_succeeded(mut js: JobStore, worker_id: u32, result_json: str, now_ms: u64) -> bool {
+    let .Some(i) = js.find_by_worker(worker_id) else { return false }
+    if js.records[i].state.is_terminal() { return false }
+    if result_json.len() > JOB_MAX_RESULT_BYTES {
+        js.records[i].state = .Failed
+        js.records[i].error_code = "payload_too_large"
+        js.records[i].error_msg = "Job result exceeds 1 MiB inline limit; stream to a file with a local session or use blob_ref."
+        js.records[i].result_json = ""
+        js.records[i].prompt_json = ""
+        js.records[i].updated_ms = now_ms
+        js.records[i].expires_ms = sat_add_u64(now_ms, JOB_TERMINAL_TTL_MS)
+        js.evict_terminal_lru()
+        return false
+    }
+    js.records[i].state = .Succeeded
+    js.records[i].pct = 100u8
+    js.records[i].result_json = result_json.clone()
+    js.records[i].error_code = ""
+    js.records[i].error_msg = ""
+    js.records[i].prompt_json = ""
+    js.records[i].updated_ms = now_ms
+    js.records[i].expires_ms = sat_add_u64(now_ms, JOB_TERMINAL_TTL_MS)
+    js.evict_terminal_lru()
+    true
+}
+
+pub fn JobStore.mark_failed(mut js: JobStore, worker_id: u32, code: str, msg: str, now_ms: u64) -> bool {
+    let .Some(i) = js.find_by_worker(worker_id) else { return false }
+    if js.records[i].state.is_terminal() { return false }
+    js.records[i].state = .Failed
+    js.records[i].error_code = if code.is_empty() { "job_failed" } else { truncate_utf8(code, 64u64) }
+    js.records[i].error_msg = truncate_utf8(msg, 1_024u64)
+    js.records[i].result_json = ""
+    js.records[i].prompt_json = ""
+    js.records[i].updated_ms = now_ms
+    js.records[i].expires_ms = sat_add_u64(now_ms, JOB_TERMINAL_TTL_MS)
+    js.evict_terminal_lru()
+    true
+}
+
+/// Cancels a job strictly owned by `caller_sid` (and matching `doc_gen` / `catalog_id`).
+/// `Read` callers may cancel their own `Read` jobs; canceling a `Comment` or `Edit`
+/// (or mutating) job also requires that scope (C-M17).
+pub fn JobStore.cancel_owned(
+    mut js: JobStore,
+    job_id: str,
+    caller_sid: str,
+    caller_scope: Scope,
+    doc_gen: u64,
+    active_catalog_id: str,
+    now_ms: u64,
+    mut cancels: Vec<u32>,
+) -> Result<(JobRecord, bool), JobErr> {
+    let _ = js.prune_expired(now_ms)
+    let .Some(i) = js.find_index(job_id) else {
+        return .Err(JobErr { code: "not_found", message: "Job not found: $job_id" })
+    }
+    if !job_visible_to(js.records[i], caller_sid, doc_gen, active_catalog_id) {
+        return .Err(JobErr { code: "not_found", message: "Job not found: $job_id" })
+    }
+    let need = if js.records[i].is_mutating && !js.records[i].required_scope.allows(.Edit) {
+        Scope.Edit
+    } else {
+        js.records[i].required_scope
+    }
+    if !caller_scope.allows(need) {
+        return .Err(JobErr {
+            code: "forbidden_scope",
+            message: "Canceling this job requires '${need.tag()}' scope (have '${caller_scope.tag()}').",
+        })
+    }
+    if js.records[i].state.is_terminal() {
+        return .Ok((js.records[i].clone(), false))
+    }
+    let wid = js.records[i].worker_id
+    js.records[i].state = .Cancelled
+    js.records[i].error_code = "job_canceled"
+    js.records[i].error_msg = "Job was canceled."
+    js.records[i].prompt_json = ""
+    js.records[i].updated_ms = now_ms
+    js.records[i].expires_ms = sat_add_u64(now_ms, JOB_TERMINAL_TTL_MS)
+    if !cancels.contains(wid) { cancels.push(wid) }
+    let snap = js.records[i].clone()
+    js.evict_terminal_lru()
+    .Ok((move snap, true))
+}
+
+/// Cancels active jobs and removes all records belonging to `owner_sid` (on revoke/expiry).
+pub fn JobStore.purge_owner(mut js: JobStore, owner_sid: str, mut cancels: Vec<u32>) -> u64 {
+    if owner_sid.is_empty() { return 0u64 }
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < js.records.len() {
+        if js.records[i].owner_sid == owner_sid {
+            if js.records[i].state.is_active() {
+                let wid = js.records[i].worker_id
+                if !cancels.contains(wid) { cancels.push(wid) }
+            }
+            job_remove_at(mut js, i)
+            removed += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Cancels and removes every job in the store (on `revoke_all`).
+pub fn JobStore.purge_all(mut js: JobStore, mut cancels: Vec<u32>) -> u64 {
+    let n = js.records.len()
+    for i in 0u64..n {
+        if js.records[i].state.is_active() {
+            let wid = js.records[i].worker_id
+            if !cancels.contains(wid) { cancels.push(wid) }
+        }
+    }
+    js.records.clear()
+    js.by_worker = Map.new()
+    js.by_job_id = Map.new()
+    n
+}
+
+/// Cancels active document-scoped jobs (keeping catalog-scoped jobs intact) on doc switch.
+pub fn JobStore.cancel_doc_jobs(mut js: JobStore, mut cancels: Vec<u32>) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < js.records.len() {
+        if js.records[i].catalog_id.is_empty() {
+            if js.records[i].state.is_active() {
+                let wid = js.records[i].worker_id
+                if !cancels.contains(wid) { cancels.push(wid) }
+            }
+            job_remove_at(mut js, i)
+            n += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+/// Captures current node revisions for optimistic commit checks.
+pub fn capture_job_node_revs(d: doc.Doc, ids: [geom.NodeId]) -> Vec<JobNodeRev> {
+    let out: Vec<JobNodeRev> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        if d.idx_of(ids[i]) is .Some(ni) && !d.nodes[ni].deleted {
+            out.push(JobNodeRev { id: ids[i], rev: d.nodes[ni].rev })
+        }
+    }
+    out
+}
+
+/// Captures current surface/mask revisions for optimistic commit checks.
+pub fn capture_job_surface_revs(store: photo.PhotoStore, ids: [u64]) -> Vec<JobSurfaceRev> {
+    let out: Vec<JobSurfaceRev> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        if job_surface_rev(store, ids[i]) is .Some(rev) {
+            out.push(JobSurfaceRev { id: ids[i], rev })
+        }
+    }
+    out
+}
+
+priv fn job_surface_rev(store: photo.PhotoStore, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    if store.surface_map.lookup(id) is .Some(si) && si < store.surfaces.len() {
+        return .Some(store.surfaces[si].rev)
+    }
+    if store.surface_v2_map.lookup(id) is .Some(si) && si < store.surfaces_v2.len() {
+        return .Some(store.surfaces_v2[si].rev)
+    }
+    if store.mask_map.lookup(id) is .Some(mi) && mi < store.masks.len() {
+        return .Some(store.masks[mi].rev)
+    }
+    .None
+}
+
+/// Re-verifies session validity, scope, `doc_gen`, `catalog_grant`, and (when
+/// `is_mutating`) optimistic node/surface revisions right before committing a
+/// completed async job (C-M17).
+pub fn check_job_commit_auth(
+    sessions: SessionStore,
+    job_id: str,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    now_ms: u64,
+) -> Result<JobRecord, JobErr> {
+    let .Some(rec) = sessions.jobs.get(job_id) else {
+        return .Err(JobErr { code: "not_found", message: "Job not found: $job_id" })
+    }
+    if rec.state is .Cancelled {
+        return .Err(JobErr { code: "job_canceled", message: "Job was canceled before commit." })
+    }
+    if rec.state.is_terminal() {
+        return .Err(JobErr { code: "job_finished", message: "Job is already in terminal state '${rec.state.tag()}'." })
+    }
+    let need = if rec.is_mutating && !rec.required_scope.allows(.Edit) {
+        Scope.Edit
+    } else {
+        rec.required_scope
+    }
+    if rec.owner_registered || (!rec.owner_sid.is_empty() && sessions.find_by_sid(rec.owner_sid) is .Some(_)) {
+        let .Some(si) = sessions.find_by_sid(rec.owner_sid) else {
+            return .Err(JobErr { code: "session_revoked", message: "Owning agent session no longer exists." })
+        }
+        let ss = sessions.sessions[si]
+        if ss.revoked {
+            return .Err(JobErr { code: "session_revoked", message: "Owning agent session has been revoked." })
+        }
+        if ss.paused {
+            return .Err(JobErr { code: "session_paused", message: SESSION_PAUSED_MSG })
+        }
+        if ss.expires_ms > 0u64 && now_ms >= ss.expires_ms {
+            return .Err(JobErr { code: "session_expired", message: "Owning agent session expired before commit." })
+        }
+        if !ss.scope.allows(need) {
+            return .Err(JobErr {
+                code: "forbidden_scope",
+                message: "Session scope no longer satisfies '${need.tag()}' (have '${ss.scope.tag()}').",
+            })
+        }
+        if rec.catalog_id.is_empty() {
+            if sessions.doc_gen != rec.doc_gen || !session_matches_doc(ss, rec.doc_gen, sessions.doc_id) {
+                return .Err(JobErr { code: "stale_doc_gen", message: "Active document changed before job commit." })
+            }
+        } else if !(ss.trust is .LocalCli) {
+            let .Some(g) = ss.catalog_grant else {
+                return .Err(JobErr { code: "catalog_grant_required", message: "Session catalog_grant was revoked before commit." })
+            }
+            if !g.allows(rec.catalog_id, need) {
+                return .Err(JobErr { code: "forbidden_scope", message: "Session catalog_grant no longer permits this commit." })
+            }
+        }
+    } else if rec.catalog_id.is_empty() && sessions.doc_gen != rec.doc_gen {
+        return .Err(JobErr { code: "stale_doc_gen", message: "Active document changed before job commit." })
+    }
+
+    if rec.is_mutating && rec.catalog_id.is_empty() && d.rev != rec.base_rev {
+        for i in 0u64..rec.touched_nodes.len() {
+            let nr = rec.touched_nodes[i]
+            let .Some(ni) = d.idx_of(nr.id) else {
+                return .Err(JobErr { code: "conflict_stale_rev", message: "Target node ${nr.id.to_key()} was removed while job ran." })
+            }
+            if d.nodes[ni].deleted || d.nodes[ni].rev != nr.rev {
+                return .Err(JobErr { code: "conflict_stale_rev", message: "Target node ${nr.id.to_key()} changed while job ran." })
+            }
+        }
+        for i in 0u64..rec.touched_surfaces.len() {
+            let sr = rec.touched_surfaces[i]
+            let .Some(cur_rev) = job_surface_rev(store, sr.id) else {
+                return .Err(JobErr { code: "conflict_stale_rev", message: "Target surface ${sr.id} was removed while job ran." })
+            }
+            if cur_rev != sr.rev {
+                return .Err(JobErr { code: "conflict_stale_rev", message: "Target surface ${sr.id} changed while job ran." })
+            }
+        }
+    }
+    .Ok(move rec)
+}
+
+/// Re-runs the strict agent-rules gate on `d` for `touched_ids` at async job commit time (C-M17).
+pub fn check_job_commit_rules(
+    mut sessions: SessionStore,
+    rec: JobRecord,
+    d: doc.Doc,
+    catalog: fonts.FontCatalog,
+    ctx: AgentCtx,
+    touched_ids: [geom.NodeId],
+) -> Result<str, JobErr> {
+    if touched_ids.is_empty() { return .Ok("") }
+    let cctx = ctx.clone()
+    cctx.agent_sid = rec.owner_sid.clone()
+    if !rec.owner_sid.is_empty() && sessions.find_by_sid(rec.owner_sid) is .Some(si) {
+        cctx.scope = sessions.sessions[si].scope
+        cctx.trust = sessions.sessions[si].trust
+        cctx.agent_peer = sessions.sessions[si].peer_id
+        cctx.agent_name = sessions.sessions[si].name.clone()
+        cctx.active_turn_id = sessions.sessions[si].active_turn_id
+    }
+    let eff_cfg = rr_effective_cfg(cctx, sessions)
+    let strict_gate = (eff_cfg.base.mode is .Strict) && !(eff_cfg.base.preset is .Off)
+        && rr_active_turn_id(cctx, sessions) == 0u64
+    if !strict_gate { return .Ok("") }
+    let .Ok(empty_doc) = (try std.json.Doc.parse("{}")) else {
+        return .Err(JobErr { code: "internal", message: "Failed to initialize empty rules params." })
+    }
+    let no_ovs: Vec<lint.OverrideReq> = []
+    match rr_eval_mutation_pages(d, touched_ids, empty_doc.root(), no_ovs.view_of(), cctx, catalog, mut sessions) {
+        .Ok(lj) => .Ok(lj),
+        .Err(e) => .Err(JobErr { code: e.code, message: e.message, details_json: e.details_json }),
+    }
+}
+
+/// Completes a read-only async job after re-checking session validity, scope,
+/// `doc_gen`, and `catalog_grant`, stripping private catalog fields when required.
+pub fn finish_job_read(
+    mut sessions: SessionStore,
+    job_id: str,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    result_json: str,
+    now_ms: u64,
+) -> Result<(), JobErr> {
+    let rec = match check_job_commit_auth(sessions, job_id, d, store, now_ms) {
+        .Ok(r) => r,
+        .Err(e) => {
+            if sessions.jobs.worker_id_for(job_id) is .Some(wid) {
+                let _ = sessions.jobs.mark_failed(wid, e.code, e.message, now_ms)
+            }
+            return .Err(e)
+        }
+    }
+    let payload = if !rec.catalog_id.is_empty() {
+        let trust = sessions.trust_of(rec.owner_sid)
+        let grant = sessions.catalog_grant_of(rec.owner_sid)
+        strip_catalog_private_json(result_json, trust, grant)
+    } else {
+        result_json.clone()
+    }
+    if !sessions.jobs.mark_succeeded(rec.worker_id, payload, now_ms) {
+        return .Err(JobErr { code: "payload_too_large", message: "Job result exceeds 1 MiB inline limit." })
+    }
+    .Ok(())
+}
+
+/// Atomically commits a mutating async job's staged `d` (compared against
+/// `before_doc`), re-checking session validity, scope, `doc_gen`, `catalog_grant`,
+/// optimistic node/surface revisions, and the strict agent-rules gate.
+/// On any failure, restores `d = before_doc.clone()` and marks the job `.Failed`.
+pub fn commit_job_doc_mutation(
+    mut sessions: SessionStore,
+    job_id: str,
+    before_doc: doc.Doc,
+    mut d: doc.Doc,
+    mut store: photo.PhotoStore,
+    mut hist: crdt.History,
+    catalog: fonts.FontCatalog,
+    ctx: AgentCtx,
+    touched_ids: [geom.NodeId],
+    result_json: str,
+    now_ms: u64,
+) -> Result<u64, JobErr> {
+    let rec = match check_job_commit_auth(sessions, job_id, before_doc, store, now_ms) {
+        .Ok(r) => r,
+        .Err(e) => {
+            d = before_doc.clone()
+            store.clear_pending_undos()
+            if sessions.jobs.worker_id_for(job_id) is .Some(wid) {
+                let _ = sessions.jobs.mark_failed(wid, e.code, e.message, now_ms)
+            }
+            return .Err(e)
+        }
+    }
+    let check_ids: Vec<geom.NodeId> = if !touched_ids.is_empty() {
+        let v: Vec<geom.NodeId> = Vec.with_capacity(touched_ids.len())
+        for i in 0u64..touched_ids.len() { v.push(touched_ids[i]) }
+        v
+    } else {
+        let t: Vec<geom.NodeId> = []
+        let rev_ids: Vec<geom.NodeId> = []
+        let pgs: Vec<geom.NodeId> = []
+        rp_collect_diff(before_doc, mut d, true, mut t, mut rev_ids, mut pgs)
+        t
+    }
+    if check_job_commit_rules(mut sessions, rec, d, catalog, ctx, check_ids.view_of()) is .Err(e) {
+        d = before_doc.clone()
+        store.clear_pending_undos()
+        let _ = sessions.jobs.mark_failed(rec.worker_id, e.code, e.message, now_ms)
+        return .Err(e)
+    }
+    let (actor_peer, actor_name, sess_tid) = if !rec.owner_sid.is_empty() && sessions.find_by_sid(rec.owner_sid) is .Some(si) {
+        (sessions.sessions[si].peer_id, sessions.sessions[si].name.clone(), sessions.sessions[si].active_turn_id)
+    } else {
+        let peer = if rec.agent_peer != 0u64 { rec.agent_peer } else { ctx.agent_peer }
+        (peer, ctx.agent_name.clone(), ctx.active_turn_id)
+    }
+    let turn_id = if rec.turn_id != 0u64 && sessions.turn_owned_by_other(rec.turn_id, rec.owner_sid) is .None {
+        rec.turn_id
+    } else if sess_tid != 0u64 {
+        sess_tid
+    } else {
+        sessions.alloc_turn_id()
+    }
+    if result_json.len() > JOB_MAX_RESULT_BYTES {
+        d = before_doc.clone()
+        store.clear_pending_undos()
+        let _ = sessions.jobs.mark_failed(rec.worker_id, "payload_too_large", "Job result exceeds 1 MiB inline limit.", now_ms)
+        return .Err(JobErr { code: "payload_too_large", message: "Job result exceeds 1 MiB inline limit." })
+    }
+    if now_ms > 0u64 { d.updated_ms = now_ms }
+    sessions.invalidate_stale_bitmaps(d.rev)
+    if !rec.owner_sid.is_empty() {
+        for i in 0u64..check_ids.len() {
+            sessions.mark_session_touched(rec.owner_sid, check_ids[i])
+        }
+    }
+    let deltas = diff_doc_nodes(before_doc, d)
+    let (before_json, after_json) = if doc_meta_changed(before_doc, d) {
+        (doc.encode_doc(before_doc), doc.encode_doc(d))
+    } else {
+        ("", "")
+    }
+    let step_label = if actor_name.is_empty() { rec.cmd.clone() } else { "$actor_name: ${rec.cmd}" }
+    clear_agent_redo_branch(mut hist, actor_peer)
+    let tu_id = store.commit_pending_undos()
+    let entry = crdt.HistoryEntry {
+        actor_peer,
+        is_agent: true,
+        agent_turn_id: turn_id,
+        label: step_label.clone(),
+        ts_ms: now_ms,
+        deltas: move deltas,
+        doc_json_before: move before_json,
+        doc_json_after: move after_json,
+        has_tile_undo: tu_id != 0u64,
+        tile_undo_id: tu_id,
+    }
+    let _ = hist.push(move entry)
+    sessions.record_turn(turn_id, rec.owner_sid, actor_name, step_label, 1u32, now_ms)
+    let _ = sessions.jobs.mark_succeeded(rec.worker_id, result_json, now_ms)
+    .Ok(turn_id)
+}
+
+// ============================================================================
+// JSON formatting & RPC helpers
+// ============================================================================
+
+/// Helper used by `A`-flagged RPC handlers to enqueue a `PendingJob` on both
+/// `sessions.jobs` and `ctx.pending_jobs`.
+priv fn job_enqueue_from_rpc(
+    mut ctx: AgentCtx,
+    mut sessions: SessionStore,
+    d: doc.Doc,
+    cmd: str,
+    lane: WorkerLane,
+    req_scope: Scope,
+    is_mutating: bool,
+    phase: str,
+    params_json: str,
+    p: std.json.DocNode,
+    catalog_id: str,
+    checked_paths: Vec<CheckedPath>,
+    touched_nodes: Vec<JobNodeRev>,
+    touched_surfaces: Vec<JobSurfaceRev>,
+) -> Result<PendingJob, RpcErr> {
+    let detach = j_bool(p, "async") ?? false
+    let budget_in = j_u32(p, "sync_budget_ms")
+    let budget = clamp_sync_budget_ms(budget_in, detach)
+    let is_reg = !ctx.agent_sid.is_empty() && sessions.find_by_sid(ctx.agent_sid) is .Some(_)
+    let (tid, peer) = if is_reg && sessions.find_by_sid(ctx.agent_sid) is .Some(si) {
+        (sessions.sessions[si].active_turn_id, sessions.sessions[si].peer_id)
+    } else {
+        (ctx.active_turn_id, ctx.agent_peer)
+    }
+    let allow_ow = false
+    for i in 0u64..checked_paths.len() {
+        if checked_paths[i].access is .Write && checked_paths[i].allow_overwrite {
+            allow_ow = true
+        }
+    }
+    let sub = JobSubmit {
+        cmd: cmd.clone(),
+        lane,
+        owner_sid: ctx.agent_sid.clone(),
+        owner_registered: is_reg,
+        agent_peer: peer,
+        owner_scope: ctx.scope,
+        required_scope: req_scope,
+        doc_gen: sessions.doc_gen,
+        catalog_id: catalog_id.clone(),
+        base_rev: d.rev,
+        turn_id: tid,
+        params_json: params_json.clone(),
+        sync_budget_ms: budget,
+        detach,
+        is_mutating,
+        phase: phase.clone(),
+        touched_nodes: touched_nodes.clone(),
+        touched_surfaces: touched_surfaces.clone(),
+        checked_paths: checked_paths.clone(),
+        allow_overwrite: allow_ow,
+        ignore_rules_json: true,
+    }
+    match sessions.jobs.enqueue(move sub, ctx.now_ms) {
+        .Ok(pj) => {
+            ctx.pending_jobs.push(pj.clone())
+            .Ok(move pj)
+        }
+        .Err(e) => .Err(job_err_to_rpc(e)),
+    }
+}
+
+priv fn job_push_summary_json(mut out: std.bytes.Bytes, r: JobRecord) {
+    out.push_str("{\"job_id\":"); doc.push_json_str(mut out, r.job_id)
+    out.push_str(",\"cmd\":"); doc.push_json_str(mut out, r.cmd)
+    out.push_str(",\"lane\":"); doc.push_json_str(mut out, r.lane.tag())
+    out.push_str(",\"state\":"); doc.push_json_str(mut out, r.state.tag())
+    out.push_str(",\"status\":"); doc.push_json_str(mut out, r.state.tag())
+    out.push_str(",\"scope\":"); doc.push_json_str(mut out, r.required_scope.tag())
+    out.push_str(",\"mutating\":"); push_bool_json(mut out, r.is_mutating)
+    out.push_str(",\"phase\":"); doc.push_json_str(mut out, r.phase)
+    out.push_str(",\"pct\":"); out.push_u64(r.pct.to_u64())
+    out.push_str(",\"done\":"); out.push_u64(r.done)
+    out.push_str(",\"total\":"); out.push_u64(r.total)
+    out.push_str(",\"created_ms\":"); out.push_u64(r.created_ms)
+    out.push_str(",\"updated_ms\":"); out.push_u64(r.updated_ms)
+    if r.expires_ms > 0u64 {
+        out.push_str(",\"expires_ms\":"); out.push_u64(r.expires_ms)
+    }
+    if !r.error_code.is_empty() {
+        out.push_str(",\"error\":{\"code\":"); doc.push_json_str(mut out, r.error_code)
+        out.push_str(",\"message\":"); doc.push_json_str(mut out, r.error_msg)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+/// Encodes a full `JobRecord` as JSON (omitting internal `worker_id` and `owner_sid`).
+pub fn encode_job_record_json(r: JobRecord, include_result: bool = true) -> str {
+    let cap = 256u64 + (if include_result { r.result_json.len() } else { 0u64 }) + r.prompt_json.len()
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"job_id\":"); doc.push_json_str(mut out, r.job_id)
+    out.push_str(",\"cmd\":"); doc.push_json_str(mut out, r.cmd)
+    out.push_str(",\"lane\":"); doc.push_json_str(mut out, r.lane.tag())
+    out.push_str(",\"state\":"); doc.push_json_str(mut out, r.state.tag())
+    out.push_str(",\"status\":"); doc.push_json_str(mut out, r.state.tag())
+    out.push_str(",\"scope\":"); doc.push_json_str(mut out, r.required_scope.tag())
+    out.push_str(",\"mutating\":"); push_bool_json(mut out, r.is_mutating)
+    out.push_str(",\"base_rev\":"); out.push_u64(r.base_rev)
+    out.push_str(",\"phase\":"); doc.push_json_str(mut out, r.phase)
+    out.push_str(",\"pct\":"); out.push_u64(r.pct.to_u64())
+    out.push_str(",\"done\":"); out.push_u64(r.done)
+    out.push_str(",\"total\":"); out.push_u64(r.total)
+    out.push_str(",\"created_ms\":"); out.push_u64(r.created_ms)
+    out.push_str(",\"updated_ms\":"); out.push_u64(r.updated_ms)
+    out.push_str(",\"expires_ms\":"); out.push_u64(r.expires_ms)
+    if !r.prompt_json.is_empty() {
+        out.push_str(",\"prompt\":"); out.push_str(r.prompt_json)
+    }
+    if !r.error_code.is_empty() {
+        out.push_str(",\"error\":{\"code\":"); doc.push_json_str(mut out, r.error_code)
+        out.push_str(",\"message\":"); doc.push_json_str(mut out, r.error_msg)
+        out.push_byte('}')
+    }
+    if include_result && r.state is .Succeeded && !r.result_json.is_empty() {
+        out.push_str(",\"result\":"); out.push_str(r.result_json)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Formats the standard `{job_id, status, state, phase, pct, poll_after_ms, sync_budget_ms}`
+/// reply for a newly queued `A`-flagged command.
+pub fn encode_queued_job_json(pj: PendingJob, phase: str, extra_fields: str = "") -> str {
+    let out = std.bytes.Bytes.with_capacity(224u64 + extra_fields.len())
+    out.push_str("{\"job_id\":"); doc.push_json_str(mut out, pj.job_id)
+    out.push_str(",\"status\":\"queued\",\"state\":\"queued\",\"lane\":")
+    doc.push_json_str(mut out, pj.lane.tag())
+    out.push_str(",\"phase\":"); doc.push_json_str(mut out, phase)
+    out.push_str(",\"pct\":0,\"poll_after_ms\":"); out.push_u64(JOB_POLL_AFTER_MS.to_u64())
+    out.push_str(",\"sync_budget_ms\":"); out.push_u64(pj.sync_budget_ms.to_u64())
+    out.push_str(",\"detached\":"); push_bool_json(mut out, pj.detach)
+    if !extra_fields.is_empty() {
+        out.push_byte(',')
+        out.push_str(extra_fields)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ============================================================================
+// `job.*` RPC shard (5 commands)
+// ============================================================================
+
+priv fn job_required_scope(canon: str) -> Option<Scope> {
+    match canon {
+        "job.list" | "job.status" | "job.wait" | "job.cancel" | "job.result" => .Some(.Read),
+        _ => .None,
+    }
+}
+
+priv fn job_flags(canon: str) -> CmdFlags {
+    match canon {
+        "job.wait" => CmdFlags { async_capable: true, strict_params: true, since: 2u16 },
+        _ => CmdFlags { strict_params: true, since: 2u16 },
+    }
+}
+
+priv fn job_append_catalog(mut v: Vec<CmdSpec>) {
+    let jid_req = r#"{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}"#
+    v.push(spec_v2("job.list", .Read, "List async jobs owned by this session and active document.", r#"{"type":"object","properties":{"state":{"type":"string","enum":["active","done","all"]},"limit":{"type":"integer","minimum":1,"maximum":256}}}"#, job_flags("job.list")))
+    v.push(spec_v2("job.status", .Read, "Return the current status and progress of an async job owned by this session.", jid_req, job_flags("job.status")))
+    v.push(spec_v2("job.wait", .Read, "Wait for an owned async job to finish or request input (timeout clamped to 100..25000 ms).", r#"{"type":"object","properties":{"job_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":100,"maximum":25000}},"required":["job_id"]}"#, job_flags("job.wait")))
+    v.push(spec_v2("job.cancel", .Read, "Cancel an async job owned by this session. Read scope cancels read jobs; canceling an edit job also requires edit scope.", jid_req, job_flags("job.cancel")))
+    v.push(spec_v2("job.result", .Read, "Return the final result or error of an async job owned by this session.", jid_req, job_flags("job.result")))
+}
+
+priv fn job_req_id(p: std.json.DocNode) -> Result<str, RpcErr> {
+    let .Some(raw) = j_str(p, "job_id") else {
+        return .Err(err_hint("bad_args", "Missing required 'job_id'", "job_id", "Pass a job_<16hex> ID returned by an async command."))
+    }
+    let jid = raw.trim()
+    if !is_valid_job_id(jid) {
+        return .Err(err_hint("bad_args", "Invalid 'job_id' format", "job_id", "Expected job_ followed by 16 lowercase hex characters."))
+    }
+    .Ok(jid)
+}
+
+priv fn job_exec(
+    canon: str,
+    p: std.json.DocNode,
+    mut ctx: AgentCtx,
+    mut sessions: SessionStore,
+) -> Result<CmdOut, RpcErr> {
+    let _ = sessions.jobs.prune_expired(ctx.now_ms)
+    match canon {
+        "job.list" => {
+            let st_raw = std.text.ascii_lower_str((j_str(p, "state") ?? "all").trim())
+            if st_raw != "active" && st_raw != "done" && st_raw != "all" {
+                return .Err(err_hint("bad_args", "Invalid state filter: '$st_raw'", "state", "Valid values: active, done, all."))
+            }
+            let lim_in = j_u64(p, "limit") ?? 50u64
+            let lim = if lim_in == 0u64 { 50u64 } else if lim_in > 256u64 { 256u64 } else { lim_in }
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("{\"jobs\":[")
+            let cnt: u64 = 0u64
+            let active_cnt: u64 = 0u64
+            for i in 0u64..sessions.jobs.records.len() {
+                let r = sessions.jobs.records[i]
+                if !job_visible_to(r, ctx.agent_sid, sessions.doc_gen, ctx.active_catalog_id) { continue }
+                if r.state.is_active() { active_cnt += 1u64 }
+                if st_raw == "active" && !r.state.is_active() { continue }
+                if st_raw == "done" && !r.state.is_terminal() { continue }
+                if cnt >= lim { continue }
+                if cnt > 0u64 { out.push_byte(',') }
+                job_push_summary_json(mut out, r)
+                cnt += 1u64
+            }
+            out.push_str("],\"count\":"); out.push_u64(cnt)
+            out.push_str(",\"active_count\":"); out.push_u64(active_cnt)
+            out.push_byte('}')
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        "job.status" => {
+            let jid = job_req_id(p)?
+            let .Some(r) = sessions.jobs.get_for_owner(jid, ctx.agent_sid, sessions.doc_gen, ctx.active_catalog_id) else {
+                return .Err(not_found("Job not found: $jid"))
+            }
+            let rj = encode_job_record_json(r, false)
+            .Ok(out_ro("{\"job\":$rj}"))
+        }
+        "job.wait" => {
+            let jid = job_req_id(p)?
+            let timeout_ms = clamp_job_wait_ms(j_u32(p, "timeout_ms"))
+            let .Some(r) = sessions.jobs.get_for_owner(jid, ctx.agent_sid, sessions.doc_gen, ctx.active_catalog_id) else {
+                return .Err(not_found("Job not found: $jid"))
+            }
+            let ready = r.state.is_terminal() || (r.state is .WaitingInput)
+            if !ready {
+                ctx.pending_job_wait = .Some(PendingJobWait {
+                    worker_id: r.worker_id,
+                    job_id: r.job_id.clone(),
+                    owner_sid: ctx.agent_sid.clone(),
+                    timeout_ms,
+                })
+            }
+            let rj = encode_job_record_json(r, true)
+            let out = std.bytes.Bytes.with_capacity(rj.len() + 128u64)
+            out.push_str("{\"job\":"); out.push_str(rj)
+            out.push_str(",\"timed_out\":false,\"pending\":"); push_bool_json(mut out, !ready)
+            if !ready {
+                out.push_str(",\"timeout_ms\":"); out.push_u64(timeout_ms.to_u64())
+                out.push_str(",\"poll_after_ms\":"); out.push_u64(JOB_POLL_AFTER_MS.to_u64())
+            }
+            out.push_byte('}')
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        "job.cancel" => {
+            let jid = job_req_id(p)?
+            let cancels = std.mem.replace(mut sessions.pending_job_cancels, [])
+            let cres = sessions.jobs.cancel_owned(
+                jid, ctx.agent_sid, ctx.scope, sessions.doc_gen, ctx.active_catalog_id,
+                ctx.now_ms, mut cancels,
+            )
+            sessions.pending_job_cancels = move cancels
+            let (r, did_cancel) = match cres {
+                .Ok(v) => v,
+                .Err(e) => return .Err(job_err_to_rpc(e)),
+            }
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str("{\"job_id\":"); doc.push_json_str(mut out, r.job_id)
+            out.push_str(",\"state\":"); doc.push_json_str(mut out, r.state.tag())
+            out.push_str(",\"canceled\":"); push_bool_json(mut out, did_cancel)
+            out.push_byte('}')
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        "job.result" => {
+            let jid = job_req_id(p)?
+            let .Some(r) = sessions.jobs.get_for_owner(jid, ctx.agent_sid, sessions.doc_gen, ctx.active_catalog_id) else {
+                return .Err(not_found("Job not found: $jid"))
+            }
+            let out = std.bytes.Bytes.with_capacity(192u64 + r.result_json.len())
+            out.push_str("{\"job_id\":"); doc.push_json_str(mut out, r.job_id)
+            out.push_str(",\"state\":"); doc.push_json_str(mut out, r.state.tag())
+            if r.state is .Succeeded {
+                out.push_str(",\"ready\":true,\"result\":")
+                if r.result_json.is_empty() { out.push_str("null") } else { out.push_str(r.result_json) }
+            } else if r.state.is_terminal() {
+                out.push_str(",\"ready\":true,\"error\":{\"code\":")
+                doc.push_json_str(mut out, if r.error_code.is_empty() { r.state.tag() } else { r.error_code })
+                out.push_str(",\"message\":")
+                doc.push_json_str(mut out, r.error_msg)
+                out.push_byte('}')
+            } else {
+                out.push_str(",\"ready\":false,\"poll_after_ms\":")
+                out.push_u64(JOB_POLL_AFTER_MS.to_u64())
+            }
+            out.push_byte('}')
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        _ => .Err(err_of("unknown_command", "Unknown command: $canon")),
+    }
+}
+
+// ============================================================================
+// Inline tests (JobStore, job.*, commit-time re-check, RED-21)
+// ============================================================================
+
+test "jobs: u32<->job_<16hex>, caps, TTL/LRU, owner isolation, Read cancel, and revoke purge" {
+    let d = doc.Doc.new("j1", "Jobs", 1u64)
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    sessions.seed_jobs(0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00u64)
+    let now = 100_000u64
+
+    assert sessions.register("sid_a", "A", .Edit, hash_token_hex("bda_ja"), 1u64, now, now + 60_000u64)
+    assert sessions.register("sid_b", "B", .Edit, hash_token_hex("bda_jb"), 2u64, now, now + 60_000u64)
+    let ctx_a = AgentCtx { page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_a", now_ms: now }
+    let ctx_b = AgentCtx { page_id: d.pages[0u64], scope: .Edit, agent_sid: "sid_b", now_ms: now }
+
+    // Enqueue one Read job and one Edit job for sid_a.
+    let .Ok(pj_r) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.export", lane: .Codec, owner_sid: "sid_a", owner_registered: true,
+        owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, base_rev: d.rev, phase: "export",
+    }, now) else { assert false; return }
+    assert is_valid_job_id(pj_r.job_id)
+    assert !is_valid_job_id("job_0123")
+    assert !is_valid_job_id("job_0123456789ABCDEF")
+    assert sessions.jobs.worker_id_for(pj_r.job_id) == .Some(pj_r.worker_id)
+    assert sessions.jobs.job_id_for(pj_r.worker_id) == .Some(pj_r.job_id.clone())
+
+    let .Ok(pj_e) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.place", lane: .Codec, owner_sid: "sid_a", owner_registered: true,
+        owner_scope: .Edit, required_scope: .Edit, doc_gen: 0u64, base_rev: d.rev, is_mutating: true, phase: "place",
+    }, now) else { assert false; return }
+    assert pj_e.job_id != pj_r.job_id && pj_e.worker_id != pj_r.worker_id
+
+    // sid_b cannot inspect, wait, cancel, fetch result, or list sid_a's jobs.
+    let jid_r = pj_r.job_id.clone()
+    let jid_e = pj_e.job_id.clone()
+    assert dispatch_rpc("{\"v\":1,\"id\":1,\"cmd\":\"job.status\",\"params\":{\"job_id\":\"$jid_r\"}}", mut ctx_b, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"not_found""#)
+    assert dispatch_rpc("{\"v\":1,\"id\":2,\"cmd\":\"job.wait\",\"params\":{\"job_id\":\"$jid_r\"}}", mut ctx_b, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"not_found""#)
+    assert dispatch_rpc("{\"v\":1,\"id\":3,\"cmd\":\"job.cancel\",\"params\":{\"job_id\":\"$jid_r\"}}", mut ctx_b, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"not_found""#)
+    assert dispatch_rpc("{\"v\":1,\"id\":4,\"cmd\":\"job.result\",\"params\":{\"job_id\":\"$jid_r\"}}", mut ctx_b, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""code":"not_found""#)
+    let list_b = dispatch_rpc(r#"{"v":1,"id":5,"cmd":"job.list","params":{}}"#, mut ctx_b, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert list_b.contains(r#""count":0"#)
+
+    // job.wait clamps timeout_ms (100..25000) and returns pending: true while active, false on WaitingInput.
+    let w1 = dispatch_rpc("{\"v\":1,\"id\":6,\"cmd\":\"job.wait\",\"params\":{\"job_id\":\"$jid_r\",\"timeout_ms\":99999}}", mut ctx_a, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert w1.contains(r#""pending":true"#) && w1.contains(r#""timeout_ms":25000"#)
+    assert ctx_a.pending_job_wait is .Some(pw) && pw.timeout_ms == 25_000u32 && pw.worker_id == pj_r.worker_id
+    assert sessions.jobs.mark_waiting_input(pj_r.worker_id, r#"{"kind":"password"}"#, now + 10u64)
+    let w2 = dispatch_rpc("{\"v\":1,\"id\":7,\"cmd\":\"job.wait\",\"params\":{\"job_id\":\"$jid_r\",\"timeout_ms\":5}}", mut ctx_a, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert w2.contains(r#""pending":false"#) && w2.contains(r#""waiting_input""#)
+    assert ctx_a.pending_job_wait is .None
+
+    // Read-scope owner CAN cancel its own Read job, CANNOT cancel its own Edit job.
+    assert sessions.set_scope("sid_a", .Read)
+    let c_read = dispatch_rpc("{\"v\":1,\"id\":8,\"cmd\":\"job.cancel\",\"params\":{\"job_id\":\"$jid_r\"}}", mut ctx_a, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert c_read.contains(r#""ok":true"#) && c_read.contains(r#""canceled":true"#)
+    let c_edit_deny = dispatch_rpc("{\"v\":1,\"id\":9,\"cmd\":\"job.cancel\",\"params\":{\"job_id\":\"$jid_e\"}}", mut ctx_a, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert c_edit_deny.contains(r#""code":"forbidden_scope""#)
+    let drained = sessions.drain_job_cancels()
+    assert drained.len() == 1u64 && drained[0u64] == pj_r.worker_id
+
+    // Revoking sid_a cancels its active Edit job and purges its records.
+    assert sessions.revoke("sid_a")
+    let drained2 = sessions.drain_job_cancels()
+    assert drained2.len() == 1u64 && drained2[0u64] == pj_e.worker_id
+    assert sessions.jobs.len() == 0u64
+
+    // Per-SID cap (8) and global active cap (32).
+    let js = JobStore.new()
+    for i in 0u64..JOB_MAX_ACTIVE_PER_SID {
+        assert js.enqueue(JobSubmit { cmd: "io.export", lane: .Codec, owner_sid: "s0", owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, base_rev: 0u64 }, now) is .Ok(_)
+    }
+    assert js.enqueue(JobSubmit { cmd: "io.export", lane: .Codec, owner_sid: "s0", owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, base_rev: 0u64 }, now) is .Err(e_sid) && e_sid.code == "job_queue_full"
+    for si in 1u64..4u64 {
+        for _ in 0u64..JOB_MAX_ACTIVE_PER_SID {
+            assert js.enqueue(JobSubmit { cmd: "io.export", lane: .Codec, owner_sid: "s$si", owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, base_rev: 0u64 }, now) is .Ok(_)
+        }
+    }
+    assert js.active_count() == JOB_MAX_ACTIVE
+    assert js.enqueue(JobSubmit { cmd: "io.export", lane: .Codec, owner_sid: "s9", owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, base_rev: 0u64 }, now) is .Err(e_all) && e_all.code == "job_queue_full"
+
+    // Terminal LRU cap (256) and 15-min TTL expiry.
+    let jt = JobStore.new()
+    let first_id = ""
+    for i in 0u64..(JOB_MAX_TERMINAL + 5u64) {
+        let .Ok(p) = jt.enqueue(JobSubmit { cmd: "io.export", lane: .Codec, owner_sid: "st", owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, base_rev: 0u64 }, now + i) else { assert false; return }
+        if i == 0u64 { first_id = p.job_id.clone() }
+        assert jt.mark_succeeded(p.worker_id, "{\"i\":$i}", now + i)
+    }
+    assert jt.terminal_count() == JOB_MAX_TERMINAL
+    assert jt.get(first_id) is .None
+    assert jt.worker_id_for(first_id) is .None
+    let pruned = jt.prune_expired(now + JOB_MAX_TERMINAL + 10u64 + JOB_TERMINAL_TTL_MS)
+    assert pruned == JOB_MAX_TERMINAL && jt.len() == 0u64 && jt.by_worker.is_empty() && jt.by_job_id.is_empty()
+}
+
+test "jobs: commit-time scope, doc_gen, catalog_grant, optimistic rev, strict rules, and RED-21 dry_run" {
+    let d = doc.Doc.new("j2", "CommitGate", 1u64)
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let now = 50_000u64
+    let page = d.pages[0u64]
+
+    let n1 = doc.Node.new(d.alloc_id(), .Rect, "BoxA")
+    let id1 = d.add_node(page, move n1)
+    let n2 = doc.Node.new(d.alloc_id(), .Rect, "BoxB")
+    let id2 = d.add_node(page, move n2)
+    let surf_id = store.create_surface(16u32, 16u32)
+
+    assert sessions.register_with_trust("sid_c", "C", .Edit, hash_token_hex("bda_jc"), 3u64, now, now + 60_000u64, .DesktopLoopback)
+    let ctx = AgentCtx { page_id: page, scope: .Edit, agent_sid: "sid_c", agent_peer: 3u64, now_ms: now }
+
+    // 1. Scope downgrade before commit -> forbidden_scope and doc restored.
+    let .Ok(j_sc) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.place", lane: .Codec, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Edit, required_scope: .Edit, doc_gen: 0u64, base_rev: d.rev, is_mutating: true,
+    }, now) else { assert false; return }
+    assert sessions.set_scope("sid_c", .Read)
+    let before1 = d.clone()
+    let dig1 = doc_digest(d)
+    d.name = "Mutated"
+    d.bump()
+    assert commit_job_doc_mutation(mut sessions, j_sc.job_id, before1, mut d, mut store, mut hist, catalog, ctx, [], "{}", now + 10u64) is .Err(e_sc) && e_sc.code == "forbidden_scope"
+    assert doc_digest(d) == dig1
+    assert sessions.jobs.get(j_sc.job_id) is .Some(r_sc) && r_sc.state is .Failed
+    assert sessions.set_scope("sid_c", .Edit)
+
+    // 2. doc_gen changed before commit -> stale_doc_gen and doc restored.
+    let .Ok(j_dg) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.place", lane: .Codec, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Edit, required_scope: .Edit, doc_gen: 0u64, base_rev: d.rev, is_mutating: true,
+    }, now) else { assert false; return }
+    sessions.set_doc_scope(1u64, "other")
+    let before2 = d.clone()
+    d.name = "WrongDoc"
+    assert commit_job_doc_mutation(mut sessions, j_dg.job_id, before2, mut d, mut store, mut hist, catalog, ctx, [], "{}", now + 20u64) is .Err(e_dg) && e_dg.code == "stale_doc_gen"
+    assert doc_digest(d) == dig1
+    sessions.set_doc_scope(0u64, "")
+
+    // 3. Optimistic rev: touched node changed -> conflict_stale_rev; touched surface changed -> conflict_stale_rev;
+    //    unrelated node changed -> succeeds!
+    let .Ok(j_nr) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.place", lane: .Codec, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Edit, required_scope: .Edit, doc_gen: 0u64, base_rev: d.rev, is_mutating: true,
+        touched_nodes: capture_job_node_revs(d, [id1]),
+    }, now) else { assert false; return }
+    if d.idx_of(id1) is .Some(i1) { d.nodes[i1].rev += 1u64 }
+    d.bump()
+    assert check_job_commit_auth(sessions, j_nr.job_id, d, store, now + 30u64) is .Err(e_nr) && e_nr.code == "conflict_stale_rev"
+    let _ = sessions.jobs.mark_failed(j_nr.worker_id, "conflict_stale_rev", "stale", now + 30u64)
+
+    let .Ok(j_sr) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.place", lane: .Photo, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Edit, required_scope: .Edit, doc_gen: 0u64, base_rev: d.rev, is_mutating: true,
+        touched_surfaces: capture_job_surface_revs(store, [surf_id]),
+    }, now) else { assert false; return }
+    if store.surface_map.lookup(surf_id) is .Some(si) { store.surfaces[si].rev += 1u64 }
+    d.bump()
+    assert check_job_commit_auth(sessions, j_sr.job_id, d, store, now + 31u64) is .Err(e_sr) && e_sr.code == "conflict_stale_rev"
+    let _ = sessions.jobs.mark_failed(j_sr.worker_id, "conflict_stale_rev", "stale", now + 31u64)
+
+    let .Ok(j_ok) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.place", lane: .Codec, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Edit, required_scope: .Edit, doc_gen: 0u64, base_rev: d.rev, is_mutating: true,
+        touched_nodes: capture_job_node_revs(d, [id1]),
+    }, now) else { assert false; return }
+    // Modify unrelated id2 only.
+    if d.idx_of(id2) is .Some(i2) { d.nodes[i2].rev += 1u64 }
+    d.bump()
+    let before_ok = d.clone()
+    if d.idx_of(id1) is .Some(i1) { d.nodes[i1].name = "BoxA-Updated"; d.nodes[i1].rev += 1u64 }
+    d.bump()
+    assert commit_job_doc_mutation(mut sessions, j_ok.job_id, before_ok, mut d, mut store, mut hist, catalog, ctx, [id1], r#"{"placed":true}"#, now + 40u64) is .Ok(tid) && tid > 0u64
+    let res_rep = dispatch_rpc("{\"v\":1,\"id\":1,\"cmd\":\"job.result\",\"params\":{\"job_id\":\"${j_ok.job_id}\"}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert res_rep.contains(r#""ready":true"#) && res_rep.contains(r#""placed":true"#)
+
+    // 4. Strict agent-rules gate re-checked at commit time (low-contrast white text on white frame).
+    let .Ok(j_rule) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.place", lane: .Codec, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Edit, required_scope: .Edit, doc_gen: 0u64, base_rev: d.rev, is_mutating: true,
+    }, now) else { assert false; return }
+    let before_rule = d.clone()
+    let dig_rule = doc_digest(d)
+    // Stage a white frame with unreadable white 12px text and zero contrast while rules are Off,
+    // then switch rules to Strict before commit.
+    let fr_rep = dispatch_rpc(r##"{"v":1,"id":2,"cmd":"node.create_tree","params":{"tree":{"kind":"frame","name":"Card","x":0,"y":0,"w":300,"h":200,"fills":["#ffffff"],"children":[{"kind":"text","name":"Label","x":16,"y":16,"w":200,"h":24,"text":"Invisible","font_size":12,"color":"#ffffff"}]}}}"##, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert fr_rep.contains(r#""ok":true"#)
+    sessions.rules_cfg.base.mode = .Strict
+    sessions.rules_cfg.base.preset = .Default
+    let r_commit = commit_job_doc_mutation(mut sessions, j_rule.job_id, before_rule, mut d, mut store, mut hist, catalog, ctx, [], "{}", now + 50u64)
+    assert r_commit is .Err(e_rule) && e_rule.code == "design_rules_failed"
+    assert doc_digest(d) == dig_rule
+    assert sessions.jobs.get(j_rule.job_id) is .Some(rr_rec) && rr_rec.state is .Failed
+    sessions.rules_cfg.base.mode = .Off
+
+    // 5. Catalog read job strips GPS when allow_gps == false, and fails if grant revoked before finish.
+    assert sessions.set_catalog_grant("sid_c", .Some(CatalogGrant { catalog_id: "cat-1", scope: .Read, allow_gps: false }))
+    let .Ok(j_cat) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "catalog.get", lane: .Catalog, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, catalog_id: "cat-1", base_rev: d.rev,
+    }, now) else { assert false; return }
+    assert finish_job_read(mut sessions, j_cat.job_id, d, store, r#"{"title":"Peak","gps_lat":44.1,"camera_serial":"X9"}"#, now + 55u64) is .Ok(_)
+    assert sessions.jobs.get(j_cat.job_id) is .Some(cr) && cr.result_json.contains("Peak") && !cr.result_json.contains("gps_lat") && !cr.result_json.contains("X9")
+
+    let .Ok(j_cat2) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "catalog.get", lane: .Catalog, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, catalog_id: "cat-1", base_rev: d.rev,
+    }, now) else { assert false; return }
+    assert sessions.set_catalog_grant("sid_c", .None)
+    assert finish_job_read(mut sessions, j_cat2.job_id, d, store, r#"{"title":"Peak"}"#, now + 56u64) is .Err(e_cg) && e_cg.code == "catalog_grant_required"
+
+    // 6. RED-21: dry_run leaves doc digest, PhotoStore (incl. arena budgets), JobStore, UploadStore untouched!
+    let .Ok(j_live) = sessions.jobs.enqueue(JobSubmit {
+        cmd: "io.export", lane: .Codec, owner_sid: "sid_c", owner_registered: true,
+        owner_scope: .Read, required_scope: .Read, doc_gen: 0u64, base_rev: d.rev,
+    }, now) else { assert false; return }
+    ctx.pending_jobs.clear()
+    ctx.pending_prefs.clear()
+    ctx.pending_uploads.clear()
+    let pre_dig = doc_digest(d)
+    let pre_jlen = sessions.jobs.len()
+    let pre_jseq = sessions.jobs.seq
+    let pre_jwid = sessions.jobs.next_worker_id
+    let pre_ram = store.arena.ram_budget_bytes
+    let pre_undo = store.arena.undo_ram_budget_bytes
+    let pre_ast = store.arena.stats()
+    let pre_cancels = sessions.pending_job_cancels.len()
+
+    assert dispatch_rpc(r#"{"v":1,"id":10,"dry_run":true,"cmd":"io.export","params":{"format":"png"}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""job_id":"job_"#)
+    assert dispatch_rpc(r#"{"v":1,"id":11,"dry_run":true,"cmd":"io.place","params":{"name":"a.png","data_base64":"AA=="}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert dispatch_rpc(r#"{"v":1,"id":12,"dry_run":true,"cmd":"io.upload_begin","params":{"name":"big.dng","total_bytes":100}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert dispatch_rpc("{\"v\":1,\"id\":13,\"dry_run\":true,\"cmd\":\"job.cancel\",\"params\":{\"job_id\":\"${j_live.job_id}\"}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert dispatch_rpc(r#"{"v":1,"id":14,"dry_run":true,"cmd":"limits.set_budget","params":{"ram_budget_bytes":134217728,"undo_ram_budget_bytes":33554432}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+    assert dispatch_rpc(r#"{"v":1,"id":15,"dry_run":true,"cmd":"workspace.set","params":{"toolkit":"full"}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains(r#""ok":true"#)
+
+    assert doc_digest(d) == pre_dig
+    assert sessions.jobs.len() == pre_jlen && sessions.jobs.seq == pre_jseq && sessions.jobs.next_worker_id == pre_jwid
+    assert sessions.jobs.get(j_live.job_id) is .Some(jl) && jl.state is .Queued
+    assert sessions.pending_job_cancels.len() == pre_cancels
+    assert sessions.uploads.items.is_empty()
+    assert sessions.limit_budget_override is .None
+    assert sessions.workspaces.list.is_empty()
+    assert store.arena.ram_budget_bytes == pre_ram && store.arena.undo_ram_budget_bytes == pre_undo
+    assert store.arena.stats().resident_bytes == pre_ast.resident_bytes
+    assert ctx.pending_jobs.is_empty() && ctx.pending_prefs.is_empty() && ctx.pending_uploads.is_empty()
+
+    // 7. batch.run rejects async-queueing step without allow_async: true and rolls back JobStore.
+    let ba_no = dispatch_rpc(r#"{"v":1,"id":16,"cmd":"batch.run","params":{"commands":[{"cmd":"io.export","params":{"format":"png"}}]}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ba_no.contains(r#""code":"async_not_allowed""#)
+    assert sessions.jobs.len() == pre_jlen && ctx.pending_jobs.is_empty()
+    let ba_yes = dispatch_rpc(r#"{"v":1,"id":17,"cmd":"batch.run","params":{"allow_async":true,"commands":[{"cmd":"io.export","params":{"format":"png"}}]}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ba_yes.contains(r#""ok":true"#) && sessions.jobs.len() == pre_jlen + 1u64
+}

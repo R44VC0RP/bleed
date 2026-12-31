@@ -91,13 +91,23 @@ COPY workspace.blood package.lock ./
 COPY pkg/web/package.blood pkg/web/package.blood
 COPY pkg/web_build/package.blood pkg/web_build/package.blood
 COPY pkg/geom/package.blood pkg/geom/package.blood
+COPY pkg/path_safe/package.blood pkg/path_safe/package.blood
+COPY pkg/limits/package.blood pkg/limits/package.blood
+COPY pkg/tiff_ifd/package.blood pkg/tiff_ifd/package.blood
+COPY pkg/fs_guard/package.blood pkg/fs_guard/package.blood
+COPY pkg/cms/package.blood pkg/cms/package.blood
 COPY pkg/uikit/package.blood pkg/uikit/package.blood
 COPY pkg/doc/package.blood pkg/doc/package.blood
+COPY pkg/worker_proto/package.blood pkg/worker_proto/package.blood
+COPY pkg/commands/package.blood pkg/commands/package.blood
 COPY pkg/fonts/package.blood pkg/fonts/package.blood
 COPY pkg/shaders/package.blood pkg/shaders/package.blood
 COPY pkg/vector/package.blood pkg/vector/package.blood
 COPY pkg/layout/package.blood pkg/layout/package.blood
 COPY pkg/photo/package.blood pkg/photo/package.blood
+COPY pkg/photo_heavy/package.blood pkg/photo_heavy/package.blood
+COPY pkg/develop/package.blood pkg/develop/package.blood
+COPY pkg/raw/package.blood pkg/raw/package.blood
 COPY pkg/crdt/package.blood pkg/crdt/package.blood
 COPY pkg/flow/package.blood pkg/flow/package.blood
 COPY pkg/lint/package.blood pkg/lint/package.blood
@@ -105,11 +115,24 @@ COPY pkg/samples/package.blood pkg/samples/package.blood
 COPY pkg/scene/package.blood pkg/scene/package.blood
 COPY pkg/render/package.blood pkg/render/package.blood
 COPY pkg/codec/package.blood pkg/codec/package.blood
+COPY pkg/codec_io/package.blood pkg/codec_io/package.blood
+COPY pkg/codec_psd/package.blood pkg/codec_psd/package.blood
+COPY pkg/codec_presets/package.blood pkg/codec_presets/package.blood
+COPY pkg/codec_raster/package.blood pkg/codec_raster/package.blood
 COPY pkg/raster/package.blood pkg/raster/package.blood
 COPY pkg/agent/package.blood pkg/agent/package.blood
 COPY apps/site_build/package.blood apps/site_build/package.blood
 COPY apps/server/package.blood apps/server/package.blood
 COPY apps/editor/package.blood apps/editor/package.blood
+COPY apps/workers/photo_core/package.blood apps/workers/photo_core/package.blood
+COPY apps/workers/photo/package.blood apps/workers/photo/package.blood
+COPY apps/workers/raw_core/package.blood apps/workers/raw_core/package.blood
+COPY apps/workers/raw/package.blood apps/workers/raw/package.blood
+COPY apps/workers/codecs_core/package.blood apps/workers/codecs_core/package.blood
+COPY apps/workers/codecs/package.blood apps/workers/codecs/package.blood
+COPY apps/workers/catalog/package.blood apps/workers/catalog/package.blood
+COPY apps/workers/vector/package.blood apps/workers/vector/package.blood
+COPY apps/workers/ml/package.blood apps/workers/ml/package.blood
 
 RUN blood pkg fetch
 
@@ -135,7 +158,32 @@ RUN set -eu; \
       --enable-nontrapping-float-to-int \
       target/editor.wasm -o target/editor.wasm.opt; \
     mv -f target/editor.wasm.opt target/editor.wasm; \
-    ./target/site_build --check-wasm target/editor.wasm; \
+    ./target/site_build --check-wasm target/editor.wasm --profile editor; \
+    mkdir -p target/wasm; \
+    for spec in \
+      "apps/workers/photo:photo-worker.wasm:3:worker" \
+      "apps/workers/raw:raw.wasm:3:worker" \
+      "apps/workers/codecs:codecs.wasm:2:worker" \
+      "apps/workers/catalog:catalog.wasm:2:catalog" \
+      "apps/workers/vector:vector-worker.wasm:3:worker" \
+      "apps/workers/ml:ml.wasm:2:worker"; do \
+      w_pkg="${spec%%:*}"; rest="${spec#*:}"; \
+      w_file="${rest%%:*}"; rest="${rest#*:}"; \
+      w_opt="${rest%%:*}"; w_prof="${rest#*:}"; \
+      w_out="target/wasm/${w_file}"; \
+      blood --db /tmp/blood-store --frozen build "${w_pkg}" \
+        --emit cdylib --target wasm32-unknown-unknown \
+        --release --opt "${w_opt}" -o "${w_out}"; \
+      wasm-opt -O3 \
+        --enable-simd \
+        --enable-bulk-memory \
+        --enable-mutable-globals \
+        --enable-sign-ext \
+        --enable-nontrapping-float-to-int \
+        "${w_out}" -o "${w_out}.opt"; \
+      mv -f "${w_out}.opt" "${w_out}"; \
+      ./target/site_build --check-wasm "${w_out}" --profile "${w_prof}"; \
+    done; \
     ./target/site_build /out/dist; \
     blood --db /tmp/blood-store --frozen build server.main \
       --release --opt 2 -o /out/bleed; \
@@ -149,7 +197,7 @@ RUN set -eu; \
     rm -f /out/dist/data/models/birefnet-lite-*.bin /out/dist/data/models/isnet-*.bin; \
     find /out/dist -type f -size +511c ! -path '*/data/models/*.bin' \( \
       -name '*.html' -o -name '*.js' -o -name '*.css' -o -name '*.svg' \
-      -o -name '*.json' -o -name '*.wasm' -o -name '*.bin' \
+      -o -name '*.json' -o -name '*.wasm' -o -name '*.icc' -o -name '*.bin' \
       -o -name '*.txt' -o -name '*.md' -o -name '*.xml' -o -name '*.webmanifest' \
     \) -exec sh -eu -c ' \
       for f do \

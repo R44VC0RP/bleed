@@ -1,0 +1,1876 @@
+/// Retouch v2 (W4.4):
+/// - Deterministic offset-statistics fill (`offset_stats_fill` / `smart_fill`,
+///   He & Sun 2012-style dominant-offset histogram + boundary-conditioned ICM
+///   seam selection + multigrid Poisson harmonization; no known blocking patent;
+///   review pending; includes optional source-exclusion mask)
+/// - Healing Brush v2 (continuous stroke, 5-slot `CloneSourceBank`, multigrid Poisson)
+/// - Spot Healing v2 (`OffsetStats`, `ProximityMatch`, `CreateTexture`)
+/// - Patch Tool v2 (`Source` / `Destination`, `diffusion` 1..=7, `transparent` mixed-gradient)
+/// - Red-Eye v2 (pupil size, darken amount, specular catchlight preservation)
+///
+/// All algorithms are strictly iterative (zero recursion), deterministic,
+/// `ensure_resident`-gated, CoW-safe via `TileArena`, and free of `NaN`/`Inf`.
+namespace photo
+
+/// Maximum working-ROI pixel count for offset-statistics fill (1 MP).
+pub const RETOUCH_MAX_FILL_PIXELS: u64 = 1_048_576u64
+/// Maximum dominant offsets evaluated during offset-statistics fill.
+pub const RETOUCH_MAX_OFFSETS: u32 = 32u32
+/// Maximum search radius in pixels for offset-statistics fill.
+pub const RETOUCH_MAX_SEARCH_RADIUS: u32 = 256u32
+/// Maximum red-eye search radius in pixels.
+pub const RETOUCH_MAX_RED_EYE_RADIUS: f32 = 256.0f32
+
+/// Errors returned by Retouch v2 operations.
+@derive(Copy, Eq, Show)
+pub enum RetouchError {
+    InvalidInput
+    UnsupportedFormat
+    BudgetExceeded
+    NoValidSource
+    MissingSource
+    Inactive
+    Paging { tx: i32, ty: i32, count: u32, fault: TileFault }
+    Tile(TileFault)
+}
+
+priv fn rv_from_brush(e: BrushError) -> RetouchError {
+    match e {
+        .InvalidInput | .DimensionMismatch | .MissingPattern => .InvalidInput,
+        .UnsupportedFormat => .UnsupportedFormat,
+        .BudgetExceeded => .BudgetExceeded,
+        .MissingSource => .MissingSource,
+        .Inactive => .Inactive,
+        .Paging { tx, ty, count, fault } => .Paging { tx, ty, count, fault },
+        .Tile(f) => .Tile(f),
+    }
+}
+
+priv fn rv_from_poisson(e: PoissonError) -> RetouchError {
+    match e {
+        .InvalidInput => .InvalidInput,
+        .BudgetExceeded => .BudgetExceeded,
+        .UnsupportedFormat => .UnsupportedFormat,
+        .Paging { tx, ty, count, fault } => .Paging { tx, ty, count, fault },
+        .Tile(f) => .Tile(f),
+    }
+}
+
+priv fn rv_check_res(rc: ResidencyCheck) -> Result<(), RetouchError> {
+    if rc.ready { return .Ok(()) }
+    let m = rc.misses[0u64]
+    .Err(.Paging { tx: m.tx, ty: m.ty, count: rc.misses.len().to_u32(), fault: m.fault })
+}
+
+// ============================================================================
+// 1. Deterministic Offset-Statistics Fill (Smart Fill, §2.5 default)
+// ============================================================================
+
+/// Configuration for `offset_stats_fill` / `smart_fill`.
+@derive(Copy, Eq, Show)
+pub struct OffsetFillOptions {
+    /// Context margin searched around the hole bounding box (`8..=256` px).
+    pub search_radius: u32 = 128u32
+    /// Number of dominant non-maximum-suppressed offsets (`1..=32`).
+    pub max_offsets: u32 = 16u32
+    /// Alternating-sweep ICM seam-refinement passes (`0..=16`).
+    pub icm_iters: u32 = 5u32
+    /// Poisson color/lighting harmonization strength in `[0, 1]`.
+    pub color_adapt: f32 = 1.0f32
+    /// Poisson diffusion level (`1..=7`).
+    pub diffusion: u8 = 5u8
+    /// Optional extra boundary feather width in pixels (`0..=64`).
+    pub feather_px: u32 = 0u32
+    /// Hard cap on working-ROI pixels (defaults to `RETOUCH_MAX_FILL_PIXELS`).
+    pub max_roi_pixels: u64 = RETOUCH_MAX_FILL_PIXELS
+}
+
+/// Diagnostics returned by `offset_stats_fill` / `smart_fill`.
+@derive(Copy, Eq, Show)
+pub struct OffsetFillStats {
+    pub filled_px: u64 = 0u64
+    pub offsets_used: u32 = 0u32
+    pub dominant_dx: i32 = 0i32
+    pub dominant_dy: i32 = 0i32
+    pub fallback_px: u64 = 0u64
+    pub poisson_cycles: u32 = 0u32
+    pub poisson_residual: f32 = 0.0f32
+}
+
+@derive(Copy, Eq, Show)
+priv struct RvOffset {
+    dx: i32
+    dy: i32
+    cost: f32
+    score: f32
+}
+
+@inline
+priv fn rv_rgb_ssd4(buf: [f32], i4: u64, j4: u64) -> f32 {
+    let dr = buf[i4] - buf[j4]
+    let dg = buf[i4 + 1u64] - buf[j4 + 1u64]
+    let db = buf[i4 + 2u64] - buf[j4 + 2u64]
+    f32_sanitize_clamp(dr * dr + dg * dg + db * db, 1.0e6f32)
+}
+
+priv fn rv_stride_pick(items: [u32], cap: u64) -> Vec<u32> {
+    if items.len() <= cap {
+        let out: Vec<u32> = Vec.with_capacity(items.len())
+        for i in 0u64..items.len() { out.push(items[i]) }
+        return out
+    }
+    let out: Vec<u32> = Vec.with_capacity(cap)
+    for i in 0u64..cap {
+        let idx = (i * items.len()) / cap
+        out.push(items[idx])
+    }
+    out
+}
+
+/// Evaluates raw + mean-centered RGB MSE and valid coverage for a candidate
+/// shift `(dx, dy)` over a sample list of pixel indices.
+priv fn rv_eval_shift_rgb(
+    buf: [f32],
+    stride_ch: u64,
+    valid: [u8],
+    w: i32,
+    h: i32,
+    pts: [u32],
+    dx: i32,
+    dy: i32,
+) -> (f32, f32) {
+    if pts.is_empty() { return (1.0f32, 0.0f32) }
+    let wu = w.to_u64()
+    let sum_raw: f64 = 0.0f64
+    let sum_dr: f64 = 0.0f64
+    let sum_dg: f64 = 0.0f64
+    let sum_db: f64 = 0.0f64
+    let cnt: u64 = 0u64
+    for i in 0u64..pts.len() {
+        let p = pts[i].to_u64()
+        let px = (p % wu).to_i32()
+        let py = (p / wu).to_i32()
+        let qx = px + dx
+        let qy = py + dy
+        if qx >= 0i32 && qy >= 0i32 && qx < w && qy < h {
+            let q = qy.to_u64() * wu + qx.to_u64()
+            if valid[q] == 1u8 {
+                let po = p * stride_ch
+                let qo = q * stride_ch
+                let dr = (buf[po] - buf[qo]).to_f64()
+                let dg = (buf[po + 1u64] - buf[qo + 1u64]).to_f64()
+                let db = (buf[po + 2u64] - buf[qo + 2u64]).to_f64()
+                sum_raw += dr * dr + dg * dg + db * db
+                sum_dr += dr; sum_dg += dg; sum_db += db
+                cnt += 1u64
+            }
+        }
+    }
+    if cnt == 0u64 { return (1.0e3f32, 0.0f32) }
+    let cf = cnt.to_f64()
+    let raw_mse = sum_raw / cf
+    let mr = sum_dr / cf; let mg = sum_dg / cf; let mb = sum_db / cf
+    // Var(d) = E[d^2] - E[d]^2 (invariant to smooth constant lighting shifts).
+    let var_mse = std.f64.max(0.0f64, raw_mse - (mr * mr + mg * mg + mb * mb))
+    let blend_mse = 0.45f64 * raw_mse + 0.55f64 * var_mse
+    let cov = (cf / pts.len().to_f64()).to_f32()
+    (f32_sanitize_clamp(blend_mse.to_f32(), 1.0e4f32), clamp01_f32(cov))
+}
+
+priv fn rv_hole_coverage(valid: [u8], w: i32, h: i32, holes: [u32], dx: i32, dy: i32) -> f32 {
+    if holes.is_empty() { return 0.0f32 }
+    let wu = w.to_u64()
+    let hit: u64 = 0u64
+    for i in 0u64..holes.len() {
+        let p = holes[i].to_u64()
+        let qx = (p % wu).to_i32() + dx
+        let qy = (p / wu).to_i32() + dy
+        if qx >= 0i32 && qy >= 0i32 && qx < w && qy < h {
+            if valid[qy.to_u64() * wu + qx.to_u64()] == 1u8 { hit += 1u64 }
+        }
+    }
+    hit.to_f32() / holes.len().to_f32()
+}
+
+priv fn rv_push_unique_offset(mut list: Vec<RvOffset>, cand: RvOffset, cap: u64) {
+    if cand.dx == 0i32 && cand.dy == 0i32 { return }
+    for i in 0u64..list.len() {
+        if list[i].dx == cand.dx && list[i].dy == cand.dy { return }
+    }
+    if list.len() < cap { list.push(cand) }
+}
+
+/// Core deterministic offset-statistics fill on an interleaved straight-alpha
+/// `RGBA f32` ROI buffer.
+pub fn offset_stats_fill_rgba(
+    w: u32,
+    h: u32,
+    rgba_in: [f32],
+    hole: [u8],
+    excl: [u8],
+    options: OffsetFillOptions,
+    hdr: bool = false,
+) -> Result<(Vec<f32>, OffsetFillStats), RetouchError> {
+    if w == 0u32 || h == 0u32 || w > POISSON_MAX_DIM || h > POISSON_MAX_DIM {
+        return .Err(.InvalidInput)
+    }
+    let wu = w.to_u64(); let hu = h.to_u64()
+    let n = wu * hu
+    let cap_px = if options.max_roi_pixels < 16u64 { 16u64 }
+        else if options.max_roi_pixels > RETOUCH_MAX_FILL_PIXELS { RETOUCH_MAX_FILL_PIXELS }
+        else { options.max_roi_pixels }
+    if n > cap_px { return .Err(.BudgetExceeded) }
+    if rgba_in.len() < n * 4u64 || hole.len() < n { return .Err(.InvalidInput) }
+    let has_excl = excl.len() >= n
+    let max_abs = if hdr { F16_MAX_FINITE } else { 1.0f32 }
+
+    // Sanitize input RGBA and build valid-source mask.
+    let img = Vec.filled(n * 4u64, 0.0f32)
+    let valid = Vec.zeroed_u8(n)
+    let hole_cnt: u64 = 0u64
+    let valid_cnt: u64 = 0u64
+    let v_sum_r: f64 = 0.0f64; let v_sum_g: f64 = 0.0f64; let v_sum_b: f64 = 0.0f64
+    let hx0 = w.to_i32(); let hy0 = h.to_i32(); let hx1 = -1i32; let hy1 = -1i32
+    for y in 0u64..hu {
+        let row = y * wu
+        for x in 0u64..wu {
+            let i = row + x
+            let o = i * 4u64
+            let r = if hdr { f32_sanitize_clamp(rgba_in[o], max_abs) } else { clamp01_f32(rgba_in[o]) }
+            let g = if hdr { f32_sanitize_clamp(rgba_in[o + 1u64], max_abs) } else { clamp01_f32(rgba_in[o + 1u64]) }
+            let b = if hdr { f32_sanitize_clamp(rgba_in[o + 2u64], max_abs) } else { clamp01_f32(rgba_in[o + 2u64]) }
+            let a = clamp01_f32(rgba_in[o + 3u64])
+            img[o] = r; img[o + 1u64] = g; img[o + 2u64] = b; img[o + 3u64] = a
+            if hole[i] > 0u8 {
+                hole_cnt += 1u64
+                let xi = x.to_i32(); let yi = y.to_i32()
+                if xi < hx0 { hx0 = xi }
+                if yi < hy0 { hy0 = yi }
+                if xi > hx1 { hx1 = xi }
+                if yi > hy1 { hy1 = yi }
+            } else if (!has_excl || excl[i] == 0u8) && a > 0.01f32 {
+                valid[i] = 1u8
+                valid_cnt += 1u64
+                v_sum_r += r.to_f64(); v_sum_g += g.to_f64(); v_sum_b += b.to_f64()
+            }
+        }
+    }
+    if hole_cnt == 0u64 { return .Ok((move img, OffsetFillStats {})) }
+    if valid_cnt == 0u64 { return .Err(.NoValidSource) }
+    let mean_r = (v_sum_r / valid_cnt.to_f64()).to_f32()
+    let mean_g = (v_sum_g / valid_cnt.to_f64()).to_f32()
+    let mean_b = (v_sum_b / valid_cnt.to_f64()).to_f32()
+
+    // 1. Coarse grid for deterministic 2D offset-statistics histogram.
+    let sc: u32 = 1u32
+    let md = if w > h { w } else { h }
+    while (md + sc - 1u32) / sc > 72u32 && sc < 16u32 { sc *= 2u32 }
+    let cw = (w + sc - 1u32) / sc
+    let ch = (h + sc - 1u32) / sc
+    let cwu = cw.to_u64(); let chu = ch.to_u64(); let cn = cwu * chu
+    let c_rgb = Vec.filled(cn * 3u64, 0.0f32)
+    let c_valid = Vec.zeroed_u8(cn)
+    let c_hole = Vec.zeroed_u8(cn)
+    let c_valid_cnt: u64 = 0u64
+    for cy in 0u32..ch {
+        let fy0 = cy * sc; let fy1 = if fy0 + sc < h { fy0 + sc } else { h }
+        for cx in 0u32..cw {
+            let fx0 = cx * sc; let fx1 = if fx0 + sc < w { fx0 + sc } else { w }
+            let sr: f64 = 0.0f64; let sg: f64 = 0.0f64; let sb: f64 = 0.0f64
+            let vc: u32 = 0u32; let tc: u32 = 0u32; let any_h = false
+            let fy = fy0
+            while fy < fy1 {
+                let fx = fx0
+                while fx < fx1 {
+                    let fi = fy.to_u64() * wu + fx.to_u64()
+                    tc += 1u32
+                    if hole[fi] > 0u8 { any_h = true }
+                    if valid[fi] == 1u8 {
+                        let o = fi * 4u64
+                        sr += img[o].to_f64(); sg += img[o + 1u64].to_f64(); sb += img[o + 2u64].to_f64()
+                        vc += 1u32
+                    }
+                    fx += 1u32
+                }
+                fy += 1u32
+            }
+            let ci = cy.to_u64() * cwu + cx.to_u64()
+            if any_h { c_hole[ci] = 1u8 }
+            if vc > 0u32 {
+                let vf = vc.to_f64()
+                c_rgb[ci * 3u64] = (sr / vf).to_f32()
+                c_rgb[ci * 3u64 + 1u64] = (sg / vf).to_f32()
+                c_rgb[ci * 3u64 + 2u64] = (sb / vf).to_f32()
+                if vc == tc { c_valid[ci] = 1u8; c_valid_cnt += 1u64 }
+            }
+        }
+    }
+    if c_valid_cnt == 0u64 {
+        for ci in 0u64..cn {
+            if c_hole[ci] == 0u8 { c_valid[ci] = 1u8 }
+        }
+    }
+
+    let c_ring_all: Vec<u32> = []
+    let c_hole_all: Vec<u32> = []
+    let c_ctx_all: Vec<u32> = []
+    for cy in 0u64..chu {
+        for cx in 0u64..cwu {
+            let ci = cy * cwu + cx
+            if c_hole[ci] == 1u8 {
+                c_hole_all.push(ci.to_u32())
+            } else if c_valid[ci] == 1u8 {
+                c_ctx_all.push(ci.to_u32())
+                let near = false
+                let dy: i32 = -2i32
+                while dy <= 2i32 && !near {
+                    let ny = cy.to_i32() + dy
+                    if ny >= 0i32 && ny < ch.to_i32() {
+                        let dx: i32 = -2i32
+                        while dx <= 2i32 {
+                            let nx = cx.to_i32() + dx
+                            if nx >= 0i32 && nx < cw.to_i32() {
+                                if c_hole[ny.to_u64() * cwu + nx.to_u64()] == 1u8 { near = true; break }
+                            }
+                            dx += 1i32
+                        }
+                    }
+                    dy += 1i32
+                }
+                if near { c_ring_all.push(ci.to_u32()) }
+            }
+        }
+    }
+    let c_ring = rv_stride_pick(c_ring_all.view_of(), 80u64)
+    let c_holes = rv_stride_pick(c_hole_all.view_of(), 48u64)
+    let c_ctx = rv_stride_pick(c_ctx_all.view_of(), 48u64)
+
+    // 2. Deterministic shift-grid offset-statistics histogram.
+    let sr_px = if options.search_radius < 8u32 { 8u32 }
+        else if options.search_radius > RETOUCH_MAX_SEARCH_RADIUS { RETOUCH_MAX_SEARCH_RADIUS }
+        else { options.search_radius }
+    let sr_c = ((sr_px + sc - 1u32) / sc).to_i32()
+    let mx = if cw.to_i32() - 1i32 < sr_c { cw.to_i32() - 1i32 } else { sr_c }
+    let my = if ch.to_i32() - 1i32 < sr_c { ch.to_i32() - 1i32 } else { sr_c }
+    let st = if mx > 28i32 || my > 28i32 { 2i32 } else { 1i32 }
+    let gx_n = (mx * 2i32) / st + 1i32
+    let gy_n = (my * 2i32) / st + 1i32
+    let gxu = gx_n.to_u64(); let gyu = gy_n.to_u64()
+    let hist = Vec.filled(gxu * gyu, 0.0f32)
+    let min_man = if cw >= 8u32 || ch >= 8u32 { 2i32 } else { 1i32 }
+    let gy: i32 = 0i32
+    while gy < gy_n {
+        let cdy = -my + gy * st
+        let gx: i32 = 0i32
+        while gx < gx_n {
+            let cdx = -mx + gx * st
+            let man = (if cdx < 0i32 { -cdx } else { cdx }) + (if cdy < 0i32 { -cdy } else { cdy })
+            if man >= min_man {
+                let hcov = rv_hole_coverage(c_valid.view_of(), cw.to_i32(), ch.to_i32(), c_holes.view_of(), cdx, cdy)
+                if hcov > 0.0f32 {
+                    let (b_mse, rcov) = rv_eval_shift_rgb(c_rgb.view_of(), 3u64, c_valid.view_of(), cw.to_i32(), ch.to_i32(), c_ring.view_of(), cdx, cdy)
+                    let (c_mse, _ccov) = rv_eval_shift_rgb(c_rgb.view_of(), 3u64, c_valid.view_of(), cw.to_i32(), ch.to_i32(), c_ctx.view_of(), cdx, cdy)
+                    let sim_b = 1.0f32 / (1.0f32 + b_mse * 50.0f32)
+                    let sim_c = 1.0f32 / (1.0f32 + c_mse * 50.0f32)
+                    let d2 = (cdx * cdx + cdy * cdy).to_f32()
+                    let near_w = 1.0f32 / (1.0f32 + 0.001f32 * d2)
+                    let vote = (0.72f32 * sim_b + 0.28f32 * sim_c)
+                        * (0.20f32 + 0.80f32 * hcov)
+                        * (0.40f32 + 0.60f32 * rcov)
+                        * near_w
+                    hist[gy.to_u64() * gxu + gx.to_u64()] = f32_sanitize(vote)
+                }
+            }
+            gx += 1i32
+        }
+        gy += 1i32
+    }
+
+    // Light 3x3 binomial blend (0.75 raw + 0.25 smoothed) preserving sharp periods.
+    let scored = Vec.filled(gxu * gyu, 0.0f32)
+    for y in 0u64..gyu {
+        for x in 0u64..gxu {
+            let i = y * gxu + x
+            if hist[i] <= 0.0f32 { continue }
+            let sum: f32 = 0.0f32; let ws: f32 = 0.0f32
+            let dy: i32 = -1i32
+            while dy <= 1i32 {
+                let ny = y.to_i32() + dy
+                if ny >= 0i32 && ny < gy_n {
+                    let wy = if dy == 0i32 { 2.0f32 } else { 1.0f32 }
+                    let dx: i32 = -1i32
+                    while dx <= 1i32 {
+                        let nx = x.to_i32() + dx
+                        if nx >= 0i32 && nx < gx_n {
+                            let wk = wy * (if dx == 0i32 { 2.0f32 } else { 1.0f32 })
+                            sum += hist[ny.to_u64() * gxu + nx.to_u64()] * wk
+                            ws += wk
+                        }
+                        dx += 1i32
+                    }
+                }
+                dy += 1i32
+            }
+            scored[i] = 0.75f32 * hist[i] + 0.25f32 * (sum / ws)
+        }
+    }
+
+    // Collect full-res boundary ring & hole samples for local refinement.
+    let f_ring_all: Vec<u32> = []
+    let f_hole_all: Vec<u32> = []
+    let ry0 = if hy0 > 2i32 { hy0 - 2i32 } else { 0i32 }
+    let ry1 = if hy1 + 2i32 < h.to_i32() { hy1 + 2i32 } else { h.to_i32() - 1i32 }
+    let rx0 = if hx0 > 2i32 { hx0 - 2i32 } else { 0i32 }
+    let rx1 = if hx1 + 2i32 < w.to_i32() { hx1 + 2i32 } else { w.to_i32() - 1i32 }
+    let yy = ry0
+    while yy <= ry1 {
+        let xx = rx0
+        while xx <= rx1 {
+            let i = yy.to_u64() * wu + xx.to_u64()
+            if hole[i] > 0u8 {
+                f_hole_all.push(i.to_u32())
+            } else if valid[i] == 1u8 {
+                let adj = (xx > 0i32 && hole[i - 1u64] > 0u8)
+                    || (xx + 1i32 < w.to_i32() && hole[i + 1u64] > 0u8)
+                    || (yy > 0i32 && hole[i - wu] > 0u8)
+                    || (yy + 1i32 < h.to_i32() && hole[i + wu] > 0u8)
+                if adj { f_ring_all.push(i.to_u32()) }
+            }
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+    let f_ring = rv_stride_pick(f_ring_all.view_of(), 192u64)
+    let f_holes = rv_stride_pick(f_hole_all.view_of(), 96u64)
+
+    // 3. Pick top-K NMS peaks and refine each at full resolution.
+    let k_max = (if options.max_offsets < 1u32 { 1u32 }
+        else if options.max_offsets > RETOUCH_MAX_OFFSETS { RETOUCH_MAX_OFFSETS }
+        else { options.max_offsets }).to_u64()
+    let offs: Vec<RvOffset> = Vec.with_capacity(k_max + 8u64)
+    let nms_r: i32 = if gx_n > 20i32 || gy_n > 20i32 { 2i32 } else { 1i32 }
+    let ref_r = if (sc.to_i32() * st) > 6i32 { 6i32 } else { sc.to_i32() * st - 1i32 }
+    let picked: u64 = 0u64
+    while picked < k_max {
+        let best_i: u64 = 0u64
+        let best_v: f32 = 0.0f32
+        for i in 0u64..scored.len() {
+            if scored[i] > best_v { best_v = scored[i]; best_i = i }
+        }
+        if best_v <= 0.0f32 { break }
+        let bx = (best_i % gxu).to_i32()
+        let by = (best_i / gxu).to_i32()
+        // Suppress local neighborhood.
+        let sy = by - nms_r
+        while sy <= by + nms_r {
+            if sy >= 0i32 && sy < gy_n {
+                let sx = bx - nms_r
+                while sx <= bx + nms_r {
+                    if sx >= 0i32 && sx < gx_n {
+                        scored[sy.to_u64() * gxu + sx.to_u64()] = 0.0f32
+                    }
+                    sx += 1i32
+                }
+            }
+            sy += 1i32
+        }
+        let base_dx = (-mx + bx * st) * sc.to_i32()
+        let base_dy = (-my + by * st) * sc.to_i32()
+        let r_dx = base_dx; let r_dy = base_dy
+        let r_score: f32 = -1.0f32; let r_mse: f32 = 1.0f32
+        let rad = if ref_r < 0i32 { 0i32 } else { ref_r }
+        let oy = -rad
+        while oy <= rad {
+            let ox = -rad
+            while ox <= rad {
+                let cdx = base_dx + ox; let cdy = base_dy + oy
+                if cdx != 0i32 || cdy != 0i32 {
+                    let hc = rv_hole_coverage(valid.view_of(), w.to_i32(), h.to_i32(), f_holes.view_of(), cdx, cdy)
+                    if hc > 0.0f32 {
+                        let (mse, rc) = rv_eval_shift_rgb(img.view_of(), 4u64, valid.view_of(), w.to_i32(), h.to_i32(), f_ring.view_of(), cdx, cdy)
+                        let scv = (1.0f32 / (1.0f32 + mse * 60.0f32)) * (0.25f32 + 0.75f32 * hc) * (0.4f32 + 0.6f32 * rc)
+                        if scv > r_score { r_score = scv; r_dx = cdx; r_dy = cdy; r_mse = mse }
+                    }
+                }
+                ox += 1i32
+            }
+            oy += 1i32
+        }
+        if r_score > 0.0f32 {
+            rv_push_unique_offset(mut offs, RvOffset { dx: r_dx, dy: r_dy, cost: r_mse, score: r_score }, k_max)
+        }
+        picked += 1u64
+    }
+
+    // Add deterministic compass fallback offsets if needed to cover the hole.
+    let hw = hx1 - hx0 + 3i32
+    let hh = hy1 - hy0 + 3i32
+    let fb_dx: [i32; 8] = [-hw, hw, 0i32, 0i32, -hw, hw, -hw, hw]
+    let fb_dy: [i32; 8] = [0i32, 0i32, -hh, hh, -hh, -hh, hh, hh]
+    for fi in 0u64..8u64 {
+        let cdx = fb_dx[fi]; let cdy = fb_dy[fi]
+        let hc = rv_hole_coverage(valid.view_of(), w.to_i32(), h.to_i32(), f_holes.view_of(), cdx, cdy)
+        if hc > 0.0f32 {
+            let (mse, _rc) = rv_eval_shift_rgb(img.view_of(), 4u64, valid.view_of(), w.to_i32(), h.to_i32(), f_ring.view_of(), cdx, cdy)
+            rv_push_unique_offset(mut offs, RvOffset { dx: cdx, dy: cdy, cost: mse + 0.05f32, score: 0.01f32 * hc }, k_max + 8u64)
+        }
+    }
+    // Sort offsets by descending score (small N <= 40, insertion sort).
+    let oi: u64 = 1u64
+    while oi < offs.len() {
+        let key = offs[oi]
+        let oj = oi
+        while oj > 0u64 && offs[oj - 1u64].score < key.score {
+            offs[oj] = offs[oj - 1u64]
+            oj -= 1u64
+        }
+        offs[oj] = key
+        oi += 1u64
+    }
+
+    // 4. Onion-peel BFS order of hole pixels from boundary inward (also records dist).
+    let dist_b = Vec.filled(n, 0u16)
+    let order: Vec<u32> = Vec.with_capacity(hole_cnt)
+    let wi = w.to_i32(); let hi = h.to_i32()
+    for i in 0u64..f_hole_all.len() {
+        let p = f_hole_all[i].to_u64()
+        let px = (p % wu).to_i32(); let py = (p / wu).to_i32()
+        let touches = (px > 0i32 && hole[p - 1u64] == 0u8)
+            || (px + 1i32 < wi && hole[p + 1u64] == 0u8)
+            || (py > 0i32 && hole[p - wu] == 0u8)
+            || (py + 1i32 < hi && hole[p + wu] == 0u8)
+        if touches {
+            dist_b[p] = 1u16
+            order.push(p.to_u32())
+        }
+    }
+    let head: u64 = 0u64
+    let ndx: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
+    let ndy: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
+    while head < order.len() {
+        let p = order[head].to_u64()
+        head += 1u64
+        let px = (p % wu).to_i32(); let py = (p / wu).to_i32()
+        let nd = if dist_b[p] < 65534u16 { dist_b[p] + 1u16 } else { 65535u16 }
+        for d in 0u64..4u64 {
+            let nx = px + ndx[d]; let ny = py + ndy[d]
+            if nx >= 0i32 && ny >= 0i32 && nx < wi && ny < hi {
+                let q = ny.to_u64() * wu + nx.to_u64()
+                if hole[q] > 0u8 && dist_b[q] == 0u16 {
+                    dist_b[q] = nd
+                    order.push(q.to_u32())
+                }
+            }
+        }
+    }
+    for i in 0u64..f_hole_all.len() {
+        let p = f_hole_all[i].to_u64()
+        if dist_b[p] == 0u16 { dist_b[p] = 65535u16; order.push(p.to_u32()) }
+    }
+
+    // 5. Boundary-conditioned label assignment + alternating-sweep ICM.
+    let label = Vec.filled(n, -1i32)
+    let sweeps = 1u32 + (if options.icm_iters > 16u32 { 16u32 } else { options.icm_iters })
+    let sw_i: u32 = 0u32
+    while sw_i < sweeps && !offs.is_empty() {
+        let rev = (sw_i & 1u32) == 1u32
+        let changed = false
+        let idx_i: u64 = 0u64
+        while idx_i < order.len() {
+            let p = order[if rev { order.len() - 1u64 - idx_i } else { idx_i }].to_u64()
+            let px = (p % wu).to_i32(); let py = (p / wu).to_i32()
+            let best_k = label[p]
+            let best_e: f32 = 1.0e30f32
+            for k in 0u64..offs.len() {
+                let ok = offs[k]
+                let spx = px + ok.dx; let spy = py + ok.dy
+                if spx < 0i32 || spy < 0i32 || spx >= wi || spy >= hi { continue }
+                let sp = spy.to_u64() * wu + spx.to_u64()
+                if valid[sp] != 1u8 { continue }
+                let e = ok.cost * 0.25f32 + k.to_f32() * 1.0e-4f32
+                for d in 0u64..4u64 {
+                    let qx = px + ndx[d]; let qy = py + ndy[d]
+                    if qx >= 0i32 && qy >= 0i32 && qx < wi && qy < hi {
+                        let q = qy.to_u64() * wu + qx.to_u64()
+                        if hole[q] == 0u8 {
+                            if valid[q] == 1u8 {
+                                let sqx = qx + ok.dx; let sqy = qy + ok.dy
+                                if sqx >= 0i32 && sqy >= 0i32 && sqx < wi && sqy < hi
+                                    && valid[sqy.to_u64() * wu + sqx.to_u64()] == 1u8
+                                {
+                                    e += rv_rgb_ssd4(img.view_of(), q * 4u64, (sqy.to_u64() * wu + sqx.to_u64()) * 4u64) * 2.0f32
+                                } else {
+                                    e += rv_rgb_ssd4(img.view_of(), q * 4u64, sp * 4u64) * 3.0f32
+                                }
+                            }
+                        } else {
+                            let lq = label[q]
+                            if lq >= 0i32 && lq != k.to_i32() {
+                                let oq = offs[lq.to_u64()]
+                                let seam: f32 = 0.03f32
+                                let pqx = px + oq.dx; let pqy = py + oq.dy
+                                if pqx >= 0i32 && pqy >= 0i32 && pqx < wi && pqy < hi {
+                                    seam += rv_rgb_ssd4(img.view_of(), sp * 4u64, (pqy.to_u64() * wu + pqx.to_u64()) * 4u64)
+                                }
+                                let qkx = qx + ok.dx; let qky = qy + ok.dy
+                                let qqx = qx + oq.dx; let qqy = qy + oq.dy
+                                if qkx >= 0i32 && qky >= 0i32 && qkx < wi && qky < hi
+                                    && qqx >= 0i32 && qqy >= 0i32 && qqx < wi && qqy < hi
+                                {
+                                    seam += rv_rgb_ssd4(img.view_of(), (qky.to_u64() * wu + qkx.to_u64()) * 4u64, (qqy.to_u64() * wu + qqx.to_u64()) * 4u64)
+                                }
+                                e += seam
+                            }
+                        }
+                    }
+                }
+                if e < best_e { best_e = e; best_k = k.to_i32() }
+            }
+            if best_k != label[p] { label[p] = best_k; changed = true }
+            idx_i += 1u64
+        }
+        if sw_i > 0u32 && !changed { break }
+        sw_i += 1u32
+    }
+
+    // 6. Assemble shifted source on the tight 1-px-padded hole sub-rect, setting
+    //    the 1-px outer border to I(q + off_k) so Poisson sees the true lighting offset.
+    let bx0 = if hx0 > 0i32 { hx0 - 1i32 } else { 0i32 }
+    let by0 = if hy0 > 0i32 { hy0 - 1i32 } else { 0i32 }
+    let bx1 = if hx1 + 1i32 < wi { hx1 + 1i32 } else { wi - 1i32 }
+    let by1 = if hy1 + 1i32 < hi { hy1 + 1i32 } else { hi - 1i32 }
+    let bw = (bx1 - bx0 + 1i32).to_u32()
+    let bh = (by1 - by0 + 1i32).to_u32()
+    let bwu = bw.to_u64(); let bn = bwu * bh.to_u64()
+    let sub_src = Vec.filled(bn * 4u64, 0.0f32)
+    let sub_dst = Vec.filled(bn * 4u64, 0.0f32)
+    let sub_mask = Vec.zeroed_u8(bn)
+    let used_flags = Vec.zeroed_u8(offs.len())
+    let fallback_px: u64 = 0u64
+    let rdx: [i32; 8] = [-1i32, 1i32, 0i32, 0i32, -1i32, 1i32, -1i32, 1i32]
+    let rdy: [i32; 8] = [0i32, 0i32, -1i32, 1i32, -1i32, -1i32, 1i32, 1i32]
+
+    for sy in 0u32..bh {
+        let py = by0 + sy.to_i32()
+        for sx in 0u32..bw {
+            let px = bx0 + sx.to_i32()
+            let p = py.to_u64() * wu + px.to_u64()
+            let bi = sy.to_u64() * bwu + sx.to_u64()
+            let po = p * 4u64; let bo = bi * 4u64
+            sub_dst[bo] = img[po]; sub_dst[bo + 1u64] = img[po + 1u64]
+            sub_dst[bo + 2u64] = img[po + 2u64]; sub_dst[bo + 3u64] = img[po + 3u64]
+            sub_mask[bi] = hole[p]
+            if hole[p] > 0u8 {
+                let lk = label[p]
+                if lk >= 0i32 {
+                    used_flags[lk.to_u64()] = 1u8
+                    let ok = offs[lk.to_u64()]
+                    let so = ((py + ok.dy).to_u64() * wu + (px + ok.dx).to_u64()) * 4u64
+                    sub_src[bo] = img[so]; sub_src[bo + 1u64] = img[so + 1u64]
+                    sub_src[bo + 2u64] = img[so + 2u64]; sub_src[bo + 3u64] = img[so + 3u64]
+                } else {
+                    // Deterministic 8-ray inverse-distance-weighted fallback.
+                    fallback_px += 1u64
+                    let ar: f32 = 0.0f32; let ag: f32 = 0.0f32; let ab: f32 = 0.0f32; let aw: f32 = 0.0f32
+                    for ri in 0u64..8u64 {
+                        let step: i32 = 1i32
+                        let rx = px + rdx[ri]; let ry = py + rdy[ri]
+                        while rx >= 0i32 && ry >= 0i32 && rx < wi && ry < hi {
+                            let rp = ry.to_u64() * wu + rx.to_u64()
+                            if valid[rp] == 1u8 {
+                                let wt = 1.0f32 / step.to_f32()
+                                let ro = rp * 4u64
+                                ar += img[ro] * wt; ag += img[ro + 1u64] * wt; ab += img[ro + 2u64] * wt; aw += wt
+                                break
+                            }
+                            step += 1i32
+                            rx += rdx[ri]; ry += rdy[ri]
+                        }
+                    }
+                    if aw > 0.0f32 {
+                        sub_src[bo] = ar / aw; sub_src[bo + 1u64] = ag / aw; sub_src[bo + 2u64] = ab / aw
+                    } else {
+                        sub_src[bo] = mean_r; sub_src[bo + 1u64] = mean_g; sub_src[bo + 2u64] = mean_b
+                    }
+                    sub_src[bo + 3u64] = 1.0f32
+                }
+            } else {
+                // Outer 1-px Dirichlet border: average I(q + off_k) of adjacent labeled hole pixels.
+                let ar: f32 = 0.0f32; let ag: f32 = 0.0f32; let ab: f32 = 0.0f32; let ac: f32 = 0.0f32
+                for d in 0u64..4u64 {
+                    let nx = px + ndx[d]; let ny = py + ndy[d]
+                    if nx >= 0i32 && ny >= 0i32 && nx < wi && ny < hi {
+                        let np = ny.to_u64() * wu + nx.to_u64()
+                        let lk = label[np]
+                        if lk >= 0i32 {
+                            let ok = offs[lk.to_u64()]
+                            let qx = px + ok.dx; let qy = py + ok.dy
+                            if qx >= 0i32 && qy >= 0i32 && qx < wi && qy < hi {
+                                let qp = qy.to_u64() * wu + qx.to_u64()
+                                if valid[qp] == 1u8 {
+                                    let qo = qp * 4u64
+                                    ar += img[qo]; ag += img[qo + 1u64]; ab += img[qo + 2u64]; ac += 1.0f32
+                                }
+                            }
+                        }
+                    }
+                }
+                if ac > 0.0f32 {
+                    sub_src[bo] = ar / ac; sub_src[bo + 1u64] = ag / ac; sub_src[bo + 2u64] = ab / ac
+                } else {
+                    sub_src[bo] = img[po]; sub_src[bo + 1u64] = img[po + 1u64]; sub_src[bo + 2u64] = img[po + 2u64]
+                }
+                sub_src[bo + 3u64] = img[po + 3u64]
+            }
+        }
+    }
+
+    // 7. Multigrid Poisson harmonization + optional feather blend.
+    let ca = clamp01_f32(options.color_adapt)
+    let p_cyc: u32 = 0u32
+    let p_res: f32 = 0.0f32
+    let solved = if ca > 1.0e-3f32 {
+        let pcfg = poisson_config_for_diffusion(options.diffusion, .Seamless)
+        pcfg.hdr = hdr
+        pcfg.max_abs = max_abs
+        match poisson_solve_rgba(bw, bh, sub_src.view_of(), sub_dst.view_of(), sub_mask.view_of(), pcfg, 1.0f32) {
+            .Ok((sv, pst)) => { p_cyc = pst.cycles; p_res = pst.final_residual; move sv }
+            .Err(e) => return .Err(rv_from_poisson(e)),
+        }
+    } else {
+        []
+    }
+    let fpx = if options.feather_px > 64u32 { 64u32 } else { options.feather_px }
+    for sy in 0u32..bh {
+        let py = by0 + sy.to_i32()
+        for sx in 0u32..bw {
+            let px = bx0 + sx.to_i32()
+            let p = py.to_u64() * wu + px.to_u64()
+            if hole[p] == 0u8 { continue }
+            let bi = sy.to_u64() * bwu + sx.to_u64()
+            let po = p * 4u64; let bo = bi * 4u64
+            let mw = u8_to_f32(hole[p])
+            let fw = if fpx > 0u32 { clamp01_f32(dist_b[p].to_f32() / (fpx + 1u32).to_f32()) } else { 1.0f32 }
+            let w_eff = mw * fw
+            for ch_i in 0u64..3u64 {
+                let raw_c = sub_src[bo + ch_i]
+                let fill_c = if !solved.is_empty() {
+                    raw_c + (solved[bo + ch_i] - raw_c) * ca
+                } else {
+                    raw_c
+                }
+                let dv = img[po + ch_i]
+                let ov = dv + (fill_c - dv) * w_eff
+                img[po + ch_i] = if hdr { f32_sanitize_clamp(ov, max_abs) } else { clamp01_f32(ov) }
+            }
+            // Ensure transparent holes become filled with the sampled source alpha.
+            let sa = sub_src[bo + 3u64]
+            let da = img[po + 3u64]
+            img[po + 3u64] = clamp01_f32(if sa > da { da + (sa - da) * w_eff } else { da })
+        }
+    }
+
+    let used_n: u32 = 0u32
+    for i in 0u64..used_flags.len() { if used_flags[i] != 0u8 { used_n += 1u32 } }
+    let (ddx, ddy) = if !offs.is_empty() { (offs[0u64].dx, offs[0u64].dy) } else { (0i32, 0i32) }
+    .Ok((move img, OffsetFillStats {
+        filled_px: hole_cnt,
+        offsets_used: used_n,
+        dominant_dx: ddx,
+        dominant_dy: ddy,
+        fallback_px,
+        poisson_cycles: p_cyc,
+        poisson_residual: p_res,
+    }))
+}
+
+priv fn rv_fill_roi(hb: IRect, sw: u32, sh: u32, search_radius: u32) -> IRect {
+    let sr = if search_radius < 8u32 { 8u32 }
+        else if search_radius > RETOUCH_MAX_SEARCH_RADIUS { RETOUCH_MAX_SEARCH_RADIUS }
+        else { search_radius }
+    let span = if hb.w > hb.h { hb.w } else { hb.h }
+    let margin = if span < 24i32 { 24i32 } else if span > sr.to_i32() { sr.to_i32() } else { span }
+    let m_eff = if margin > sr.to_i32() { sr.to_i32() } else { margin }
+    br_clip_surface(hb.expand(m_eff), sw, sh)
+}
+
+/// Fills `hole` on an 8-bit `TileSurface` using deterministic offset-statistics
+/// fill + Poisson blend. Optional `exclude` prevents sampling unwanted areas.
+pub fn offset_stats_fill(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    hole: MaskSurface,
+    exclude: Option<MaskSurface>,
+    options: OffsetFillOptions,
+    mut undo: TileUndo,
+) -> Result<OffsetFillStats, RetouchError> {
+    if s.width == 0u32 || s.height == 0u32 { return .Ok(OffsetFillStats {}) }
+    let hb = br_clip_surface(hole.active_bounds(arena), s.width, s.height)
+    if hb.is_empty() { return .Ok(OffsetFillStats {}) }
+    let roi = rv_fill_roi(hb, s.width, s.height, options.search_radius)
+    if roi.is_empty() { return .Ok(OffsetFillStats {}) }
+    let n = std.u64.saturating_mul(roi.w.to_u64(), roi.h.to_u64())
+    if n > options.max_roi_pixels || n > RETOUCH_MAX_FILL_PIXELS { return .Err(.BudgetExceeded) }
+    rv_check_res(s.ensure_resident(mut arena, roi, 0u8))?
+    rv_check_res(hole.ensure_resident(mut arena, roi, 0u8))?
+    let excl_buf = if exclude is .Some(em) {
+        rv_check_res(em.ensure_resident(mut arena, roi, 0u8))?
+        em.to_u8(arena, roi)
+    } else {
+        []
+    }
+    let rgba = match v1_read_rect_rgba_f32(s, mut arena, roi) { .Ok(v) => move v, .Err(e) => return .Err(rv_from_brush(e)) }
+    let h_buf = hole.to_u8(arena, roi)
+    let (out, stats) = offset_stats_fill_rgba(roi.w.to_u32(), roi.h.to_u32(), rgba.view_of(), h_buf.view_of(), excl_buf.view_of(), options, false)?
+    if stats.filled_px > 0u64 {
+        // Write back only the hole bounding box to minimize CoW tile churn.
+        let hbw = hb.w.to_u64(); let hbh = hb.h.to_u64(); let rw = roi.w.to_u64()
+        let sub = Vec.filled(hbw * hbh * 4u64, 0.0f32)
+        let ox = (hb.x - roi.x).to_u64(); let oy = (hb.y - roi.y).to_u64()
+        for y in 0u64..hbh {
+            for x in 0u64..hbw {
+                let so = ((oy + y) * rw + (ox + x)) * 4u64
+                let doff = (y * hbw + x) * 4u64
+                sub[doff] = out[so]; sub[doff + 1u64] = out[so + 1u64]
+                sub[doff + 2u64] = out[so + 2u64]; sub[doff + 3u64] = out[so + 3u64]
+            }
+        }
+        if v1_write_rect_rgba_f32(mut s, mut arena, hb, sub.view_of(), mut undo) is .Err(e) {
+            return .Err(rv_from_brush(e))
+        }
+    }
+    .Ok(stats)
+}
+
+/// Fills `hole` on a `TileSurfaceV2` (`Rgba8`/`Rgba16U`/`Rgba16F`/`Rgba32F`).
+pub fn offset_stats_fill_typed(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    hole: MaskSurface,
+    exclude: Option<MaskSurface>,
+    options: OffsetFillOptions,
+    mut tx: TileTxV2,
+) -> Result<OffsetFillStats, RetouchError> {
+    if !v2_format_supported(s.fmt) || s.fmt is .Mask8 { return .Err(.UnsupportedFormat) }
+    if s.width == 0u32 || s.height == 0u32 { return .Ok(OffsetFillStats {}) }
+    let hb = br_clip_surface(hole.active_bounds(arena), s.width, s.height)
+    if hb.is_empty() { return .Ok(OffsetFillStats {}) }
+    let roi = rv_fill_roi(hb, s.width, s.height, options.search_radius)
+    let n = std.u64.saturating_mul(roi.w.to_u64(), roi.h.to_u64())
+    if n > options.max_roi_pixels || n > RETOUCH_MAX_FILL_PIXELS { return .Err(.BudgetExceeded) }
+    rv_check_res(s.ensure_resident(mut arena, roi, 0u8))?
+    rv_check_res(hole.ensure_resident(mut arena, roi, 0u8))?
+    let excl_buf = if exclude is .Some(em) {
+        rv_check_res(em.ensure_resident(mut arena, roi, 0u8))?
+        em.to_u8(arena, roi)
+    } else {
+        []
+    }
+    let rgba = match v2_read_rect_rgba_f32(s, mut arena, roi) { .Ok(v) => move v, .Err(e) => return .Err(rv_from_brush(e)) }
+    let h_buf = hole.to_u8(arena, roi)
+    let (out, stats) = offset_stats_fill_rgba(roi.w.to_u32(), roi.h.to_u32(), rgba.view_of(), h_buf.view_of(), excl_buf.view_of(), options, s.fmt.is_float())?
+    if stats.filled_px > 0u64 {
+        let hbw = hb.w.to_u64(); let hbh = hb.h.to_u64(); let rw = roi.w.to_u64()
+        let sub = Vec.filled(hbw * hbh * 4u64, 0.0f32)
+        let ox = (hb.x - roi.x).to_u64(); let oy = (hb.y - roi.y).to_u64()
+        for y in 0u64..hbh {
+            for x in 0u64..hbw {
+                let so = ((oy + y) * rw + (ox + x)) * 4u64
+                let doff = (y * hbw + x) * 4u64
+                sub[doff] = out[so]; sub[doff + 1u64] = out[so + 1u64]
+                sub[doff + 2u64] = out[so + 2u64]; sub[doff + 3u64] = out[so + 3u64]
+            }
+        }
+        if v2_write_rect_rgba_f32(mut s, mut arena, hb, sub.view_of(), mut tx) is .Err(e) {
+            return .Err(rv_from_brush(e))
+        }
+    }
+    .Ok(stats)
+}
+
+/// Canonical §1.9 Smart Fill entry point (delegates to `offset_stats_fill`).
+pub fn smart_fill(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    hole: MaskSurface,
+    exclude: Option<MaskSurface>,
+    options: OffsetFillOptions,
+    mut undo: TileUndo,
+) -> Result<OffsetFillStats, RetouchError> {
+    offset_stats_fill(mut arena, mut s, hole, exclude, options, mut undo)
+}
+
+/// Canonical §1.9 Smart Fill entry point for `TileSurfaceV2`.
+pub fn smart_fill_typed(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    hole: MaskSurface,
+    exclude: Option<MaskSurface>,
+    options: OffsetFillOptions,
+    mut tx: TileTxV2,
+) -> Result<OffsetFillStats, RetouchError> {
+    offset_stats_fill_typed(mut arena, mut s, hole, exclude, options, mut tx)
+}
+
+// ============================================================================
+// 2. Healing Brush v2 (continuous stroke, 5-slot CloneSource, multigrid Poisson)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct HealBrushOptions {
+    /// Boundary diffusion slider (`1..=7`, default `5`).
+    pub diffusion: u8 = 5u8
+    pub mode: PoissonMode = .Seamless
+    pub sample_all: bool = false
+    pub scope: SampleScope = .Current
+}
+
+/// Continuous-stroke Poisson Healing Brush session. Collects the union stroke
+/// mask `Omega`, samples the transformed frozen CoW source (from `CloneSourceBank`),
+/// and solves the multigrid Poisson equation across the whole stroke on `finish`.
+pub struct HealSessionV2 {
+    pub spec: BrushSpec
+    pub options: HealBrushOptions
+    pub stream: DabStream
+    priv active: bool
+    priv src_cfg: CloneSource
+    priv origin_x: f64
+    priv origin_y: f64
+    priv src_snap: Option<TileSurface>
+    priv stroke_mask: MaskSurface
+    priv mask_bounds: IRect
+    priv undo: TileUndo
+}
+
+pub fn HealSessionV2.new(spec: BrushSpec, options: HealBrushOptions = HealBrushOptions {}, seed: u32 = 0x4845_414cu32) -> HealSessionV2 {
+    HealSessionV2 {
+        spec: spec.clone_spec(),
+        options,
+        stream: DabStream.new(seed),
+        active: false,
+        src_cfg: CloneSource {},
+        origin_x: 0.0f64,
+        origin_y: 0.0f64,
+        src_snap: .None,
+        stroke_mask: MaskSurface.new(0u64, 0u32, 0u32, 0u8),
+        mask_bounds: IRect.empty(),
+        undo: TileUndo.empty(false),
+    }
+}
+
+pub fn HealSessionV2.release(mut hs: HealSessionV2, mut arena: TileArena) {
+    release_opt_surface(mut hs.src_snap, mut arena)
+    hs.stroke_mask.release_mask(mut arena)
+    hs.undo.release(mut arena)
+    hs.mask_bounds = IRect.empty()
+    hs.stream.active = false
+    hs.active = false
+}
+
+priv fn rv_heal_accum_mask(
+    mut hs: HealSessionV2,
+    mut arena: TileArena,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    dabs: [DabDesc],
+) -> Result<(), RetouchError> {
+    let mw = hs.stroke_mask.width; let mh = hs.stroke_mask.height
+    for di in 0u64..dabs.len() {
+        let dab = dabs[di]
+        if (dab.flags & DAB_FLAG_IS_DUAL) != 0u32 { continue }
+        let (_id, kind, hardness, tip_idx, lod, bounds, pix_cx, pix_cy) = bv_dab_setup(hs.spec, dab, lib, mw, mh)
+        if bounds.is_empty() { continue }
+        if sel is .Some(sm) { rv_check_res(sm.ensure_resident(mut arena, bounds, 0u8))? }
+        hs.mask_bounds = hs.mask_bounds.union(bounds)
+        let py = bounds.y
+        while py < bounds.y + bounds.h {
+            let px = bounds.x
+            while px < bounds.x + bounds.w {
+                let sv = if sel is .Some(sm) { sm.get(arena, px, py) } else { 255u8 }
+                if sv > 0u8 {
+                    let ta = eval_dab_tip_alpha(dab, kind, hardness, tip_idx, lod, lib, px, py, pix_cx, pix_cy)
+                    let w = clamp01_f32(ta * dab.flow * u8_to_f32(sv))
+                    if w > 0.0f32 {
+                        let old = u8_to_f32(hs.stroke_mask.get(arena, px, py))
+                        let nw = f32_to_u8(old + (1.0f32 - old) * w)
+                        if nw > hs.stroke_mask.get(arena, px, py) {
+                            hs.stroke_mask.set(mut arena, px, py, nw)
+                        }
+                    }
+                }
+                px += 1i32
+            }
+            py += 1i32
+        }
+    }
+    .Ok(())
+}
+
+pub fn HealSessionV2.start(
+    mut hs: HealSessionV2,
+    mut bank: CloneSourceBank,
+    mut arena: TileArena,
+    dst: TileSurface,
+    sample_src: Option<TileSurface>,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+) -> Result<(), RetouchError> {
+    hs.release(mut arena)
+    let (cfg, ox, oy) = match bank.begin_stroke_anchor(sample.x, sample.y) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(rv_from_brush(e)),
+    }
+    hs.src_cfg = move cfg
+    hs.origin_x = ox
+    hs.origin_y = oy
+    let snap = if hs.options.sample_all && sample_src is .Some(es) {
+        es.clone_surface(mut arena, 0u64)
+    } else {
+        dst.clone_surface(mut arena, 0u64)
+    }
+    hs.src_snap = .Some(move snap)
+    hs.stroke_mask = MaskSurface.new(0u64, dst.width, dst.height, 0u8)
+    hs.undo = TileUndo.begin(dst)
+    hs.active = true
+    let dabs = hs.stream.start(hs.spec, geom.Color.white(), geom.Color.black(), sample)
+    rv_heal_accum_mask(mut hs, mut arena, sel, lib, dabs.view_of())
+}
+
+pub fn HealSessionV2.move_to(
+    mut hs: HealSessionV2,
+    mut arena: TileArena,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+    sample: StylusSample,
+    zoom: f32 = 1.0f32,
+) -> Result<(), RetouchError> {
+    if !hs.active { return .Err(.Inactive) }
+    let dabs = hs.stream.push(hs.spec, geom.Color.white(), geom.Color.black(), sample, zoom)
+    rv_heal_accum_mask(mut hs, mut arena, sel, lib, dabs.view_of())
+}
+
+pub fn HealSessionV2.finish(
+    mut hs: HealSessionV2,
+    mut arena: TileArena,
+    mut dst: TileSurface,
+    sel: Option<MaskSurface>,
+    lib: BrushLibrary,
+) -> Result<(TileUndo, PoissonStats), RetouchError> {
+    if !hs.active { return .Err(.Inactive) }
+    let dabs = hs.stream.flush(hs.spec, geom.Color.white(), geom.Color.black(), hs.spec.smooth_catchup_end)
+    rv_heal_accum_mask(mut hs, mut arena, sel, lib, dabs.view_of())?
+    let roi = br_clip_surface(hs.mask_bounds.expand(1i32), dst.width, dst.height)
+    let stats = PoissonStats {}
+    if !roi.is_empty() && hs.src_snap is .Some(src) {
+        let rw = roi.w.to_u32(); let rh = roi.h.to_u32()
+        if rw > POISSON_MAX_DIM || rh > POISSON_MAX_DIM {
+            hs.release(mut arena); return .Err(.BudgetExceeded)
+        }
+        rv_check_res(dst.ensure_resident(mut arena, roi, 0u8))?
+        let sb = br_clip_surface(hs.src_cfg.src_bounds_for_dst(roi, hs.origin_x, hs.origin_y), src.width, src.height)
+        if !sb.is_empty() { rv_check_res(src.ensure_resident(mut arena, sb, 0u8))? }
+        let dst_buf = match v1_read_rect_rgba_f32(dst, mut arena, roi) { .Ok(v) => move v, .Err(e) => { hs.release(mut arena); return .Err(rv_from_brush(e)) } }
+        let m_buf = hs.stroke_mask.to_u8(arena, roi)
+        let n = rw.to_u64() * rh.to_u64()
+        let src_buf = Vec.filled(n * 4u64, 0.0f32)
+        for y in 0u32..rh {
+            let py = (roi.y + y.to_i32()).to_f64() + 0.5f64
+            for x in 0u32..rw {
+                let px = (roi.x + x.to_i32()).to_f64() + 0.5f64
+                let (sx, sy) = hs.src_cfg.map_dst_to_src(px, py, hs.origin_x, hs.origin_y)
+                let c = bs_v1_sample_clamped(src, arena, sx, sy)
+                let o = (y.to_u64() * rw.to_u64() + x.to_u64()) * 4u64
+                src_buf[o] = c.0; src_buf[o + 1u64] = c.1; src_buf[o + 2u64] = c.2; src_buf[o + 3u64] = c.3
+            }
+        }
+        let pcfg = poisson_config_for_diffusion(hs.options.diffusion, hs.options.mode)
+        let (solved, pst) = match poisson_solve_rgba(rw, rh, src_buf.view_of(), dst_buf.view_of(), m_buf.view_of(), pcfg, hs.spec.opacity) {
+            .Ok(v) => move v,
+            .Err(e) => { hs.release(mut arena); return .Err(rv_from_poisson(e)) }
+        }
+        stats = pst
+        if pst.masked_px > 0u64 {
+            if v1_write_rect_rgba_f32(mut dst, mut arena, roi, solved.view_of(), mut hs.undo) is .Err(e) {
+                hs.release(mut arena); return .Err(rv_from_brush(e))
+            }
+        }
+    }
+    let u = std.mem.replace(mut hs.undo, TileUndo.empty(false))
+    hs.release(mut arena)
+    u.commit_diff(dst, mut arena)
+    .Ok((move u, stats))
+}
+
+pub fn HealSessionV2.cancel(mut hs: HealSessionV2, mut arena: TileArena) {
+    hs.release(mut arena)
+}
+
+// ============================================================================
+// 3. Spot Healing v2 (OffsetStats / ProximityMatch / CreateTexture)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SpotHealMode {
+    /// Default §2.5 deterministic offset-statistics fill + Poisson blend.
+    OffsetStats
+    /// Best-SSD surrounding ring patch + Poisson blend.
+    ProximityMatch
+    /// Deterministic overlapping-block texture synthesis from surrounding ring + Poisson blend.
+    CreateTexture
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpotHealOptions {
+    pub mode: SpotHealMode = .OffsetStats
+    pub diffusion: u8 = 5u8
+    pub search_radius: u32 = 96u32
+    pub seed: u32 = 0x5350_4f54u32
+}
+
+priv fn rv_spot_proximity(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    hole: MaskSurface,
+    exclude: Option<MaskSurface>,
+    options: SpotHealOptions,
+    mut undo: TileUndo,
+) -> Result<bool, RetouchError> {
+    let hb = br_clip_surface(hole.active_bounds(arena), s.width, s.height)
+    if hb.is_empty() { return .Ok(true) }
+    let roi = rv_fill_roi(hb, s.width, s.height, options.search_radius)
+    rv_check_res(s.ensure_resident(mut arena, roi, 0u8))?
+    rv_check_res(hole.ensure_resident(mut arena, roi, 0u8))?
+    let excl_buf = if exclude is .Some(em) {
+        rv_check_res(em.ensure_resident(mut arena, roi, 0u8))?
+        em.to_u8(arena, roi)
+    } else {
+        []
+    }
+    let has_excl = !excl_buf.is_empty()
+    let rgba = match v1_read_rect_rgba_f32(s, mut arena, roi) { .Ok(v) => move v, .Err(e) => return .Err(rv_from_brush(e)) }
+    let h_buf = hole.to_u8(arena, roi)
+    let rw = roi.w; let rh = roi.h; let rwu = rw.to_u64(); let n = rwu * rh.to_u64()
+    let valid = Vec.zeroed_u8(n)
+    let ring_all: Vec<u32> = []
+    let hole_all: Vec<u32> = []
+    for y in 0i32..rh {
+        for x in 0i32..rw {
+            let i = y.to_u64() * rwu + x.to_u64()
+            if h_buf[i] > 0u8 {
+                hole_all.push(i.to_u32())
+            } else if (!has_excl || excl_buf[i] == 0u8) && rgba[i * 4u64 + 3u64] > 0.01f32 {
+                valid[i] = 1u8
+                let adj = (x > 0i32 && h_buf[i - 1u64] > 0u8)
+                    || (x + 1i32 < rw && h_buf[i + 1u64] > 0u8)
+                    || (y > 0i32 && h_buf[i - rwu] > 0u8)
+                    || (y + 1i32 < rh && h_buf[i + rwu] > 0u8)
+                if adj { ring_all.push(i.to_u32()) }
+            }
+        }
+    }
+    let ring = rv_stride_pick(ring_all.view_of(), 160u64)
+    let base_r = (if hb.w > hb.h { hb.w } else { hb.h }).to_f64() + 2.0f64
+    let scales: [f64; 5] = [1.05f64, 1.35f64, 1.75f64, 2.25f64, 2.9f64]
+    let best_dx = 0i32; let best_dy = 0i32; let best_mse = 1.0e30f32
+    let found = false
+    for si in 0u64..5u64 {
+        let rad = base_r * scales[si]
+        let ai: u32 = 0u32
+        while ai < 24u32 {
+            let (sn, co) = std.f64.sin_cos(ai.to_f64() * geom.TAU / 24.0f64)
+            let dx = std.f64.round(co * rad).to_i32()
+            let dy = std.f64.round(sn * rad).to_i32()
+            if dx != 0i32 || dy != 0i32 {
+                // Require 100% of hole pixels to land on valid source pixels.
+                let all_ok = for hi_i in 0u64..hole_all.len() {
+                    let p = hole_all[hi_i].to_u64()
+                    let qx = (p % rwu).to_i32() + dx
+                    let qy = (p / rwu).to_i32() + dy
+                    if qx < 0i32 || qy < 0i32 || qx >= rw || qy >= rh || valid[qy.to_u64() * rwu + qx.to_u64()] != 1u8 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_ok {
+                    let (mse, rcov) = rv_eval_shift_rgb(rgba.view_of(), 4u64, valid.view_of(), rw, rh, ring.view_of(), dx, dy)
+                    if rcov > 0.25f32 && mse < best_mse {
+                        best_mse = mse; best_dx = dx; best_dy = dy; found = true
+                    }
+                }
+            }
+            ai += 1u32
+        }
+    }
+    if !found { return .Ok(false) }
+    let snap = s.clone_surface(mut arena, 0u64)
+    let pcfg = poisson_config_for_diffusion(options.diffusion, .Seamless)
+    let res = poisson_blend_surface(mut arena, snap, mut s, hole, hb, best_dx, best_dy, pcfg, 1.0f32, mut undo)
+    snap.release_surface(mut arena)
+    match res {
+        .Ok(_st) => .Ok(true),
+        .Err(e) => .Err(rv_from_poisson(e)),
+    }
+}
+
+priv fn rv_spot_create_texture(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    hole: MaskSurface,
+    exclude: Option<MaskSurface>,
+    options: SpotHealOptions,
+    mut undo: TileUndo,
+) -> Result<bool, RetouchError> {
+    let hb = br_clip_surface(hole.active_bounds(arena), s.width, s.height)
+    if hb.is_empty() { return .Ok(true) }
+    let roi = br_clip_surface(hb.expand(24i32), s.width, s.height)
+    rv_check_res(s.ensure_resident(mut arena, roi, 0u8))?
+    rv_check_res(hole.ensure_resident(mut arena, roi, 0u8))?
+    let excl_buf = if exclude is .Some(em) {
+        rv_check_res(em.ensure_resident(mut arena, roi, 0u8))?
+        em.to_u8(arena, roi)
+    } else {
+        []
+    }
+    let has_excl = !excl_buf.is_empty()
+    let rgba = match v1_read_rect_rgba_f32(s, mut arena, roi) { .Ok(v) => move v, .Err(e) => return .Err(rv_from_brush(e)) }
+    let h_buf = hole.to_u8(arena, roi)
+    let rw = roi.w; let rh = roi.h; let rwu = rw.to_u64()
+    let blk: i32 = if rw >= 16i32 && rh >= 16i32 { 8i32 } else { 4i32 }
+    if rw < blk || rh < blk { return .Ok(false) }
+    let blocks: Vec<(i32, i32)> = []
+    let by: i32 = 0i32
+    while by + blk <= rh {
+        let bx: i32 = 0i32
+        while bx + blk <= rw {
+            let ok = true
+            let dy: i32 = 0i32
+            while dy < blk && ok {
+                let dx: i32 = 0i32
+                while dx < blk {
+                    let i = (by + dy).to_u64() * rwu + (bx + dx).to_u64()
+                    if h_buf[i] > 0u8 || (has_excl && excl_buf[i] > 0u8) || rgba[i * 4u64 + 3u64] <= 0.01f32 {
+                        ok = false; break
+                    }
+                    dx += 1i32
+                }
+                dy += 1i32
+            }
+            if ok { blocks.push((bx, by)) }
+            bx += blk / 2i32
+        }
+        by += blk / 2i32
+    }
+    if blocks.is_empty() { return .Ok(false) }
+
+    // Tile valid blocks with 50% overlap and separable raised-cosine window.
+    let pad = br_clip_surface(hb.expand(1i32), s.width, s.height)
+    let pw = pad.w.to_u32(); let ph = pad.h.to_u32(); let pwu = pw.to_u64(); let pn = pwu * ph.to_u64()
+    let acc = Vec.filled(pn * 4u64, 0.0f32)
+    let step = blk / 2i32
+    let ty = -step
+    let b_idx: u32 = 0u32
+    while ty < pad.h {
+        let tx = -step
+        while tx < pad.w {
+            let pick = pcg3d(options.seed, b_idx, 0x5445_5854u32).0.to_u64() % blocks.len()
+            b_idx = bv_inc_u32(b_idx)
+            let (sbx, sby) = blocks[pick]
+            let dy: i32 = 0i32
+            while dy < blk {
+                let py = ty + dy
+                if py >= 0i32 && py < pad.h {
+                    let wy = 0.5f32 - 0.5f32 * std.f32.cos(((dy.to_f32() + 0.5f32) / blk.to_f32()) * std.f32.TAU)
+                    let dx: i32 = 0i32
+                    while dx < blk {
+                        let px = tx + dx
+                        if px >= 0i32 && px < pad.w {
+                            let wx = 0.5f32 - 0.5f32 * std.f32.cos(((dx.to_f32() + 0.5f32) / blk.to_f32()) * std.f32.TAU)
+                            let wt = wx * wy + 1.0e-4f32
+                            let so = ((sby + dy).to_u64() * rwu + (sbx + dx).to_u64()) * 4u64
+                            let ao = (py.to_u64() * pwu + px.to_u64()) * 4u64
+                            acc[ao] += rgba[so] * wt
+                            acc[ao + 1u64] += rgba[so + 1u64] * wt
+                            acc[ao + 2u64] += rgba[so + 2u64] * wt
+                            acc[ao + 3u64] += wt
+                        }
+                        dx += 1i32
+                    }
+                }
+                dy += 1i32
+            }
+            tx += step
+        }
+        ty += step
+    }
+    let src_buf = Vec.filled(pn * 4u64, 0.0f32)
+    for i in 0u64..pn {
+        let o = i * 4u64
+        let wt = if acc[o + 3u64] > 1.0e-6f32 { acc[o + 3u64] } else { 1.0f32 }
+        src_buf[o] = clamp01_f32(acc[o] / wt)
+        src_buf[o + 1u64] = clamp01_f32(acc[o + 1u64] / wt)
+        src_buf[o + 2u64] = clamp01_f32(acc[o + 2u64] / wt)
+        src_buf[o + 3u64] = 1.0f32
+    }
+    let dst_buf = match v1_read_rect_rgba_f32(s, mut arena, pad) { .Ok(v) => move v, .Err(e) => return .Err(rv_from_brush(e)) }
+    let m_buf = hole.to_u8(arena, pad)
+    let pcfg = poisson_config_for_diffusion(options.diffusion, .Seamless)
+    let (solved, _st) = match poisson_solve_rgba(pw, ph, src_buf.view_of(), dst_buf.view_of(), m_buf.view_of(), pcfg, 1.0f32) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(rv_from_poisson(e)),
+    }
+    if v1_write_rect_rgba_f32(mut s, mut arena, pad, solved.view_of(), mut undo) is .Err(e) {
+        return .Err(rv_from_brush(e))
+    }
+    .Ok(true)
+}
+
+/// Spot-heals an arbitrary `hole` mask using `options.mode`.
+pub fn spot_heal_mask(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    hole: MaskSurface,
+    exclude: Option<MaskSurface>,
+    options: SpotHealOptions,
+    mut undo: TileUndo,
+) -> Result<(), RetouchError> {
+    match options.mode {
+        .ProximityMatch => {
+            if rv_spot_proximity(mut arena, mut s, hole, exclude, options, mut undo)? { return .Ok(()) }
+        }
+        .CreateTexture => {
+            if rv_spot_create_texture(mut arena, mut s, hole, exclude, options, mut undo)? { return .Ok(()) }
+        }
+        .OffsetStats => {}
+    }
+    let fopts = OffsetFillOptions { search_radius: options.search_radius, diffusion: options.diffusion }
+    let _ = offset_stats_fill(mut arena, mut s, hole, exclude, fopts, mut undo)?
+    .Ok(())
+}
+
+/// Spot-heals a circular spot centered at `(cx, cy)` with `radius` and `hardness`.
+pub fn spot_heal_circle(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    hardness: f32,
+    options: SpotHealOptions,
+    mut undo: TileUndo,
+) -> Result<(), RetouchError> {
+    if !br_coord_ok(cx, cy) || !std.f64.is_finite(radius) || radius <= 0.0f64 {
+        return .Err(.InvalidInput)
+    }
+    let r = if radius > 512.0f64 { 512.0f64 } else { radius }
+    let bb = br_clip_surface(br_dab_bounds(cx, cy, r), s.width, s.height)
+    if bb.is_empty() { return .Ok(()) }
+    let hole = MaskSurface.new(0u64, s.width, s.height, 0u8)
+    let rf = r.to_f32()
+    let aa = if rf < 1.0f32 { 1.0f32 } else { 1.0f32 / rf }
+    let py = bb.y
+    while py < bb.y + bb.h {
+        let dy = (py.to_f64() + 0.5f64 - cy).to_f32() / rf
+        let px = bb.x
+        while px < bb.x + bb.w {
+            let dx = (px.to_f64() + 0.5f64 - cx).to_f32() / rf
+            let a = br_round_falloff(dx * dx + dy * dy, hardness, aa)
+            if a > 0.0f32 { hole.set(mut arena, px, py, f32_to_u8(a)) }
+            px += 1i32
+        }
+        py += 1i32
+    }
+    let no_excl: Option<MaskSurface> = .None
+    let res = spot_heal_mask(mut arena, mut s, hole, no_excl, options, mut undo)
+    hole.release_mask(mut arena)
+    res
+}
+
+// ============================================================================
+// 4. Patch Tool v2 (Source / Destination + Poisson + diffusion)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum PatchMode {
+    /// Fill `mask` using pixels sampled from `mask + (dx, dy)`.
+    Source
+    /// Copy pixels from `mask` and blend them onto `mask + (dx, dy)`.
+    Destination
+}
+
+@derive(Copy, Eq, Show)
+pub struct PatchOptions {
+    pub mode: PatchMode = .Source
+    pub diffusion: u8 = 5u8
+    /// When true, uses mixed-gradient Poisson (`PoissonMode.Mixed`).
+    pub transparent: bool = false
+    pub opacity: f32 = 1.0f32
+}
+
+priv fn rv_shift_mask(mut arena: TileArena, mask: MaskSurface, mb: IRect, dx: i32, dy: i32, w: u32, h: u32) -> (MaskSurface, IRect) {
+    let out = MaskSurface.new(0u64, w, h, 0u8)
+    let raw = mask.to_u8(arena, mb)
+    let mbw = mb.w.to_u64()
+    let y: i32 = 0i32
+    while y < mb.h {
+        let ny = mb.y.to_i64() + y.to_i64() + dy.to_i64()
+        if ny >= 0i64 && ny < h.to_i64() {
+            let x: i32 = 0i32
+            while x < mb.w {
+                let v = raw[y.to_u64() * mbw + x.to_u64()]
+                if v > 0u8 {
+                    let nx = mb.x.to_i64() + x.to_i64() + dx.to_i64()
+                    if nx >= 0i64 && nx < w.to_i64() {
+                        out.set(mut arena, nx.to_i32(), ny.to_i32(), v)
+                    }
+                }
+                x += 1i32
+            }
+        }
+        y += 1i32
+    }
+    let dst_r = br_clip_surface(
+        IRect.new(tl_clamp_i64_to_i32(mb.x.to_i64() + dx.to_i64()), tl_clamp_i64_to_i32(mb.y.to_i64() + dy.to_i64()), mb.w, mb.h),
+        w, h,
+    )
+    (move out, dst_r)
+}
+
+/// Applies the Patch tool to an 8-bit `TileSurface` with multigrid Poisson blending.
+pub fn patch_apply(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    mask: MaskSurface,
+    dx: i32,
+    dy: i32,
+    options: PatchOptions,
+    mut undo: TileUndo,
+) -> Result<PoissonStats, RetouchError> {
+    let mb = br_clip_surface(mask.active_bounds(arena), s.width, s.height)
+    if mb.is_empty() { return .Ok(PoissonStats {}) }
+    let pmode = if options.transparent { PoissonMode.Mixed } else { PoissonMode.Seamless }
+    let pcfg = poisson_config_for_diffusion(options.diffusion, pmode)
+    rv_check_res(mask.ensure_resident(mut arena, mb, 0u8))?
+    let snap = s.clone_surface(mut arena, 0u64)
+    let res = match options.mode {
+        .Source => poisson_blend_surface(mut arena, snap, mut s, mask, mb, dx, dy, pcfg, options.opacity, mut undo),
+        .Destination => {
+            let (sm, dr) = rv_shift_mask(mut arena, mask, mb, dx, dy, s.width, s.height)
+            let r = poisson_blend_surface(mut arena, snap, mut s, sm, dr, -dx, -dy, pcfg, options.opacity, mut undo)
+            sm.release_mask(mut arena)
+            r
+        }
+    }
+    snap.release_surface(mut arena)
+    match res { .Ok(st) => .Ok(st), .Err(e) => .Err(rv_from_poisson(e)) }
+}
+
+/// Applies the Patch tool to a `TileSurfaceV2` (`Rgba8`/`Rgba16U`/`Rgba16F`/`Rgba32F`).
+pub fn patch_apply_typed(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    mask: MaskSurface,
+    dx: i32,
+    dy: i32,
+    options: PatchOptions,
+    mut tx: TileTxV2,
+) -> Result<PoissonStats, RetouchError> {
+    if !v2_format_supported(s.fmt) || s.fmt is .Mask8 { return .Err(.UnsupportedFormat) }
+    let mb = br_clip_surface(mask.active_bounds(arena), s.width, s.height)
+    if mb.is_empty() { return .Ok(PoissonStats {}) }
+    let pmode = if options.transparent { PoissonMode.Mixed } else { PoissonMode.Seamless }
+    let pcfg = poisson_config_for_diffusion(options.diffusion, pmode)
+    rv_check_res(mask.ensure_resident(mut arena, mb, 0u8))?
+    let snap = s.clone_surface(mut arena, 0u64)
+    let res = match options.mode {
+        .Source => poisson_blend_typed(mut arena, snap, mut s, mask, mb, dx, dy, pcfg, options.opacity, mut tx),
+        .Destination => {
+            let (sm, dr) = rv_shift_mask(mut arena, mask, mb, dx, dy, s.width, s.height)
+            let r = poisson_blend_typed(mut arena, snap, mut s, sm, dr, -dx, -dy, pcfg, options.opacity, mut tx)
+            sm.release_mask(mut arena)
+            r
+        }
+    }
+    snap.release_surface(mut arena)
+    match res { .Ok(st) => .Ok(st), .Err(e) => .Err(rv_from_poisson(e)) }
+}
+
+// ============================================================================
+// 5. Red-Eye Removal v2
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RedEyeOptions {
+    /// Pupil size slider in `[0.01, 1.0]` (scales the effective search radius).
+    pub pupil_size: f32 = 0.5f32
+    /// Darken amount in `[0.0, 1.0]`.
+    pub darken_amount: f32 = 0.5f32
+    /// Minimum `R / avg(G, B)` ratio classified as red-eye.
+    pub redness_threshold: f32 = 1.45f32
+    /// Preserve bright neutral specular catchlights inside the pupil.
+    pub preserve_specular: bool = true
+}
+
+priv fn rv_redness_score(r: f32, g: f32, b: f32, thresh: f32, preserve_spec: bool) -> f32 {
+    let rf = clamp01_f32(r); let gf = clamp01_f32(g); let bf = clamp01_f32(b)
+    if preserve_spec && min3_f32(rf, gf, bf) > 0.78f32 { return 0.0f32 }
+    if rf < 0.14f32 { return 0.0f32 }
+    let mgb = if gf > bf { gf } else { bf }
+    if rf - mgb < 0.08f32 { return 0.0f32 }
+    let gb = 0.5f32 * (gf + bf)
+    let ratio = rf / (if gb < 0.02f32 { 0.02f32 } else { gb })
+    smoothstep_f32(thresh * 0.85f32, thresh * 1.35f32, ratio)
+}
+
+priv fn rv_red_eye_buf(
+    mut rgba: Vec<f32>,
+    roi: IRect,
+    cx: f64,
+    cy: f64,
+    max_r: f32,
+    options: RedEyeOptions,
+) -> u64 {
+    let rw = roi.w; let rh = roi.h; let rwu = rw.to_u64(); let n = rwu * rh.to_u64()
+    let thresh = safe_clamp_f32(options.redness_threshold, 1.1f32, 4.0f32, 1.45f32)
+    let darken = clamp01_f32(options.darken_amount)
+    let seed_r = if max_r < 8.0f32 { max_r } else { 8.0f32 }
+    let best_i: u64 = 0u64; let best_s: f32 = 0.0f32
+    for y in 0i32..rh {
+        let dy = (roi.y + y).to_f64() + 0.5f64 - cy
+        for x in 0i32..rw {
+            let dx = (roi.x + x).to_f64() + 0.5f64 - cx
+            if std.f64.hypot(dx, dy).to_f32() <= seed_r {
+                let i = y.to_u64() * rwu + x.to_u64()
+                let o = i * 4u64
+                let sc = rv_redness_score(rgba[o], rgba[o + 1u64], rgba[o + 2u64], thresh, options.preserve_specular)
+                if sc > best_s { best_s = sc; best_i = i }
+            }
+        }
+    }
+    if best_s <= 0.05f32 { return 0u64 }
+
+    let vis = Vec.zeroed_u8(n)
+    let q: Vec<u32> = []
+    vis[best_i] = 1u8
+    q.push(best_i.to_u32())
+    let head: u64 = 0u64
+    let changed: u64 = 0u64
+    let ndx: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
+    let ndy: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
+    let r2 = max_r * max_r
+    while head < q.len() {
+        let p = q[head].to_u64()
+        head += 1u64
+        let x = (p % rwu).to_i32(); let y = (p / rwu).to_i32()
+        let o = p * 4u64
+        let r = rgba[o]; let g = rgba[o + 1u64]; let b = rgba[o + 2u64]
+        let sc = rv_redness_score(r, g, b, thresh, options.preserve_specular)
+        if sc > 0.01f32 {
+            let dx = ((roi.x + x).to_f64() + 0.5f64 - cx).to_f32()
+            let dy = ((roi.y + y).to_f64() + 0.5f64 - cy).to_f32()
+            let d = std.f32.hypot(dx, dy)
+            let edge_w = 1.0f32 - smoothstep_f32(max_r * 0.75f32, max_r, d)
+            let w = clamp01_f32(sc * edge_w)
+            if w > 0.01f32 {
+                let gb = 0.5f32 * (g + b)
+                let lum = gb * (1.0f32 - 0.85f32 * darken)
+                rgba[o] = f32_sanitize(r + (lum - r) * w)
+                rgba[o + 1u64] = f32_sanitize(g + (lum - g) * w)
+                rgba[o + 2u64] = f32_sanitize(b + (lum - b) * w)
+                changed += 1u64
+            }
+            for k in 0u64..4u64 {
+                let nx = x + ndx[k]; let ny = y + ndy[k]
+                if nx >= 0i32 && ny >= 0i32 && nx < rw && ny < rh {
+                    let ni = ny.to_u64() * rwu + nx.to_u64()
+                    if vis[ni] == 0u8 {
+                        let ndx_f = ((roi.x + nx).to_f64() + 0.5f64 - cx).to_f32()
+                        let ndy_f = ((roi.y + ny).to_f64() + 0.5f64 - cy).to_f32()
+                        if ndx_f * ndx_f + ndy_f * ndy_f <= r2 {
+                            vis[ni] = 1u8
+                            q.push(ni.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Removes red-eye around `(cx, cy)` on an 8-bit `TileSurface`.
+pub fn red_eye_remove(
+    mut arena: TileArena,
+    mut s: TileSurface,
+    cx: f64,
+    cy: f64,
+    radius: f32,
+    options: RedEyeOptions,
+    mut undo: TileUndo,
+) -> Result<u64, RetouchError> {
+    if !br_coord_ok(cx, cy) || s.width == 0u32 || s.height == 0u32 { return .Ok(0u64) }
+    let ps = safe_clamp_f32(options.pupil_size, 0.01f32, 1.0f32, 0.5f32)
+    let max_r = safe_clamp_f32(radius * (0.25f32 + 1.5f32 * ps), 2.0f32, RETOUCH_MAX_RED_EYE_RADIUS, 16.0f32)
+    let roi = br_clip_surface(br_dab_bounds(cx, cy, max_r.to_f64()), s.width, s.height)
+    if roi.is_empty() { return .Ok(0u64) }
+    let rgba = match v1_read_rect_rgba_f32(s, mut arena, roi) { .Ok(v) => move v, .Err(e) => return .Err(rv_from_brush(e)) }
+    let changed = rv_red_eye_buf(mut rgba, roi, cx, cy, max_r, options)
+    if changed > 0u64 {
+        if v1_write_rect_rgba_f32(mut s, mut arena, roi, rgba.view_of(), mut undo) is .Err(e) {
+            return .Err(rv_from_brush(e))
+        }
+    }
+    .Ok(changed)
+}
+
+/// Removes red-eye around `(cx, cy)` on a `TileSurfaceV2` (8/16U/16F/32F).
+pub fn red_eye_remove_typed(
+    mut arena: TileArena,
+    mut s: TileSurfaceV2,
+    cx: f64,
+    cy: f64,
+    radius: f32,
+    options: RedEyeOptions,
+    mut tx: TileTxV2,
+) -> Result<u64, RetouchError> {
+    if !v2_format_supported(s.fmt) || s.fmt is .Mask8 { return .Err(.UnsupportedFormat) }
+    if !br_coord_ok(cx, cy) || s.width == 0u32 || s.height == 0u32 { return .Ok(0u64) }
+    let ps = safe_clamp_f32(options.pupil_size, 0.01f32, 1.0f32, 0.5f32)
+    let max_r = safe_clamp_f32(radius * (0.25f32 + 1.5f32 * ps), 2.0f32, RETOUCH_MAX_RED_EYE_RADIUS, 16.0f32)
+    let roi = br_clip_surface(br_dab_bounds(cx, cy, max_r.to_f64()), s.width, s.height)
+    if roi.is_empty() { return .Ok(0u64) }
+    let rgba = match v2_read_rect_rgba_f32(s, mut arena, roi) { .Ok(v) => move v, .Err(e) => return .Err(rv_from_brush(e)) }
+    let changed = rv_red_eye_buf(mut rgba, roi, cx, cy, max_r, options)
+    if changed > 0u64 {
+        if v2_write_rect_rgba_f32(mut s, mut arena, roi, rgba.view_of(), mut tx) is .Err(e) {
+            return .Err(rv_from_brush(e))
+        }
+    }
+    .Ok(changed)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "retouch_v2: deterministic offset-stats fill (periodic stripes + exclude mask) & zero leaks" {
+    let arena = TileArena.new(64u64 * 1_048_576u64, 32u64 * 1_048_576u64)
+    let s = TileSurface.new_in(mut arena, 1u64, 64u32, 64u32)
+    // Periodic vertical stripes (period 8 px) with a corrupted bright-magenta hole in the center.
+    for y in 0i32..64i32 {
+        for x in 0i32..64i32 {
+            let v: u8 = if (x % 8i32) < 4i32 { 200u8 } else { 60u8 }
+            s.set_px(mut arena, x, y, v, v, v, 255u8)
+        }
+    }
+    let hole = MaskSurface.new_in(mut arena, 2u64, 64u32, 64u32, 0u8)
+    for y in 24i32..40i32 {
+        for x in 24i32..40i32 {
+            s.set_px(mut arena, x, y, 255u8, 0u8, 255u8, 255u8)
+            hole.set(mut arena, x, y, 255u8)
+        }
+    }
+    let no_excl: Option<MaskSurface> = .None
+    let u = TileUndo.begin(s)
+    let .Ok(st) = smart_fill(mut arena, mut s, hole, no_excl, OffsetFillOptions { search_radius: 32u32, color_adapt: 1.0f32 }, mut u) else {
+        assert false; return
+    }
+    assert st.filled_px == 16u64 * 16u64 && st.offsets_used >= 1u32 && st.fallback_px == 0u64
+    // Dominant horizontal offset must be a multiple of the 8-px stripe period!
+    assert (st.dominant_dx % 8i32) == 0i32
+    let err_sum: u64 = 0u64
+    for y in 24i32..40i32 {
+        for x in 24i32..40i32 {
+            let want: i32 = if (x % 8i32) < 4i32 { 200i32 } else { 60i32 }
+            let got = s.get_px(arena, x, y).0.to_i32()
+            let d = if got > want { got - want } else { want - got }
+            err_sum += d.to_u64()
+        }
+    }
+    assert err_sum / 256u64 <= 3u64
+    u.release(mut arena)
+
+    // Source-exclusion mask: exclude a bright red half so the hole ONLY samples the blue half.
+    let s2 = TileSurface.new_in(mut arena, 3u64, 64u32, 64u32)
+    s2.fill_rect(mut arena, IRect.new(0i32, 0i32, 64i32, 64i32), geom.Color.new(0.1f32, 0.2f32, 0.9f32, 1.0f32))
+    s2.fill_rect(mut arena, IRect.new(0i32, 0i32, 24i32, 64i32), geom.Color.new(0.95f32, 0.05f32, 0.05f32, 1.0f32))
+    let excl = MaskSurface.new_in(mut arena, 4u64, 64u32, 64u32, 0u8)
+    for y in 0i32..64i32 {
+        for x in 0i32..24i32 { excl.set(mut arena, x, y, 255u8) }
+    }
+    let excl_opt: Option<MaskSurface> = .Some(move excl)
+    let u2 = TileUndo.begin(s2)
+    let .Ok(_st2) = offset_stats_fill(mut arena, mut s2, hole, excl_opt, OffsetFillOptions { search_radius: 32u32, color_adapt: 0.0f32 }, mut u2) else {
+        assert false; return
+    }
+    let fp = s2.get_px(arena, 32i32, 32i32)
+    assert fp.2 > 200u8 && fp.0 < 50u8
+    u2.release(mut arena)
+    release_opt_mask(mut excl_opt, mut arena)
+    hole.release_mask(mut arena)
+    s2.release_surface(mut arena)
+    s.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}
+
+test "retouch_v2: HealSessionV2, SpotHeal (3 modes), Patch (src/dst + v2), and Red-Eye v2" {
+    let arena = TileArena.new(64u64 * 1_048_576u64, 32u64 * 1_048_576u64)
+    let lib = BrushLibrary.empty()
+    let no_sel: Option<MaskSurface> = .None
+    let no_src: Option<TileSurface> = .None
+
+    // Healing brush: flat dark-gray source (60) healed onto light-gray (200) with a black blemish.
+    let s = TileSurface.new_in(mut arena, 1u64, 96u32, 96u32)
+    s.fill_rect(mut arena, IRect.new(0i32, 0i32, 48i32, 96i32), geom.Color.from_u8(60u8, 60u8, 60u8, 255u8))
+    s.fill_rect(mut arena, IRect.new(48i32, 0i32, 48i32, 96i32), geom.Color.from_u8(200u8, 200u8, 200u8, 255u8))
+    s.fill_rect(mut arena, IRect.new(68i32, 44i32, 6i32, 6i32), geom.Color.black())
+    let bank = CloneSourceBank.new()
+    assert bank.set_source(0u8, 20.0f64, 47.0f64)
+    let hs = HealSessionV2.new(BrushSpec { size: 16.0f32, hardness: 1.0f32, smooth_mode: .Off }, HealBrushOptions { diffusion: 5u8 })
+    assert hs.start(mut bank, mut arena, s, no_src, no_sel, lib, StylusSample.xy(71.0f64, 47.0f64)).is_ok()
+    let .Ok((uh, hst)) = hs.finish(mut arena, mut s, no_sel, lib) else { assert false; return }
+    assert hst.masked_px > 0u64
+    let hp = s.get_px(arena, 71i32, 47i32)
+    assert hp.0 >= 195u8 && hp.0 <= 205u8
+    uh.release(mut arena)
+
+    // Spot heal: ProximityMatch and CreateTexture remove a dark dot on uniform 180.
+    let sp = TileSurface.new_in(mut arena, 2u64, 64u32, 64u32)
+    sp.fill_rect(mut arena, IRect.new(0i32, 0i32, 64i32, 64i32), geom.Color.from_u8(180u8, 180u8, 180u8, 255u8))
+    sp.fill_rect(mut arena, IRect.new(30i32, 30i32, 4i32, 4i32), geom.Color.black())
+    let usp = TileUndo.begin(sp)
+    assert spot_heal_circle(mut arena, mut sp, 32.0f64, 32.0f64, 5.0f64, 1.0f32, SpotHealOptions { mode: .ProximityMatch }, mut usp).is_ok()
+    assert sp.get_px(arena, 32i32, 32i32).0 >= 175u8
+    sp.fill_rect(mut arena, IRect.new(30i32, 30i32, 4i32, 4i32), geom.Color.black())
+    assert spot_heal_circle(mut arena, mut sp, 32.0f64, 32.0f64, 5.0f64, 1.0f32, SpotHealOptions { mode: .CreateTexture }, mut usp).is_ok()
+    assert sp.get_px(arena, 32i32, 32i32).0 >= 175u8
+    usp.release(mut arena)
+
+    // Patch tool (Source & Destination).
+    let pm = MaskSurface.new_in(mut arena, 3u64, 64u32, 64u32, 0u8)
+    for y in 28i32..36i32 { for x in 28i32..36i32 { pm.set(mut arena, x, y, 255u8) } }
+    sp.fill_rect(mut arena, IRect.new(29i32, 29i32, 6i32, 6i32), geom.Color.black())
+    let up = TileUndo.begin(sp)
+    assert patch_apply(mut arena, mut sp, pm, -16i32, 0i32, PatchOptions { mode: .Source, diffusion: 5u8 }, mut up).is_ok()
+    assert sp.get_px(arena, 32i32, 32i32).0 >= 175u8
+    assert patch_apply(mut arena, mut sp, pm, 12i32, 0i32, PatchOptions { mode: .Destination, diffusion: 5u8, transparent: true }, mut up).is_ok()
+    up.release(mut arena)
+    pm.release_mask(mut arena)
+
+    // Red-eye v2: removes bright red pupil while preserving white specular catchlight.
+    sp.fill_rect(mut arena, IRect.new(28i32, 28i32, 9i32, 9i32), geom.Color.from_u8(230u8, 25u8, 25u8, 255u8))
+    sp.set_px(mut arena, 31i32, 31i32, 245u8, 245u8, 245u8, 255u8)
+    let ure = TileUndo.begin(sp)
+    let .Ok(rc) = red_eye_remove(mut arena, mut sp, 32.0f64, 32.0f64, 12.0f32, RedEyeOptions { pupil_size: 0.6f32, darken_amount: 0.6f32, preserve_specular: true }, mut ure) else {
+        assert false; return
+    }
+    assert rc > 20u64
+    let eye_px = sp.get_px(arena, 33i32, 33i32)
+    assert eye_px.0 < 60u8 && eye_px.3 == 255u8
+    assert sp.get_px(arena, 31i32, 31i32).0 == 245u8 // catchlight preserved!
+    ure.release(mut arena)
+
+    // TileSurfaceV2 Rgba16U offset_stats_fill_typed.
+    let s16 = TileSurfaceV2.new(mut arena, 4u64, 48u32, 48u32, .Rgba16U, .Straight)
+    let h16 = MaskSurface.new_in(mut arena, 5u64, 48u32, 48u32, 0u8)
+    for y in 0i32..48i32 {
+        for x in 0i32..48i32 {
+            if x >= 20i32 && x < 28i32 && y >= 20i32 && y < 28i32 {
+                let _ = v2_set_px_f32(mut s16, mut arena, x, y, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                h16.set(mut arena, x, y, 255u8)
+            } else {
+                let _ = v2_set_px_f32(mut s16, mut arena, x, y, 0.3f32, 0.6f32, 0.9f32, 1.0f32)
+            }
+        }
+    }
+    let tx16 = TileTxV2.begin(s16)
+    let no_excl: Option<MaskSurface> = .None
+    assert smart_fill_typed(mut arena, mut s16, h16, no_excl, OffsetFillOptions { search_radius: 24u32 }, mut tx16).is_ok()
+    let .Ok(p16) = v2_get_px_f32(s16, arena, 24i32, 24i32) else { assert false; return }
+    assert std.f32.abs(p16.0 - 0.3f32) < 0.01f32 && std.f32.abs(p16.2 - 0.9f32) < 0.01f32 && p16.3 > 0.99f32
+    tx16.release(mut arena)
+    h16.release_mask(mut arena)
+    s16.release_surface(mut arena)
+
+    sp.release_surface(mut arena)
+    s.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}
+
+test "retouch_v2: offset-stats determinism, gradient harmonization, NoValidSource, and typed patch/red-eye" {
+    let w: u32 = 48u32; let h: u32 = 48u32; let n = (w * h).to_u64()
+    let rgba = Vec.filled(n * 4u64, 1.0f32)
+    let hole = Vec.zeroed_u8(n)
+    let excl_none: [u8; 0] = []
+    // Smooth horizontal lighting gradient + corrupted center hole.
+    for y in 0u64..48u64 {
+        for x in 0u64..48u64 {
+            let i = y * 48u64 + x
+            let o = i * 4u64
+            let g = 0.2f32 + 0.6f32 * (x.to_f32() / 47.0f32)
+            if x >= 18u64 && x < 30u64 && y >= 18u64 && y < 30u64 {
+                hole[i] = 255u8
+                rgba[o] = 0.0f32; rgba[o + 1u64] = 0.0f32; rgba[o + 2u64] = 0.0f32
+            } else {
+                rgba[o] = g; rgba[o + 1u64] = g; rgba[o + 2u64] = g
+            }
+        }
+    }
+    let fopt = OffsetFillOptions { search_radius: 24u32, color_adapt: 1.0f32 }
+    let .Ok((o1, st1)) = offset_stats_fill_rgba(w, h, rgba.view_of(), hole.view_of(), excl_none, fopt, false) else {
+        assert false; return
+    }
+    let .Ok((o2, st2)) = offset_stats_fill_rgba(w, h, rgba.view_of(), hole.view_of(), excl_none, fopt, false) else {
+        assert false; return
+    }
+    assert o1 == o2 && st1 == st2 // 100% deterministic!
+    let mid = (24u64 * 48u64 + 24u64) * 4u64
+    let want = 0.2f32 + 0.6f32 * (24.0f32 / 47.0f32)
+    assert std.f32.abs(o1[mid] - want) < 0.03f32
+    for i in 0u64..o1.len() { assert std.f32.is_finite(o1[i]) }
+
+    // Excluding all non-hole pixels returns NoValidSource cleanly.
+    let excl_all = Vec.filled(n, 255u8)
+    assert offset_stats_fill_rgba(w, h, rgba.view_of(), hole.view_of(), excl_all.view_of(), fopt, false) is .Err(.NoValidSource)
+
+    // Typed patch_apply_typed (Rgba16F) and red_eye_remove_typed (Rgba32F) with zero leaks.
+    let arena = TileArena.new(32u64 * 1_048_576u64, 16u64 * 1_048_576u64)
+    let s16f = TileSurfaceV2.new(mut arena, 1u64, 48u32, 48u32, .Rgba16F, .Straight)
+    let pm = MaskSurface.new_in(mut arena, 2u64, 48u32, 48u32, 0u8)
+    for y in 0i32..48i32 {
+        for x in 0i32..48i32 {
+            let _ = v2_set_px_f32(mut s16f, mut arena, x, y, 1.5f32, 1.0f32, 0.5f32, 1.0f32)
+        }
+    }
+    for y in 20i32..28i32 {
+        for x in 20i32..28i32 {
+            pm.set(mut arena, x, y, 255u8)
+            let _ = v2_set_px_f32(mut s16f, mut arena, x, y, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        }
+    }
+    let txp = TileTxV2.begin(s16f)
+    assert patch_apply_typed(mut arena, mut s16f, pm, -12i32, 0i32, PatchOptions { mode: .Source }, mut txp).is_ok()
+    let .Ok(pp) = v2_get_px_f32(s16f, arena, 24i32, 24i32) else { assert false; return }
+    assert std.f32.abs(pp.0 - 1.5f32) < 0.02f32
+    txp.release(mut arena)
+    pm.release_mask(mut arena)
+    s16f.release_surface(mut arena)
+
+    let s32 = TileSurfaceV2.new(mut arena, 3u64, 32u32, 32u32, .Rgba32F, .Straight)
+    for y in 12i32..20i32 {
+        for x in 12i32..20i32 {
+            let _ = v2_set_px_f32(mut s32, mut arena, x, y, 0.9f32, 0.1f32, 0.1f32, 1.0f32)
+        }
+    }
+    let txr = TileTxV2.begin(s32)
+    let .Ok(rc) = red_eye_remove_typed(mut arena, mut s32, 16.0f64, 16.0f64, 10.0f32, RedEyeOptions {}, mut txr) else {
+        assert false; return
+    }
+    assert rc > 10u64
+    let .Ok(rp) = v2_get_px_f32(s32, arena, 16i32, 16i32) else { assert false; return }
+    assert rp.0 < 0.2f32 && std.f32.is_finite(rp.0)
+    txr.release(mut arena)
+    s32.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}

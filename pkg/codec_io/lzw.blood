@@ -1,0 +1,790 @@
+/// Streaming MSB-first LZW decoder and encoder for TIFF 6.0 (compression 5),
+/// PDF (ISO 32000-1 §7.4.4.2), and PS streams.
+///
+/// - Variable-width codes: `9..=12` bits (`CLEAR = 256`, `EOI = 257`,
+///   table bounded to `4096` entries, heap-allocated lazily to keep the
+///   wasm32 shadow stack small).
+/// - `early_change = 1` (TIFF 6.0 and PDF default): decoder widens at
+///   `next_code == 511 / 1023 / 2047`.
+/// - `early_change = 0` (PDF `/EarlyChange 0`): decoder widens at
+///   `next_code == 512 / 1024 / 2048`.
+/// - Optional `reverse_input_bytes` for legacy TIFF `FillOrder = 2`.
+/// - Never over-reads past the byte holding `EOI`; bounded by `max_out`,
+///   `max_codes`, and optional unbounded-stream `max_ratio` (`0` = disabled
+///   for known-size image strips/tiles).
+namespace codec_io
+
+pub const LZW_CLEAR: u32 = 256u32
+pub const LZW_EOI: u32 = 257u32
+pub const LZW_FIRST_CODE: u32 = 258u32
+pub const LZW_MAX_CODES_TABLE: u32 = 4096u32
+pub const LZW_MIN_BITS: u32 = 9u32
+pub const LZW_MAX_BITS: u32 = 12u32
+
+priv const LZW_NO_CODE: u32 = 0xFFFF_FFFFu32
+priv const LZW_ENC_HASH_SIZE: u64 = 8192u64
+priv const LZW_ENC_HASH_MASK: u64 = 8191u64
+
+/// Reverses the 8 bits within a single byte (for TIFF `FillOrder = 2`).
+@inline
+pub fn reverse_byte_bits(b: u8) -> u8 {
+    let x = b.to_u32()
+    let x1 = ((x & 0xF0u32) >> 4u32) | ((x & 0x0Fu32) << 4u32)
+    let x2 = ((x1 & 0xCCu32) >> 2u32) | ((x1 & 0x33u32) << 2u32)
+    let x3 = ((x2 & 0xAAu32) >> 1u32) | ((x2 & 0x55u32) << 1u32)
+    x3.to_u8()
+}
+
+@derive(Copy, Eq, Show)
+pub enum LzwError {
+    InvalidOptions
+    BadCode
+    Truncated
+    OutputTooLarge
+    CodeLimit
+    RatioExceeded
+    AlreadyFinished
+}
+
+pub fn LzwError.message(e: LzwError) -> str {
+    match e {
+        .InvalidOptions => "invalid LZW options (early_change must be 0 or 1)"
+        .BadCode => "corrupt LZW code out of dictionary range"
+        .Truncated => "truncated LZW stream (missing EOI)"
+        .OutputTooLarge => "LZW decoded output exceeds max_out"
+        .CodeLimit => "LZW stream exceeds max_codes limit"
+        .RatioExceeded => "LZW stream exceeds maximum expansion ratio"
+        .AlreadyFinished => "LZW encoder already finished"
+    }
+}
+
+/// Configuration for `LzwDecoder`.
+@derive(Copy, Eq, Show)
+pub struct LzwDecodeOptions {
+    pub early_change: u8 = 1u8
+    pub reverse_input_bytes: bool = false
+    /// Unpack variable-width codes LSB-first (legacy pre-TIFF-6.0 LZW).
+    pub lsb_first: bool = false
+    pub max_out: u64 = 67_108_864u64
+    pub max_codes: u64 = 67_108_864u64
+    pub max_ratio: u32 = 0u32 // 0 = disabled (use for known-size channels)
+    pub ratio_min_out: u64 = DEFAULT_RATIO_MIN_OUT
+}
+
+@inline
+pub fn LzwDecodeOptions.known_size(expected: u64, early_change: u8) -> LzwDecodeOptions {
+    LzwDecodeOptions {
+        early_change,
+        max_out: expected,
+        max_ratio: 0u32,
+    }
+}
+
+@inline
+pub fn LzwDecodeOptions.unbounded(max_out: u64, max_ratio: u32, early_change: u8) -> LzwDecodeOptions {
+    LzwDecodeOptions {
+        early_change,
+        max_out,
+        max_ratio,
+    }
+}
+
+/// Streaming, bounded MSB-first LZW decoder.
+pub struct LzwDecoder {
+    priv opts: LzwDecodeOptions
+    priv bit_buf: u32
+    priv bit_cnt: u32
+    priv code_bits: u32
+    priv next_code: u32
+    priv old_code: u32
+    priv prefix: Vec<u16>     // 4096 entries (lazy)
+    priv suffix: Vec<u8>      // 4096 entries (lazy)
+    priv first_byte: Vec<u8>  // 4096 entries (lazy)
+    priv stack: Vec<u8>       // 4096 entries (lazy), reversed decoded bytes
+    priv stack_len: u64
+    priv total_in: u64
+    priv total_out: u64
+    priv codes_seen: u64
+    priv finished: bool
+    priv err: Option<LzwError>
+}
+
+@inline
+pub fn LzwDecoder.new() -> LzwDecoder {
+    LzwDecoder.with_options(LzwDecodeOptions {})
+}
+
+pub fn LzwDecoder.with_options(options: LzwDecodeOptions) -> LzwDecoder {
+    let init_err: Option<LzwError> = if options.early_change > 1u8 { .Some(.InvalidOptions) } else { .None }
+    LzwDecoder {
+        opts: options,
+        bit_buf: 0u32,
+        bit_cnt: 0u32,
+        code_bits: LZW_MIN_BITS,
+        next_code: LZW_FIRST_CODE,
+        old_code: LZW_NO_CODE,
+        prefix: [],
+        suffix: [],
+        first_byte: [],
+        stack: [],
+        stack_len: 0u64,
+        total_in: 0u64,
+        total_out: 0u64,
+        codes_seen: 0u64,
+        finished: false,
+        err: init_err,
+    }
+}
+
+@inline
+pub fn LzwDecoder.is_finished(d: LzwDecoder) -> bool { d.finished }
+
+@inline
+pub fn LzwDecoder.has_pending_output(d: LzwDecoder) -> bool { d.stack_len > 0u64 }
+
+@inline
+pub fn LzwDecoder.bytes_in(d: LzwDecoder) -> u64 { d.total_in }
+
+@inline
+pub fn LzwDecoder.bytes_out(d: LzwDecoder) -> u64 { d.total_out }
+
+@inline
+pub fn LzwDecoder.codes_read(d: LzwDecoder) -> u64 { d.codes_seen }
+
+/// Resets decoder state while retaining allocated dictionary buffers.
+pub fn LzwDecoder.reset(mut d: LzwDecoder) {
+    d.bit_buf = 0u32
+    d.bit_cnt = 0u32
+    d.code_bits = LZW_MIN_BITS
+    d.next_code = LZW_FIRST_CODE
+    d.old_code = LZW_NO_CODE
+    d.stack_len = 0u64
+    d.total_in = 0u64
+    d.total_out = 0u64
+    d.codes_seen = 0u64
+    d.finished = false
+    d.err = if d.opts.early_change > 1u8 { .Some(.InvalidOptions) } else { .None }
+}
+
+priv fn lzw_ensure_tables(mut d: LzwDecoder) {
+    if d.prefix.len() == 4096u64 { return }
+    d.prefix = Vec.with_capacity(4096u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        d.prefix.push(0u16)
+        i += 1u64
+    }
+    d.suffix = Vec.zeroed_u8(4096u64)
+    d.first_byte = Vec.zeroed_u8(4096u64)
+    d.stack = Vec.zeroed_u8(4096u64)
+    i = 0u64
+    while i < 256u64 {
+        d.suffix[i] = i.to_u8()
+        d.first_byte[i] = i.to_u8()
+        i += 1u64
+    }
+}
+
+@inline
+priv fn lzw_fail(mut d: LzwDecoder, e: LzwError) -> Result<(u64, u64), LzwError> {
+    d.err = .Some(e)
+    .Err(e)
+}
+
+/// Feeds `chunk`, appending at most `max_step_out` decoded bytes to `out`.
+/// Returns `(consumed, produced)`. Stops at the exact byte containing `EOI`.
+pub fn LzwDecoder.push_bounded(
+    mut d: LzwDecoder,
+    chunk: [u8],
+    max_step_out: u64,
+    mut out: Vec<u8>,
+) -> Result<(u64, u64), LzwError> {
+    match d.err {
+        .Some(e) => return .Err(e)
+        .None => {}
+    }
+    let ci: u64 = 0u64
+    let produced: u64 = 0u64
+    let clen = chunk.len()
+
+    while true {
+        // 1. Drain any pending reversed bytes from the previously decoded code.
+        if d.stack_len > 0u64 {
+            if produced >= max_step_out { break }
+            let room = max_step_out - produced
+            let take = if d.stack_len < room { d.stack_len } else { room }
+            if take > d.opts.max_out - d.total_out {
+                return lzw_fail(mut d, .OutputTooLarge)
+            }
+            let k: u64 = 0u64
+            while k < take {
+                d.stack_len -= 1u64
+                out.push_byte(d.stack[d.stack_len])
+                k += 1u64
+            }
+            d.total_out += take
+            produced += take
+            if exceeds_inflate_ratio(d.total_in, d.total_out, d.opts.max_ratio, d.opts.ratio_min_out) {
+                return lzw_fail(mut d, .RatioExceeded)
+            }
+            if d.stack_len > 0u64 { break }
+        }
+
+        if d.finished { break }
+
+        // 2. Pull bytes only until `bit_cnt >= code_bits` (no over-read).
+        while d.bit_cnt < d.code_bits {
+            if ci >= clen {
+                return .Ok((ci, produced))
+            }
+            let raw_b = chunk[ci]
+            let b = if d.opts.reverse_input_bytes { reverse_byte_bits(raw_b) } else { raw_b }
+            ci += 1u64
+            d.total_in += 1u64
+            // bit_cnt <= 11 before insert, so both MSB-first and LSB-first fit in u32.
+            if d.opts.lsb_first {
+                d.bit_buf = d.bit_buf | (b.to_u32() << d.bit_cnt)
+            } else {
+                d.bit_buf = (d.bit_buf << 8u32) | b.to_u32()
+            }
+            d.bit_cnt += 8u32
+        }
+
+        if d.codes_seen >= d.opts.max_codes {
+            return lzw_fail(mut d, .CodeLimit)
+        }
+        d.codes_seen += 1u64
+
+        let shift = d.bit_cnt - d.code_bits
+        let mask = (1u32 << d.code_bits) - 1u32
+        let code = if d.opts.lsb_first {
+            let c = d.bit_buf & mask
+            d.bit_buf = d.bit_buf >> d.code_bits
+            c
+        } else {
+            let c = (d.bit_buf >> shift) & mask
+            d.bit_buf = if shift == 0u32 { 0u32 } else { d.bit_buf & ((1u32 << shift) - 1u32) }
+            c
+        }
+        d.bit_cnt = shift
+
+        if code == LZW_CLEAR {
+            d.code_bits = LZW_MIN_BITS
+            d.next_code = LZW_FIRST_CODE
+            d.old_code = LZW_NO_CODE
+            continue
+        }
+        if code == LZW_EOI {
+            d.finished = true
+            break
+        }
+
+        lzw_ensure_tables(mut d)
+
+        if d.old_code == LZW_NO_CODE {
+            if code >= 256u32 {
+                return lzw_fail(mut d, .BadCode)
+            }
+            if d.total_out >= d.opts.max_out {
+                return lzw_fail(mut d, .OutputTooLarge)
+            }
+            d.stack[0u64] = code.to_u8()
+            d.stack_len = 1u64
+            d.old_code = code
+            continue
+        }
+
+        // Expand `code` in reverse into `d.stack`.
+        let sp: u64 = 0u64
+        let cur: u32 = 0u32
+        let first_ch: u8 = 0u8
+        if code < d.next_code {
+            cur = code
+            first_ch = d.first_byte[code.to_u64()]
+        } else if code == d.next_code {
+            // Classic KwKwK case: old_string + first_byte(old_string).
+            first_ch = d.first_byte[d.old_code.to_u64()]
+            d.stack[0u64] = first_ch
+            sp = 1u64
+            cur = d.old_code
+        } else {
+            return lzw_fail(mut d, .BadCode)
+        }
+
+        while cur >= 256u32 {
+            if sp >= 4095u64 || cur >= d.next_code {
+                return lzw_fail(mut d, .BadCode)
+            }
+            let cu = cur.to_u64()
+            d.stack[sp] = d.suffix[cu]
+            sp += 1u64
+            cur = d.prefix[cu].to_u32()
+        }
+        if sp >= 4096u64 {
+            return lzw_fail(mut d, .BadCode)
+        }
+        d.stack[sp] = cur.to_u8()
+        sp += 1u64
+
+        // Check total output cap immediately (even when produced == max_step_out).
+        if sp > d.opts.max_out - d.total_out {
+            return lzw_fail(mut d, .OutputTooLarge)
+        }
+        if exceeds_inflate_ratio(d.total_in, d.total_out + sp, d.opts.max_ratio, d.opts.ratio_min_out) {
+            return lzw_fail(mut d, .RatioExceeded)
+        }
+        d.stack_len = sp
+
+        // Append new dictionary entry `old_code + first_ch` if space remains.
+        if d.next_code < LZW_MAX_CODES_TABLE {
+            let nc = d.next_code.to_u64()
+            d.prefix[nc] = d.old_code.to_u16()
+            d.suffix[nc] = first_ch
+            d.first_byte[nc] = d.first_byte[d.old_code.to_u64()]
+            d.next_code += 1u32
+            let thresh = (1u32 << d.code_bits) - d.opts.early_change.to_u32()
+            if d.code_bits < LZW_MAX_BITS && d.next_code >= thresh {
+                d.code_bits += 1u32
+            }
+        }
+        d.old_code = code
+    }
+
+    .Ok((ci, produced))
+}
+
+/// Checks that `EOI` was reached and all decoded bytes were drained.
+pub fn LzwDecoder.finish(d: LzwDecoder) -> Result<(), LzwError> {
+    match d.err {
+        .Some(e) => .Err(e)
+        .None => {
+            if d.finished && d.stack_len == 0u64 { .Ok(()) } else { .Err(.Truncated) }
+        }
+    }
+}
+
+/// One-shot bounded LZW decode. When `require_eoi` is `false`, allows streams
+/// that stop cleanly at EOF without an explicit `EOI` code (some legacy PDFs).
+pub fn lzw_decode_bounded(src: [u8], options: LzwDecodeOptions, require_eoi: bool) -> Result<Vec<u8>, LzwError> {
+    let d = LzwDecoder.with_options(options)
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    while pos < src.len() || d.has_pending_output() {
+        let (used, prod) = match d.push_bounded(src[pos..src.len()], 65_536u64, mut out) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        pos += used
+        if d.is_finished() && !d.has_pending_output() { break }
+        if used == 0u64 && prod == 0u64 { break }
+    }
+    if require_eoi {
+        match d.finish() {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(move out)
+}
+
+/// One-shot LZW decode for a known-size strip/tile (no ratio cap).
+pub fn lzw_decode_exact(src: [u8], expected: u64, early_change: u8) -> Result<Vec<u8>, LzwError> {
+    let opts = LzwDecodeOptions.known_size(expected, early_change)
+    let out = match lzw_decode_bounded(src, opts, true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if out.len() != expected {
+        return .Err(.Truncated)
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming LzwEncoder
+// ---------------------------------------------------------------------------
+
+/// Streaming MSB-first LZW encoder (9..12-bit codes, `early_change` 0 or 1).
+pub struct LzwEncoder {
+    priv early_change: u8
+    priv bit_buf: u32
+    priv bit_cnt: u32
+    priv code_bits: u32
+    priv next_code: u32
+    priv cur_code: u32
+    priv started: bool
+    priv finished: bool
+    priv hash_keys: Vec<u32>  // (prefix << 8) | byte, or 0xFFFF_FFFF
+    priv hash_vals: Vec<u16>
+}
+
+@inline
+pub fn LzwEncoder.new() -> LzwEncoder {
+    LzwEncoder.with_early_change(1u8)
+}
+
+pub fn LzwEncoder.with_early_change(early_change: u8) -> LzwEncoder {
+    LzwEncoder {
+        early_change,
+        bit_buf: 0u32,
+        bit_cnt: 0u32,
+        code_bits: LZW_MIN_BITS,
+        next_code: LZW_FIRST_CODE,
+        cur_code: LZW_NO_CODE,
+        started: false,
+        finished: false,
+        hash_keys: [],
+        hash_vals: [],
+    }
+}
+
+priv fn lzw_enc_reset_table(mut e: LzwEncoder) {
+    if e.hash_keys.len() != LZW_ENC_HASH_SIZE {
+        e.hash_keys = Vec.with_capacity(LZW_ENC_HASH_SIZE)
+        e.hash_vals = Vec.with_capacity(LZW_ENC_HASH_SIZE)
+        let i: u64 = 0u64
+        while i < LZW_ENC_HASH_SIZE {
+            e.hash_keys.push(LZW_NO_CODE)
+            e.hash_vals.push(0u16)
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < LZW_ENC_HASH_SIZE {
+            e.hash_keys[i] = LZW_NO_CODE
+            i += 1u64
+        }
+    }
+    e.next_code = LZW_FIRST_CODE
+    e.code_bits = LZW_MIN_BITS
+}
+
+@inline
+priv fn lzw_enc_emit(mut e: LzwEncoder, code: u32, mut out: Vec<u8>) {
+    // bit_cnt <= 7, code_bits <= 12 -> total <= 19 bits, fits in u32.
+    e.bit_buf = (e.bit_buf << e.code_bits) | code
+    e.bit_cnt += e.code_bits
+    while e.bit_cnt >= 8u32 {
+        e.bit_cnt -= 8u32
+        out.push_byte(((e.bit_buf >> e.bit_cnt) & 0xFFu32).to_u8())
+    }
+    e.bit_buf = if e.bit_cnt == 0u32 { 0u32 } else { e.bit_buf & ((1u32 << e.bit_cnt) - 1u32) }
+}
+
+@inline
+@overflow(wrap)
+priv fn lzw_enc_hash(key: u32) -> u64 {
+    ((key * 2_654_435_761u32) >> 19u32).to_u64() & LZW_ENC_HASH_MASK
+}
+
+@inline
+priv fn lzw_enc_maybe_widen(mut e: LzwEncoder, next_after: u32) {
+    if e.code_bits >= LZW_MAX_BITS { return }
+    let thresh = (1u32 << e.code_bits) + (if e.early_change == 0u8 { 1u32 } else { 0u32 })
+    if next_after >= thresh {
+        e.code_bits += 1u32
+    }
+}
+
+/// Compresses `data`, appending completed output bytes to `out`.
+pub fn LzwEncoder.push(mut e: LzwEncoder, data: [u8], mut out: Vec<u8>) -> Result<u64, LzwError> {
+    if e.early_change > 1u8 { return .Err(.InvalidOptions) }
+    if e.finished { return .Err(.AlreadyFinished) }
+    let base = out.len()
+    if !e.started {
+        lzw_enc_reset_table(mut e)
+        lzw_enc_emit(mut e, LZW_CLEAR, mut out)
+        e.started = true
+    }
+    let max_insert: u32 = if e.early_change == 1u8 { 4094u32 } else { 4095u32 }
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b = data[i].to_u32()
+        i += 1u64
+        if e.cur_code == LZW_NO_CODE {
+            e.cur_code = b
+            continue
+        }
+        let key = (e.cur_code << 8u32) | b
+        let slot = lzw_enc_hash(key)
+        let found: u32 = LZW_NO_CODE
+        while true {
+            let hk = e.hash_keys[slot]
+            if hk == key {
+                found = e.hash_vals[slot].to_u32()
+                break
+            }
+            if hk == LZW_NO_CODE { break }
+            slot = (slot + 1u64) & LZW_ENC_HASH_MASK
+        }
+        if found != LZW_NO_CODE {
+            e.cur_code = found
+        } else {
+            lzw_enc_emit(mut e, e.cur_code, mut out)
+            if e.next_code < max_insert {
+                e.hash_keys[slot] = key
+                e.hash_vals[slot] = e.next_code.to_u16()
+                e.next_code += 1u32
+                lzw_enc_maybe_widen(mut e, e.next_code)
+            } else {
+                lzw_enc_emit(mut e, LZW_CLEAR, mut out)
+                lzw_enc_reset_table(mut e)
+            }
+            e.cur_code = b
+        }
+    }
+    .Ok(out.len() - base)
+}
+
+/// Flushes the final pending code, emits `EOI` at the exact bit width the
+/// decoder expects, and pads the trailing byte with zero bits.
+pub fn LzwEncoder.finish(mut e: LzwEncoder, mut out: Vec<u8>) -> Result<u64, LzwError> {
+    if e.early_change > 1u8 { return .Err(.InvalidOptions) }
+    if e.finished { return .Err(.AlreadyFinished) }
+    let base = out.len()
+    if !e.started {
+        e.code_bits = LZW_MIN_BITS
+        lzw_enc_emit(mut e, LZW_CLEAR, mut out)
+        e.started = true
+    }
+    if e.cur_code != LZW_NO_CODE {
+        lzw_enc_emit(mut e, e.cur_code, mut out)
+        // Mirror the decoder adding an entry when it reads this final code.
+        lzw_enc_maybe_widen(mut e, e.next_code + 1u32)
+        e.cur_code = LZW_NO_CODE
+    }
+    lzw_enc_emit(mut e, LZW_EOI, mut out)
+    if e.bit_cnt > 0u32 {
+        out.push_byte(((e.bit_buf << (8u32 - e.bit_cnt)) & 0xFFu32).to_u8())
+        e.bit_buf = 0u32
+        e.bit_cnt = 0u32
+    }
+    e.finished = true
+    .Ok(out.len() - base)
+}
+
+/// One-shot MSB-first LZW encode.
+pub fn lzw_encode(data: [u8], early_change: u8) -> Result<Vec<u8>, LzwError> {
+    let e = LzwEncoder.with_early_change(early_change)
+    let out: Vec<u8> = []
+    match e.push(data, mut out) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(err)
+    }
+    match e.finish(mut out) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(err)
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn lzw_test_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+test "codec_io.lzw TIFF 6.0 vector, early_change 0/1 boundaries, and 1-byte streaming" {
+    // TIFF 6.0 spec p. 58-59 example: [7, 7, 7, 8, 8, 7, 7, 6, 6]
+    // Codes (9-bit MSB-first): 256, 7, 258, 8, 8, 258, 6, 6, 257.
+    let sample: [u8; 9] = [7, 7, 7, 8, 8, 7, 7, 6, 6]
+    let .Ok(enc_s) = lzw_encode(sample, 1u8) else { assert false; return }
+    assert lzw_decode_exact(enc_s.view_of(), 9u64, 1u8).is_ok()
+    // Hand-packed 9-bit codes: 256, 7, 258, 8, 8, 258, 6, 6, 257 (81 bits -> 11 bytes).
+    let expected_codes: [u32; 9] = [256, 7, 258, 8, 8, 258, 6, 6, 257]
+    let packed: Vec<u8> = []
+    let bb: u32 = 0u32
+    let bc: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < 9u64 {
+        bb = (bb << 9u32) | expected_codes[ci]
+        bc += 9u32
+        while bc >= 8u32 {
+            bc -= 8u32
+            packed.push_byte(((bb >> bc) & 0xFFu32).to_u8())
+        }
+        bb = if bc == 0u32 { 0u32 } else { bb & ((1u32 << bc) - 1u32) }
+        ci += 1u64
+    }
+    if bc > 0u32 { packed.push_byte(((bb << (8u32 - bc)) & 0xFFu32).to_u8()) }
+    assert enc_s.view_of() == packed.view_of()
+    let .Ok(dec_s) = lzw_decode_exact(packed.view_of(), 9u64, 1u8) else { assert false; return }
+    assert dec_s.view_of() == sample
+
+    // FillOrder=2 (bit-reversed bytes).
+    let rev: Vec<u8> = []
+    let ri: u64 = 0u64
+    while ri < packed.len() { rev.push_byte(reverse_byte_bits(packed[ri])); ri += 1u64 }
+    let ropts = LzwDecodeOptions { early_change: 1u8, reverse_input_bytes: true, max_out: 9u64 }
+    let .Ok(dec_rev) = lzw_decode_bounded(rev.view_of(), ropts, true) else { assert false; return }
+    assert dec_rev.view_of() == sample
+
+    // Empty input.
+    let .Ok(enc_e) = lzw_encode([], 1u8) else { assert false; return }
+    let .Ok(dec_e) = lzw_decode_exact(enc_e.view_of(), 0u64, 1u8) else { assert false; return }
+    assert dec_e.is_empty()
+
+    // Code-width transition boundaries (511/512, 1023/1024, 2047/2048, and table reset > 4096)
+    // tested for both early_change = 0 and early_change = 1, including exact EOF on boundary.
+    let lens: [u64; 14] = [1, 2, 252, 253, 254, 255, 256, 765, 766, 767, 1789, 1790, 1791, 9000]
+    let ec: u8 = 0u8
+    while ec <= 1u8 {
+        let li: u64 = 0u64
+        while li < lens.len() {
+            let n = lens[li]
+            let data: Vec<u8> = Vec.with_capacity_u8(n)
+            let rng: u64 = 0x1234_5678_9ABC_DEF0u64 ^ (n + ec.to_u64() * 997u64)
+            let k: u64 = 0u64
+            while k < n {
+                // Mix incompressible and repetitive bytes to exercise both widening and KwKwK.
+                let v = if n < 2000u64 {
+                    (lzw_test_rng(mut rng) & 0xFFu64).to_u8()
+                } else {
+                    (lzw_test_rng(mut rng) & 0x1Fu64).to_u8()
+                }
+                data.push_byte(v)
+                k += 1u64
+            }
+            let .Ok(enc) = lzw_encode(data.view_of(), ec) else { assert false; return }
+            let .Ok(dec) = lzw_decode_exact(enc.view_of(), n, ec) else { assert false; return }
+            assert dec.view_of() == data.view_of()
+            li += 1u64
+        }
+        ec += 1u8
+    }
+
+    // Also test a long KwKwK-heavy run (all 'A's) with 1-byte-in, 1-byte-out streaming
+    // and trailing garbage after EOI (must NOT be consumed!).
+    let run: Vec<u8> = []
+    run.resize_u8(600u64, 'A')
+    let .Ok(enc_r) = lzw_encode(run.view_of(), 1u8) else { assert false; return }
+    let exact_len = enc_r.len()
+    enc_r.push_byte(0xDEu8); enc_r.push_byte(0xADu8)
+    let d = LzwDecoder.with_options(LzwDecodeOptions.known_size(600u64, 1u8))
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    while !d.is_finished() || d.has_pending_output() {
+        let end = if pos < enc_r.len() { pos + 1u64 } else { pos }
+        let .Ok((used, _prod)) = d.push_bounded(enc_r.view_range(pos, end), 1u64, mut out) else {
+            assert false; return
+        }
+        pos += used
+    }
+    assert d.finish() is .Ok(())
+    assert pos == exact_len
+    assert out.view_of() == run.view_of()
+
+    // Legacy LSB-first packing (9-bit codes + early_change = 0, no over-read past EOI).
+    let lsb_packed: Vec<u8> = []
+    let lbb: u32 = 0u32
+    let lbc: u32 = 0u32
+    for li in 0u64..9u64 {
+        lbb = lbb | (expected_codes[li] << lbc)
+        lbc += 9u32
+        while lbc >= 8u32 {
+            lsb_packed.push_byte((lbb & 0xFFu32).to_u8())
+            lbb = lbb >> 8u32
+            lbc -= 8u32
+        }
+    }
+    if lbc > 0u32 { lsb_packed.push_byte((lbb & 0xFFu32).to_u8()) }
+    assert lsb_packed[0u64] == 0x00u8 && (lsb_packed[1u64] & 0x01u8) == 0x01u8
+    let lsb_len = lsb_packed.len()
+    lsb_packed.push_byte(0xEEu8)
+    let ld = LzwDecoder.with_options(LzwDecodeOptions { early_change: 0u8, lsb_first: true, max_out: 9u64 })
+    let lout: Vec<u8> = []
+    let .Ok((lused, _)) = ld.push_bounded(lsb_packed.view_of(), 64u64, mut lout) else { assert false; return }
+    assert ld.finish() is .Ok(()) && lused == lsb_len && lout.view_of() == sample
+
+    // LSB-first 9 -> 10-bit widening at next_code == 512 (early_change = 0).
+    let lsb_w: Vec<u8> = []
+    let want_w: Vec<u8> = []
+    lbb = 0u32; lbc = 0u32
+    let cw: u32 = 9u32
+    let nc: u32 = LZW_FIRST_CODE
+    // Emit CLEAR, then 260 distinct-ish literal bytes, then code 512 (10-bit), then EOI.
+    let wcodes: Vec<(u32, u32)> = [(LZW_CLEAR, 9u32)]
+    for wi in 0u32..260u32 {
+        let lit = (wi * 7u32) & 0xFFu32
+        wcodes.push((lit, cw))
+        want_w.push_byte(lit.to_u8())
+        if wi > 0u32 {
+            nc += 1u32
+            if cw < 12u32 && nc >= (1u32 << cw) { cw += 1u32 }
+        }
+    }
+    assert cw == 10u32
+    // Entry 512 was added when wi == 255: (lit(254), lit(255)).
+    wcodes.push((512u32, cw))
+    want_w.push_byte(((254u32 * 7u32) & 0xFFu32).to_u8())
+    want_w.push_byte(((255u32 * 7u32) & 0xFFu32).to_u8())
+    wcodes.push((LZW_EOI, cw))
+    for wi in 0u64..wcodes.len() {
+        let (c, bits) = wcodes[wi]
+        lbb = lbb | (c << lbc)
+        lbc += bits
+        while lbc >= 8u32 {
+            lsb_w.push_byte((lbb & 0xFFu32).to_u8())
+            lbb = lbb >> 8u32
+            lbc -= 8u32
+        }
+    }
+    if lbc > 0u32 { lsb_w.push_byte((lbb & 0xFFu32).to_u8()) }
+    let .Ok(wdec) = lzw_decode_bounded(lsb_w.view_of(), LzwDecodeOptions { early_change: 0u8, lsb_first: true, max_out: want_w.len() }, true) else {
+        assert false; return
+    }
+    assert wdec.view_of() == want_w.view_of()
+}
+
+test "codec_io.lzw bomb caps, corrupt codes, and deterministic fuzz" {
+    // Bomb cap: 20000 zeros compresses tiny; reject when max_out is smaller,
+    // and reject on max_codes and max_ratio (when ratio_min_out is small).
+    let zeros = Vec.zeroed_u8(20_000u64)
+    let .Ok(zenc) = lzw_encode(zeros.view_of(), 1u8) else { assert false; return }
+    assert zenc.len() < 1000u64
+    assert lzw_decode_exact(zenc.view_of(), 19_999u64, 1u8) is .Err(.OutputTooLarge)
+    let copts = LzwDecodeOptions { early_change: 1u8, max_out: 20_000u64, max_codes: 10u64 }
+    assert lzw_decode_bounded(zenc.view_of(), copts, true) is .Err(.CodeLimit)
+    let ropts = LzwDecodeOptions { early_change: 1u8, max_out: 20_000u64, max_ratio: 4u32, ratio_min_out: 1024u64 }
+    assert lzw_decode_bounded(zenc.view_of(), ropts, true) is .Err(.RatioExceeded)
+    // Known-size (max_ratio = 0) accepts the high-ratio zero run!
+    assert lzw_decode_exact(zenc.view_of(), 20_000u64, 1u8) is .Ok(_)
+
+    // Invalid early_change and corrupt first code (300 > 255 after CLEAR).
+    assert lzw_encode([1u8], 2u8) is .Err(.InvalidOptions)
+    assert lzw_decode_exact([0x80u8, 0x00u8], 1u64, 2u8) is .Err(.InvalidOptions)
+    // 9-bit 256 (100000000) then 9-bit 300 (100101100): 0x80, 0x4B, 0x00
+    assert lzw_decode_bounded([0x80u8, 0x4Bu8, 0x00u8], LzwDecodeOptions {}, true) is .Err(.BadCode)
+    // Truncated stream (only CLEAR).
+    assert lzw_decode_bounded([0x80u8, 0x00u8], LzwDecodeOptions {}, true) is .Err(.Truncated)
+
+    // Deterministic mutation fuzz: 0 traps.
+    let rng: u64 = 0xCAFE_BABE_1337_0001u64
+    let iter: u64 = 0u64
+    while iter < 120u64 {
+        let mut_buf: Vec<u8> = []
+        mut_buf.push_bytes(zenc.view_of())
+        let flips = (lzw_test_rng(mut rng) % 6u64) + 1u64
+        let f: u64 = 0u64
+        while f < flips {
+            let idx = lzw_test_rng(mut rng) % mut_buf.len()
+            mut_buf[idx] = mut_buf[idx] ^ (lzw_test_rng(mut rng) & 0xFFu64).to_u8()
+            f += 1u64
+        }
+        let trunc = lzw_test_rng(mut rng) % (mut_buf.len() + 1u64)
+        let fopts = LzwDecodeOptions {
+            early_change: (iter & 1u64).to_u8(),
+            reverse_input_bytes: (iter & 2u64) != 0u64,
+            max_out: 4096u64,
+            max_codes: 512u64,
+        }
+        let _ = lzw_decode_bounded(mut_buf.view_range(0u64, trunc), fopts, true)
+        iter += 1u64
+    }
+}

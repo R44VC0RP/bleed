@@ -1,10 +1,17 @@
 // GTK 3 is optional. Resolve the native dialog and clipboard API at runtime
 // so an offscreen renderer needs neither a display nor a desktop toolkit.
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "os_abi.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 
 typedef struct List { char *path; struct List *next; } List;
 typedef struct { char *name; unsigned flags, info; } Target;
@@ -232,3 +239,126 @@ uint32_t bd_os_titlebar_poll(uint64_t ui_host, float *out, size_t cap) {
 void bd_os_titlebar_action(uint64_t ui_host) { (void)ui_host; }
 
 int32_t bd_os_next_open_path(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+
+uint32_t bd_os_menu_set(const uint8_t *json, size_t n) { (void)json; (void)n; return 0u; }
+
+uint32_t bd_os_menu_next(void) { return 0u; }
+
+int32_t bd_os_confirm_handoff(const uint8_t *name, size_t n) { (void)name; (void)n; return -1; }
+
+static uint64_t mul_sat_u64(uint64_t a, uint64_t b) {
+    if (a == 0u || b == 0u) return 0u;
+    if (a > UINT64_MAX / b) return UINT64_MAX;
+    return a * b;
+}
+
+static uint64_t add_sat_u64(uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static int parse_proc_kib(const char *line, const char *key, size_t klen, uint64_t *out_bytes) {
+    if (strncmp(line, key, klen) != 0) return 0;
+    const char *p = line + klen;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long kib = strtoull(p, &end, 10);
+    if (end == p || errno == ERANGE) return 0;
+    *out_bytes = mul_sat_u64((uint64_t)kib, 1024uLL);
+    return 1;
+}
+
+uint32_t bd_os_mem_info(uint64_t *total_out, uint64_t *avail_out, uint64_t *rss_out) {
+    if (total_out) *total_out = 0u;
+    if (avail_out) *avail_out = 0u;
+    if (rss_out) *rss_out = 0u;
+
+    uint64_t total = 0u, avail = 0u, mem_free = 0u, buffers = 0u, cached = 0u;
+    int have_total = 0, have_avail = 0, have_free = 0;
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (fp) {
+        char line[256];
+        while (fgets(line, (int)sizeof(line), fp)) {
+            if (!have_total && parse_proc_kib(line, "MemTotal:", 9u, &total)) {
+                have_total = 1;
+            } else if (!have_avail && parse_proc_kib(line, "MemAvailable:", 13u, &avail)) {
+                have_avail = 1;
+            } else if (!have_free && parse_proc_kib(line, "MemFree:", 8u, &mem_free)) {
+                have_free = 1;
+            } else if (parse_proc_kib(line, "Buffers:", 8u, &buffers)) {
+                /* captured */
+            } else if (parse_proc_kib(line, "Cached:", 7u, &cached)) {
+                /* captured */
+            }
+            if (have_total && have_avail) break;
+        }
+        fclose(fp);
+    }
+    if (!have_avail && have_free) {
+        avail = add_sat_u64(mem_free, add_sat_u64(buffers, cached));
+        have_avail = 1;
+    }
+    if (!have_total || !have_avail) {
+        long page_sz = sysconf(_SC_PAGESIZE);
+        if (page_sz > 0) {
+#ifdef _SC_PHYS_PAGES
+            if (!have_total) {
+                long pages = sysconf(_SC_PHYS_PAGES);
+                if (pages > 0) {
+                    total = mul_sat_u64((uint64_t)pages, (uint64_t)page_sz);
+                    have_total = 1;
+                }
+            }
+#endif
+#ifdef _SC_AVPHYS_PAGES
+            if (!have_avail) {
+                long apages = sysconf(_SC_AVPHYS_PAGES);
+                if (apages > 0) {
+                    avail = mul_sat_u64((uint64_t)apages, (uint64_t)page_sz);
+                    have_avail = 1;
+                }
+            }
+#endif
+        }
+    }
+    if (!have_total || total == 0u) return 0u;
+    if (avail > total) avail = total;
+
+    uint64_t rss = 0u;
+    FILE *sfp = fopen("/proc/self/status", "r");
+    if (sfp) {
+        char line[256];
+        while (fgets(line, (int)sizeof(line), sfp)) {
+            if (parse_proc_kib(line, "VmRSS:", 6u, &rss)) break;
+        }
+        fclose(sfp);
+    }
+
+    if (total_out) *total_out = total;
+    if (avail_out) *avail_out = avail;
+    if (rss_out) *rss_out = rss;
+    return 1u;
+}
+
+uint32_t bd_os_disk_free(const uint8_t *path, size_t n, uint64_t *free_out, uint64_t *total_out) {
+    if (free_out) *free_out = 0u;
+    if (total_out) *total_out = 0u;
+    if (!path || n == 0u || n > 32768u || memchr(path, 0, n) != NULL) return 0u;
+
+    char *cpath = (char *)malloc(n + 1u);
+    if (!cpath) return 0u;
+    memcpy(cpath, path, n);
+    cpath[n] = '\0';
+
+    struct statvfs st;
+    int rc = statvfs(cpath, &st);
+    free(cpath);
+    if (rc != 0) return 0u;
+
+    uint64_t unit = st.f_frsize ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+    if (unit == 0u) return 0u;
+    if (free_out) *free_out = mul_sat_u64((uint64_t)st.f_bavail, unit);
+    if (total_out) *total_out = mul_sat_u64((uint64_t)st.f_blocks, unit);
+    return 1u;
+}

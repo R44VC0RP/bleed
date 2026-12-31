@@ -489,6 +489,57 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
   return { apply, nodes };
 }
 
+export const MAX_FRAME_BYTES = 4 * 1024 * 1024;        // 4 MiB inbound/outbound frame cap
+export const SHRINK_TARGET_BYTES = 4 * 1024 * 1024;    // 4 MiB post-spike buffer target
+export const SHRINK_THRESHOLD_BYTES = 8 * 1024 * 1024; // shrink when cap > 8 MiB
+export const SHRINK_IDLE_FRAMES = 60;
+
+export function readLastTrap(ex) {
+  const info = { kind: 0, expr_id: 0, fn_id: 0, fn_name: "", heap_bytes: 0 };
+  try {
+    const buf = ex?.memory?.buffer;
+    if (!buf) return info;
+    info.heap_bytes = buf.byteLength;
+    if (typeof ex.__blood_last_trap_ptr !== "function") return info;
+    const ptr = ex.__blood_last_trap_ptr() >>> 0;
+    if (!ptr || ptr + 16 > buf.byteLength) return info;
+    const dv = new DataView(buf, ptr, 16);
+    info.kind = dv.getInt32(0, true);
+    info.expr_id = dv.getInt32(4, true);
+    const fnPtrOrId = dv.getUint32(8, true);
+    const fnLen = dv.getInt32(12, true);
+    if (fnLen > 0 && fnLen < 512 && fnPtrOrId > 0 && fnPtrOrId + fnLen <= buf.byteLength) {
+      info.fn_name = td.decode(new Uint8Array(buf, fnPtrOrId, fnLen));
+    } else {
+      info.fn_id = fnPtrOrId;
+    }
+  } catch {}
+  return info;
+}
+
+function makeOomError(dir, bytes) {
+  const err = new Error(`blood-dom: ${dir} blood_alloc failed (returned 0) for ${bytes} bytes`);
+  err.code = "OOM";
+  err.bytes = bytes;
+  return err;
+}
+
+function makeFrameError(dir, bytes, limit) {
+  const err = new RangeError(`blood-dom: ${dir} frame (${bytes} bytes) exceeds ${limit}-byte cap`);
+  err.code = "FRAME_TOO_LARGE";
+  err.bytes = bytes;
+  err.limit = limit;
+  return err;
+}
+
+function makeRetiredError(trapInfo) {
+  const msg = trapInfo?.message ? `: ${trapInfo.message}` : "";
+  const err = new Error(`blood-dom: WASM instance is retired after trap${msg}`);
+  err.code = "WASM_RETIRED";
+  err.trapInfo = trapInfo || null;
+  return err;
+}
+
 const moduleCache = new Map();
 
 async function loadModule(srcOrBytes) {
@@ -522,8 +573,12 @@ async function acquireInstance(srcOrBytes) {
     return { ex, shared: false };
   }
   let entry = instanceCache.get(srcOrBytes);
+  if (entry && entry.retired) {
+    instanceCache.delete(srcOrBytes);
+    entry = null;
+  }
   if (!entry) {
-    entry = { refCount: 0, promise: null };
+    entry = { refCount: 0, promise: null, retired: false };
     entry.promise = (async () => {
       const mod = await loadModule(srcOrBytes);
       const imports = WebAssembly.Module.imports(mod);
@@ -534,6 +589,7 @@ async function acquireInstance(srcOrBytes) {
       return { mod, inst, ex };
     })();
     entry.promise.catch(() => {
+      entry.retired = true;
       if (entry.refCount <= 0 && instanceCache.get(srcOrBytes) === entry) instanceCache.delete(srcOrBytes);
     });
     instanceCache.set(srcOrBytes, entry);
@@ -549,7 +605,25 @@ async function acquireInstance(srcOrBytes) {
   }
 }
 
-export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 65536, imports = null, memoryRef = null, onExtCmd = null, onAfterApply = null, onClipboardError = null } = {}) {
+export async function mountWasm(srcOrBytes, root, {
+  state = "",
+  entry = "",
+  resume = false,
+  doc,
+  initialOutCap = 65536,
+  imports = null,
+  memoryRef = null,
+  onExtCmd = null,
+  onAfterApply = null,
+  maxInBytes = MAX_FRAME_BYTES,
+  maxOutBytes = MAX_FRAME_BYTES,
+  shrinkThresholdBytes = SHRINK_THRESHOLD_BYTES,
+  shrinkTargetBytes = SHRINK_TARGET_BYTES,
+  shrinkIdleFrames = SHRINK_IDLE_FRAMES,
+  onError = null,
+  onTrap = null,
+  onClipboardError = null,
+} = {}) {
   let ex, shared = false, cacheKey = null, cacheEntry = null;
   if (imports) {
     const mod = await loadModule(srcOrBytes);
@@ -564,47 +638,253 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   const d = doc || root.ownerDocument || (typeof document !== "undefined" ? document : undefined);
   const win = d?.defaultView || (typeof window !== "undefined" ? window : undefined);
 
-  let outCap = initialOutCap;
-  let outPtr = ex.blood_alloc(outCap, 16) >>> 0;
-  let inCap = 256;
-  let inPtr = ex.blood_alloc(inCap, 16) >>> 0;
+  let closed = false;
+  // Blood v0.0.25 has no in-module trap retirement latch; host-side retirement is mandatory.
+  let retired = false;
+  let trapInfo = null;
+  let lastError = null;
+  let inIdleFrames = 0;
+  let outIdleFrames = 0;
+  let lastInWriteBytes = 0;
+  let sharedReleased = false;
+  const deferred = [];
 
-  function ensureIn(need) {
-    if (need > inCap) {
-      if (inPtr) ex.blood_free(inPtr, inCap);
-      inCap = Math.max(need, inCap * 2);
-      inPtr = ex.blood_alloc(inCap, 16) >>> 0;
+  function releaseSharedRef() {
+    if (!shared || !cacheEntry || sharedReleased) return;
+    sharedReleased = true;
+    cacheEntry.refCount--;
+    if ((cacheEntry.refCount <= 0 || cacheEntry.retired) && instanceCache.get(cacheKey) === cacheEntry) {
+      instanceCache.delete(cacheKey);
     }
   }
 
-  function writeIn(s, off = 0) {
-    const raw = typeof s === "string" ? te.encode(s) : s;
-    const end = off + raw.byteLength;
-    if (end > inCap) {
-      if (inPtr) ex.blood_free(inPtr, inCap);
-      inCap = Math.max(end, inCap * 2);
-      inPtr = ex.blood_alloc(inCap, 16) >>> 0;
+  function isRetired() {
+    return retired || Boolean(shared && cacheEntry?.retired);
+  }
+
+  function retire(err) {
+    if (retired) return trapInfo;
+    retired = true;
+    trapInfo = { ...readLastTrap(ex), message: String(err?.message || err || "WASM trap") };
+    lastError = err instanceof Error ? err : new Error(trapInfo.message);
+    deferred.length = 0;
+    if (shared && cacheEntry) {
+      cacheEntry.retired = true;
+      if (instanceCache.get(cacheKey) === cacheEntry) instanceCache.delete(cacheKey);
     }
-    if (raw.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr + off, raw.byteLength).set(raw);
+    if (typeof onTrap === "function") {
+      try { onTrap(trapInfo, lastError); } catch {}
+    }
+    return trapInfo;
+  }
+
+  function invokeWasm(fn) {
+    if (isRetired()) {
+      if (!retired) retire(new Error("shared WASM instance retired"));
+      throw makeRetiredError(trapInfo);
+    }
+    try {
+      return fn();
+    } catch (err) {
+      retire(err);
+      throw err;
+    }
+  }
+
+  // Returns a non-zero in-bounds pointer, or 0 on allocation failure (never writes to 0).
+  function wasmAlloc(size) {
+    const n = Math.trunc(size);
+    if (!Number.isSafeInteger(n) || n <= 0 || n > 0x7fff_ffff) return 0;
+    const ptr = invokeWasm(() => ex.blood_alloc(n, 16) >>> 0);
+    if (ptr === 0) return 0;
+    const memLen = ex.memory?.buffer?.byteLength ?? 0;
+    if (ptr + n > memLen) {
+      invokeWasm(() => ex.blood_free(ptr, n));
+      return 0;
+    }
+    return ptr;
+  }
+
+  function wasmFree(ptr, cap) {
+    if (!ptr || !cap || isRetired()) return;
+    invokeWasm(() => ex.blood_free(ptr, cap));
+  }
+
+  let outCap = Math.max(256, Math.trunc(initialOutCap));
+  let outPtr = 0;
+  let inCap = 256;
+  let inPtr = 0;
+
+  function abortBoot(err) {
+    if (!isRetired()) {
+      try { if (outPtr) ex.blood_free(outPtr, outCap); } catch {}
+      try { if (inPtr) ex.blood_free(inPtr, inCap); } catch {}
+    }
+    outPtr = 0;
+    inPtr = 0;
+    releaseSharedRef();
+    throw err;
+  }
+
+  if (outCap > maxOutBytes) {
+    abortBoot(makeFrameError("outbound", outCap, maxOutBytes));
+  }
+  try {
+    outPtr = wasmAlloc(outCap);
+    if (!outPtr) throw makeOomError("outbound", outCap);
+    inPtr = wasmAlloc(inCap);
+    if (!inPtr) throw makeOomError("inbound", inCap);
+  } catch (err) {
+    abortBoot(err);
+  }
+
+  function ensureIn(need, limit = maxInBytes, preserveBytes = 0) {
+    if (isRetired()) {
+      if (!retired) retire(new Error("shared WASM instance retired"));
+      throw makeRetiredError(trapInfo);
+    }
+    if (!Number.isFinite(need) || need < 0) {
+      const err = new RangeError(`blood-dom: invalid inbound length ${need}`);
+      lastError = err;
+      throw err;
+    }
+    const want = Math.ceil(need);
+    if (want > limit) {
+      const err = makeFrameError("inbound", want, limit);
+      lastError = err;
+      throw err;
+    }
+    if (want <= inCap && inPtr !== 0) return inPtr;
+    const prevPtr = inPtr;
+    const prevCap = inCap;
+    let nextCap = Math.min(limit, Math.max(want, prevCap > 0 ? prevCap * 2 : 256));
+    let nextPtr = wasmAlloc(nextCap);
+    if (nextPtr === 0 && nextCap > want) {
+      nextCap = want;
+      nextPtr = wasmAlloc(nextCap);
+    }
+    if (nextPtr === 0) {
+      // Preserve previous valid buffer and capacity; NEVER write to address 0.
+      inPtr = prevPtr;
+      inCap = prevCap;
+      const err = makeOomError("inbound", want);
+      lastError = err;
+      throw err;
+    }
+    if (preserveBytes > 0 && prevPtr !== 0) {
+      const copyLen = Math.min(preserveBytes, prevCap, nextCap);
+      if (copyLen > 0) {
+        new Uint8Array(ex.memory.buffer, nextPtr, copyLen).set(new Uint8Array(ex.memory.buffer, prevPtr, copyLen));
+      }
+    }
+    if (prevPtr) wasmFree(prevPtr, prevCap);
+    inPtr = nextPtr;
+    inCap = nextCap;
+    return inPtr;
+  }
+
+  function writeIn(s, off = 0, opts = null) {
+    if (isRetired()) {
+      if (!retired) retire(new Error("shared WASM instance retired"));
+      throw makeRetiredError(trapInfo);
+    }
+    const raw = typeof s === "string"
+      ? te.encode(s)
+      : s instanceof Uint8Array
+        ? s
+        : ArrayBuffer.isView(s)
+          ? new Uint8Array(s.buffer, s.byteOffset, s.byteLength)
+          : s instanceof ArrayBuffer
+            ? new Uint8Array(s)
+            : te.encode(String(s ?? ""));
+    if (!Number.isSafeInteger(off) || off < 0) {
+      const err = new RangeError(`blood-dom: invalid writeIn offset ${off}`);
+      lastError = err;
+      throw err;
+    }
+    const end = off + raw.byteLength;
+    const limit = opts && typeof opts.maxBytes === "number" ? opts.maxBytes : maxInBytes;
+    ensureIn(end, limit, off);
+    if (raw.byteLength > 0) {
+      if (!inPtr || inPtr + end > ex.memory.buffer.byteLength) {
+        const err = makeOomError("inbound", end);
+        lastError = err;
+        throw err;
+      }
+      new Uint8Array(ex.memory.buffer, inPtr + off, raw.byteLength).set(raw);
+    }
+    if (end > lastInWriteBytes) lastInWriteBytes = end;
+    if (end > shrinkTargetBytes) inIdleFrames = 0;
     return raw.byteLength;
+  }
+
+  function shrinkOne(which) {
+    if (closed || isRetired()) return false;
+    const target = Math.max(256, Math.trunc(shrinkTargetBytes));
+    if (which === "in") {
+      if (!inPtr || inCap <= shrinkThresholdBytes || inCap <= target) return false;
+      const nextPtr = wasmAlloc(target);
+      if (!nextPtr) return false;
+      const prevPtr = inPtr, prevCap = inCap;
+      inPtr = nextPtr;
+      inCap = target;
+      inIdleFrames = 0;
+      wasmFree(prevPtr, prevCap);
+      return true;
+    }
+    if (!outPtr || outCap <= shrinkThresholdBytes || outCap <= target) return false;
+    const nextPtr = wasmAlloc(target);
+    if (!nextPtr) return false;
+    const prevPtr = outPtr, prevCap = outCap;
+    outPtr = nextPtr;
+    outCap = target;
+    outIdleFrames = 0;
+    wasmFree(prevPtr, prevCap);
+    return true;
+  }
+
+  function shrinkBuffers() {
+    const a = shrinkOne("in");
+    const b = shrinkOne("out");
+    return a || b;
+  }
+
+  function noteFrame(outUsed = 0, inUsed = lastInWriteBytes) {
+    lastInWriteBytes = 0;
+    if (closed || isRetired()) return;
+    if (inCap > shrinkThresholdBytes) {
+      if (inUsed > shrinkTargetBytes) inIdleFrames = 0;
+      else if (++inIdleFrames >= shrinkIdleFrames) shrinkOne("in");
+    } else {
+      inIdleFrames = 0;
+    }
+    if (outCap > shrinkThresholdBytes) {
+      if (outUsed > shrinkTargetBytes) outIdleFrames = 0;
+      else if (++outIdleFrames >= shrinkIdleFrames) shrinkOne("out");
+    } else {
+      outIdleFrames = 0;
+    }
   }
 
   const entryBytes = te.encode(String(entry ?? ""));
   const stateBytes = te.encode(String(state ?? ""));
-  ensureIn(Math.max(entryBytes.byteLength + stateBytes.byteLength, 1));
-  if (entryBytes.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr, entryBytes.byteLength).set(entryBytes);
-  if (stateBytes.byteLength > 0) {
-    new Uint8Array(ex.memory.buffer, inPtr + entryBytes.byteLength, stateBytes.byteLength).set(stateBytes);
-  }
-
   let handle;
-  if (typeof ex.bw_open_entry === "function") {
-    handle = ex.bw_open_entry(inPtr, entryBytes.byteLength, inPtr + entryBytes.byteLength, stateBytes.byteLength);
-  } else {
-    handle = ex.bw_open(inPtr + entryBytes.byteLength, stateBytes.byteLength);
+  try {
+    ensureIn(Math.max(entryBytes.byteLength + stateBytes.byteLength, 1));
+    if (entryBytes.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr, entryBytes.byteLength).set(entryBytes);
+    if (stateBytes.byteLength > 0) {
+      new Uint8Array(ex.memory.buffer, inPtr + entryBytes.byteLength, stateBytes.byteLength).set(stateBytes);
+    }
+    if (typeof ex.bw_open_entry === "function") {
+      handle = invokeWasm(() => ex.bw_open_entry(inPtr, entryBytes.byteLength, inPtr + entryBytes.byteLength, stateBytes.byteLength));
+    } else {
+      handle = invokeWasm(() => ex.bw_open(inPtr + entryBytes.byteLength, stateBytes.byteLength));
+    }
+    if (handle === 0n || handle === 0) throw new Error("blood-dom: bw_open returned 0 handle");
+  } catch (err) {
+    abortBoot(err);
   }
 
-  let closed = false;
   let lastOps = 0;
   let lastBytes = 0;
   let lastRafTs = null;
@@ -618,15 +898,58 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   const clrT = (id) => { if (win && typeof win.clearTimeout === "function") win.clearTimeout(id); else clearTimeout(id); };
   const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
-  function callOut(fn) {
-    let need = fn(outPtr, outCap) >>> 0;
-    if (need > outCap) {
-      ex.blood_free(outPtr, outCap);
-      outCap = Math.max(need, outCap * 2);
-      outPtr = ex.blood_alloc(outCap, 16) >>> 0;
-      need = (ex.bw_flush ? ex.bw_flush(handle, outPtr, outCap) : fn(outPtr, outCap)) >>> 0;
+  function callOut(fn, opts = null) {
+    if (isRetired()) {
+      if (!retired) retire(new Error("shared WASM instance retired"));
+      throw makeRetiredError(trapInfo);
     }
-    return new Uint8Array(ex.memory.buffer, outPtr, need).slice();
+    if (!outPtr) {
+      const err = makeOomError("outbound", outCap);
+      lastError = err;
+      throw err;
+    }
+    const limit = opts && typeof opts.maxBytes === "number" ? opts.maxBytes : maxOutBytes;
+    let need = invokeWasm(() => fn(outPtr, outCap)) >>> 0;
+    if (need > limit) {
+      const err = makeFrameError("outbound", need, limit);
+      lastError = err;
+      throw err;
+    }
+    if (need > outCap) {
+      const prevPtr = outPtr;
+      const prevCap = outCap;
+      let nextCap = Math.min(limit, Math.max(need, prevCap > 0 ? prevCap * 2 : 1024));
+      let nextPtr = wasmAlloc(nextCap);
+      if (nextPtr === 0 && nextCap > need) {
+        nextCap = need;
+        nextPtr = wasmAlloc(nextCap);
+      }
+      if (nextPtr === 0) {
+        // Preserve previous valid buffer and capacity; NEVER pass address 0.
+        outPtr = prevPtr;
+        outCap = prevCap;
+        const err = makeOomError("outbound", need);
+        lastError = err;
+        throw err;
+      }
+      if (prevPtr) wasmFree(prevPtr, prevCap);
+      outPtr = nextPtr;
+      outCap = nextCap;
+      need = invokeWasm(() => (ex.bw_flush ? ex.bw_flush(handle, outPtr, outCap) : fn(outPtr, outCap))) >>> 0;
+      if (need > limit || need > outCap) {
+        const err = makeFrameError("outbound", need, Math.min(limit, outCap));
+        lastError = err;
+        throw err;
+      }
+    }
+    if (need > 0 && (!outPtr || outPtr + need > ex.memory.buffer.byteLength)) {
+      const err = makeOomError("outbound", need);
+      lastError = err;
+      throw err;
+    }
+    const frame = need > 0 ? new Uint8Array(ex.memory.buffer, outPtr, need).slice() : new Uint8Array(0);
+    noteFrame(need);
+    return frame;
   }
 
   function resolveEl(sel) {
@@ -678,12 +1001,21 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   }
 
   let busy = false;
-  const deferred = [];
+  function reportDeferredError(err) {
+    lastError = err;
+    if (typeof onError === "function") {
+      try { onError(err); } catch {}
+    } else if (typeof console !== "undefined" && typeof console.error === "function") {
+      console.error(err);
+    }
+  }
   function drainDeferred() {
-    while (!closed && !busy && deferred.length > 0) {
+    while (!closed && !isRetired() && !busy && deferred.length > 0) {
       const fn = deferred.shift();
       busy = true;
-      try { fn(); } finally { busy = false; }
+      try { fn(); }
+      catch (err) { reportDeferredError(err); }
+      finally { busy = false; }
     }
   }
   function runSerialized(fn) {
@@ -694,18 +1026,30 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   }
 
   function notify(kind, reqId, payload, ev) {
-    if (closed || typeof ex.bw_notify !== "function") return;
+    if (closed || isRetired() || typeof ex.bw_notify !== "function") return false;
     const saved = busy && payload instanceof Uint8Array ? payload.slice() : payload;
-    runSerialized(() => {
-      if (closed) return;
-      const pLen = writeIn(saved ?? "");
-      const frame = callOut((p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c));
-      lastBytes = frame.byteLength;
-      if (lastBytes > 0) {
-        lastOps = host.apply(frame, ev);
-        if (onAfterApply) onAfterApply(lastOps);
+    const run = () => {
+      if (closed || isRetired()) return false;
+      try {
+        const pLen = writeIn(saved ?? "");
+        const frame = callOut((p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c));
+        lastBytes = frame.byteLength;
+        if (lastBytes > 0) {
+          lastOps = host.apply(frame, ev);
+          if (onAfterApply) onAfterApply(lastOps);
+        }
+        return true;
+      } catch (err) {
+        lastError = err;
+        if (typeof onError === "function") {
+          onError(err);
+          return false;
+        }
+        throw err;
       }
-    });
+    };
+    if (busy) { deferred.push(run); return true; }
+    return runSerialized(run);
   }
 
   function applyFrame(frame, ev) {
@@ -1096,15 +1440,21 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
 
   let host;
   host = createHost(root, (slot, _kind, payload, ev) => {
-    if (closed) return;
+    if (closed || isRetired()) return;
     runSerialized(() => {
-      if (closed) return;
-      const pLen = writeIn(payload);
-      const frame = callOut((p, c) => ex.bw_event(handle, slot, inPtr, pLen, p, c));
-      lastBytes = frame.byteLength;
-      if (lastBytes > 0) {
-        lastOps = host.apply(frame, ev);
-        if (onAfterApply) onAfterApply(lastOps);
+      if (closed || isRetired()) return;
+      try {
+        const pLen = writeIn(payload);
+        const frame = callOut((p, c) => ex.bw_event(handle, slot, inPtr, pLen, p, c));
+        lastBytes = frame.byteLength;
+        if (lastBytes > 0) {
+          lastOps = host.apply(frame, ev);
+          if (onAfterApply) onAfterApply(lastOps);
+        }
+      } catch (err) {
+        lastError = err;
+        if (typeof onError === "function") { onError(err); return; }
+        throw err;
       }
     });
   }, d, onCmd);
@@ -1114,10 +1464,19 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
 
   const sticky = docSticky.get(d || globalThis);
   const priorSticky = sticky && sticky.size > 0 ? [...sticky.values()] : null;
-  const initFrame = callOut((p, c) => (resume ? ex.bw_resume(handle, p, c) : ex.bw_mount(handle, p, c)));
+  let initFrame;
+  try {
+    initFrame = callOut((p, c) => (resume ? ex.bw_resume(handle, p, c) : ex.bw_mount(handle, p, c)));
+  } catch (err) {
+    liveIslands.delete(live);
+    if (!isRetired()) {
+      try { if (typeof ex.bw_close === "function") ex.bw_close(handle); } catch {}
+    }
+    abortBoot(err);
+  }
   lastBytes = initFrame.byteLength;
   lastOps = lastBytes > 0 ? host.apply(initFrame) : 0;
-  if (priorSticky && !closed) {
+  if (priorSticky && !closed && !isRetired()) {
     for (const msg of priorSticky) {
       try { notify(HOST_CUSTOM, 0, msg); } catch {}
     }
@@ -1126,6 +1485,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   function close() {
     if (closed) return;
     closed = true;
+    deferred.length = 0;
     liveIslands.delete(live);
     for (const id of rafIds) {
       try { if (win?.cancelAnimationFrame) win.cancelAnimationFrame(id); else clearTimeout(id); } catch {}
@@ -1143,13 +1503,15 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       try { fn(); } catch {}
     }
     cleanups.length = 0;
-    try { if (typeof ex.bw_close === "function") ex.bw_close(handle); } catch {}
-    try { if (outPtr) ex.blood_free(outPtr, outCap); } catch {}
-    try { if (inPtr) ex.blood_free(inPtr, inCap); } catch {}
-    if (shared && cacheEntry) {
-      cacheEntry.refCount--;
-      if (cacheEntry.refCount <= 0 && instanceCache.get(cacheKey) === cacheEntry) instanceCache.delete(cacheKey);
+    // Never re-enter a trapped/retired WASM instance to close or free.
+    if (!isRetired()) {
+      try { if (typeof ex.bw_close === "function") ex.bw_close(handle); } catch {}
+      try { if (outPtr) ex.blood_free(outPtr, outCap); } catch {}
+      try { if (inPtr) ex.blood_free(inPtr, inCap); } catch {}
     }
+    outPtr = 0;
+    inPtr = 0;
+    releaseSharedRef();
   }
 
   return {
@@ -1158,7 +1520,16 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     applyFrame,
     callOut,
     writeIn,
+    noteFrame,
+    shrinkBuffers,
+    retire,
     get inPtr() { return inPtr; },
+    get inCap() { return inCap; },
+    get outPtr() { return outPtr; },
+    get outCap() { return outCap; },
+    get retired() { return isRetired(); },
+    get trapInfo() { return trapInfo; },
+    get lastError() { return lastError; },
     ex,
     handle,
     get lastOps() { return lastOps; },

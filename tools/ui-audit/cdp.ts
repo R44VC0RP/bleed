@@ -2,11 +2,11 @@
 // plus shared AuditBrowser / AuditPage interfaces implemented by both CDP and WebKit.
 
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
-export const TEMP_ROOT =
-  "/private/var/folders/2j/6mslx1715gx8frsyn66sf1sh0000gn/T/opencode";
+export const TEMP_ROOT = process.env.BD_AUDIT_TMPDIR || join(tmpdir(), "bd-ui-audit");
 
 export const DEFAULT_CHROME_BIN =
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -93,7 +93,11 @@ export interface AuditPage {
   goto(url: string, opts?: { timeoutMs?: number; waitUntil?: "load" | "domcontentloaded" }): Promise<void>;
   eval<T = unknown>(expression: string, timeoutMs?: number): Promise<T>;
   screenshot(): Promise<Uint8Array>;
-  mouseMove(x: number, y: number, opts?: { buttons?: number; modifiers?: number }): Promise<void>;
+  mouseMove(
+    x: number,
+    y: number,
+    opts?: { button?: "none" | "left" | "right" | "middle"; buttons?: number; modifiers?: number },
+  ): Promise<void>;
   mouseDown(x: number, y: number, opts?: MouseOpts): Promise<void>;
   mouseUp(x: number, y: number, opts?: MouseOpts): Promise<void>;
   click(x: number, y: number, opts?: MouseOpts): Promise<void>;
@@ -828,7 +832,7 @@ class CdpPage implements AuditPage {
   async mouseMove(
     x: number,
     y: number,
-    opts: { buttons?: number; modifiers?: number } = {},
+    opts: { button?: "none" | "left" | "right" | "middle"; buttons?: number; modifiers?: number } = {},
   ): Promise<void> {
     await this.conn.send(
       "Input.dispatchMouseEvent",
@@ -836,6 +840,7 @@ class CdpPage implements AuditPage {
         type: "mouseMoved",
         x,
         y,
+        button: opts.button ?? "none",
         buttons: opts.buttons ?? 0,
         modifiers: opts.modifiers ?? 0,
       },
@@ -902,7 +907,7 @@ class CdpPage implements AuditPage {
       await this.mouseMove(
         from.x + (to.x - from.x) * t,
         from.y + (to.y - from.y) * t,
-        { buttons: mask, modifiers: opts.modifiers },
+        { button, buttons: mask, modifiers: opts.modifiers },
       );
     }
     await this.mouseUp(to.x, to.y, { button, modifiers: opts.modifiers });

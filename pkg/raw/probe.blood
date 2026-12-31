@@ -1,0 +1,2002 @@
+/// Fast (`< 5 ms`), sans-I/O, zero-recursion RAW header, EXIF, and embedded
+/// preview-span probe for all 23 RAW extensions:
+/// DNG, CR2, CR3 (ISOBMFF `PRVW`/`THMB`/`CMT1..4` + Track 1 JPEG, preview-only,
+/// NO CRX decode — US9942569B2), NEF/NRW, ARW/SRF/SR2/ARQ, RAF, RW2/RWL, ORF/ORI, PEF,
+/// 3FR/FFF, IIQ, SRW, DCR/KDC, GPR, and X3F (tail `SECd` + `IMA2`).
+///
+/// Reuses `pkg/tiff_ifd` (`IfdWalker`) as the single TIFF/BigTIFF IFD walker
+/// (patching only the 2-byte magic in a temporary 16-byte header copy for
+/// TIFF-like RW2 `0x0055` and ORF `IIRO`/`IIRS`/`MMOR`). Never reads or
+/// decodes sensor payloads.
+namespace raw
+
+pub const PROBE_INITIAL_WINDOW: u64 = 65_536u64
+priv const PR_COALESCE_GAP: u64 = 4_096u64
+priv const PR_PREFETCH_MIN: u64 = 4_096u64
+priv const PR_JPEG_HDR_CAP: u64 = 16_384u64
+priv const PR_MAX_CHUNKS: u64 = 64u64
+priv const PR_MAX_BOXES: u32 = 256u32
+priv const PR_MAX_BOX_DEPTH: u32 = 8u32
+
+// CR3 ISOBMFF UUIDs (factual ISO/IEC 14496-12 identifiers).
+priv const PR_UUID_CR3_META: [u8; 16] = [
+    0x85u8, 0xC0u8, 0xB6u8, 0x87u8, 0x82u8, 0x0Fu8, 0x11u8, 0xE0u8,
+    0x81u8, 0x11u8, 0xF4u8, 0xCEu8, 0x46u8, 0x2Bu8, 0x6Au8, 0x48u8,
+]
+priv const PR_UUID_CR3_PRVW: [u8; 16] = [
+    0xEAu8, 0xF4u8, 0x2Bu8, 0x5Eu8, 0x1Cu8, 0x98u8, 0x4Bu8, 0x88u8,
+    0xB9u8, 0xFBu8, 0xB7u8, 0xDCu8, 0x40u8, 0x6Eu8, 0x4Du8, 0x16u8,
+]
+
+// RW2-specific IFD0 tags.
+priv const PR_RW2_TAG_WIDTH: u16 = 0x0002u16
+priv const PR_RW2_TAG_HEIGHT: u16 = 0x0003u16
+priv const PR_RW2_TAG_CFA: u16 = 0x0009u16
+priv const PR_RW2_TAG_JPG_FROM_RAW: u16 = 0x002Eu16
+priv const PR_RW2_TAG_STRIP_OFF: u16 = 0x0118u16
+// CR2 raw IFD slice geometry tag (SHORT[3]: count, slice_w, last_slice_w).
+priv const PR_CR2_TAG_SLICE: u16 = 0xC640u16
+priv const PR_CR2_SOF_CAP: u64 = 1_024u64
+
+@derive(Eq, Show)
+pub enum ProbeStep {
+    NeedSlices(Vec<ByteRange>)
+    Done(RawProbe)
+}
+
+priv struct PrChunk {
+    offset: u64
+    data: Vec<u8>
+}
+
+/// Resumable sans-I/O probe state machine.
+pub struct ProbeState {
+    pub file_size: u64
+    priv ext_hint: str
+    priv limits: RawLimits
+    priv chunks: Vec<PrChunk> = []
+    priv bytes_read: u64 = 0u64
+    priv rounds: u32 = 0u32
+}
+
+pub fn probe_new(
+    file_size: u64,
+    ext_hint: str = "",
+    limits: RawLimits = RawLimits.default(),
+) -> ProbeState {
+    ProbeState { file_size, ext_hint: ext_hint.clone(), limits }
+}
+
+pub fn ProbeState.initial_range(s: ProbeState) -> ByteRange {
+    let take = if s.file_size < PROBE_INITIAL_WINDOW { s.file_size } else { PROBE_INITIAL_WINDOW }
+    ByteRange { offset: 0u64, len: take }
+}
+
+/// Supplies bytes for `range` obtained from `File.slice()` / `ByteStore` / `[u8]`.
+pub fn ProbeState.feed(mut s: ProbeState, range: ByteRange, data: [u8]) -> Result<(), Error> {
+    if data.len() != range.len {
+        return .Err(raw_err(.InvalidInput, range.offset, "probe feed length mismatch"))
+    }
+    if range.len == 0u64 { return .Ok(()) }
+    let end = checked_add(range.offset, range.len)?
+    if end > s.file_size {
+        return .Err(raw_err(.Truncated, range.offset, "probe feed range past EOF"))
+    }
+    let next_bytes = checked_add(s.bytes_read, range.len)?
+    if next_bytes > s.limits.max_probe_bytes {
+        return .Err(raw_err(.LimitExceeded, range.offset, "probe byte budget exceeded"))
+    }
+    if s.chunks.len() >= PR_MAX_CHUNKS {
+        return .Err(raw_err(.LimitExceeded, range.offset, "probe chunk count exceeded"))
+    }
+    let copy = std.Vec.with_capacity_u8(data.len())
+    for i in 0u64..data.len() { copy.push_byte(data[i]) }
+    s.chunks.push(PrChunk { offset: range.offset, data: move copy })
+    s.bytes_read = next_bytes
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bounded chunk-cache access & missing-range coalescing
+// ---------------------------------------------------------------------------
+
+priv struct PrCtx {
+    file_size: u64
+    max_bytes: u64
+    bytes_read: u64
+    missing: Vec<ByteRange> = []
+    missing_bytes: u64 = 0u64
+}
+
+priv fn pr_cache_copy(chunks: [PrChunk], off: u64, len: u64) -> Option<Vec<u8>> {
+    if len == 0u64 {
+        let empty: Vec<u8> = []
+        return .Some(move empty)
+    }
+    if len > std.u64.MAX - off { return .None }
+    let end = off + len
+    // Fast path: single covering chunk.
+    for i in 0u64..chunks.len() {
+        let c = chunks[i]
+        let cend = c.offset + c.data.len()
+        if off >= c.offset && end <= cend {
+            let rel = off - c.offset
+            let out = std.Vec.with_capacity_u8(len)
+            for k in 0u64..len { out.push_byte(c.data[rel + k]) }
+            return .Some(move out)
+        }
+    }
+    // Stitch across adjacent/overlapping chunks.
+    let out = std.Vec.with_capacity_u8(len)
+    let cur = off
+    while cur < end {
+        let progressed = false
+        for i in 0u64..chunks.len() {
+            let c = chunks[i]
+            let cend = c.offset + c.data.len()
+            if cur >= c.offset && cur < cend {
+                let take = if cend < end { cend - cur } else { end - cur }
+                let rel = cur - c.offset
+                for k in 0u64..take { out.push_byte(c.data[rel + k]) }
+                cur += take
+                progressed = true
+                break
+            }
+        }
+        if !progressed { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn pr_request(chunks: [PrChunk], mut ctx: PrCtx, off: u64, len: u64, prefetch: bool, optional: bool) -> Result<(), Error> {
+    if len == 0u64 { return .Ok(()) }
+    let end = checked_add(off, len)?
+    if end > ctx.file_size {
+        if optional { return .Ok(()) }
+        return .Err(raw_err(.Truncated, off, "probe read past EOF"))
+    }
+    // Trim already-cached prefix/suffix so ranges spanning the initial 64 KiB
+    // window (such as a CR3 `moov` box) do not re-read cached bytes.
+    let req_off = off
+    let req_end = end
+    let pass: u64 = 0u64
+    let max_pass = chunks.len() + 1u64
+    while pass < max_pass && req_off < req_end {
+        pass += 1u64
+        let prev_off = req_off
+        let prev_end = req_end
+        for i in 0u64..chunks.len() {
+            let c = chunks[i]
+            let cend = std.u64.saturating_add(c.offset, c.data.len())
+            if c.offset <= req_off && cend > req_off {
+                req_off = if cend < req_end { cend } else { req_end }
+            }
+            if c.offset < req_end && cend >= req_end {
+                req_end = if c.offset > req_off { c.offset } else { req_off }
+            }
+        }
+        if req_off == prev_off && req_end == prev_end { break }
+    }
+    if req_off >= req_end { return .Ok(()) }
+    for i in 0u64..ctx.missing.len() {
+        let m = ctx.missing[i]
+        let mend = std.u64.saturating_add(m.offset, m.len)
+        if m.offset <= req_off && mend >= req_end { return .Ok(()) }
+    }
+    let req_len = req_end - req_off
+    let rem_budget = std.u64.saturating_sub(ctx.max_bytes, std.u64.saturating_add(ctx.bytes_read, ctx.missing_bytes))
+    if req_len > rem_budget {
+        if optional { return .Ok(()) }
+        return .Err(raw_err(.LimitExceeded, req_off, "probe metadata exceeds max_probe_bytes"))
+    }
+    let want = if prefetch && req_len < PR_PREFETCH_MIN {
+        let avail = ctx.file_size - req_off
+        let p = if avail < PR_PREFETCH_MIN { avail } else { PR_PREFETCH_MIN }
+        if p <= rem_budget { p } else { req_len }
+    } else {
+        req_len
+    }
+    if ctx.missing.len() < 16u64 {
+        ctx.missing.push(ByteRange { offset: req_off, len: want })
+        ctx.missing_bytes = std.u64.saturating_add(ctx.missing_bytes, want)
+    }
+    .Ok(())
+}
+
+/// Reads `[off, off+len)` from cache, or records a missing slice and returns `.Ok(.None)`.
+priv fn pr_read_req(chunks: [PrChunk], mut ctx: PrCtx, off: u64, len: u64, prefetch: bool) -> Result<Option<Vec<u8>>, Error> {
+    let end = checked_add(off, len)?
+    if end > ctx.file_size {
+        return .Err(raw_err(.Truncated, off, "probe range past EOF"))
+    }
+    if pr_cache_copy(chunks, off, len) is .Some(v) {
+        return .Ok(.Some(move v))
+    }
+    pr_request(chunks, mut ctx, off, len, prefetch, false)?
+    let none: Option<Vec<u8>> = .None
+    .Ok(move none)
+}
+
+/// Best-effort read: if out of budget or EOF, returns `.None` without failing.
+priv fn pr_read_opt(chunks: [PrChunk], mut ctx: PrCtx, off: u64, len: u64) -> Option<Vec<u8>> {
+    if len == 0u64 {
+        let empty: Vec<u8> = []
+        return .Some(move empty)
+    }
+    if off > ctx.file_size || len > ctx.file_size - off { return .None }
+    if pr_cache_copy(chunks, off, len) is .Some(v) {
+        return .Some(move v)
+    }
+    let _ = pr_request(chunks, mut ctx, off, len, false, true)
+    .None
+}
+
+priv fn pr_coalesce(move ranges: Vec<ByteRange>, file_size: u64, rem_budget: u64) -> Vec<ByteRange> {
+    let n = ranges.len()
+    if n == 0u64 { return ranges }
+    // Insertion sort by offset ascending.
+    let i: u64 = 1u64
+    while i < n {
+        let key = ranges[i]
+        let j = i
+        while j > 0u64 && ranges[j - 1u64].offset > key.offset {
+            ranges[j] = ranges[j - 1u64]
+            j -= 1u64
+        }
+        ranges[j] = key
+        i += 1u64
+    }
+    let out: Vec<ByteRange> = []
+    let used: u64 = 0u64
+    let cur = ranges[0u64]
+    for k in 1u64..n {
+        let r = ranges[k]
+        let cur_end = std.u64.saturating_add(cur.offset, cur.len)
+        let r_end = std.u64.saturating_add(r.offset, r.len)
+        let gap = if r.offset > cur_end { r.offset - cur_end } else { 0u64 }
+        let merged_end = if r_end > cur_end { r_end } else { cur_end }
+        let merged_len = merged_end - cur.offset
+        if gap <= PR_COALESCE_GAP && std.u64.saturating_add(used, merged_len) <= rem_budget {
+            cur = ByteRange { offset: cur.offset, len: merged_len }
+        } else {
+            if cur.offset < file_size && std.u64.saturating_add(used, cur.len) <= rem_budget {
+                used += cur.len
+                out.push(cur)
+            }
+            cur = r
+        }
+    }
+    if cur.offset < file_size {
+        let cl = if cur.len > file_size - cur.offset { file_size - cur.offset } else { cur.len }
+        if cl > 0u64 && std.u64.saturating_add(used, cl) <= rem_budget {
+            out.push(ByteRange { offset: cur.offset, len: cl })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shared EXIF / GPS / tag helpers
+// ---------------------------------------------------------------------------
+
+priv fn pr_entry_bytes_opt(chunks: [PrChunk], mut ctx: PrCtx, e: tiff_ifd.IfdEntry, max_b: u64) -> Option<Vec<u8>> {
+    if e.field_type is .Unknown || e.byte_len == 0u64 || e.byte_len > max_b { return .None }
+    if e.is_inline {
+        let out = std.Vec.with_capacity_u8(e.byte_len)
+        for i in 0u64..e.byte_len { out.push_byte(e.inline_bytes[i]) }
+        return .Some(move out)
+    }
+    pr_read_opt(chunks, mut ctx, e.value_offset, e.byte_len)
+}
+
+priv fn pr_entry_u64_first(order: tiff_ifd.ByteOrder, chunks: [PrChunk], mut ctx: PrCtx, ifd: tiff_ifd.Ifd, tag: u16) -> Option<u64> {
+    let .Some(e) = ifd.find(tag) else { return .None }
+    if e.count == 0u64 { return .None }
+    let elem = e.field_type.elem_size()
+    if elem == 0u64 || elem > 8u64 { return .None }
+    let raw_opt: Option<Vec<u8>> = if e.is_inline {
+        let out = std.Vec.with_capacity_u8(e.byte_len)
+        for i in 0u64..e.byte_len { out.push_byte(e.inline_bytes[i]) }
+        .Some(move out)
+    } else {
+        pr_read_opt(chunks, mut ctx, e.value_offset, elem)
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let rv = raw.view_of()
+    if rv.len() < elem { return .None }
+    match e.field_type {
+        .Byte | .Undefined => .Some(rv[0u64].to_u64()),
+        .Short => .Some(order.load_u16(rv, 0u64).to_u64()),
+        .Long | .Ifd => .Some(order.load_u32(rv, 0u64).to_u64()),
+        .Long8 | .Ifd8 => .Some(order.load_u64(rv, 0u64)),
+        _ => .None,
+    }
+}
+
+priv fn pr_entry_str(chunks: [PrChunk], mut ctx: PrCtx, ifd: tiff_ifd.Ifd, tag: u16) -> str {
+    let .Some(e) = ifd.find(tag) else { return "" }
+    if !(e.field_type is .Ascii | .Byte) { return "" }
+    let .Some(raw) = pr_entry_bytes_opt(chunks, mut ctx, e, 512u64) else { return "" }
+    decode_nul_str(raw.view_of(), 512u64)
+}
+
+/// Applies EXIF IFD tag values from a pre-read raw byte slice.
+pub fn apply_exif_tag(
+    mut exif: ExifInfo,
+    mut lens_model: str,
+    order: tiff_ifd.ByteOrder,
+    e: tiff_ifd.IfdEntry,
+    raw: [u8],
+) {
+    match e.tag {
+        TAG_EXPOSURE_TIME => {
+            if decode_f64_lenient(order, e, raw, 1u64) is .Ok(v) {
+                if !v.is_empty() { exif.shutter_s = v[0u64] }
+            }
+        }
+        TAG_F_NUMBER => {
+            if decode_f64_lenient(order, e, raw, 1u64) is .Ok(v) {
+                if !v.is_empty() { exif.f_number = v[0u64] }
+            }
+        }
+        TAG_ISO_SPEED => {
+            if tiff_ifd.decode_u64_vec(order, e, raw, 2u64) is .Ok(v) {
+                if !v.is_empty() { exif.iso = (v[0u64] & 0xFFFF_FFFFu64).to_u32() }
+            }
+        }
+        TAG_FOCAL_LENGTH => {
+            if decode_f64_lenient(order, e, raw, 1u64) is .Ok(v) {
+                if !v.is_empty() { exif.focal_mm = v[0u64] }
+            }
+        }
+        TAG_FOCAL_LENGTH_35MM => {
+            if tiff_ifd.decode_u64_vec(order, e, raw, 1u64) is .Ok(v) {
+                if !v.is_empty() { exif.focal_35_mm = (v[0u64] & 0xFFFF_FFFFu64).to_u32() }
+            }
+        }
+        TAG_SUBJECT_DISTANCE => {
+            if decode_f64_lenient(order, e, raw, 1u64) is .Ok(v) {
+                if !v.is_empty() { exif.focus_dist_m = v[0u64] }
+            }
+        }
+        TAG_PIXEL_X_DIM => {
+            if tiff_ifd.decode_u64_vec(order, e, raw, 1u64) is .Ok(v) {
+                if !v.is_empty() { exif.pixel_x_dim = (v[0u64] & 0xFFFF_FFFFu64).to_u32() }
+            }
+        }
+        TAG_PIXEL_Y_DIM => {
+            if tiff_ifd.decode_u64_vec(order, e, raw, 1u64) is .Ok(v) {
+                if !v.is_empty() { exif.pixel_y_dim = (v[0u64] & 0xFFFF_FFFFu64).to_u32() }
+            }
+        }
+        TAG_DATE_TIME_ORIGINAL => {
+            if e.field_type is .Ascii | .Byte {
+                exif.timestamp = decode_nul_str(raw, 64u64)
+            }
+        }
+        TAG_LENS_MODEL => {
+            if e.field_type is .Ascii | .Byte {
+                lens_model = decode_nul_str(raw, 256u64)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn pr_dms_to_deg(vals: [f64], neg: bool) -> f64 {
+    if vals.len() < 3u64 { return 0.0 }
+    let d = vals[0u64] + vals[1u64] / 60.0 + vals[2u64] / 3600.0
+    if neg { -sanitize_f64(d) } else { sanitize_f64(d) }
+}
+
+priv fn pr_fill_gps_from_slice(mut exif: ExifInfo, order: tiff_ifd.ByteOrder, ifd: tiff_ifd.Ifd, data: [u8]) {
+    let lat_neg = false
+    let lon_neg = false
+    let alt_neg = false
+    if ifd.find(1u16) is .Some(e) {
+        if read_entry_slice(e, data, 8u64) is .Ok(b) {
+            if !b.is_empty() && (b[0u64] == 'S' || b[0u64] == 's') { lat_neg = true }
+        }
+    }
+    if ifd.find(3u16) is .Some(e) {
+        if read_entry_slice(e, data, 8u64) is .Ok(b) {
+            if !b.is_empty() && (b[0u64] == 'W' || b[0u64] == 'w') { lon_neg = true }
+        }
+    }
+    if ifd.find(5u16) is .Some(e) {
+        if read_entry_slice(e, data, 4u64) is .Ok(b) {
+            if !b.is_empty() && b[0u64] == 1u8 { alt_neg = true }
+        }
+    }
+    let got_lat = false
+    let got_lon = false
+    if ifd.find(2u16) is .Some(e) {
+        if read_entry_slice(e, data, 32u64) is .Ok(b) {
+            if decode_f64_lenient(order, e, b.view_of(), 3u64) is .Ok(v) {
+                if v.len() == 3u64 { exif.gps_lat = pr_dms_to_deg(v.view_of(), lat_neg); got_lat = true }
+            }
+        }
+    }
+    if ifd.find(4u16) is .Some(e) {
+        if read_entry_slice(e, data, 32u64) is .Ok(b) {
+            if decode_f64_lenient(order, e, b.view_of(), 3u64) is .Ok(v) {
+                if v.len() == 3u64 { exif.gps_lon = pr_dms_to_deg(v.view_of(), lon_neg); got_lon = true }
+            }
+        }
+    }
+    if ifd.find(6u16) is .Some(e) {
+        if read_entry_slice(e, data, 16u64) is .Ok(b) {
+            if decode_f64_lenient(order, e, b.view_of(), 1u64) is .Ok(v) {
+                if !v.is_empty() { exif.gps_alt_m = if alt_neg { -v[0u64] } else { v[0u64] } }
+            }
+        }
+    }
+    if got_lat && got_lon { exif.has_gps = true }
+}
+
+priv fn pr_fill_from_embedded_exif_tiff(mut probe: RawProbe, tiff_bytes: [u8], limits: RawLimits) {
+    let tlim = make_tiff_limits(limits, false)
+    let .Ok(tdoc) = tiff_ifd.parse_slice(tiff_bytes, tlim) else { return }
+    let ord = tdoc.header.order
+    if !tdoc.ifds.is_empty() {
+        let ifd0 = tdoc.ifds[0u64]
+        if std.text.len(probe.make) == 0u64 {
+            if ifd0.find(TAG_MAKE) is .Some(e) {
+                if read_entry_slice(e, tiff_bytes, 256u64) is .Ok(b) { probe.make = decode_nul_str(b.view_of(), 256u64) }
+            }
+        }
+        if std.text.len(probe.model) == 0u64 {
+            if ifd0.find(TAG_MODEL) is .Some(e) {
+                if read_entry_slice(e, tiff_bytes, 256u64) is .Ok(b) { probe.model = decode_nul_str(b.view_of(), 256u64) }
+            }
+        }
+        if probe.orientation == 1u8 {
+            if ifd0.find(TAG_ORIENTATION) is .Some(e) {
+                if tdoc.read_u64(tiff_bytes, e) is .Ok(ov) { probe.orientation = sanitize_orientation(ov) }
+            }
+        }
+    }
+    if tdoc.exif_ifd() is .Some(ei) {
+        let eifd = tdoc.ifds[ei.to_u64()]
+        for i in 0u64..eifd.entries.len() {
+            let e = eifd.entries[i]
+            if e.byte_len <= 256u64 {
+                if read_entry_slice(e, tiff_bytes, 256u64) is .Ok(b) {
+                    apply_exif_tag(mut probe.exif, mut probe.lens_model, ord, e, b.view_of())
+                }
+            }
+        }
+    }
+    if tdoc.gps_ifd() is .Some(gi) {
+        pr_fill_gps_from_slice(mut probe.exif, ord, tdoc.ifds[gi.to_u64()], tiff_bytes)
+    }
+}
+
+priv fn pr_enrich_jpeg_previews(chunks: [PrChunk], mut ctx: PrCtx, mut probe: RawProbe, read_exif: bool, limits: RawLimits) {
+    let n = probe.previews.len()
+    for i in 0u64..n {
+        let sp = probe.previews[i]
+        if !(sp.kind is .Jpeg) { continue }
+        if sp.width > 0u32 && sp.height > 0u32 && !read_exif { continue }
+        let take = if sp.len < PR_JPEG_HDR_CAP { sp.len } else { PR_JPEG_HDR_CAP }
+        if pr_read_opt(chunks, mut ctx, sp.offset, take) is .Some(hdr) {
+            let jh = sniff_jpeg_header(hdr.view_of())
+            if jh.sof is .Some(sof) {
+                if sp.width == 0u32 || sp.height == 0u32 {
+                    probe.previews[i] = PreviewSpan {
+                        offset: sp.offset, len: sp.len,
+                        width: sof.width, height: sof.height,
+                        kind: .Jpeg, orientation: sp.orientation,
+                    }
+                }
+            }
+            if read_exif {
+                if jh.exif_tiff is .Some(er) {
+                    let end = er.offset + er.len
+                    if end <= hdr.len() {
+                        pr_fill_from_embedded_exif_tiff(mut probe, hdr.view_of()[er.offset..end], limits)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CR3 (ISOBMFF, preview-only — NO CRX decode!)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn pr_eq4(b: [u8], at: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    b[at] == c0 && b[at + 1u64] == c1 && b[at + 2u64] == c2 && b[at + 3u64] == c3
+}
+
+@inline
+priv fn pr_eq_uuid(b: [u8], at: u64, u: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if b[at + i] != u[i] { return false }
+    }
+    true
+}
+
+priv fn pr_is_cr3_ftyp(head: [u8]) -> bool {
+    if head.len() < 16u64 { return false }
+    if !pr_eq4(head, 4u64, 'f', 't', 'y', 'p') { return false }
+    let sz = std.bytes.load_u32_be(head, 0u64).to_u64()
+    if sz < 16u64 { return false }
+    if pr_eq4(head, 8u64, 'c', 'r', 'x', ' ') { return true }
+    let lim = if sz < head.len() { sz } else { head.len() }
+    let p: u64 = 16u64
+    while p + 4u64 <= lim && p < 128u64 {
+        if pr_eq4(head, p, 'c', 'r', 'x', ' ') { return true }
+        p += 4u64
+    }
+    false
+}
+
+priv fn pr_parse_cr3_cmt(mut probe: RawProbe, kind: u8, data: [u8], limits: RawLimits) {
+    if data.len() < 8u64 { return }
+    let tlim = make_tiff_limits(limits, false)
+    tlim.follow_sub_ifds = false
+    tlim.follow_exif = false
+    tlim.follow_gps = false
+    let .Ok(tdoc) = tiff_ifd.parse_slice(data, tlim) else { return }
+    if tdoc.ifds.is_empty() { return }
+    let ord = tdoc.header.order
+    let ifd = tdoc.ifds[0u64]
+    if kind == 1u8 {
+        if ifd.find(TAG_MAKE) is .Some(e) {
+            if read_entry_slice(e, data, 256u64) is .Ok(b) { probe.make = decode_nul_str(b.view_of(), 256u64) }
+        }
+        if ifd.find(TAG_MODEL) is .Some(e) {
+            if read_entry_slice(e, data, 256u64) is .Ok(b) { probe.model = decode_nul_str(b.view_of(), 256u64) }
+        }
+        if ifd.find(TAG_SOFTWARE) is .Some(e) {
+            if read_entry_slice(e, data, 256u64) is .Ok(b) { probe.software = decode_nul_str(b.view_of(), 256u64) }
+        }
+        if ifd.find(TAG_ORIENTATION) is .Some(e) {
+            if tdoc.read_u64(data, e) is .Ok(ov) { probe.orientation = sanitize_orientation(ov) }
+        }
+        if ifd.find(TAG_IMAGE_WIDTH) is .Some(e) {
+            if tdoc.read_u64(data, e) is .Ok(w) { if w > 0u64 && probe.width == 0u32 { probe.width = w.to_u32() } }
+        }
+        if ifd.find(TAG_IMAGE_LENGTH) is .Some(e) {
+            if tdoc.read_u64(data, e) is .Ok(h) { if h > 0u64 && probe.height == 0u32 { probe.height = h.to_u32() } }
+        }
+    } else if kind == 2u8 {
+        for i in 0u64..ifd.entries.len() {
+            let e = ifd.entries[i]
+            if e.byte_len <= 256u64 {
+                if read_entry_slice(e, data, 256u64) is .Ok(b) {
+                    apply_exif_tag(mut probe.exif, mut probe.lens_model, ord, e, b.view_of())
+                }
+            }
+        }
+    } else if kind == 4u8 {
+        pr_fill_gps_from_slice(mut probe.exif, ord, ifd, data)
+    }
+}
+
+@derive(Copy)
+priv struct PrBoxFrame {
+    pos: u64
+    end: u64
+    depth: u32
+    in_meta_uuid: bool
+    in_prvw_uuid: bool
+    in_trak: bool
+}
+
+@derive(Copy)
+priv struct PrTrakInfo {
+    w: u32 = 0u32
+    h: u32 = 0u32
+    sample_size: u64 = 0u64
+    chunk_off: u64 = 0u64
+    is_visual: bool = false
+}
+
+priv fn pr_probe_cr3(chunks: [PrChunk], mut ctx: PrCtx, limits: RawLimits) -> Result<Option<RawProbe>, Error> {
+    let probe = RawProbe {
+        format: .Cr3,
+        make: "Canon",
+        cfa: CfaPattern.rggb(),
+        planes: 1u8,
+        decode_supported: false,
+        preview_only_reason: "CR3 CRX codec is disabled (US9942569B2); embedded JPEG preview only",
+    }
+    let stack: Vec<PrBoxFrame> = []
+    stack.push(PrBoxFrame {
+        pos: 0u64, end: ctx.file_size, depth: 0u32,
+        in_meta_uuid: false, in_prvw_uuid: false, in_trak: false,
+    })
+    let traks: Vec<PrTrakInfo> = []
+    let cur_trak = PrTrakInfo {}
+    let have_cur_trak = false
+    let boxes: u32 = 0u32
+
+    while !stack.is_empty() && boxes < PR_MAX_BOXES {
+        let top_i = stack.len() - 1u64
+        let fr = stack[top_i]
+        if fr.pos + 8u64 > fr.end {
+            if fr.in_trak && fr.depth == 2u32 && have_cur_trak {
+                traks.push(cur_trak)
+                cur_trak = PrTrakInfo {}
+                have_cur_trak = false
+            }
+            if (try stack.pop()) is .Err(_) { break }
+            continue
+        }
+        boxes += 1u32
+        let hdr_avail = if fr.end - fr.pos < 32u64 { fr.end - fr.pos } else { 32u64 }
+        let .Some(hb) = pr_read_req(chunks, mut ctx, fr.pos, hdr_avail, true)? else {
+            return .Ok(.None)
+        }
+        let hv = hb.view_of()
+        let sz32 = std.bytes.load_u32_be(hv, 0u64).to_u64()
+        let hdr_len: u64 = 8u64
+        let bsize: u64 = if sz32 == 1u64 {
+            if hv.len() < 16u64 { return .Err(raw_err(.Truncated, fr.pos, "truncated ISOBMFF largesize")) }
+            hdr_len = 16u64
+            std.bytes.load_u64_be(hv, 8u64)
+        } else if sz32 == 0u64 {
+            fr.end - fr.pos
+        } else {
+            sz32
+        }
+        if bsize < hdr_len {
+            return .Err(raw_err(.Malformed, fr.pos, "invalid ISOBMFF box size"))
+        }
+        let bend = checked_add(fr.pos, bsize)?
+        if bend > fr.end {
+            return .Err(raw_err(.Truncated, fr.pos, "ISOBMFF box extends past parent"))
+        }
+        let pstart = fr.pos + hdr_len
+        let plen = bend - pstart
+        // Advance current frame past this box before possibly pushing a child.
+        stack[top_i] = PrBoxFrame {
+            pos: bend, end: fr.end, depth: fr.depth,
+            in_meta_uuid: fr.in_meta_uuid, in_prvw_uuid: fr.in_prvw_uuid, in_trak: fr.in_trak,
+        }
+
+        if pr_eq4(hv, 4u64, 'm', 'd', 'a', 't') || pr_eq4(hv, 4u64, 'f', 'r', 'e', 'e')
+            || pr_eq4(hv, 4u64, 's', 'k', 'i', 'p') || pr_eq4(hv, 4u64, 'f', 't', 'y', 'p') {
+            continue
+        }
+        if pr_eq4(hv, 4u64, 'u', 'u', 'i', 'd') && plen >= 16u64 && fr.depth + 1u32 < PR_MAX_BOX_DEPTH {
+            let .Some(ub) = pr_read_req(chunks, mut ctx, pstart, 16u64, false)? else {
+                return .Ok(.None)
+            }
+            let uv = ub.view_of()
+            if pr_eq_uuid(uv, 0u64, PR_UUID_CR3_META) {
+                stack.push(PrBoxFrame {
+                    pos: pstart + 16u64, end: bend, depth: fr.depth + 1u32,
+                    in_meta_uuid: true, in_prvw_uuid: false, in_trak: false,
+                })
+            } else if pr_eq_uuid(uv, 0u64, PR_UUID_CR3_PRVW) && plen >= 24u64 {
+                // CR3 preview UUID carries an 8-byte header (flags/count) after
+                // the 16-byte UUID before `PRVW` (unless `PRVW` starts directly).
+                let .Some(ph) = pr_read_req(chunks, mut ctx, pstart + 16u64, 8u64, false)? else {
+                    return .Ok(.None)
+                }
+                let child_pos = if pr_eq4(ph.view_of(), 4u64, 'P', 'R', 'V', 'W') {
+                    pstart + 16u64
+                } else {
+                    pstart + 24u64
+                }
+                if child_pos < bend {
+                    stack.push(PrBoxFrame {
+                        pos: child_pos, end: bend, depth: fr.depth + 1u32,
+                        in_meta_uuid: false, in_prvw_uuid: true, in_trak: false,
+                    })
+                }
+            }
+            continue
+        }
+        let is_container = pr_eq4(hv, 4u64, 'm', 'o', 'o', 'v')
+            || pr_eq4(hv, 4u64, 't', 'r', 'a', 'k')
+            || pr_eq4(hv, 4u64, 'm', 'd', 'i', 'a')
+            || pr_eq4(hv, 4u64, 'm', 'i', 'n', 'f')
+            || pr_eq4(hv, 4u64, 's', 't', 'b', 'l')
+        if is_container && fr.depth + 1u32 < PR_MAX_BOX_DEPTH {
+            let is_trak = pr_eq4(hv, 4u64, 't', 'r', 'a', 'k')
+            if is_trak {
+                cur_trak = PrTrakInfo {}
+                have_cur_trak = true
+            }
+            // Prefetch the uncached tail of a small moov box in one shot.
+            if pr_eq4(hv, 4u64, 'm', 'o', 'o', 'v') && plen <= 262_144u64 {
+                let _ = pr_request(chunks, mut ctx, pstart, plen, false, true)
+            }
+            stack.push(PrBoxFrame {
+                pos: pstart, end: bend, depth: fr.depth + 1u32,
+                in_meta_uuid: false, in_prvw_uuid: false, in_trak: fr.in_trak || is_trak,
+            })
+            continue
+        }
+        if fr.in_prvw_uuid && pr_eq4(hv, 4u64, 'P', 'R', 'V', 'W') && plen >= 18u64 {
+            if pr_read_opt(chunks, mut ctx, pstart, 18u64) is .Some(pb) {
+                let pv = pb.view_of()
+                // ver == 0 is JPEG; ver == 1 (HDR PQ, type 2) holds a CISZ/HEVC
+                // payload rather than a JPEG and is skipped until supported.
+                let ver = pv[0u64]
+                let pw = std.bytes.load_u16_be(pv, 6u64).to_u32()
+                let ph = std.bytes.load_u16_be(pv, 8u64).to_u32()
+                let jsz = std.bytes.load_u32_be(pv, 12u64).to_u64()
+                if ver == 0u8 && jsz >= 2u64 && 16u64 + jsz <= plen
+                    && pv[16u64] == 0xFFu8 && pv[17u64] == JPEG_SOI
+                {
+                    push_preview_unique(mut probe.previews, PreviewSpan {
+                        offset: pstart + 16u64, len: jsz, width: pw, height: ph,
+                        kind: .Jpeg, orientation: probe.orientation,
+                    }, ctx.file_size)
+                }
+            }
+            continue
+        }
+        if fr.in_meta_uuid {
+            if pr_eq4(hv, 4u64, 'T', 'H', 'M', 'B') && plen >= 18u64 {
+                if pr_read_opt(chunks, mut ctx, pstart, 18u64) is .Some(tb) {
+                    let tv = tb.view_of()
+                    // ver == 0 stores (w@4, h@6, size@8, JPEG@16). ver == 1
+                    // (HDR PQ) stores (type@4, w@6, h@8, size@12, CISZ/HEVC@16)
+                    // and is not a JPEG preview.
+                    let ver = tv[0u64]
+                    if ver == 0u8 {
+                        let tw = std.bytes.load_u16_be(tv, 4u64).to_u32()
+                        let th = std.bytes.load_u16_be(tv, 6u64).to_u32()
+                        let jsz = std.bytes.load_u32_be(tv, 8u64).to_u64()
+                        if jsz >= 2u64 && 16u64 + jsz <= plen
+                            && tv[16u64] == 0xFFu8 && tv[17u64] == JPEG_SOI
+                        {
+                            push_preview_unique(mut probe.previews, PreviewSpan {
+                                offset: pstart + 16u64, len: jsz, width: tw, height: th,
+                                kind: .Jpeg, orientation: probe.orientation,
+                            }, ctx.file_size)
+                        }
+                    }
+                }
+            } else if pr_eq4(hv, 4u64, 'C', 'M', 'T', '1') && plen <= 131_072u64 {
+                if pr_read_opt(chunks, mut ctx, pstart, plen) is .Some(cb) {
+                    pr_parse_cr3_cmt(mut probe, 1u8, cb.view_of(), limits)
+                }
+            } else if pr_eq4(hv, 4u64, 'C', 'M', 'T', '2') && plen <= 131_072u64 {
+                if pr_read_opt(chunks, mut ctx, pstart, plen) is .Some(cb) {
+                    pr_parse_cr3_cmt(mut probe, 2u8, cb.view_of(), limits)
+                }
+            } else if pr_eq4(hv, 4u64, 'C', 'M', 'T', '4') && plen <= 65_536u64 {
+                if pr_read_opt(chunks, mut ctx, pstart, plen) is .Some(cb) {
+                    pr_parse_cr3_cmt(mut probe, 4u8, cb.view_of(), limits)
+                }
+            }
+            // CMT3 (MakerNote) is intentionally skipped without decoding.
+            continue
+        }
+        if fr.in_trak && have_cur_trak {
+            if pr_eq4(hv, 4u64, 's', 't', 's', 'd') && plen >= 44u64 {
+                let take = if plen < 64u64 { plen } else { 64u64 }
+                if pr_read_opt(chunks, mut ctx, pstart, take) is .Some(sb) {
+                    let sv = sb.view_of()
+                    // FullBox(4) + entry_count(4) + sample_entry[0] (8B hdr + 24B -> w@+32, h@+34)
+                    let cnt = std.bytes.load_u32_be(sv, 4u64)
+                    if cnt >= 1u32 && sv.len() >= 44u64 {
+                        let is_craw = pr_eq4(sv, 12u64, 'C', 'R', 'A', 'W') || pr_eq4(sv, 12u64, 'j', 'p', 'e', 'g')
+                        if is_craw {
+                            cur_trak.is_visual = true
+                            cur_trak.w = std.bytes.load_u16_be(sv, 40u64).to_u32()
+                            cur_trak.h = std.bytes.load_u16_be(sv, 42u64).to_u32()
+                        }
+                    }
+                }
+            } else if pr_eq4(hv, 4u64, 's', 't', 's', 'z') && plen >= 12u64 {
+                let take = if plen < 16u64 { plen } else { 16u64 }
+                if pr_read_opt(chunks, mut ctx, pstart, take) is .Some(sb) {
+                    let sv = sb.view_of()
+                    let ssz = std.bytes.load_u32_be(sv, 4u64).to_u64()
+                    let scnt = std.bytes.load_u32_be(sv, 8u64)
+                    if ssz > 0u64 {
+                        cur_trak.sample_size = ssz
+                    } else if scnt >= 1u32 && sv.len() >= 16u64 {
+                        cur_trak.sample_size = std.bytes.load_u32_be(sv, 12u64).to_u64()
+                    }
+                }
+            } else if pr_eq4(hv, 4u64, 'c', 'o', '6', '4') && plen >= 16u64 {
+                if pr_read_opt(chunks, mut ctx, pstart, 16u64) is .Some(sb) {
+                    let sv = sb.view_of()
+                    if std.bytes.load_u32_be(sv, 4u64) >= 1u32 {
+                        cur_trak.chunk_off = std.bytes.load_u64_be(sv, 8u64)
+                    }
+                }
+            } else if pr_eq4(hv, 4u64, 's', 't', 'c', 'o') && plen >= 12u64 {
+                if pr_read_opt(chunks, mut ctx, pstart, 12u64) is .Some(sb) {
+                    let sv = sb.view_of()
+                    if std.bytes.load_u32_be(sv, 4u64) >= 1u32 {
+                        cur_trak.chunk_off = std.bytes.load_u32_be(sv, 8u64).to_u64()
+                    }
+                }
+            }
+        }
+    }
+    if have_cur_trak { traks.push(cur_trak) }
+
+    // Inspect visual tracks: Track 1 full-res JPEG (verified by 2-byte SOI 0xFFD8);
+    // largest CRAW track sets sensor width/height without reading CRX bytes.
+    let best_area: u64 = probe.width.to_u64() * probe.height.to_u64()
+    for i in 0u64..traks.len() {
+        let tk = traks[i]
+        if !tk.is_visual { continue }
+        let area = tk.w.to_u64() * tk.h.to_u64()
+        if area > best_area {
+            best_area = area
+            probe.width = tk.w
+            probe.height = tk.h
+            if tk.sample_size > 0u64 && tk.chunk_off > 0u64 {
+                let end = std.u64.saturating_add(tk.chunk_off, tk.sample_size)
+                if end <= ctx.file_size {
+                    probe.raw_data_span = .Some(ByteRange { offset: tk.chunk_off, len: tk.sample_size })
+                }
+            }
+        }
+        if i == 0u64 && tk.sample_size >= 4u64 && tk.chunk_off > 0u64 {
+            if pr_read_opt(chunks, mut ctx, tk.chunk_off, 2u64) is .Some(soi) {
+                if soi.len() == 2u64 && soi[0u64] == 0xFFu8 && soi[1u64] == JPEG_SOI {
+                    push_preview_unique(mut probe.previews, PreviewSpan {
+                        offset: tk.chunk_off, len: tk.sample_size,
+                        width: tk.w, height: tk.h, kind: .Jpeg, orientation: probe.orientation,
+                    }, ctx.file_size)
+                }
+            }
+        }
+    }
+    if probe.width == 0u32 && probe.exif.pixel_x_dim > 0u32 {
+        probe.width = probe.exif.pixel_x_dim
+        probe.height = probe.exif.pixel_y_dim
+    }
+    if !ctx.missing.is_empty() { return .Ok(.None) }
+    // Stamp final orientation on previews discovered before CMT1.
+    for i in 0u64..probe.previews.len() {
+        let sp = probe.previews[i]
+        probe.previews[i] = PreviewSpan {
+            offset: sp.offset, len: sp.len, width: sp.width, height: sp.height,
+            kind: sp.kind, orientation: probe.orientation,
+        }
+    }
+    sort_previews(mut probe.previews)
+    .Ok(.Some(move probe))
+}
+
+// ---------------------------------------------------------------------------
+// RAF (Fujifilm) & X3F (Sigma)
+// ---------------------------------------------------------------------------
+
+priv fn pr_probe_raf(chunks: [PrChunk], mut ctx: PrCtx, limits: RawLimits) -> Result<Option<RawProbe>, Error> {
+    if ctx.file_size < 0x6Cu64 {
+        return .Err(raw_err(.Truncated, 0u64, "truncated RAF header"))
+    }
+    let .Some(hb) = pr_read_req(chunks, mut ctx, 0u64, 0x6Cu64, false)? else { return .Ok(.None) }
+    let hv = hb.view_of()
+    let probe = RawProbe {
+        format: .Raf,
+        make: "FUJIFILM",
+        model: decode_nul_str(hv[0x1Cu64..0x3Cu64], 32u64),
+        planes: 1u8,
+        cfa: CfaPattern.rggb(),
+        decode_supported: false,
+        preview_only_reason: "RAF sensor decode is scheduled for a later wave; embedded JPEG preview available",
+    }
+    let jpg_off = std.bytes.load_u32_be(hv, 0x54u64).to_u64()
+    let jpg_len = std.bytes.load_u32_be(hv, 0x58u64).to_u64()
+    let meta_off = std.bytes.load_u32_be(hv, 0x5Cu64).to_u64()
+    let meta_len = std.bytes.load_u32_be(hv, 0x60u64).to_u64()
+    let cfa_off = std.bytes.load_u32_be(hv, 0x64u64).to_u64()
+    let cfa_len = std.bytes.load_u32_be(hv, 0x68u64).to_u64()
+    if cfa_off > 0u64 && cfa_len > 0u64 && std.u64.saturating_add(cfa_off, cfa_len) <= ctx.file_size {
+        probe.raw_data_span = .Some(ByteRange { offset: cfa_off, len: cfa_len })
+    }
+    if jpg_off > 0u64 && jpg_len > 0u64 {
+        push_preview_unique(mut probe.previews, PreviewSpan {
+            offset: jpg_off, len: jpg_len, width: 0u32, height: 0u32, kind: .Jpeg, orientation: 1u8,
+        }, ctx.file_size)
+    }
+    if meta_off > 0u64 && meta_len >= 4u64 && meta_len <= 65_536u64 {
+        if pr_read_opt(chunks, mut ctx, meta_off, meta_len) is .Some(mb) {
+            let mv = mb.view_of()
+            let cnt = std.bytes.load_u32_be(mv, 0u64)
+            let p: u64 = 4u64
+            let seen: u32 = 0u32
+            while seen < cnt && seen < 256u32 && p + 4u64 <= mv.len() {
+                seen += 1u32
+                let tag = std.bytes.load_u16_be(mv, p)
+                let tlen = std.bytes.load_u16_be(mv, p + 2u64).to_u64()
+                let vend = p + 4u64 + tlen
+                if vend > mv.len() { break }
+                if tag == 0x0100u16 && tlen >= 4u64 {
+                    probe.height = std.bytes.load_u16_be(mv, p + 4u64).to_u32()
+                    probe.width = std.bytes.load_u16_be(mv, p + 6u64).to_u32()
+                } else if tag == 0x0131u16 {
+                    if tlen == 36u64 {
+                        probe.cfa = build_cfa_pattern(6u64, 6u64, mv[p + 4u64..vend], 1u8)
+                    } else if tlen == 4u64 {
+                        probe.cfa = build_cfa_pattern(2u64, 2u64, mv[p + 4u64..vend], 1u8)
+                    }
+                }
+                p = vend
+            }
+        }
+    }
+    pr_enrich_jpeg_previews(chunks, mut ctx, mut probe, true, limits)
+    if !ctx.missing.is_empty() { return .Ok(.None) }
+    for i in 0u64..probe.previews.len() {
+        let sp = probe.previews[i]
+        probe.previews[i] = PreviewSpan {
+            offset: sp.offset, len: sp.len, width: sp.width, height: sp.height,
+            kind: sp.kind, orientation: probe.orientation,
+        }
+    }
+    sort_previews(mut probe.previews)
+    .Ok(.Some(move probe))
+}
+
+priv fn pr_probe_x3f(chunks: [PrChunk], mut ctx: PrCtx) -> Result<Option<RawProbe>, Error> {
+    if ctx.file_size < 44u64 {
+        return .Err(raw_err(.Truncated, 0u64, "truncated X3F header"))
+    }
+    let .Some(hb) = pr_read_req(chunks, mut ctx, 0u64, 40u64, false)? else { return .Ok(.None) }
+    let hv = hb.view_of()
+    let cols = std.bytes.load_u32_le(hv, 0x1Cu64)
+    let rows = std.bytes.load_u32_le(hv, 0x20u64)
+    let rot = std.bytes.load_u32_le(hv, 0x24u64)
+    let orient: u8 = match rot {
+        90u32 => 6u8,
+        180u32 => 3u8,
+        270u32 => 8u8,
+        _ => 1u8,
+    }
+    let probe = RawProbe {
+        format: .X3f,
+        make: "SIGMA",
+        width: cols,
+        height: rows,
+        planes: 3u8,
+        orientation: orient,
+        cfa: CfaPattern.linear3(),
+        is_linear: true,
+        decode_supported: false,
+        preview_only_reason: "X3F is preview-only in this release",
+    }
+    // Read tail window (up to 4 KiB) to get directory offset + likely SECd in one read.
+    let tail_len = if ctx.file_size < 4096u64 { ctx.file_size } else { 4096u64 }
+    let tail_off = ctx.file_size - tail_len
+    let .Some(tb) = pr_read_req(chunks, mut ctx, tail_off, tail_len, false)? else { return .Ok(.None) }
+    let dir_off = std.bytes.load_u32_le(tb.view_of(), tail_len - 4u64).to_u64()
+    if dir_off + 12u64 <= ctx.file_size {
+        if pr_read_opt(chunks, mut ctx, dir_off, 12u64) is .Some(dh) {
+            let dv = dh.view_of()
+            if pr_eq4(dv, 0u64, 'S', 'E', 'C', 'd') {
+                let nent = std.bytes.load_u32_le(dv, 8u64).to_u64()
+                let cap_ent = if nent > 64u64 { 64u64 } else { nent }
+                let ebytes = cap_ent * 12u64
+                if dir_off + 12u64 + ebytes <= ctx.file_size {
+                    if pr_read_opt(chunks, mut ctx, dir_off + 12u64, ebytes) is .Some(eb) {
+                        let ev = eb.view_of()
+                        for i in 0u64..cap_ent {
+                            let b = i * 12u64
+                            let eoff = std.bytes.load_u32_le(ev, b).to_u64()
+                            let elen = std.bytes.load_u32_le(ev, b + 4u64).to_u64()
+                            let is_img = pr_eq4(ev, b + 8u64, 'I', 'M', 'A', '2')
+                                || pr_eq4(ev, b + 8u64, 'I', 'M', 'A', 'G')
+                            if is_img && elen > 30u64 && std.u64.saturating_add(eoff, elen) <= ctx.file_size {
+                                if pr_read_opt(chunks, mut ctx, eoff, 30u64) is .Some(sh) {
+                                    let sv = sh.view_of()
+                                    if pr_eq4(sv, 0u64, 'S', 'E', 'C', 'i') {
+                                        let dfmt = std.bytes.load_u32_le(sv, 12u64)
+                                        let iw = std.bytes.load_u32_le(sv, 16u64)
+                                        let ih = std.bytes.load_u32_le(sv, 20u64)
+                                        let has_soi = sv[28u64] == 0xFFu8 && sv[29u64] == JPEG_SOI
+                                        if dfmt == 2u32 || dfmt == 18u32 || has_soi {
+                                            push_preview_unique(mut probe.previews, PreviewSpan {
+                                                offset: eoff + 28u64, len: elen - 28u64,
+                                                width: iw, height: ih, kind: .Jpeg, orientation: orient,
+                                            }, ctx.file_size)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !ctx.missing.is_empty() { return .Ok(.None) }
+    sort_previews(mut probe.previews)
+    .Ok(.Some(move probe))
+}
+
+// ---------------------------------------------------------------------------
+// TIFF-family (DNG, GPR, CR2, NEF/NRW, ARW/SR2/ARQ, RW2/RWL, ORF, PEF,
+// 3FR/FFF, IIQ, SRW, DCR/KDC) — driven exclusively through `tiff_ifd.IfdWalker`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum PrTiffFlavor {
+    Standard
+    Cr2
+    Rw2
+    Orf
+    Iiq
+}
+
+priv fn pr_classify_tiff_format(
+    flavor: PrTiffFlavor,
+    has_dng: bool,
+    has_sony_tag: bool,
+    has_raw_photo: bool,
+    comp: u32,
+    make: str,
+    ext_fmt: Option<RawFormat>,
+) -> Option<RawFormat> {
+    match flavor {
+        .Cr2 => return .Some(.Cr2),
+        .Orf => return if ext_fmt == .Some(.Ori) { .Some(.Ori) } else { .Some(.Orf) },
+        .Iiq => return .Some(.Iiq),
+        .Rw2 => {
+            if ext_fmt == .Some(.Rwl) || ascii_contains_ci(make, "leica") {
+                return .Some(.Rwl)
+            }
+            return .Some(.Rw2)
+        }
+        .Standard => {}
+    }
+    if has_dng {
+        if comp == COMP_VC5_GPR || (ext_fmt == .Some(.Gpr) && ascii_contains_ci(make, "gopro")) {
+            return .Some(.Gpr)
+        }
+        return .Some(.Dng)
+    }
+    if comp == COMP_VC5_GPR || ext_fmt == .Some(.Gpr) {
+        if ascii_contains_ci(make, "gopro") || comp == COMP_VC5_GPR { return .Some(.Gpr) }
+    }
+    if ascii_contains_ci(make, "phase one") || ascii_contains_ci(make, "leaf") {
+        return .Some(.Iiq)
+    }
+    if ascii_contains_ci(make, "sony") || has_sony_tag {
+        if ext_fmt == .Some(.Srf) { return .Some(.Srf) }
+        if ext_fmt == .Some(.Sr2) { return .Some(.Sr2) }
+        if ext_fmt == .Some(.Arq) { return .Some(.Arq) }
+        return .Some(.Arw)
+    }
+    if ascii_contains_ci(make, "nikon") || comp == COMP_NIKON_NEF {
+        if ext_fmt == .Some(.Nrw) { return .Some(.Nrw) }
+        return .Some(.Nef)
+    }
+    if ascii_contains_ci(make, "canon") {
+        return .Some(.Cr2)
+    }
+    if ascii_contains_ci(make, "olympus") || ascii_contains_ci(make, "om digital") {
+        if ext_fmt == .Some(.Ori) { return .Some(.Ori) }
+        return .Some(.Orf)
+    }
+    if ascii_contains_ci(make, "pentax") || ascii_contains_ci(make, "ricoh") {
+        return .Some(.Pef)
+    }
+    if ascii_contains_ci(make, "hasselblad") {
+        if ext_fmt == .Some(.Fff) { return .Some(.Fff) }
+        return .Some(.ThreeFr)
+    }
+    if ascii_contains_ci(make, "samsung") {
+        return .Some(.Srw)
+    }
+    if ascii_contains_ci(make, "kodak") || comp == COMP_KODAK_DCR {
+        if ext_fmt == .Some(.Kdc) { return .Some(.Kdc) }
+        return .Some(.Dcr)
+    }
+    if ascii_contains_ci(make, "panasonic") {
+        return .Some(.Rw2)
+    }
+    if ext_fmt is .Some(ef) {
+        return .Some(ef)
+    }
+    if has_raw_photo {
+        return .Some(.Dng)
+    }
+    .None
+}
+
+priv enum PrWalkOutcome {
+    NeedMore
+    Doc(tiff_ifd.TiffDoc)
+    TiffErr(tiff_ifd.TiffError)
+}
+
+priv fn pr_walk_tiff(
+    chunks: [PrChunk],
+    mut ctx: PrCtx,
+    flavor: PrTiffFlavor,
+    tlim: tiff_ifd.TiffLimits,
+) -> Result<PrWalkOutcome, Error> {
+    let walker = tiff_ifd.IfdWalker.new(ctx.file_size, tlim)
+    let max_steps: u64 = 1024u64
+    let steps: u64 = 0u64
+    while steps < max_steps {
+        steps += 1u64
+        match walker.step() {
+            .NeedRead { offset, len } => {
+                let .Some(buf) = pr_read_req(chunks, mut ctx, offset, len, true)? else {
+                    return .Ok(.NeedMore)
+                }
+                if offset == 0u64 && buf.len() >= 4u64 && (flavor is .Rw2 | .Orf) {
+                    // Patch TIFF-like vendor magic to 0x002A in our temporary copy only.
+                    if buf[0u64] == 'I' {
+                        buf[2u64] = 0x2Au8; buf[3u64] = 0x00u8
+                    } else {
+                        buf[2u64] = 0x00u8; buf[3u64] = 0x2Au8
+                    }
+                }
+                match walker.feed(offset, buf.view_of()) {
+                    .Ok(()) => {}
+                    .Err(te) => return .Ok(.TiffErr(te)),
+                }
+            }
+            .Done => {
+                match walker.finish() {
+                    .Ok(d) => return .Ok(.Doc(move d)),
+                    .Err(te) => return .Ok(.TiffErr(te)),
+                }
+            }
+            .Failed { err } => return .Ok(.TiffErr(err)),
+        }
+    }
+    .Err(raw_err(.LimitExceeded, 0u64, "TIFF IFD walker step limit exceeded"))
+}
+
+priv fn pr_probe_tiff(
+    chunks: [PrChunk],
+    mut ctx: PrCtx,
+    flavor: PrTiffFlavor,
+    ext_hint: str,
+    limits: RawLimits,
+) -> Result<Option<RawProbe>, Error> {
+    let ext_fmt = RawFormat.from_ext(ext_hint)
+    let tlim = make_tiff_limits(limits, false)
+    let tdoc = match pr_walk_tiff(chunks, mut ctx, flavor, tlim)? {
+        .NeedMore => return .Ok(.None),
+        .Doc(d) => move d,
+        .TiffErr(te) => {
+            // Legacy ARW 1.0 files point tag 330 (SubIFDs) directly at raw
+            // sensor data. Retry once without SubIFDs for non-DNG TIFF RAWs;
+            // never suppress cycles, IFD overlaps, or DNG errors.
+            let can_retry = !limits.strict_dng && tlim.follow_sub_ifds
+                && ext_fmt != .Some(.Dng)
+                && (te is .TooManyEntries | .OutOfBounds { .. })
+            if !can_retry { return .Err(raw_from_tiff_err(te)) }
+            let tlim_no_sub = tlim
+            tlim_no_sub.follow_sub_ifds = false
+            match pr_walk_tiff(chunks, mut ctx, flavor, tlim_no_sub)? {
+                .NeedMore => return .Ok(.None),
+                .Doc(d) => {
+                    if d.ifds.is_empty() || d.ifds[0u64].has(TAG_DNG_VERSION) {
+                        return .Err(raw_from_tiff_err(te))
+                    }
+                    move d
+                }
+                .TiffErr(_) => return .Err(raw_from_tiff_err(te)),
+            }
+        }
+    }
+    if tdoc.ifds.is_empty() {
+        return .Err(raw_err(.Malformed, 0u64, "empty TIFF IFD chain"))
+    }
+    let ord = tdoc.header.order
+    let ifd0 = tdoc.ifds[0u64]
+
+    let make = pr_entry_str(chunks, mut ctx, ifd0, TAG_MAKE)
+    let model = pr_entry_str(chunks, mut ctx, ifd0, TAG_MODEL)
+    let software = pr_entry_str(chunks, mut ctx, ifd0, TAG_SOFTWARE)
+    let orient = match pr_entry_u64_first(ord, chunks, mut ctx, ifd0, TAG_ORIENTATION) {
+        .Some(v) => sanitize_orientation(v),
+        .None => 1u8,
+    }
+    let dng_ver: [u8; 4] = [0u8; 4]
+    let has_dng = false
+    if ifd0.find(TAG_DNG_VERSION) is .Some(dv) {
+        if pr_entry_bytes_opt(chunks, mut ctx, dv, 4u64) is .Some(b) {
+            if b.len() == 4u64 {
+                dng_ver = [b[0u64], b[1u64], b[2u64], b[3u64]]
+                has_dng = true
+            }
+        }
+    }
+    let has_sony_tag = ifd0.has(0x7000u16) || ifd0.has(0x7010u16)
+    // CR2 header bytes 12..16 hold the offset of the raw sensor IFD (IFD3).
+    let cr2_raw_ifd_off: u64 = if flavor is .Cr2 {
+        match pr_cache_copy(chunks, 12u64, 4u64) {
+            .Some(rb) => ord.load_u32(rb.view_of(), 0u64).to_u64(),
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+
+    // Pick the primary raw IFD (preferring CR2 raw IFD, CFA/LinearRaw, or NewSubfileType == 0, largest area).
+    let raw_idx: u64 = 0u64
+    let raw_score: u64 = 0u64
+    let raw_area: u64 = 0u64
+    let has_raw_photo = false
+    let previews: Vec<PreviewSpan> = []
+
+    for i in 0u64..tdoc.ifds.len() {
+        let ifd = tdoc.ifds[i]
+        if !(ifd.kind is .Root | .SubIfd) { continue }
+        if ifd.has(0x7000u16) || ifd.has(0x7010u16) { has_sony_tag = true }
+        let sf = pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_NEW_SUBFILE_TYPE) ?? 0u64
+        let w = (pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_IMAGE_WIDTH) ?? 0u64).to_u32()
+        let h = (pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_IMAGE_LENGTH) ?? 0u64).to_u32()
+        let comp = (pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_COMPRESSION) ?? 1u64).to_u32()
+        let photo = (pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_PHOTOMETRIC) ?? 0u64).to_u16()
+        let bps = (pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_BITS_PER_SAMPLE) ?? 0u64).to_u32()
+        let spp = (pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_SAMPLES_PER_PIXEL) ?? 1u64).to_u32()
+        let area = std.u64.saturating_mul(w.to_u64(), h.to_u64())
+
+        let is_raw_pi = photo == PHOTO_CFA || photo == PHOTO_LINEAR_RAW
+        if is_raw_pi { has_raw_photo = true }
+        let is_aux = sf == SF_TRANSPARENCY_MASK.to_u64() || sf == SF_PREVIEW_MASK.to_u64()
+            || sf == SF_DEPTH_MAP.to_u64() || sf == SF_PREVIEW_DEPTH_MAP.to_u64()
+            || sf == SF_GAIN_MAP.to_u64() || sf == SF_SEMANTIC_MASK.to_u64()
+            || sf == SF_PREVIEW_SEMANTIC_MASK.to_u64()
+        let is_cr2_raw = (flavor is .Cr2)
+            && ((cr2_raw_ifd_off > 0u64 && ifd.offset == cr2_raw_ifd_off) || ifd.has(PR_CR2_TAG_SLICE))
+        // Skip thumbnail-only IFDs (e.g. IFD1 carrying only 513/514 and no dims/strips).
+        let is_jpeg_if_only = w == 0u32 && h == 0u32 && ifd.has(TAG_JPEG_IF_OFFSET)
+            && !ifd.has(TAG_STRIP_OFFSETS) && !ifd.has(TAG_TILE_OFFSETS)
+        if !is_aux && !is_jpeg_if_only {
+            let score: u64 = if is_cr2_raw { 5u64 }
+                else if sf == 0u64 && is_raw_pi { 4u64 }
+                else if is_raw_pi { 3u64 }
+                else if sf == 0u64 && comp != COMP_OLD_JPEG && photo != PHOTO_YCBCR { 2u64 }
+                else if sf == 0u64 { 1u64 }
+                else { 0u64 }
+            if score > raw_score || (score == raw_score && area > raw_area) {
+                raw_score = score
+                raw_area = area
+                raw_idx = i
+            }
+        }
+
+        // Embedded JPEG via JPEGInterchangeFormat (0x0201 / 0x0202).
+        if pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_JPEG_IF_OFFSET) is .Some(joff) {
+            if pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_JPEG_IF_BYTE_COUNT) is .Some(jlen) {
+                if joff > 0u64 && jlen > 0u64 {
+                    push_preview_unique(mut previews, PreviewSpan {
+                        offset: joff, len: jlen, width: w, height: h, kind: .Jpeg, orientation: orient,
+                    }, ctx.file_size)
+                }
+            }
+        }
+        // Single-strip JPEG or RGB8 preview IFDs.
+        let is_prev_sf = sf == SF_PREVIEW.to_u64() || sf == SF_ALT_PREVIEW.to_u64()
+            || (comp == COMP_OLD_JPEG) || (comp == COMP_JPEG && (photo == PHOTO_YCBCR || photo == PHOTO_RGB || (photo == PHOTO_BLACK_IS_ZERO && bps == 8u32)))
+        if is_prev_sf && !is_raw_pi && !is_aux && !is_cr2_raw {
+            if ifd.find(TAG_STRIP_OFFSETS) is .Some(soe) {
+                if ifd.find(TAG_STRIP_BYTE_COUNTS) is .Some(sbe) {
+                    if soe.count == 1u64 && sbe.count == 1u64 {
+                        let so = pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_STRIP_OFFSETS) ?? 0u64
+                        let sb = pr_entry_u64_first(ord, chunks, mut ctx, ifd, TAG_STRIP_BYTE_COUNTS) ?? 0u64
+                        if so > 0u64 && sb > 0u64 {
+                            if comp == COMP_OLD_JPEG || comp == COMP_JPEG {
+                                // Early CR2 IFD2 tags uncompressed RGB8 thumbnails with Compression=6.
+                                let rgb8_len = std.u64.saturating_mul(area, 3u64)
+                                let pk: PreviewKind = if comp == COMP_OLD_JPEG && photo == PHOTO_RGB
+                                    && bps == 8u32 && spp == 3u32 && area > 0u64 && sb == rgb8_len
+                                {
+                                    match pr_read_opt(chunks, mut ctx, so, 2u64) {
+                                        .Some(h2) => if h2[0u64] == 0xFFu8 && h2[1u64] == JPEG_SOI { .Jpeg } else { .Rgb8 },
+                                        .None => .Rgb8,
+                                    }
+                                } else {
+                                    .Jpeg
+                                }
+                                push_preview_unique(mut previews, PreviewSpan {
+                                    offset: so, len: sb, width: w, height: h, kind: pk, orientation: orient,
+                                }, ctx.file_size)
+                            } else if comp == COMP_UNCOMPRESSED && bps == 8u32 && spp == 3u32 {
+                                let pk: PreviewKind = if photo == PHOTO_YCBCR { .YCbCr8 } else { .Rgb8 }
+                                push_preview_unique(mut previews, PreviewSpan {
+                                    offset: so, len: sb, width: w, height: h, kind: pk, orientation: orient,
+                                }, ctx.file_size)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // RW2 JpgFromRaw (0x002E).
+        if flavor is .Rw2 {
+            if ifd.find(PR_RW2_TAG_JPG_FROM_RAW) is .Some(je) {
+                if !je.is_inline && je.byte_len > 0u64 {
+                    push_preview_unique(mut previews, PreviewSpan {
+                        offset: je.value_offset, len: je.byte_len, width: 0u32, height: 0u32,
+                        kind: .Jpeg, orientation: orient,
+                    }, ctx.file_size)
+                }
+            }
+        }
+    }
+
+    let rifd = tdoc.ifds[raw_idx]
+    let rw64 = pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_IMAGE_WIDTH) ?? 0u64
+    let rh64 = pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_IMAGE_LENGTH) ?? 0u64
+    if flavor is .Rw2 {
+        if rw64 == 0u64 { rw64 = pr_entry_u64_first(ord, chunks, mut ctx, ifd0, PR_RW2_TAG_WIDTH) ?? 0u64 }
+        if rh64 == 0u64 { rh64 = pr_entry_u64_first(ord, chunks, mut ctx, ifd0, PR_RW2_TAG_HEIGHT) ?? 0u64 }
+    }
+    let rbits = (pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_BITS_PER_SAMPLE) ?? 0u64).to_u8()
+    let rplanes = (pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_SAMPLES_PER_PIXEL) ?? 1u64).to_u8()
+    let rcomp = (pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_COMPRESSION) ?? 1u64).to_u32()
+    let rphoto = (pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_PHOTOMETRIC) ?? 0u64).to_u16()
+    // CR2 IFD3 often omits ImageWidth/ImageLength and BitsPerSample; read them
+    // from the lossless SOF3 header (and 0xC640 slice widths for Bayer streams).
+    if (flavor is .Cr2) && rcomp == COMP_OLD_JPEG && (rw64 == 0u64 || rh64 == 0u64 || rbits == 0u8) {
+        let so = pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_STRIP_OFFSETS) ?? 0u64
+        let sb = pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_STRIP_BYTE_COUNTS) ?? 0u64
+        if so > 0u64 && sb >= 10u64 && so <= ctx.file_size && sb <= ctx.file_size - so {
+            let take = if sb < PR_CR2_SOF_CAP { sb } else { PR_CR2_SOF_CAP }
+            if pr_read_opt(chunks, mut ctx, so, take) is .Some(hdr) {
+                let jh = sniff_jpeg_header(hdr.view_of())
+                if jh.sof is .Some(sof) {
+                    if sof.marker == JPEG_SOF3 {
+                        if rbits == 0u8 { rbits = sof.precision }
+                        if sof.components == 3u8 && !rifd.has(TAG_SAMPLES_PER_PIXEL) {
+                            rplanes = 3u8
+                        }
+                        if rw64 == 0u64 || rh64 == 0u64 {
+                            let sw = sof.width.to_u64()
+                            let sh = sof.height.to_u64()
+                            if sof.components == 3u8 {
+                                // sRAW/mRAW stores full pixel dimensions in SOF3.
+                                rw64 = sw; rh64 = sh
+                            } else {
+                                let slice_w: u64 = 0u64
+                                if rifd.find(PR_CR2_TAG_SLICE) is .Some(se) {
+                                    if pr_entry_bytes_opt(chunks, mut ctx, se, 12u64) is .Some(sv) {
+                                        if tiff_ifd.decode_u64_vec(ord, se, sv.view_of(), 3u64) is .Ok(sl) {
+                                            if sl.len() == 3u64 {
+                                                slice_w = std.u64.saturating_add(
+                                                    std.u64.saturating_mul(sl[0u64], sl[1u64]),
+                                                    sl[2u64],
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                let nc = if sof.components == 0u8 { 1u64 } else { sof.components.to_u64() }
+                                let total = std.u64.saturating_mul(std.u64.saturating_mul(sw, sh), nc)
+                                if slice_w > 0u64 && total > 0u64 && (total % slice_w) == 0u64 {
+                                    rw64 = slice_w; rh64 = total / slice_w
+                                } else if sof.components == 2u8 {
+                                    rw64 = std.u64.saturating_mul(sw, 2u64); rh64 = sh
+                                } else if sof.components == 4u8 {
+                                    rw64 = std.u64.saturating_mul(sw, 2u64); rh64 = std.u64.saturating_mul(sh, 2u64)
+                                } else {
+                                    rw64 = sw; rh64 = sh
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rw: u32 = if rw64 > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { rw64.to_u32() }
+    let rh: u32 = if rh64 > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { rh64.to_u32() }
+
+    let cfa = CfaPattern.none()
+    if rphoto == PHOTO_LINEAR_RAW || rphoto == PHOTO_RGB {
+        cfa = if rplanes == 1u8 { CfaPattern.mono() }
+            else if rplanes == 4u8 { CfaPattern.linear4() }
+            else { CfaPattern.linear3() }
+    } else if rifd.find(TAG_CFA_REPEAT_PATTERN_DIM) is .Some(de) {
+        if rifd.find(TAG_CFA_PATTERN) is .Some(pe) {
+            if pr_entry_bytes_opt(chunks, mut ctx, de, 16u64) is .Some(db) {
+                if pr_entry_bytes_opt(chunks, mut ctx, pe, 36u64) is .Some(pb) {
+                    if tiff_ifd.decode_u64_vec(ord, de, db.view_of(), 2u64) is .Ok(dims) {
+                        if dims.len() == 2u64 {
+                            let lay = (pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_CFA_LAYOUT) ?? 1u64).to_u8()
+                            cfa = build_cfa_pattern(dims[0u64], dims[1u64], pb.view_of(), lay)
+                        }
+                    }
+                }
+            }
+        }
+    } else if flavor is .Rw2 {
+        let rc = pr_entry_u64_first(ord, chunks, mut ctx, ifd0, PR_RW2_TAG_CFA) ?? 0u64
+        cfa = match rc {
+            1u64 => CfaPattern.rggb(),
+            2u64 => CfaPattern.grbg(),
+            3u64 => CfaPattern.gbrg(),
+            4u64 => CfaPattern.bggr(),
+            _ => CfaPattern.bggr(),
+        }
+    }
+
+    let raw_span: Option<ByteRange> = .None
+    if pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_STRIP_OFFSETS) is .Some(so) {
+        let sb = pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_STRIP_BYTE_COUNTS) ?? 0u64
+        if so > 0u64 && sb > 0u64 && std.u64.saturating_add(so, sb) <= ctx.file_size {
+            raw_span = .Some(ByteRange { offset: so, len: sb })
+        }
+    } else if pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_TILE_OFFSETS) is .Some(to_) {
+        let tb = pr_entry_u64_first(ord, chunks, mut ctx, rifd, TAG_TILE_BYTE_COUNTS) ?? 0u64
+        if to_ > 0u64 && tb > 0u64 && std.u64.saturating_add(to_, tb) <= ctx.file_size {
+            raw_span = .Some(ByteRange { offset: to_, len: tb })
+        }
+    } else if flavor is .Rw2 {
+        if pr_entry_u64_first(ord, chunks, mut ctx, ifd0, PR_RW2_TAG_STRIP_OFF) is .Some(so) {
+            if so < ctx.file_size {
+                raw_span = .Some(ByteRange { offset: so, len: ctx.file_size - so })
+            }
+        }
+    }
+
+    // Extract EXIF IFD if present.
+    let exif = ExifInfo.empty()
+    let lens_model: str = ""
+    if tdoc.exif_ifd() is .Some(ei) {
+        let eifd = tdoc.ifds[ei.to_u64()]
+        for i in 0u64..eifd.entries.len() {
+            let e = eifd.entries[i]
+            if e.tag == TAG_EXPOSURE_TIME || e.tag == TAG_F_NUMBER || e.tag == TAG_ISO_SPEED
+                || e.tag == TAG_FOCAL_LENGTH || e.tag == TAG_FOCAL_LENGTH_35MM
+                || e.tag == TAG_SUBJECT_DISTANCE || e.tag == TAG_PIXEL_X_DIM
+                || e.tag == TAG_PIXEL_Y_DIM || e.tag == TAG_DATE_TIME_ORIGINAL
+                || e.tag == TAG_LENS_MODEL {
+                if pr_entry_bytes_opt(chunks, mut ctx, e, 256u64) is .Some(b) {
+                    apply_exif_tag(mut exif, mut lens_model, ord, e, b.view_of())
+                }
+            }
+        }
+    }
+
+    // Wait for missing Make/tag reads before rejecting an unclassified TIFF.
+    let fmt_opt = pr_classify_tiff_format(flavor, has_dng, has_sony_tag, has_raw_photo, rcomp, make, ext_fmt)
+    if (fmt_opt is .None) && !ctx.missing.is_empty() {
+        return .Ok(.None)
+    }
+    let .Some(fmt) = fmt_opt else {
+        return .Err(raw_err(.UnsupportedFormat, 0u64, "TIFF file is not a recognized RAW format"))
+    }
+
+    let (dec_ok, reason) = if fmt is .Dng {
+        let dims_ok = rw64 > 0u64 && rh64 > 0u64
+            && rw64 <= limits.max_dim.to_u64() && rh64 <= limits.max_dim.to_u64()
+            && (match checked_mul(rw64, rh64) { .Ok(px) => px <= limits.max_pixels, .Err(_) => false })
+        if !dims_ok {
+            (false, "DNG dimensions exceed decode limits; showing embedded preview")
+        } else if rcomp == COMP_JXL {
+            (false, "JPEG XL compression (52546) is not supported; showing embedded preview")
+        } else if rcomp == COMP_UNCOMPRESSED || rcomp == COMP_JPEG || rcomp == COMP_DEFLATE {
+            (true, "")
+        } else if rcomp == COMP_LOSSY_JPEG {
+            if rbits == 8u8 { (true, "") } else { (false, "lossy JPEG DNG supports 8-bit only") }
+        } else {
+            (false, "unsupported DNG compression; showing embedded preview")
+        }
+    } else {
+        (false, "proprietary RAW sensor decode is not enabled yet; showing embedded preview")
+    }
+
+    let probe = RawProbe {
+        format: fmt,
+        make: move make,
+        model: move model,
+        lens_model: move lens_model,
+        software: move software,
+        width: rw,
+        height: rh,
+        bits: rbits,
+        planes: rplanes,
+        compression: rcomp,
+        orientation: orient,
+        cfa,
+        dng_version: dng_ver,
+        is_bigtiff: tdoc.header.is_big(),
+        is_linear: rphoto == PHOTO_LINEAR_RAW || rphoto == PHOTO_RGB,
+        decode_supported: dec_ok,
+        preview_only_reason: reason.clone(),
+        raw_ifd_offset: rifd.offset,
+        raw_data_span: raw_span,
+        previews: move previews,
+        exif: move exif,
+    }
+    pr_enrich_jpeg_previews(chunks, mut ctx, mut probe, flavor is .Rw2, limits)
+    if !ctx.missing.is_empty() { return .Ok(.None) }
+    sort_previews(mut probe.previews)
+    .Ok(.Some(move probe))
+}
+
+/// Advances the sans-I/O probe: returns `.NeedSlices(ranges)` if more header
+/// bytes are required, or `.Done(probe)` once complete.
+pub fn ProbeState.step(mut s: ProbeState) -> Result<ProbeStep, Error> {
+    if s.file_size < 8u64 {
+        return .Err(raw_err(.Truncated, 0u64, "file too small to be a RAW image"))
+    }
+    if s.chunks.is_empty() {
+        let init = s.initial_range()
+        let rs: Vec<ByteRange> = [init]
+        return .Ok(.NeedSlices(move rs))
+    }
+    s.rounds += 1u32
+    if s.rounds > s.limits.max_probe_rounds {
+        return .Err(raw_err(.LimitExceeded, 0u64, "probe exceeded max_probe_rounds"))
+    }
+    let ctx = PrCtx {
+        file_size: s.file_size,
+        max_bytes: s.limits.max_probe_bytes,
+        bytes_read: s.bytes_read,
+    }
+    let head_len = if s.file_size < 64u64 { s.file_size } else { 64u64 }
+    let cv = s.chunks.view_of()
+    let head_opt = pr_read_req(cv, mut ctx, 0u64, head_len, false)?
+    let res_opt: Option<RawProbe> = if head_opt is .Some(head) {
+        let hv = head.view_of()
+        if hv.len() >= 16u64
+            && pr_eq4(hv, 0u64, 'F', 'U', 'J', 'I')
+            && pr_eq4(hv, 4u64, 'F', 'I', 'L', 'M')
+            && pr_eq4(hv, 8u64, 'C', 'C', 'D', '-')
+            && pr_eq4(hv, 12u64, 'R', 'A', 'W', ' ') {
+            pr_probe_raf(cv, mut ctx, s.limits)?
+        } else if pr_eq4(hv, 0u64, 'F', 'O', 'V', 'b') {
+            pr_probe_x3f(cv, mut ctx)?
+        } else if pr_is_cr3_ftyp(hv) {
+            pr_probe_cr3(cv, mut ctx, s.limits)?
+        } else if hv[0u64] == 'I' && hv[1u64] == 'I' && hv[2u64] == 0x55u8 && hv[3u64] == 0x00u8 {
+            pr_probe_tiff(cv, mut ctx, .Rw2, s.ext_hint, s.limits)?
+        } else if (hv[0u64] == 'I' && hv[1u64] == 'I' && hv[2u64] == 'R' && (hv[3u64] == 'O' || hv[3u64] == 'S'))
+            || (hv[0u64] == 'M' && hv[1u64] == 'M' && hv[2u64] == 'O' && hv[3u64] == 'R') {
+            pr_probe_tiff(cv, mut ctx, .Orf, s.ext_hint, s.limits)?
+        } else if (hv[0u64] == 'I' && hv[1u64] == 'I' && (hv[2u64] == 0x2Au8 || hv[2u64] == 0x2Bu8) && hv[3u64] == 0x00u8)
+            || (hv[0u64] == 'M' && hv[1u64] == 'M' && hv[2u64] == 0x00u8 && (hv[3u64] == 0x2Au8 || hv[3u64] == 0x2Bu8)) {
+            let flavor: PrTiffFlavor = if hv.len() >= 12u64 && hv[0u64] == 'I' && hv[2u64] == 0x2Au8
+                && hv[8u64] == 'C' && hv[9u64] == 'R' && hv[10u64] == 0x02u8 && hv[11u64] == 0x00u8 {
+                .Cr2
+            } else if hv.len() >= 12u64 && (pr_eq4(hv, 8u64, 'I', 'I', 'I', 'I') || pr_eq4(hv, 8u64, 'M', 'M', 'M', 'M')) {
+                .Iiq
+            } else {
+                .Standard
+            }
+            pr_probe_tiff(cv, mut ctx, flavor, s.ext_hint, s.limits)?
+        } else {
+            return .Err(raw_err(.UnsupportedFormat, 0u64, "unrecognized RAW file signature"))
+        }
+    } else {
+        .None
+    }
+
+    match move res_opt {
+        .Some(p) => {
+            p.bytes_read = s.bytes_read
+            .Ok(.Done(move p))
+        }
+        .None => {
+            let rem = std.u64.saturating_sub(s.limits.max_probe_bytes, s.bytes_read)
+            let merged = pr_coalesce(move ctx.missing, s.file_size, rem)
+            if merged.is_empty() {
+                return .Err(raw_err(.LimitExceeded, 0u64, "probe could not obtain required metadata slices"))
+            }
+            .Ok(.NeedSlices(move merged))
+        }
+    }
+}
+
+/// Probes an in-memory `[u8]` RAW buffer without decoding sensor data.
+pub fn probe_slice(
+    data: [u8],
+    ext_hint: str = "",
+    limits: RawLimits = RawLimits.default(),
+) -> Result<RawProbe, Error> {
+    let st = probe_new(data.len(), ext_hint, limits)
+    let guard = limits.max_probe_rounds + 2u32
+    for _ in 0u32..guard {
+        match st.step()? {
+            .Done(p) => return .Ok(move p),
+            .NeedSlices(ranges) => {
+                for i in 0u64..ranges.len() {
+                    let r = ranges[i]
+                    let end = checked_add(r.offset, r.len)?
+                    if end > data.len() { return .Err(raw_err(.Truncated, r.offset, "probe slice past EOF")) }
+                    st.feed(r, data[r.offset..end])?
+                }
+            }
+        }
+    }
+    .Err(raw_err(.LimitExceeded, 0u64, "probe loop exhausted"))
+}
+
+/// Probes a RAW file through `worker_proto.ByteStore`, reading only the initial
+/// 64 KiB header window plus targeted metadata slices (never sensor payloads).
+pub fn probe_store(
+    file_id: u32,
+    ext_hint: str = "",
+    limits: RawLimits = RawLimits.default(),
+) -> Result<RawProbe, Error> needs { worker_proto.ByteStore } {
+    let sz = match worker_proto.ByteStore.size(file_id) {
+        .Ok(v) => v,
+        .Err(ie) => return .Err(raw_from_io_err(ie, 0u64)),
+    }
+    let st = probe_new(sz, ext_hint, limits)
+    let guard = limits.max_probe_rounds + 2u32
+    for _ in 0u32..guard {
+        match st.step()? {
+            .Done(p) => return .Ok(move p),
+            .NeedSlices(ranges) => {
+                for i in 0u64..ranges.len() {
+                    let r = ranges[i]
+                    let buf = zeroed_u8(r.len)
+                    if r.len > 0u64 {
+                        let dst = buf.slice_mut(0u64, r.len)
+                        match worker_proto.read_exact_at(file_id, r.offset, mut dst) {
+                            .Ok(()) => {}
+                            .Err(ie) => return .Err(raw_from_io_err(ie, r.offset)),
+                        }
+                    }
+                    st.feed(r, buf.view_of())?
+                }
+            }
+        }
+    }
+    .Err(raw_err(.LimitExceeded, 0u64, "probe loop exhausted"))
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn pr_test_min_jpeg(w: u16, h: u16) -> Vec<u8> {
+    let j: Vec<u8> = []
+    j.push_byte(0xFFu8); j.push_byte(JPEG_SOI)
+    j.push_byte(0xFFu8); j.push_byte(JPEG_SOF0); j.push_u16_be(11u16)
+    j.push_byte(8u8); j.push_u16_be(h); j.push_u16_be(w); j.push_byte(1u8)
+    j.push_byte(1u8); j.push_byte(0x11u8); j.push_byte(0u8)
+    j.push_byte(0xFFu8); j.push_byte(JPEG_EOI)
+    j
+}
+
+priv fn pr_test_tiff_make(make: str, magic: u16, comp: u16, dng: bool, cr2: bool, iiq: bool) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let ifd_off: u32 = if cr2 || iiq { 16u32 } else { 8u32 }
+    b.push_byte('I'); b.push_byte('I'); b.push_u16_le(magic); b.push_u32_le(ifd_off)
+    if cr2 {
+        b.push_byte('C'); b.push_byte('R'); b.push_byte(2u8); b.push_byte(0u8); b.push_u32_le(0u32)
+    } else if iiq {
+        b.push_byte('I'); b.push_byte('I'); b.push_byte('I'); b.push_byte('I'); b.push_u32_le(0u32)
+    }
+    let nent: u16 = if dng { 7u16 } else { 6u16 }
+    let val_off: u32 = ifd_off + 2u32 + nent.to_u32() * 12u32 + 4u32
+    let mlen = (std.text.len(make) + 1u64).to_u32()
+    let jpg = pr_test_min_jpeg(320u16, 240u16)
+    let jpg_off = val_off + mlen
+    b.push_u16_le(nent)
+    // ImageWidth, ImageLength, Compression, Make, JPEGInterchangeFormat, Length, [DNGVersion]
+    b.push_u16_le(TAG_IMAGE_WIDTH); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(6000u32)
+    b.push_u16_le(TAG_IMAGE_LENGTH); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(4000u32)
+    b.push_u16_le(TAG_COMPRESSION); b.push_u16_le(3u16); b.push_u32_le(1u32); b.push_u16_le(comp); b.push_u16_le(0u16)
+    b.push_u16_le(TAG_MAKE); b.push_u16_le(2u16); b.push_u32_le(mlen)
+    if mlen <= 4u32 {
+        b.push_str(make); b.push_byte(0u8)
+        for _ in mlen..4u32 { b.push_byte(0u8) }
+    } else {
+        b.push_u32_le(val_off)
+    }
+    b.push_u16_le(TAG_JPEG_IF_OFFSET); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(jpg_off)
+    b.push_u16_le(TAG_JPEG_IF_BYTE_COUNT); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(jpg.len().to_u32())
+    if dng {
+        b.push_u16_le(TAG_DNG_VERSION); b.push_u16_le(1u16); b.push_u32_le(4u32)
+        b.push_byte(1u8); b.push_byte(7u8); b.push_byte(0u8); b.push_byte(0u8)
+    }
+    b.push_u32_le(0u32)
+    b.push_str(make); b.push_byte(0u8)
+    for i in 0u64..jpg.len() { b.push_byte(jpg[i]) }
+    b
+}
+
+priv fn pr_test_push_box(mut out: Vec<u8>, tag: str, body: [u8]) {
+    out.push_u32_be((8u64 + body.len()).to_u32())
+    out.push_str(tag)
+    for i in 0u64..body.len() { out.push_byte(body[i]) }
+}
+
+test "raw.probe all 23 RAW formats, CR2/CR3, X3F tail, RAF X-Trans, ByteStore budget, and fuzz" {
+    // TIFF-family checks.
+    let dng = pr_test_tiff_make("Leica", 0x002Au16, 1u16, true, false, false)
+    let .Ok(pd) = probe_slice(dng.view_of(), "dng") else { assert false; return }
+    assert pd.format == .Dng && pd.decode_supported && pd.width == 6000u32 && pd.height == 4000u32
+    assert pd.previews.len() == 1u64 && pd.make == "Leica"
+
+    let dng_jxl = pr_test_tiff_make("TestCam", 0x002Au16, 52546u16, true, false, false)
+    let .Ok(pj) = probe_slice(dng_jxl.view_of(), "dng") else { assert false; return }
+    assert pj.format == .Dng && !pj.decode_supported && pj.compression == COMP_JXL
+
+    let gpr = pr_test_tiff_make("GoPro", 0x002Au16, 9u16, true, false, false)
+    let .Ok(pg) = probe_slice(gpr.view_of(), "gpr") else { assert false; return }
+    assert pg.format == .Gpr && !pg.decode_supported
+
+    let cr2 = pr_test_tiff_make("Canon", 0x002Au16, 7u16, false, true, false)
+    assert (match probe_slice(cr2.view_of(), "cr2") { .Ok(p) => p.format == .Cr2, .Err(_) => false })
+
+    let iiq = pr_test_tiff_make("Phase One", 0x002Au16, 1u16, false, false, true)
+    assert (match probe_slice(iiq.view_of(), "iiq") { .Ok(p) => p.format == .Iiq, .Err(_) => false })
+
+    let orf = pr_test_tiff_make("OLYMPUS", 0x4F52u16, 1u16, false, false, false) // 'R','O' LE
+    assert (match probe_slice(orf.view_of(), "orf") { .Ok(p) => p.format == .Orf, .Err(_) => false })
+    assert (match probe_slice(orf.view_of(), "ori") { .Ok(p) => p.format == .Ori, .Err(_) => false })
+
+    let makes: [str; 13] = [
+        "NIKON", "NIKON", "SONY CORP", "SONY CORP", "SONY CORP", "SONY CORP",
+        "PENTAX", "Hasselblad", "Hasselblad", "SAMSUNG", "EASTMAN KODAK", "EASTMAN KODAK", "Panasonic",
+    ]
+    let exts: [str; 13] = ["nef", "nrw", "arw", "srf", "sr2", "arq", "pef", "3fr", "fff", "srw", "dcr", "kdc", "rw2"]
+    let wants: [RawFormat; 13] = [.Nef, .Nrw, .Arw, .Srf, .Sr2, .Arq, .Pef, .ThreeFr, .Fff, .Srw, .Dcr, .Kdc, .Rw2]
+    for i in 0u64..13u64 {
+        let buf = pr_test_tiff_make(makes[i], 0x002Au16, 1u16, false, false, false)
+        let .Ok(pr) = probe_slice(buf.view_of(), exts[i]) else { assert false; return }
+        assert pr.format == wants[i]
+    }
+
+    // RW2 / RWL magic 0x0055 with tag 0x002E JpgFromRaw.
+    let jpg = pr_test_min_jpeg(640u16, 480u16)
+    let rw2: Vec<u8> = []
+    rw2.push_byte('I'); rw2.push_byte('I'); rw2.push_u16_le(0x0055u16); rw2.push_u32_le(8u32)
+    rw2.push_u16_le(4u16) // 8 + 2 + 48 + 4 = 62
+    rw2.push_u16_le(PR_RW2_TAG_WIDTH); rw2.push_u16_le(3u16); rw2.push_u32_le(1u32); rw2.push_u16_le(5184u16); rw2.push_u16_le(0u16)
+    rw2.push_u16_le(PR_RW2_TAG_HEIGHT); rw2.push_u16_le(3u16); rw2.push_u32_le(1u32); rw2.push_u16_le(3888u16); rw2.push_u16_le(0u16)
+    rw2.push_u16_le(PR_RW2_TAG_CFA); rw2.push_u16_le(3u16); rw2.push_u32_le(1u32); rw2.push_u16_le(4u16); rw2.push_u16_le(0u16)
+    rw2.push_u16_le(PR_RW2_TAG_JPG_FROM_RAW); rw2.push_u16_le(7u16); rw2.push_u32_le(jpg.len().to_u32()); rw2.push_u32_le(62u32)
+    rw2.push_u32_le(0u32)
+    for i in 0u64..jpg.len() { rw2.push_byte(jpg[i]) }
+    let .Ok(prw2) = probe_slice(rw2.view_of(), "rw2") else { assert false; return }
+    assert prw2.format == .Rw2 && prw2.width == 5184u32 && prw2.height == 3888u32
+    assert prw2.previews.len() == 1u64 && prw2.previews[0u64].offset == 62u64 && prw2.previews[0u64].width == 640u32
+    let .Ok(prwl) = probe_slice(rw2.view_of(), "rwl") else { assert false; return }
+    assert prwl.format == .Rwl
+
+    // Plain non-RAW TIFF must be rejected.
+    let plain = pr_test_tiff_make("ScannerCo", 0x002Au16, 1u16, false, false, false)
+    assert probe_slice(plain.view_of(), "tif") is .Err(_)
+
+    // CR3 ISOBMFF: ftyp(crx ) + moov(uuid(CMT1 + THMB)) + uuid(PRVW) + mdat.
+    let cmt1 = pr_test_tiff_make("Canon", 0x002Au16, 1u16, false, false, false)
+    let thmb_body: Vec<u8> = []
+    thmb_body.push_u32_be(0u32); thmb_body.push_u16_be(160u16); thmb_body.push_u16_be(120u16)
+    thmb_body.push_u32_be(jpg.len().to_u32()); thmb_body.push_u32_be(0u32)
+    for i in 0u64..jpg.len() { thmb_body.push_byte(jpg[i]) }
+    let meta_u: Vec<u8> = []
+    for i in 0u64..16u64 { meta_u.push_byte(PR_UUID_CR3_META[i]) }
+    pr_test_push_box(mut meta_u, "CMT1", cmt1.view_of())
+    pr_test_push_box(mut meta_u, "THMB", thmb_body.view_of())
+    let moov_body: Vec<u8> = []
+    pr_test_push_box(mut moov_body, "uuid", meta_u.view_of())
+    let prvw_body: Vec<u8> = []
+    prvw_body.push_u32_be(0u32); prvw_body.push_u16_be(1u16)
+    prvw_body.push_u16_be(1620u16); prvw_body.push_u16_be(1080u16)
+    prvw_body.push_u16_be(1u16); prvw_body.push_u32_be(jpg.len().to_u32())
+    for i in 0u64..jpg.len() { prvw_body.push_byte(jpg[i]) }
+    let prvw_u: Vec<u8> = []
+    for i in 0u64..16u64 { prvw_u.push_byte(PR_UUID_CR3_PRVW[i]) }
+    pr_test_push_box(mut prvw_u, "PRVW", prvw_body.view_of())
+    let ftyp_b: Vec<u8> = []
+    ftyp_b.push_str("crx "); ftyp_b.push_u32_be(1u32); ftyp_b.push_str("crx isom")
+    let cr3: Vec<u8> = []
+    pr_test_push_box(mut cr3, "ftyp", ftyp_b.view_of())
+    pr_test_push_box(mut cr3, "moov", moov_body.view_of())
+    pr_test_push_box(mut cr3, "uuid", prvw_u.view_of())
+    pr_test_push_box(mut cr3, "mdat", [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+    let .Ok(pcr3) = probe_slice(cr3.view_of(), "cr3") else { assert false; return }
+    assert pcr3.format == .Cr3 && !pcr3.decode_supported && pcr3.make == "Canon"
+    assert pcr3.previews.len() == 2u64
+    let .Some(best) = pcr3.best_preview() else { assert false; return }
+    assert best.width == 1620u32 && best.height == 1080u32 && best.len == jpg.len()
+    assert cr3[best.offset] == 0xFFu8 && cr3[best.offset + 1u64] == JPEG_SOI
+
+    // RAF with 6x6 X-Trans CFA meta and embedded JPEG.
+    let raf = zeroed_u8(160u64)
+    let rsig: [u8] = "FUJIFILMCCD-RAW "
+    for i in 0u64..16u64 { raf[i] = rsig[i] }
+    let rmod: [u8] = "X-T5"
+    for i in 0u64..4u64 { raf[0x1Cu64 + i] = rmod[i] }
+    let rmeta: Vec<u8> = []
+    rmeta.push_u32_be(2u32)
+    rmeta.push_u16_be(0x0100u16); rmeta.push_u16_be(4u16); rmeta.push_u16_be(5152u16); rmeta.push_u16_be(7728u16)
+    rmeta.push_u16_be(0x0131u16); rmeta.push_u16_be(36u16)
+    for i in 0u64..36u64 { rmeta.push_byte((i % 3u64).to_u8()) }
+    let rj_off: u32 = 160u32
+    let rm_off: u32 = rj_off + jpg.len().to_u32()
+    {
+        let sl = raf.slice_mut(0u64, 160u64)
+        std.bytes.store_u32_be_slice(mut sl, 0x54u64, rj_off)
+        std.bytes.store_u32_be_slice(mut sl, 0x58u64, jpg.len().to_u32())
+        std.bytes.store_u32_be_slice(mut sl, 0x5Cu64, rm_off)
+        std.bytes.store_u32_be_slice(mut sl, 0x60u64, rmeta.len().to_u32())
+    }
+    for i in 0u64..jpg.len() { raf.push_byte(jpg[i]) }
+    for i in 0u64..rmeta.len() { raf.push_byte(rmeta[i]) }
+    let .Ok(praf) = probe_slice(raf.view_of(), "raf") else { assert false; return }
+    assert praf.format == .Raf && praf.model == "X-T5" && praf.width == 7728u32 && praf.height == 5152u32
+    assert praf.cfa.kind is .XTrans6 && praf.previews.len() == 1u64
+
+    // X3F with 200 KiB dummy sensor gap + tail SECd -> IMA2 JPEG (tested over MemByteStore!).
+    let x3f = zeroed_u8(200_000u64)
+    x3f[0u64] = 'F'; x3f[1u64] = 'O'; x3f[2u64] = 'V'; x3f[3u64] = 'b'
+    {
+        let sl = x3f.slice_mut(0u64, 40u64)
+        std.bytes.store_u32_le_slice(mut sl, 0x1Cu64, 5424u32)
+        std.bytes.store_u32_le_slice(mut sl, 0x20u64, 3616u32)
+        std.bytes.store_u32_le_slice(mut sl, 0x24u64, 90u32)
+    }
+    let seci_off = x3f.len().to_u32()
+    x3f.push_str("SECi"); x3f.push_u32_le(0x0002_0000u32); x3f.push_u32_le(2u32); x3f.push_u32_le(2u32)
+    x3f.push_u32_le(640u32); x3f.push_u32_le(480u32); x3f.push_u32_le(0u32)
+    for i in 0u64..jpg.len() { x3f.push_byte(jpg[i]) }
+    let seci_len = 28u32 + jpg.len().to_u32()
+    let secd_off = x3f.len().to_u32()
+    x3f.push_str("SECd"); x3f.push_u32_le(0x0002_0000u32); x3f.push_u32_le(1u32)
+    x3f.push_u32_le(seci_off); x3f.push_u32_le(seci_len); x3f.push_str("IMA2")
+    x3f.push_u32_le(secd_off)
+
+    let store = worker_proto.MemByteStore.new()
+    assert store.put_ro(1u32, x3f.view_of()) is .Ok(())
+    let px3f_res = provide { worker_proto.MemByteStoreLayer(store) } {
+        probe_store(1u32, "x3f")
+    }
+    let .Ok(px3f) = px3f_res else { assert false; return }
+    assert px3f.format == .X3f && px3f.width == 5424u32 && px3f.height == 3616u32 && px3f.orientation == 6u8
+    assert px3f.previews.len() == 1u64 && px3f.previews[0u64].offset == (seci_off + 28u32).to_u64()
+    // Verify we did NOT read the 200 KiB sensor payload (only 64 KiB head + 4 KiB tail!).
+    let st_stats = store.stats()
+    assert st_stats.bytes_read < 80_000u64
+    let _ = store.close()
+
+    // DNG exceeding max_pixels reports decode_supported == false.
+    let .Ok(pd_cap) = probe_slice(dng.view_of(), "dng", RawLimits { max_pixels: 1_000_000u64 }) else { assert false; return }
+    assert pd_cap.format == .Dng && !pd_cap.decode_supported
+
+    // CR3 PRVW UUID with 8-byte prefix (0, 1) + moov > 64 KiB (no cached prefix re-read).
+    let prvw_u8: Vec<u8> = []
+    for i in 0u64..16u64 { prvw_u8.push_byte(PR_UUID_CR3_PRVW[i]) }
+    prvw_u8.push_u32_be(0u32); prvw_u8.push_u32_be(1u32)
+    pr_test_push_box(mut prvw_u8, "PRVW", prvw_body.view_of())
+    let big_moov = moov_body.clone()
+    let pad = zeroed_u8(70_000u64)
+    pr_test_push_box(mut big_moov, "free", pad.view_of())
+    let cr3_big: Vec<u8> = []
+    pr_test_push_box(mut cr3_big, "ftyp", ftyp_b.view_of())
+    pr_test_push_box(mut cr3_big, "moov", big_moov.view_of())
+    pr_test_push_box(mut cr3_big, "uuid", prvw_u8.view_of())
+    let mdat_pad = zeroed_u8(16_384u64)
+    pr_test_push_box(mut cr3_big, "mdat", mdat_pad.view_of())
+    let cstore = worker_proto.MemByteStore.new()
+    assert cstore.put_ro(1u32, cr3_big.view_of()) is .Ok(())
+    let pcr3b_res = provide { worker_proto.MemByteStoreLayer(cstore) } { probe_store(1u32, "cr3") }
+    let .Ok(pcr3b) = pcr3b_res else { assert false; return }
+    assert pcr3b.previews.len() == 2u64
+    assert (match pcr3b.best_preview() { .Some(bp) => bp.width == 1620u32 && bp.height == 1080u32, .None => false })
+    assert cstore.stats().bytes_read < 80_000u64
+    let _ = cstore.close()
+
+    // CR3 HDR PQ ver==1 THMB/PRVW (CISZ/HEVC, non-JPEG) must not be emitted as Jpeg.
+    let thmb_v1: Vec<u8> = []
+    thmb_v1.push_u32_be(0x0100_0000u32); thmb_v1.push_u16_be(2u16)
+    thmb_v1.push_u16_be(320u16); thmb_v1.push_u16_be(214u16)
+    thmb_v1.push_u16_be(0xFFFFu16); thmb_v1.push_u32_be(8u32)
+    thmb_v1.push_u32_be(8u32); thmb_v1.push_str("CISZ")
+    let meta_v1: Vec<u8> = []
+    for i in 0u64..16u64 { meta_v1.push_byte(PR_UUID_CR3_META[i]) }
+    pr_test_push_box(mut meta_v1, "THMB", thmb_v1.view_of())
+    let moov_v1: Vec<u8> = []
+    pr_test_push_box(mut moov_v1, "uuid", meta_v1.view_of())
+    let prvw_v1_u: Vec<u8> = []
+    for i in 0u64..16u64 { prvw_v1_u.push_byte(PR_UUID_CR3_PRVW[i]) }
+    prvw_v1_u.push_u32_be(0u32); prvw_v1_u.push_u32_be(1u32)
+    pr_test_push_box(mut prvw_v1_u, "PRVW", thmb_v1.view_of())
+    let cr3_v1: Vec<u8> = []
+    pr_test_push_box(mut cr3_v1, "ftyp", ftyp_b.view_of())
+    pr_test_push_box(mut cr3_v1, "moov", moov_v1.view_of())
+    pr_test_push_box(mut cr3_v1, "uuid", prvw_v1_u.view_of())
+    let .Ok(pcr3_v1) = probe_slice(cr3_v1.view_of(), "cr3") else { assert false; return }
+    assert pcr3_v1.previews.is_empty()
+
+    // CR2 multi-IFD: IFD0 JPEG, IFD1 513/514-only, IFD2 comp=6 RGB8 (2x2x3=12B), IFD3 SOF3 RAW (2-comp 4x6 -> 8x6).
+    let sof3: Vec<u8> = []
+    sof3.push_byte(0xFFu8); sof3.push_byte(JPEG_SOI)
+    sof3.push_byte(0xFFu8); sof3.push_byte(JPEG_SOF3); sof3.push_u16_be(14u16)
+    sof3.push_byte(12u8); sof3.push_u16_be(6u16); sof3.push_u16_be(4u16); sof3.push_byte(2u8)
+    sof3.push_byte(1u8); sof3.push_byte(0x11u8); sof3.push_byte(0u8)
+    sof3.push_byte(2u8); sof3.push_byte(0x11u8); sof3.push_byte(0u8)
+    sof3.push_byte(0xFFu8); sof3.push_byte(JPEG_EOI)
+    let ifd0_o: u32 = 16u32                          // 5 entries -> 66 B (16..82)
+    let ifd1_o: u32 = 82u32                          // 2 entries -> 30 B (82..112)
+    let ifd2_o: u32 = 112u32                         // 8 entries -> 102 B (112..214)
+    let ifd3_o: u32 = 214u32                         // 3 entries -> 42 B (214..256)
+    let bps_o: u32 = 256u32                          // 6 B (256..262)
+    let j0_o: u32 = 262u32                           // jpg.len()
+    let rgb_o: u32 = j0_o + jpg.len().to_u32()       // 12 B non-SOI RGB8
+    let raw_o: u32 = rgb_o + 12u32                   // sof3.len()
+    let cr2m: Vec<u8> = []
+    cr2m.push_byte('I'); cr2m.push_byte('I'); cr2m.push_u16_le(0x002Au16); cr2m.push_u32_le(ifd0_o)
+    cr2m.push_byte('C'); cr2m.push_byte('R'); cr2m.push_byte(2u8); cr2m.push_byte(0u8); cr2m.push_u32_le(ifd3_o)
+    // IFD0
+    cr2m.push_u16_le(5u16)
+    cr2m.push_u16_le(TAG_IMAGE_WIDTH); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(640u32)
+    cr2m.push_u16_le(TAG_IMAGE_LENGTH); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(480u32)
+    cr2m.push_u16_le(TAG_COMPRESSION); cr2m.push_u16_le(3u16); cr2m.push_u32_le(1u32); cr2m.push_u16_le(6u16); cr2m.push_u16_le(0u16)
+    cr2m.push_u16_le(TAG_STRIP_OFFSETS); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(j0_o)
+    cr2m.push_u16_le(TAG_STRIP_BYTE_COUNTS); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(jpg.len().to_u32())
+    cr2m.push_u32_le(ifd1_o)
+    // IFD1 (513/514 only, no Compression or dims)
+    cr2m.push_u16_le(2u16)
+    cr2m.push_u16_le(TAG_JPEG_IF_OFFSET); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(j0_o)
+    cr2m.push_u16_le(TAG_JPEG_IF_BYTE_COUNT); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(jpg.len().to_u32())
+    cr2m.push_u32_le(ifd2_o)
+    // IFD2 (uncompressed 2x2 RGB8 tagged Compression=6)
+    cr2m.push_u16_le(8u16)
+    cr2m.push_u16_le(TAG_IMAGE_WIDTH); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(2u32)
+    cr2m.push_u16_le(TAG_IMAGE_LENGTH); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(2u32)
+    cr2m.push_u16_le(TAG_BITS_PER_SAMPLE); cr2m.push_u16_le(3u16); cr2m.push_u32_le(3u32); cr2m.push_u32_le(bps_o)
+    cr2m.push_u16_le(TAG_COMPRESSION); cr2m.push_u16_le(3u16); cr2m.push_u32_le(1u32); cr2m.push_u16_le(6u16); cr2m.push_u16_le(0u16)
+    cr2m.push_u16_le(TAG_PHOTOMETRIC); cr2m.push_u16_le(3u16); cr2m.push_u32_le(1u32); cr2m.push_u16_le(PHOTO_RGB); cr2m.push_u16_le(0u16)
+    cr2m.push_u16_le(TAG_STRIP_OFFSETS); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(rgb_o)
+    cr2m.push_u16_le(TAG_SAMPLES_PER_PIXEL); cr2m.push_u16_le(3u16); cr2m.push_u32_le(1u32); cr2m.push_u16_le(3u16); cr2m.push_u16_le(0u16)
+    cr2m.push_u16_le(TAG_STRIP_BYTE_COUNTS); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(12u32)
+    cr2m.push_u32_le(ifd3_o)
+    // IFD3 (SOF3 RAW, no 256/257/258)
+    cr2m.push_u16_le(3u16)
+    cr2m.push_u16_le(TAG_COMPRESSION); cr2m.push_u16_le(3u16); cr2m.push_u32_le(1u32); cr2m.push_u16_le(6u16); cr2m.push_u16_le(0u16)
+    cr2m.push_u16_le(TAG_STRIP_OFFSETS); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(raw_o)
+    cr2m.push_u16_le(TAG_STRIP_BYTE_COUNTS); cr2m.push_u16_le(4u16); cr2m.push_u32_le(1u32); cr2m.push_u32_le(sof3.len().to_u32())
+    cr2m.push_u32_le(0u32)
+    cr2m.push_u16_le(8u16); cr2m.push_u16_le(8u16); cr2m.push_u16_le(8u16)
+    for i in 0u64..jpg.len() { cr2m.push_byte(jpg[i]) }
+    for i in 0u64..12u64 { cr2m.push_byte((0x10u64 + i).to_u8()) }
+    for i in 0u64..sof3.len() { cr2m.push_byte(sof3[i]) }
+    let .Ok(pcr2m) = probe_slice(cr2m.view_of(), "cr2") else { assert false; return }
+    assert pcr2m.width == 8u32 && pcr2m.height == 6u32 && pcr2m.bits == 12u8 && pcr2m.planes == 1u8
+    assert pcr2m.raw_ifd_offset == ifd3_o.to_u64()
+    assert pcr2m.previews.len() == 2u64
+    assert pcr2m.previews[0u64].kind is .Rgb8 && pcr2m.previews[0u64].offset == rgb_o.to_u64()
+    assert pcr2m.previews[1u64].kind is .Jpeg && pcr2m.previews[1u64].offset == j0_o.to_u64()
+
+    // Non-DNG TIFF RAW with bogus SubIFDs (count > max_entries) retries without SubIFDs;
+    // DNG with the same bogus SubIFDs and any SubIFD cycle must still fail.
+    let arw_bad: Vec<u8> = []
+    arw_bad.push_byte('I'); arw_bad.push_byte('I'); arw_bad.push_u16_le(0x002Au16); arw_bad.push_u32_le(8u32)
+    arw_bad.push_u16_le(4u16) // 8 + 2 + 48 + 4 = 62
+    arw_bad.push_u16_le(TAG_IMAGE_WIDTH); arw_bad.push_u16_le(4u16); arw_bad.push_u32_le(1u32); arw_bad.push_u32_le(100u32)
+    arw_bad.push_u16_le(TAG_IMAGE_LENGTH); arw_bad.push_u16_le(4u16); arw_bad.push_u32_le(1u32); arw_bad.push_u32_le(80u32)
+    arw_bad.push_u16_le(TAG_MAKE); arw_bad.push_u16_le(2u16); arw_bad.push_u32_le(5u32); arw_bad.push_u32_le(62u32)
+    arw_bad.push_u16_le(TAG_SUB_IFDS); arw_bad.push_u16_le(4u16); arw_bad.push_u32_le(1u32); arw_bad.push_u32_le(68u32)
+    arw_bad.push_u32_le(0u32)
+    arw_bad.push_str("SONY"); arw_bad.push_byte(0u8); arw_bad.push_byte(0u8)
+    arw_bad.push_u16_le(5000u16); arw_bad.push_u16_le(0u16) // bogus SubIFD entry count > 1024
+    let .Ok(parw) = probe_slice(arw_bad.view_of(), "arw") else { assert false; return }
+    assert parw.format == .Arw && parw.width == 100u32 && parw.height == 80u32
+    assert probe_slice(arw_bad.view_of(), "dng") is .Err(_)
+    assert probe_slice(arw_bad.view_of(), "arw", RawLimits { strict_dng: true }) is .Err(_)
+    let arw_cyc = arw_bad.clone()
+    {
+        let sl = arw_cyc.slice_mut(10u64 + 3u64 * 12u64 + 8u64, 10u64 + 3u64 * 12u64 + 12u64)
+        std.bytes.store_u32_le_slice(mut sl, 0u64, 8u32) // self-cycle to IFD0
+    }
+    assert probe_slice(arw_cyc.view_of(), "arw") is .Err(_)
+
+    // Deterministic mutation fuzz across CR3, RAF, and DNG headers (0 traps).
+    let flim = RawLimits.compact(4096u64, 65_536u64)
+    let rng: u64 = 0x51A7_E001_2345_6789u64
+    for iter in 0u64..150u64 {
+        let base = if (iter % 3u64) == 0u64 { cr3.clone() } else if (iter % 3u64) == 1u64 { raf.clone() } else { dng.clone() }
+        for _ in 0u64..3u64 {
+            let idx = ty_xorshift64(mut rng) % base.len()
+            base[idx] = (ty_xorshift64(mut rng) & 0xFFu64).to_u8()
+        }
+        let cut = if (iter & 7u64) == 0u64 { ty_xorshift64(mut rng) % (base.len() + 1u64) } else { base.len() }
+        let _ = probe_slice(base.view_of()[0u64..cut], "", flim)
+    }
+}
