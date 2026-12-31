@@ -75,6 +75,10 @@ priv struct EncState {
     chunk_first_fill_end: u32 = 0u32
     saw_editing_text: bool = false
     fx3d: Vec<Fx3dSurface> = []
+    /// Heap-backed LIFO of projected virtual `Node`s for deferred `PostContainer` / `LodBase`
+    /// steps so iterative traversal avoids re-running `InstanceView.project` (which spends budget)
+    /// and never holds `doc.Node` values across nested tree levels on the wasm32 shadow stack.
+    post_nodes: Vec<doc.Node> = []
 }
 
 priv fn enc_find_fx3d(st: EncState, id: geom.NodeId) -> Option<Fx3dSurface> {
@@ -2040,28 +2044,87 @@ priv fn enc_chunk_node_self_bounds(n: doc.Node, editing_text: geom.NodeId) -> ge
     bb
 }
 
+@derive(Copy)
+priv struct EncCbFrame {
+    ni: u64
+    next_k: u64
+    depth: u32
+    pad: f64
+    self_bb: geom.Rect
+    bb: geom.Rect
+}
+
 /// Conservative world-space bounds for a top-level `SceneChunk`. O(1) for clipped frames;
-/// unions all visible descendants (matching `ENC_MAX_DEPTH`) for groups, sections, and unclipped nodes.
-priv fn enc_chunk_bounds(d: doc.Doc, ni: u64, editing_text: geom.NodeId, depth: u32) -> geom.Rect {
-    if depth > ENC_MAX_DEPTH { return geom.Rect.empty() }
-    let n = d.nodes[ni]
-    let self_bb = enc_chunk_node_self_bounds(n, editing_text)
-    let pad = enc_chunk_node_pad(n)
-    let stop_at_clip = n.clip_content && !(n.kind is .Group) && !(n.kind is .Section)
-    if stop_at_clip || n.children.len() == 0u64 {
-        return if self_bb.is_valid() { self_bb.expand(pad) } else { geom.Rect.empty() }
+/// iteratively unions all visible descendants (matching `ENC_MAX_DEPTH`) for groups, sections,
+/// and unclipped nodes so deep trees stay within the 1 MiB wasm32 shadow stack.
+priv fn enc_chunk_bounds(d: doc.Doc, root_ni: u64, editing_text: geom.NodeId, start_depth: u32) -> geom.Rect {
+    if start_depth > ENC_MAX_DEPTH { return geom.Rect.empty() }
+    let rn = d.nodes[root_ni]
+    let r_self = enc_chunk_node_self_bounds(rn, editing_text)
+    let r_pad = enc_chunk_node_pad(rn)
+    let r_stop = rn.clip_content && !(rn.kind is .Group) && !(rn.kind is .Section)
+    if r_stop || rn.children.is_empty() {
+        return if r_self.is_valid() { r_self.expand(r_pad) } else { geom.Rect.empty() }
     }
-    let bb = if n.kind is .Group { geom.Rect.empty() } else { self_bb }
-    for k in 0u64..n.children.len() {
-        if d.idx_of(n.children[k]) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
-            let cb = enc_chunk_bounds(d, ci, editing_text, depth + 1u32)
-            if cb.is_valid() { bb = bb.union(cb) }
+    let frames: Vec<EncCbFrame> = [EncCbFrame {
+        ni: root_ni,
+        next_k: 0u64,
+        depth: start_depth,
+        pad: r_pad,
+        self_bb: r_self,
+        bb: if rn.kind is .Group { geom.Rect.empty() } else { r_self },
+    }]
+    while !frames.is_empty() {
+        let top = frames.len() - 1u64
+        let f = frames[top]
+        let clen = d.nodes[f.ni].children.len()
+        let pushed = false
+        let k = f.next_k
+        if f.depth < ENC_MAX_DEPTH {
+            while k < clen {
+                let cid = d.nodes[f.ni].children[k]
+                k += 1u64
+                if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
+                    let cn = d.nodes[ci]
+                    let c_self = enc_chunk_node_self_bounds(cn, editing_text)
+                    let c_pad = enc_chunk_node_pad(cn)
+                    let c_stop = cn.clip_content && !(cn.kind is .Group) && !(cn.kind is .Section)
+                    if c_stop || cn.children.is_empty() {
+                        if c_self.is_valid() {
+                            frames[top].bb = frames[top].bb.union(c_self.expand(c_pad))
+                        }
+                    } else {
+                        frames[top].next_k = k
+                        frames.push(EncCbFrame {
+                            ni: ci,
+                            next_k: 0u64,
+                            depth: f.depth + 1u32,
+                            pad: c_pad,
+                            self_bb: c_self,
+                            bb: if cn.kind is .Group { geom.Rect.empty() } else { c_self },
+                        })
+                        pushed = true
+                        break
+                    }
+                }
+            }
+        }
+        if pushed { continue }
+        let .Ok(done) = try frames.pop() else { break }
+        let res = if done.bb.is_valid() {
+            done.bb.expand(done.pad)
+        } else if done.self_bb.is_valid() {
+            done.self_bb.expand(done.pad)
+        } else {
+            geom.Rect.empty()
+        }
+        if frames.is_empty() { return res }
+        if res.is_valid() {
+            let p = frames.len() - 1u64
+            frames[p].bb = frames[p].bb.union(res)
         }
     }
-    if !bb.is_valid() {
-        return if self_bb.is_valid() { self_bb.expand(pad) } else { geom.Rect.empty() }
-    }
-    bb.expand(pad)
+    geom.Rect.empty()
 }
 
 @inline
@@ -2202,25 +2265,91 @@ priv fn enc_finish_chunk(
     })
 }
 
-/// Encodes a parent's children in back-to-front order, handling `first_on_top`,
-/// bottom-up sibling `MaskKind` scopes, and `clipped_to_below` clipping-mask runs.
-priv fn enc_children(
+/// Explicit heap-allocated traversal work item so `enc_children` / `enc_node` use O(1) wasm32
+/// shadow stack regardless of nesting depth (up to `ENC_MAX_DEPTH`).
+@derive(Copy)
+priv enum EncStep {
+    Children { parent_ix: u64, clip_ix: u32, ctx: EncCtx, depth: u32, emit_chunks: bool, step: u64, mask_open: bool }
+    ClipRun { parent_ix: u64, clip_ix: u32, ctx: EncCtx, depth: u32, j: u64, run_end: u64, pop_aux: u32, do_pop: bool }
+    Node { ni: u64, clip_ix: u32, ctx: EncCtx, depth: u32 }
+    LodBase { ni: u64, clip_ix: u32, ctx: EncCtx, depth: u32 }
+    PushOp { kind: u32, a: u32, b: u32, aux: u32 }
+    FinishChunk { ci: u64, op_start: u32, prev_saw_ed: bool, ctx: EncCtx }
+    LeaveView
+    PostContainer { ni: u64, node_op: f32, inner_clip: u32, had_fill: bool, has_saved: bool, ctx: EncCtx }
+}
+
+priv fn enc_needs_post_container(n: doc.Node, had_fill: bool, ctx: EncCtx) -> bool {
+    if !n.strokes.is_empty() || !n.effects.is_empty() { return true }
+    match n.kind {
+        .Section | .ComponentSet => !ctx.is_export && n.w > 0.0 && n.h > 0.0,
+        .Code => n.w > 0.0 && n.h > 0.0,
+        .Frame | .Component | .Instance => ctx.outline && !had_fill && n.w > 0.0 && n.h > 0.0,
+        _ => false,
+    }
+}
+
+priv fn enc_emit_post_container(
+    d: doc.Doc,
+    n: doc.Node,
+    node_op: f32,
+    inner_clip: u32,
+    had_fill: bool,
+    ctx: EncCtx,
+    mut fb: FrameBuf,
+) {
+    let wf = geom.max_f64(0.0, n.w).to_f32()
+    let hf = geom.max_f64(0.0, n.h).to_f32()
+    let rc = n.radii.clamped(n.w, n.h)
+    match n.kind {
+        .Section => {
+            enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
+            let had_st = enc_emit_box_strokes(d, n, false, false, node_op, inner_clip, ctx, mut fb)
+            if !had_st && n.strokes.len() == 0u64 && !ctx.is_export && wf > 0.0f32 && hf > 0.0f32 {
+                enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_STROKE, 1u32, 0x24ffffffu32, node_op, 1.0f32, 0.0f32, 0.0f32, inner_clip, ctx, mut fb)
+            }
+        },
+        .Frame | .Component | .ComponentSet | .Instance => {
+            enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
+            let had_st = enc_emit_box_strokes(d, n, false, false, node_op, inner_clip, ctx, mut fb)
+            if !had_st && n.kind is .ComponentSet && n.strokes.len() == 0u64 && !ctx.is_export && wf > 0.0f32 && hf > 0.0f32 {
+                enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_STROKE, 1u32 | SF_DASHED, CV_COMP_ABGR, node_op, 1.0f32, 6.0f32, 4.0f32, inner_clip, ctx, mut fb)
+            } else if ctx.outline && !had_fill && !had_st && wf > 0.0f32 && hf > 0.0f32 {
+                enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_STROKE, 1u32, 0x80a0a0a8u32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, inner_clip, ctx, mut fb)
+            }
+        },
+        .Code => {
+            enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
+            let hs_ok = enc_emit_box_strokes(d, n, false, false, node_op, inner_clip, ctx, mut fb)
+            if !hs_ok && n.strokes.len() == 0u64 && wf > 0.0f32 && hf > 0.0f32 {
+                enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_STROKE, 1u32, 0xff3a302eu32, node_op, 1.0f32, 0.0f32, 0.0f32, inner_clip, ctx, mut fb)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn enc_children_step(
     d: doc.Doc,
     parent_ix: u64,
     clip_ix: u32,
     ctx: EncCtx,
     depth: u32,
     emit_chunks: bool,
+    start_step: u64,
+    start_mask_open: bool,
     mut st: EncState,
     mut fb: FrameBuf,
+    mut stack: Vec<EncStep>,
 ) {
-    if depth > ENC_MAX_DEPTH || st.visited >= ctx.max_nodes { return }
+    let mask_open = start_mask_open
+    if depth > ENC_MAX_DEPTH {
+        if mask_open { fb.push_op(OP_POP_MASK, 0u32, 0u32, 0u32) }
+        return
+    }
     let clen = d.nodes[parent_ix].children.len()
-    if clen == 0u64 { return }
     let fot = d.nodes[parent_ix].layout.first_on_top
-    let mask_open = false
-
-    let step: u64 = 0u64
+    let step = start_step
     while step < clen && st.visited < ctx.max_nodes {
         let cid = d.nodes[parent_ix].children[enc_back_idx(clen, step, fot)]
         let .Some(ci) = d.idx_of(cid) else { step += 1u64; continue }
@@ -2247,11 +2376,10 @@ priv fn enc_children(
                 fb.push_op(OP_POP_MASK, 0u32, 0u32, 0u32)
             }
             fb.push_op(OP_PUSH_MASK, 0u32, 0u32, mk)
-            enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
-            fb.push_op(OP_APPLY_MASK, 0u32, 0u32, mk)
-            mask_open = true
-            step += 1u64
-            continue
+            stack.push(.Children { parent_ix, clip_ix, ctx, depth, emit_chunks, step: step + 1u64, mask_open: true })
+            stack.push(.PushOp { kind: OP_APPLY_MASK, a: 0u32, b: 0u32, aux: mk })
+            stack.push(.Node { ni: ci, clip_ix, ctx, depth: depth + 1u32 })
+            return
         }
 
         // Look ahead for a `clipped_to_below` clipping-mask run attached to `ci`.
@@ -2283,54 +2411,38 @@ priv fn enc_children(
                 let base_bl = if ctx.virtual && st.view.project(d, ci) is .Some(base) {
                     base.blend.to_u32()
                 } else { d.nodes[ci].blend.to_u32() }
+                let pop_aux = if base_bl >= 2u32 { base_bl } else { 0u32 }
                 fb.push_op(OP_PUSH_MASK, 0u32, 0u32, 2u32)
-                enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
-                fb.push_op(OP_APPLY_MASK, 0u32, 0u32, 2u32 | ENC_MASK_SEED_BASE)
-                for j in (step + 1u64)..run_end {
-                    if st.visited >= ctx.max_nodes { break }
-                    let jid = d.nodes[parent_ix].children[enc_back_idx(clen, j, fot)]
-                    if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && st.view.visible(d, ji) {
-                        enc_node(d, ji, clip_ix, ctx, depth + 1u32, mut st, mut fb)
-                    }
-                }
-                fb.push_op(OP_POP_MASK, 0u32, 0u32, if base_bl >= 2u32 { base_bl } else { 0u32 })
+                stack.push(.Children { parent_ix, clip_ix, ctx, depth, emit_chunks, step: run_end, mask_open })
+                stack.push(.ClipRun { parent_ix, clip_ix, ctx, depth, j: step + 1u64, run_end, pop_aux, do_pop: true })
+                stack.push(.PushOp { kind: OP_APPLY_MASK, a: 0u32, b: 0u32, aux: 2u32 | ENC_MASK_SEED_BASE })
+                stack.push(.Node { ni: ci, clip_ix, ctx, depth: depth + 1u32 })
+                return
             }
-        } else {
-            // Encode base sibling normally; wrap standalone top-level non-empty containers in a `SceneChunk`.
-            let want_chunk = emit_chunks && !mask_open && mk == 0u32 && !has_vis_clipped
-                && !d.nodes[ci].clipped_to_below && enc_is_chunk_container(d.nodes[ci])
-            if want_chunk {
-                fb.last_op_kind = 0u32
-                let op_start = fb.op_count()
-                st.overflow_chunk = false
-                st.chunk_root_armed = true
-                st.chunk_op_start = op_start
-                st.chunk_first_fill_end = op_start
-                let prev_saw_ed = st.saw_editing_text
-                st.saw_editing_text = false
-                enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
-                let chunk_has_ed = st.saw_editing_text
-                st.saw_editing_text = prev_saw_ed || chunk_has_ed
-                st.chunk_root_armed = false
-                let ffe = st.chunk_first_fill_end
-                let op_end = fb.op_count()
-                fb.last_op_kind = 0u32
-                if !st.overflow_chunk { enc_finish_chunk(d, ci, op_start, op_end, ffe, chunk_has_ed, ctx, mut fb) }
-            } else {
-                enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
-            }
-            if has_vis_clipped && ctx.outline {
-                for j in (step + 1u64)..run_end {
-                    if st.visited >= ctx.max_nodes { break }
-                    let jid = d.nodes[parent_ix].children[enc_back_idx(clen, j, fot)]
-                    if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && st.view.visible(d, ji) {
-                        enc_node(d, ji, clip_ix, ctx, depth + 1u32, mut st, mut fb)
-                    }
-                }
-            }
+            step = run_end
+            continue
         }
 
-        step = run_end
+        // Encode base sibling normally; wrap standalone top-level non-empty containers in a `SceneChunk`.
+        let want_chunk = emit_chunks && !mask_open && mk == 0u32 && !has_vis_clipped
+            && !d.nodes[ci].clipped_to_below && enc_is_chunk_container(d.nodes[ci])
+        stack.push(.Children { parent_ix, clip_ix, ctx, depth, emit_chunks, step: run_end, mask_open })
+        if has_vis_clipped && ctx.outline {
+            stack.push(.ClipRun { parent_ix, clip_ix, ctx, depth, j: step + 1u64, run_end, pop_aux: 0u32, do_pop: false })
+        }
+        if want_chunk {
+            fb.last_op_kind = 0u32
+            let op_start = fb.op_count()
+            st.overflow_chunk = false
+            st.chunk_root_armed = true
+            st.chunk_op_start = op_start
+            st.chunk_first_fill_end = op_start
+            let prev_saw_ed = st.saw_editing_text
+            st.saw_editing_text = false
+            stack.push(.FinishChunk { ci, op_start, prev_saw_ed, ctx })
+        }
+        stack.push(.Node { ni: ci, clip_ix, ctx, depth: depth + 1u32 })
+        return
     }
 
     if mask_open {
@@ -2338,7 +2450,91 @@ priv fn enc_children(
     }
 }
 
-@inline
+priv fn enc_run(d: doc.Doc, mut stack: Vec<EncStep>, mut st: EncState, mut fb: FrameBuf) {
+    loop {
+        let .Ok(item) = try stack.pop() else { break }
+        match item {
+            .Children { parent_ix, clip_ix, ctx, depth, emit_chunks, step, mask_open } => {
+                enc_children_step(d, parent_ix, clip_ix, ctx, depth, emit_chunks, step, mask_open, mut st, mut fb, mut stack)
+            },
+            .ClipRun { parent_ix, clip_ix, ctx, depth, j, run_end, pop_aux, do_pop } => {
+                let clen = d.nodes[parent_ix].children.len()
+                let fot = d.nodes[parent_ix].layout.first_on_top
+                let cur = j
+                let found = false
+                while cur < run_end && st.visited < ctx.max_nodes {
+                    let jid = d.nodes[parent_ix].children[enc_back_idx(clen, cur, fot)]
+                    cur += 1u64
+                    if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && st.view.visible(d, ji) {
+                        stack.push(.ClipRun { parent_ix, clip_ix, ctx, depth, j: cur, run_end, pop_aux, do_pop })
+                        stack.push(.Node { ni: ji, clip_ix, ctx, depth: depth + 1u32 })
+                        found = true
+                        break
+                    }
+                }
+                if !found && do_pop {
+                    fb.push_op(OP_POP_MASK, 0u32, 0u32, pop_aux)
+                }
+            },
+            .Node { ni, clip_ix, ctx, depth } => {
+                if ctx.virtual {
+                    if st.visited >= ctx.max_nodes { continue }
+                    let .Some(n) = st.view.project(d, ni) else { st.visited += 1u64; continue }
+                    enc_node_val_step(d, ni, n, true, clip_ix, ctx, depth, mut st, mut fb, mut stack)
+                } else {
+                    enc_node_val_step(d, ni, d.nodes[ni], true, clip_ix, ctx, depth, mut st, mut fb, mut stack)
+                }
+            },
+            .LodBase { ni, clip_ix, ctx, depth } => {
+                let .Ok(base) = try st.post_nodes.pop() else { continue }
+                enc_node_val_step(d, ni, base, false, clip_ix, ctx, depth, mut st, mut fb, mut stack)
+            },
+            .PushOp { kind, a, b, aux } => {
+                fb.push_op(kind, a, b, aux)
+            },
+            .FinishChunk { ci, op_start, prev_saw_ed, ctx } => {
+                let chunk_has_ed = st.saw_editing_text
+                st.saw_editing_text = prev_saw_ed || chunk_has_ed
+                st.chunk_root_armed = false
+                let ffe = st.chunk_first_fill_end
+                let op_end = fb.op_count()
+                fb.last_op_kind = 0u32
+                if !st.overflow_chunk { enc_finish_chunk(d, ci, op_start, op_end, ffe, chunk_has_ed, ctx, mut fb) }
+            },
+            .LeaveView => {
+                st.view.leave()
+            },
+            .PostContainer { ni, node_op, inner_clip, had_fill, has_saved, ctx } => {
+                if has_saved {
+                    let .Ok(saved) = try st.post_nodes.pop() else { continue }
+                    enc_emit_post_container(d, saved, node_op, inner_clip, had_fill, ctx, mut fb)
+                } else {
+                    enc_emit_post_container(d, d.nodes[ni], node_op, inner_clip, had_fill, ctx, mut fb)
+                }
+            },
+        }
+    }
+}
+
+/// Encodes a parent's children in back-to-front order, handling `first_on_top`,
+/// bottom-up sibling `MaskKind` scopes, and `clipped_to_below` clipping-mask runs.
+priv fn enc_children(
+    d: doc.Doc,
+    parent_ix: u64,
+    clip_ix: u32,
+    ctx: EncCtx,
+    depth: u32,
+    emit_chunks: bool,
+    mut st: EncState,
+    mut fb: FrameBuf,
+) {
+    if depth > ENC_MAX_DEPTH || st.visited >= ctx.max_nodes { return }
+    if d.nodes[parent_ix].children.is_empty() { return }
+    let stack: Vec<EncStep> = Vec.with_capacity(32u64)
+    stack.push(.Children { parent_ix, clip_ix, ctx, depth, emit_chunks, step: 0u64, mask_open: false })
+    enc_run(d, mut stack, mut st, mut fb)
+}
+
 priv fn enc_node(
     d: doc.Doc,
     ni: u64,
@@ -2348,23 +2544,21 @@ priv fn enc_node(
     mut st: EncState,
     mut fb: FrameBuf,
 ) {
-    if ctx.virtual {
-        if st.visited >= ctx.max_nodes { return }
-        let .Some(n) = st.view.project(d, ni) else { st.visited += 1u64; return }
-        enc_node_val(d, ni, n, true, clip_ix, ctx, depth, mut st, mut fb)
-    } else {
-        enc_node_val(d, ni, d.nodes[ni], true, clip_ix, ctx, depth, mut st, mut fb)
-    }
+    let stack: Vec<EncStep> = Vec.with_capacity(16u64)
+    stack.push(.Node { ni, clip_ix, ctx, depth })
+    enc_run(d, mut stack, mut st, mut fb)
 }
 
 // Reuse the normal sibling, mask and compositing path at every virtual level.
 // The source indices stay stable; only the current draw record is projected.
-priv fn enc_descend(
+priv fn enc_push_descend(
     d: doc.Doc, ni: u64, n: doc.Node, clip_ix: u32, ctx: EncCtx, depth: u32,
-    mut st: EncState, mut fb: FrameBuf,
+    mut st: EncState, mut fb: FrameBuf, mut stack: Vec<EncStep>,
 ) {
     if !st.view.active() && !n.lazy_children {
-        enc_children(d, ni, clip_ix, ctx, depth, false, mut st, mut fb)
+        if depth <= ENC_MAX_DEPTH && st.visited < ctx.max_nodes && !d.nodes[ni].children.is_empty() {
+            stack.push(.Children { parent_ix: ni, clip_ix, ctx, depth, emit_chunks: false, step: 0u64, mask_open: false })
+        }
         return
     }
     if n.lazy_children && n.clip_content && !ctx.is_export
@@ -2385,13 +2579,47 @@ priv fn enc_descend(
             && base.x == 0.0 && base.y == 0.0 && base.w == n.w && base.h == n.h
             && enc_has_opaque_fill(d, base) {
             fb.lazy_lod = true
-            enc_node_val(d, bi, base, false, clip_ix, child_ctx, depth + 1u32, mut st, mut fb)
-            st.view.leave()
+            st.post_nodes.push(move base)
+            stack.push(.LeaveView)
+            stack.push(.LodBase { ni: bi, clip_ix, ctx: child_ctx, depth: depth + 1u32 })
             return
         }
     }
-    enc_children(d, parent, clip_ix, child_ctx, depth, false, mut st, mut fb)
-    st.view.leave()
+    stack.push(.LeaveView)
+    if depth <= ENC_MAX_DEPTH && st.visited < ctx.max_nodes && !d.nodes[parent].children.is_empty() {
+        stack.push(.Children { parent_ix: parent, clip_ix, ctx: child_ctx, depth, emit_chunks: false, step: 0u64, mask_open: false })
+    }
+}
+
+priv fn enc_defer_container(
+    d: doc.Doc,
+    ni: u64,
+    n: doc.Node,
+    child_clip: u32,
+    child_ctx: EncCtx,
+    self_ctx: EncCtx,
+    depth: u32,
+    self_visible: bool,
+    had_fill: bool,
+    node_op: f32,
+    inner_clip: u32,
+    needs_layer: bool,
+    fx_first: u32,
+    fx_count: u32,
+    outer_clip: u32,
+    mut st: EncState,
+    mut fb: FrameBuf,
+    mut stack: Vec<EncStep>,
+) {
+    if needs_layer {
+        stack.push(.PushOp { kind: OP_POP_LAYER, a: fx_first, b: fx_count, aux: outer_clip })
+    }
+    if self_visible && enc_needs_post_container(n, had_fill, self_ctx) {
+        let has_saved = self_ctx.virtual
+        if has_saved { st.post_nodes.push(n.clone()) }
+        stack.push(.PostContainer { ni, node_op, inner_clip, had_fill, has_saved, ctx: self_ctx })
+    }
+    enc_push_descend(d, ni, n, child_clip, child_ctx, depth, mut st, mut fb, mut stack)
 }
 
 priv fn enc_node_val(
@@ -2404,6 +2632,23 @@ priv fn enc_node_val(
     depth: u32,
     mut st: EncState,
     mut fb: FrameBuf,
+) {
+    let stack: Vec<EncStep> = []
+    enc_node_val_step(d, ni, n, draw_children, clip_ix, ctx, depth, mut st, mut fb, mut stack)
+    if !stack.is_empty() { enc_run(d, mut stack, mut st, mut fb) }
+}
+
+priv fn enc_node_val_step(
+    d: doc.Doc,
+    ni: u64,
+    n: doc.Node,
+    draw_children: bool,
+    clip_ix: u32,
+    ctx: EncCtx,
+    depth: u32,
+    mut st: EncState,
+    mut fb: FrameBuf,
+    mut stack: Vec<EncStep>,
 ) {
     let is_chunk_root = st.chunk_root_armed
     st.chunk_root_armed = false
@@ -2551,14 +2796,11 @@ priv fn enc_node_val(
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_descend(d, ni, n, cc, ctx, depth, mut st, mut fb)
+                enc_defer_container(d, ni, n, cc, ctx, ctx, depth, self_visible, false, node_op, inner_clip, needs_layer, fx_first, fx_count, clip_ix, mut st, mut fb, mut stack)
+                return
             }
             if self_visible {
-                enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
-                let had_st = enc_emit_box_strokes(d, n, false, false, node_op, inner_clip, ctx, mut fb)
-                if !had_st && n.strokes.len() == 0u64 && !ctx.is_export && wf > 0.0f32 && hf > 0.0f32 {
-                    enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_STROKE, 1u32, 0x24ffffffu32, node_op, 1.0f32, 0.0f32, 0.0f32, inner_clip, ctx, mut fb)
-                }
+                enc_emit_post_container(d, n, node_op, inner_clip, false, ctx, mut fb)
             }
         },
         .Frame | .Component | .ComponentSet | .Instance => {
@@ -2573,16 +2815,11 @@ priv fn enc_node_val(
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_descend(d, ni, n, cc, ctx, depth, mut st, mut fb)
+                enc_defer_container(d, ni, n, cc, ctx, ctx, depth, self_visible, had_fill, node_op, inner_clip, needs_layer, fx_first, fx_count, clip_ix, mut st, mut fb, mut stack)
+                return
             }
             if self_visible {
-                enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
-                let had_st = enc_emit_box_strokes(d, n, false, false, node_op, inner_clip, ctx, mut fb)
-                if !had_st && n.kind is .ComponentSet && n.strokes.len() == 0u64 && !ctx.is_export && wf > 0.0f32 && hf > 0.0f32 {
-                    enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_STROKE, 1u32 | SF_DASHED, CV_COMP_ABGR, node_op, 1.0f32, 6.0f32, 4.0f32, inner_clip, ctx, mut fb)
-                } else if ctx.outline && !had_fill && !had_st && wf > 0.0f32 && hf > 0.0f32 {
-                    enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_STROKE, 1u32, 0x80a0a0a8u32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, inner_clip, ctx, mut fb)
-                }
+                enc_emit_post_container(d, n, node_op, inner_clip, had_fill, ctx, mut fb)
             }
         },
         .Group => {
@@ -2594,7 +2831,8 @@ priv fn enc_node_val(
                     let gp = enc_layer_blur_pad(n, has_fx_shadow)
                     if gp > 0.0 { EncCtx { cull_rect: .Some(cr.expand(gp)), ..ctx } } else { ctx }
                 } else { ctx }
-                enc_descend(d, ni, n, cc, gctx, depth, mut st, mut fb)
+                enc_defer_container(d, ni, n, cc, gctx, ctx, depth, false, false, node_op, inner_clip, needs_layer, fx_first, fx_count, clip_ix, mut st, mut fb, mut stack)
+                return
             }
         },
         .Rect => {
@@ -2706,16 +2944,13 @@ priv fn enc_node_val(
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_descend(d, ni, n, cc, ctx, depth, mut st, mut fb)
+                enc_defer_container(d, ni, n, cc, ctx, ctx, depth, self_visible, false, node_op, inner_clip, needs_layer, fx_first, fx_count, clip_ix, mut st, mut fb, mut stack)
+                return
             } else if self_visible && !ctx.outline && n.children.len() == 0u64 && (draw_children || d.nodes[ni].children.len() == 0u64) {
                 enc_emit_code_placeholder(n, node_op, inner_clip, ctx, mut fb)
             }
             if self_visible {
-                enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
-                let hs_ok = enc_emit_box_strokes(d, n, false, false, node_op, inner_clip, ctx, mut fb)
-                if !hs_ok && n.strokes.len() == 0u64 && wf > 0.0f32 && hf > 0.0f32 {
-                    enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_STROKE, 1u32, 0xff3a302eu32, node_op, 1.0f32, 0.0f32, 0.0f32, inner_clip, ctx, mut fb)
-                }
+                enc_emit_post_container(d, n, node_op, inner_clip, false, ctx, mut fb)
             }
         },
         .Adjustment => {
@@ -4623,4 +4858,51 @@ test "lazy render: a dense overview preserves overridden backgrounds across the 
     assert read_u32_le(fb.shapes, 7u64 * STRIDE_SHAPE + 64u64) == 0xffffffffu32
     encode_page(d, pg, EncodeOpts { zoom: 0.08, is_export: true }, mut fb)
     assert !fb.lazy_lod && fb.shape_count() == 328u32
+}
+
+test "encode_page iteratively traverses 128-deep groups and stroked frames with balanced ops" {
+    let d = doc.Doc.new("deep", "Deep", 1u64)
+    let pg = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let cur = pg
+    // Depth 1..=127 containers (root frame + 126 nested groups/frames), leaf rect at depth 128.
+    for i in 0u32..127u32 {
+        let k = if i == 0u32 || i == 60u32 { doc.NodeKind.Frame } else { doc.NodeKind.Group }
+        let n = doc.Node.new(none, k, "g$i")
+        n.w = 64.0; n.h = 64.0
+        if i == 0u32 || i == 60u32 {
+            n.strokes = [doc.Stroke.solid(geom.Color.black(), 2.0, .Inside)]
+            n.opacity = 0.8f32
+        }
+        cur = d.add_node(cur, move n)
+    }
+    let leaf = doc.Node.new(none, .Rect, "leaf")
+    leaf.x = 8.0; leaf.y = 8.0; leaf.w = 48.0; leaf.h = 48.0
+    leaf.fills = [doc.Paint.solid(geom.Color.from_u8(225u8, 38u8, 49u8, 255u8))]
+    let _ = d.add_node(cur, move leaf)
+
+    let fb = FrameBuf.new()
+    encode_page(d, pg, EncodeOpts {}, mut fb)
+    // 1 leaf fill + 2 deferred container strokes; 2 balanced PUSH_LAYER/POP_LAYER pairs.
+    assert fb.shape_count() == 3u32
+    let pushes = 0u32
+    let pops = 0u32
+    for oi in 0u64..fb.op_count().to_u64() {
+        let ok = read_u32_le(fb.ops, oi * STRIDE_OP)
+        if ok == OP_PUSH_LAYER { pushes += 1u32 }
+        else if ok == OP_POP_LAYER { pops += 1u32 }
+    }
+    assert pushes == 2u32 && pops == 2u32
+    assert fb.chunks.len() == 1u64
+
+    // A leaf past ENC_MAX_DEPTH (128) is skipped cleanly while keeping layers balanced.
+    let extra = doc.Node.new(none, .Group, "g128")
+    extra.w = 64.0; extra.h = 64.0
+    let eid = d.add_node(cur, move extra)
+    let too_deep = doc.Node.new(none, .Rect, "too_deep")
+    too_deep.w = 10.0; too_deep.h = 10.0
+    too_deep.fills = [doc.Paint.solid(geom.Color.white())]
+    let _ = d.add_node(eid, move too_deep)
+    encode_page(d, pg, EncodeOpts {}, mut fb)
+    assert fb.shape_count() == 3u32
 }
