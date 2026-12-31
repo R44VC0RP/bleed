@@ -149,7 +149,7 @@ RUN set -eu; \
       --release --opt 2 -o target/site_build; \
     blood --db /tmp/blood-store --frozen build editor.root \
       --emit cdylib --target wasm32-unknown-unknown \
-      --release --opt s -o target/editor.wasm; \
+      --release --opt z -o target/editor.wasm; \
     wasm-opt -O3 \
       --enable-simd \
       --enable-bulk-memory \

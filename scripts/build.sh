@@ -33,7 +33,7 @@ Targets (default: all four):
   --server-only   Build target/blood-design
 
 Profiles:
-  --release       Optimized build: --release --opt s (editor.wasm) / 2/3 + wasm-opt -O3 (default)
+  --release       Optimized build: --release --opt z (editor.wasm) / 2/3 + wasm-opt -O3 (default)
   --dev           Fast build: --opt 1 --lto off (thin for WASM), skips wasm-opt
 
 Other:
@@ -93,7 +93,7 @@ if [ "$MODE" = "dev" ]; then
   WASM_OPT_ARGS=(--opt 1 --lto thin)
 else
   OPT_ARGS=(--release --opt 2)
-  WASM_OPT_ARGS=(--release --opt s)
+  WASM_OPT_ARGS=(--release --opt z)
 fi
 
 # Blood requires BLOOD_CC's basename to match clang* for WASM LTO builds.
