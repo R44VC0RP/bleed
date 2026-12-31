@@ -5,7 +5,7 @@ description: Design and recreate high-craft graphic design (posters, multi-image
 
 # Designing & Recreating in Bleed
 
-A disciplined, repeatable workflow for producing print-, agency-, and museum-grade `.bleed` files through Bleed's RPC/MCP API (**344 RPC commands, 104 document MCP tools**, plus **7 project tools** on `/mcp` and `bleed mcp`). Every command and parameter below matches `pkg/agent/{rpc,rpc_parity,rpc_pro,rpc_roto,rpc_rules}.blood`. When in doubt about a live build's surface, call `agent.commands` with `{ "namespace": "mask" }` (or `agent.schema` with `{"command":"vector.construct"}` or `{"commands":["node.create","node.update"]}`; `cmd` and `cmds` also work).
+A disciplined, repeatable workflow for producing print-, agency-, and museum-grade `.bleed` files through Bleed's RPC/MCP API (**483 RPC commands, 105 document MCP tools**, plus **7 project tools** — 112 total — on `/mcp` and `bleed mcp`). Every command and parameter below matches `pkg/agent/{rpc,rpc_parity,rpc_pro,rpc_roto,rpc_rules}.blood`. When in doubt about a live build's surface, call `agent.commands` with `{ "namespace": "mask" }` (or `agent.schema` with `{"command":"vector.construct"}` or `{"commands":["node.create","node.update"]}`; `cmd` and `cmds` also work).
 
 ## Connecting
 
@@ -132,7 +132,7 @@ Valid `align`: `"inside" | "center" | "outside"`. Use `style.add_fill` to stack 
    { "cmd": "agent.turn_begin", "params": { "label": "Build poster layout and typography" } }
    ```
 2. **Create whole hierarchies atomically with `node.create_tree`:**
-   Pass `parent` (optional, defaults to active page) and `tree` (or top-level node fields) with nested `children` and `"as"` aliases. Supported shorthand keys: `kind`, `name`, `as`, `x`, `y`, `w`, `h`, `fill`, `stroke`, `radius`, `smoothing`, `opacity`, `layout`, `gap`, `pad`, `align_main`, `align_cross`, `sizing_w`, `sizing_h`, `clip`, `text`, `font`, `size`, `weight`, `color`, `align`, `shader`, `shader_params`, `path`, `effects`, `children`. Returns `refs` plus a non-blocking `lint_preview`.
+   Pass `parent` (optional, defaults to active page) and `tree` (or top-level node fields) with nested `children` and `"as"` aliases. Supported shorthand keys: `kind`, `name`, `as`, `x`, `y`, `w`, `h`, `fill`, `stroke`, `radius`, `smoothing`, `opacity`, `layout`, `gap`, `pad`, `align_main`, `align_cross`, `sizing_w`, `sizing_h`, `clip`, `text`, `font`, `size`, `weight`, `color`, `align`, `shader`, `shader_params`, `path`, `effects`, `children`. Returns `id`, `root_id`, `created_count`, `refs`, `ids`, and `lint` (a non-blocking lint preview in `Warn` mode; omitted inside an atomic `batch.run`, where lint runs once at the end of the batch).
 3. **Chain dependent edits in one atomic `batch.run`:**
    Use `"as"` and `"$ref"` / `"$ref.id"` bindings:
    ```json
@@ -390,7 +390,7 @@ The single fastest giveaway of a flat digital recreation is **huge mathematicall
 - **Keep `.bleed` exports lean & safe:**
   - Flip/rotate pixel layers *before* creating a `MaskSurface`.
   - When duplicating a masked pixel node via `node.duplicate`, avoid editing the duplicate's mask in place if it shares `mask_id` with the original — create a fresh node from the already-uploaded `asset_hash` (`style.set_image_fill` + `pixel.rasterize`) only when you need a *different* mask.
-  - Don't create 15–20+ redundant full-resolution rasterized copies (each adds megabytes of tiles); reuse vector/image fills for unmasked backdrops and keep `output.bleed` comfortably under ~45 MB so `export.bleed_base64` stays below the 64 MiB agent WebSocket frame limit (pass `include_history: false` when calling `export.bleed_base64` directly on heavy multi-photo docs).
+  - Don't create 15–20+ redundant full-resolution rasterized copies (each adds megabytes of tiles); reuse vector/image fills for unmasked backdrops and keep `output.bleed` comfortably under ~25 MiB (below the ~27 MiB raw ceiling) when using MCP or HTTP so base64-encoded `export.bleed_base64` / `import.bleed_base64` stays under the 36 MiB MCP/HTTP message cap (the agent WebSocket frame limit is 64 MiB, or ~45 MB raw; pass `include_history: false` when calling `export.bleed_base64` directly on heavy multi-photo docs).
 
 ---
 
@@ -408,7 +408,7 @@ The single fastest giveaway of a flat digital recreation is **huge mathematicall
    ```json
    { "cmd": "rules.check", "params": { "frame_id": "<root_frame_id>", "max_items": 25 } }
    ```
-   - Inspect `genre`, `scores`, `slop_risk`, `blocking`, and `advisory_top`. Call `rules.explain` `{ "rule": "R035" }` if a rule is unclear.
+   - Inspect `passed`, `blocked`, `genres[].genre`, `scores`, `slop_risk`, `hard_count` / `justifiable_count` / `advisory_count`, `truncated`, and `findings` (each entry carries its severity in `findings[].tier`: `"hard"`, `"justifiable"`, or `"advisory"`). In `Warn` mode (default), a check can return `passed: false` with `blocked: false`, so inspect `passed` and `findings[].tier` rather than only `blocked` to avoid missing hard failures. Call `rules.explain` `{ "rule": "R035" }` if a rule is unclear.
    - **Fix real issues first** (contrast, clipping, missing fonts, faux styles, spacing, `tnum`, missing alt text).
    - **Never try to override `Hard` rules** — `rules.override` refuses them (`hard_rule_forbidden`).
    - **Justified overrides (`Justifiable` rules only):** when breaking a rule is genuinely required for artistic or reference fidelity (e.g. a full-bleed crimson Swiss poster hitting `accent-chroma-budget`, or an edge-bleeding photo hitting `overflow`), call `rules.override`:
