@@ -99,7 +99,15 @@ void     bd_dawn_shader_release(uint64_t mod);
 uint64_t bd_dawn_pipeline_create(uint64_t ctx, uint64_t pl, uint64_t mod,
                                  uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt,
                                  uint32_t validate, uint8_t *err_out, size_t err_cap, uint32_t *err_len_out);
+uint64_t bd_dawn_pipeline_create_async(uint64_t ctx, uint64_t pl, uint64_t mod,
+                                       uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt);
+uint64_t bd_dawn_pipeline_wait_async(uint64_t ctx, uint64_t req,
+                                     uint8_t *err_out, size_t err_cap, uint32_t *err_len_out);
 void     bd_dawn_pipeline_release(uint64_t pipe);
+
+// Populates a WGPUDawnCacheDeviceDescriptor backed by Bleed's persistent disk
+// shader/pipeline cache. Returns 1 when enabled, 0 when disabled or unavailable.
+int      bd_dawn_fill_cache_desc(void *out_cache_desc);
 
 uint64_t bd_dawn_enc_create(uint64_t ctx);
 void     bd_dawn_enc_submit(uint64_t ctx, uint64_t enc);

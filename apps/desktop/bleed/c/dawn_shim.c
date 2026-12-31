@@ -13,6 +13,15 @@
 
 #include <webgpu/webgpu.h>
 
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreVideo/CVPixelBuffer.h>
@@ -201,6 +210,574 @@ static void fill_limits(BdDawn *g) {
     }
 }
 
+// ---- Persistent Dawn BlobCache ----------------------------------------------
+// Stores compiled backend shader/pipeline blobs (MSL, SPIR-V, DXIL, and driver
+// pipeline caches) so warm launches skip Tint/DXC recompilation. Keys are
+// mapped to SHA-256 hex filenames and verified byte-for-byte against the stored
+// header; Dawn's blob_cache_hash_validation toggle checks payload integrity.
+// Set BLEED_NO_SHADER_CACHE=1 to disable.
+
+#define BD_CACHE_MAGIC      0x43444442u /* "BDDC" little-endian */
+#define BD_CACHE_VERSION    1u
+#define BD_CACHE_HDR_SIZE   16u
+#define BD_CACHE_MAX_KEY    65536u
+#define BD_CACHE_MAX_VAL    (16u * 1024u * 1024u)
+#define BD_CACHE_MAX_FILES  512u
+#define BD_CACHE_KEEP_FILES 384u
+#define BD_CACHE_MAX_BYTES  (128uLL * 1024uLL * 1024uLL)
+#define BD_CACHE_KEEP_BYTES (96uLL * 1024uLL * 1024uLL)
+#define BD_CACHE_PRUNE_STEP 32u
+
+static inline uint32_t bd_rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void bd_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    uint8_t tail[128];
+    size_t full = len & ~(size_t)63u;
+    size_t rem = len - full;
+    size_t tail_len = (rem < 56u) ? 64u : 128u;
+    memset(tail, 0, tail_len);
+    if (rem > 0u) memcpy(tail, data + full, rem);
+    tail[rem] = 0x80u;
+    uint64_t bits = (uint64_t)len * 8uLL;
+    for (int i = 0; i < 8; i++) tail[tail_len - 1u - (size_t)i] = (uint8_t)(bits >> (i * 8));
+
+    size_t total = full + tail_len;
+    for (size_t off = 0; off < total; off += 64u) {
+        const uint8_t *blk = (off < full) ? (data + off) : (tail + (off - full));
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+                   ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = bd_rotr32(w[i - 15], 7u) ^ bd_rotr32(w[i - 15], 18u) ^ (w[i - 15] >> 3);
+            uint32_t s1 = bd_rotr32(w[i - 2], 17u) ^ bd_rotr32(w[i - 2], 19u) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g0 = h[6], hh = h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = bd_rotr32(e, 6u) ^ bd_rotr32(e, 11u) ^ bd_rotr32(e, 25u);
+            uint32_t ch = (e & f) ^ ((~e) & g0);
+            uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            uint32_t S0 = bd_rotr32(a, 2u) ^ bd_rotr32(a, 13u) ^ bd_rotr32(a, 22u);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh = g0; g0 = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g0; h[7] += hh;
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        for (int j = 0; j < 8; j++) {
+            out_hex[i * 8 + j] = hex[(h[i] >> ((7 - j) * 4)) & 0xfu];
+        }
+    }
+    out_hex[64] = '\0';
+}
+
+static void bd_put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t bd_get_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int bd_is_cache_bin_name(const char *name) {
+    for (int i = 0; i < 64; i++) {
+        char ch = name[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
+    }
+    return strcmp(name + 64, ".bin") == 0;
+}
+
+typedef struct BdCacheEnt {
+    char     name[72];
+    uint64_t size;
+    int64_t  mtime;
+} BdCacheEnt;
+
+static int bd_cache_ent_cmp(const void *pa, const void *pb) {
+    const BdCacheEnt *a = (const BdCacheEnt *)pa;
+    const BdCacheEnt *b = (const BdCacheEnt *)pb;
+    if (a->mtime < b->mtime) return -1;
+    if (a->mtime > b->mtime) return 1;
+    return 0;
+}
+
+static atomic_uint g_cache_seq = 0u;
+static atomic_uint g_cache_stores = 0u;
+
+#if defined(_WIN32)
+
+static INIT_ONCE g_cache_once = INIT_ONCE_STATIC_INIT;
+static SRWLOCK   g_cache_prune_lock = SRWLOCK_INIT;
+static wchar_t  *g_cache_dir_w = NULL;
+static size_t    g_cache_dir_wlen = 0;
+
+static int bd_win_ensure_dir(const wchar_t *path) {
+    if (!CreateDirectoryW(path, NULL)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) return 0;
+    }
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return 0;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
+    return 1;
+}
+
+static BOOL CALLBACK bd_cache_init_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    wchar_t dis[8];
+    DWORD dn = GetEnvironmentVariableW(L"BLEED_NO_SHADER_CACHE", dis, 8u);
+    if (dn == 1u && dis[0] == L'1') return TRUE;
+
+    DWORD need = GetEnvironmentVariableW(L"LOCALAPPDATA", NULL, 0u);
+    if (need <= 1u || need > 32000u) return TRUE;
+    static const wchar_t *const subs[3] = { L"Bleed", L"cache", L"dawn" };
+    size_t cap = (size_t)need + 32u;
+    wchar_t *buf = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (!buf) return TRUE;
+    DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, need);
+    if (got == 0u || got >= need) { free(buf); return TRUE; }
+    size_t len = (size_t)got;
+    while (len > 0u && (buf[len - 1u] == L'\\' || buf[len - 1u] == L'/')) len--;
+    if (len == 0u) { free(buf); return TRUE; }
+    buf[len] = L'\0';
+    DWORD base_attrs = GetFileAttributesW(buf);
+    if (base_attrs == INVALID_FILE_ATTRIBUTES || (base_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        free(buf);
+        return TRUE;
+    }
+    for (int i = 0; i < 3; i++) {
+        size_t sl = wcslen(subs[i]);
+        buf[len++] = L'\\';
+        memcpy(buf + len, subs[i], (sl + 1u) * sizeof(wchar_t));
+        len += sl;
+        if (!bd_win_ensure_dir(buf)) { free(buf); return TRUE; }
+    }
+    g_cache_dir_w = buf;
+    g_cache_dir_wlen = len;
+    return TRUE;
+}
+
+static wchar_t *bd_win_join_ascii(const char *leaf) {
+    size_t ll = strlen(leaf);
+    wchar_t *p = (wchar_t *)malloc((g_cache_dir_wlen + 1u + ll + 1u) * sizeof(wchar_t));
+    if (!p) return NULL;
+    memcpy(p, g_cache_dir_w, g_cache_dir_wlen * sizeof(wchar_t));
+    p[g_cache_dir_wlen] = L'\\';
+    for (size_t i = 0; i <= ll; i++) p[g_cache_dir_wlen + 1u + i] = (wchar_t)(unsigned char)leaf[i];
+    return p;
+}
+
+static int bd_win_read_exact(HANDLE h, uint8_t *dst, size_t n) {
+    while (n > 0u) {
+        DWORD chunk = n > 0x40000000u ? 0x40000000u : (DWORD)n;
+        DWORD got = 0;
+        if (!ReadFile(h, dst, chunk, &got, NULL) || got == 0u) return 0;
+        dst += got;
+        n -= (size_t)got;
+    }
+    return 1;
+}
+
+static int bd_win_write_exact(HANDLE h, const uint8_t *src, size_t n) {
+    while (n > 0u) {
+        DWORD chunk = n > 0x40000000u ? 0x40000000u : (DWORD)n;
+        DWORD wrote = 0;
+        if (!WriteFile(h, src, chunk, &wrote, NULL) || wrote == 0u) return 0;
+        src += wrote;
+        n -= (size_t)wrote;
+    }
+    return 1;
+}
+
+static void bd_cache_prune_win(void) {
+    if (!TryAcquireSRWLockExclusive(&g_cache_prune_lock)) return;
+    wchar_t *pat = bd_win_join_ascii("*.bin");
+    if (!pat) { ReleaseSRWLockExclusive(&g_cache_prune_lock); return; }
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(pat, &fd);
+    free(pat);
+    if (hf == INVALID_HANDLE_VALUE) { ReleaseSRWLockExclusive(&g_cache_prune_lock); return; }
+    size_t cap = 128u, cnt = 0u;
+    uint64_t total = 0u;
+    BdCacheEnt *ents = (BdCacheEnt *)malloc(cap * sizeof(BdCacheEnt));
+    if (ents) {
+        do {
+            if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) continue;
+            char name[72];
+            size_t wl = wcslen(fd.cFileName);
+            if (wl != 68u) continue;
+            int ascii = 1;
+            for (size_t i = 0; i < wl; i++) {
+                if (fd.cFileName[i] > 127u) { ascii = 0; break; }
+                name[i] = (char)fd.cFileName[i];
+            }
+            name[wl] = '\0';
+            if (!ascii || !bd_is_cache_bin_name(name)) continue;
+            if (cnt == cap) {
+                if (cap >= 4096u) break;
+                BdCacheEnt *ne = (BdCacheEnt *)realloc(ents, cap * 2u * sizeof(BdCacheEnt));
+                if (!ne) break;
+                ents = ne;
+                cap *= 2u;
+            }
+            uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+            uint64_t mt = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
+            memcpy(ents[cnt].name, name, sizeof(name));
+            ents[cnt].size = sz;
+            ents[cnt].mtime = (int64_t)(mt >> 1);
+            total += sz;
+            cnt++;
+        } while (FindNextFileW(hf, &fd));
+    }
+    FindClose(hf);
+    if (ents && (cnt > BD_CACHE_MAX_FILES || total > BD_CACHE_MAX_BYTES)) {
+        qsort(ents, cnt, sizeof(BdCacheEnt), bd_cache_ent_cmp);
+        size_t left = cnt;
+        for (size_t i = 0; i < cnt && (left > BD_CACHE_KEEP_FILES || total > BD_CACHE_KEEP_BYTES); i++) {
+            wchar_t *p = bd_win_join_ascii(ents[i].name);
+            if (p) {
+                if (DeleteFileW(p)) { left--; total -= ents[i].size; }
+                free(p);
+            }
+        }
+    }
+    free(ents);
+    ReleaseSRWLockExclusive(&g_cache_prune_lock);
+}
+
+static size_t bd_cache_load(size_t key_size, const uint8_t *key, size_t val_size, uint8_t *val,
+                            void *u1, void *u2) {
+    (void)u1; (void)u2;
+    if (!g_cache_dir_w || !key || key_size == 0u || key_size > BD_CACHE_MAX_KEY) return 0u;
+    char hex[65], name[72];
+    bd_sha256_hex(key, key_size, hex);
+    snprintf(name, sizeof(name), "%s.bin", hex);
+    wchar_t *path = bd_win_join_ascii(name);
+    if (!path) return 0u;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(path);
+    if (h == INVALID_HANDLE_VALUE) return 0u;
+    size_t ret = 0u;
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &fi) &&
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
+        uint64_t fsz = ((uint64_t)fi.nFileSizeHigh << 32) | (uint64_t)fi.nFileSizeLow;
+        uint8_t hdr[BD_CACHE_HDR_SIZE];
+        if (fsz >= BD_CACHE_HDR_SIZE + key_size &&
+            fsz <= (uint64_t)BD_CACHE_HDR_SIZE + BD_CACHE_MAX_KEY + BD_CACHE_MAX_VAL &&
+            bd_win_read_exact(h, hdr, sizeof(hdr))) {
+            uint32_t magic = bd_get_u32_le(hdr);
+            uint32_t ver = bd_get_u32_le(hdr + 4);
+            uint32_t klen = bd_get_u32_le(hdr + 8);
+            uint32_t vlen = bd_get_u32_le(hdr + 12);
+            if (magic == BD_CACHE_MAGIC && ver == BD_CACHE_VERSION &&
+                klen == (uint32_t)key_size && vlen > 0u && vlen <= BD_CACHE_MAX_VAL &&
+                fsz == (uint64_t)BD_CACHE_HDR_SIZE + (uint64_t)klen + (uint64_t)vlen) {
+                uint8_t kstack[512];
+                uint8_t *kbuf = key_size <= sizeof(kstack) ? kstack : (uint8_t *)malloc(key_size);
+                if (kbuf) {
+                    if (bd_win_read_exact(h, kbuf, key_size) && memcmp(kbuf, key, key_size) == 0) {
+                        if (!val || val_size == 0u) {
+                            ret = (size_t)vlen;
+                        } else if (val_size >= (size_t)vlen && bd_win_read_exact(h, val, (size_t)vlen)) {
+                            ret = (size_t)vlen;
+                        }
+                    }
+                    if (kbuf != kstack) free(kbuf);
+                }
+            }
+        }
+    }
+    CloseHandle(h);
+    return ret;
+}
+
+static void bd_cache_store(size_t key_size, const uint8_t *key, size_t val_size, const uint8_t *val,
+                           void *u1, void *u2) {
+    (void)u1; (void)u2;
+    if (!g_cache_dir_w || !key || !val || key_size == 0u || key_size > BD_CACHE_MAX_KEY ||
+        val_size == 0u || val_size > BD_CACHE_MAX_VAL) return;
+    char hex[65], name[72], tmp_name[64];
+    bd_sha256_hex(key, key_size, hex);
+    snprintf(name, sizeof(name), "%s.bin", hex);
+    unsigned seq = atomic_fetch_add_explicit(&g_cache_seq, 1u, memory_order_relaxed);
+    snprintf(tmp_name, sizeof(tmp_name), "tmp-%lu-%u", (unsigned long)GetCurrentProcessId(), seq);
+    wchar_t *tmp_path = bd_win_join_ascii(tmp_name);
+    wchar_t *dst_path = bd_win_join_ascii(name);
+    if (!tmp_path || !dst_path) { free(tmp_path); free(dst_path); return; }
+    HANDLE h = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        uint8_t hdr[BD_CACHE_HDR_SIZE];
+        bd_put_u32_le(hdr, BD_CACHE_MAGIC);
+        bd_put_u32_le(hdr + 4, BD_CACHE_VERSION);
+        bd_put_u32_le(hdr + 8, (uint32_t)key_size);
+        bd_put_u32_le(hdr + 12, (uint32_t)val_size);
+        int ok = bd_win_write_exact(h, hdr, sizeof(hdr)) &&
+                 bd_win_write_exact(h, key, key_size) &&
+                 bd_win_write_exact(h, val, val_size);
+        if (!CloseHandle(h)) ok = 0;
+        if (ok && MoveFileExW(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING)) {
+            unsigned n = atomic_fetch_add_explicit(&g_cache_stores, 1u, memory_order_relaxed) + 1u;
+            if (n == 1u || (n % BD_CACHE_PRUNE_STEP) == 0u) bd_cache_prune_win();
+        } else {
+            DeleteFileW(tmp_path);
+        }
+    }
+    free(tmp_path);
+    free(dst_path);
+}
+
+static int bd_cache_ready(void) {
+    InitOnceExecuteOnce(&g_cache_once, bd_cache_init_win, NULL, NULL);
+    return g_cache_dir_w != NULL;
+}
+
+#else /* POSIX (macOS / Linux) */
+
+static pthread_once_t  g_cache_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_cache_prune_mu = PTHREAD_MUTEX_INITIALIZER;
+static int             g_cache_dir_fd = -1;
+
+static int bd_posix_step_dir(int parent_fd, const char *name, int strict_mode) {
+    if (mkdirat(parent_fd, name, 0700) != 0 && errno != EEXIST) return -1;
+    int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+        (strict_mode && (st.st_mode & 0022) != 0)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void bd_cache_init_posix(void) {
+    const char *dis = getenv("BLEED_NO_SHADER_CACHE");
+    if (dis && strcmp(dis, "1") == 0) return;
+
+    int cur = -1;
+#if defined(__APPLE__)
+    const char *home = getenv("HOME");
+    if (!home || home[0] != '/') return;
+    cur = open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cur < 0) return;
+    static const char *const steps[4] = { "Library", "Caches", "Bleed", "dawn" };
+    for (int i = 0; i < 4; i++) {
+        int next = bd_posix_step_dir(cur, steps[i], i >= 2);
+        close(cur);
+        if (next < 0) return;
+        cur = next;
+    }
+#else
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0] == '/') {
+        if (mkdir(xdg, 0700) != 0 && errno != EEXIST) return;
+        cur = open(xdg, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (cur < 0) return;
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || home[0] != '/') return;
+        int hfd = open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (hfd < 0) return;
+        cur = bd_posix_step_dir(hfd, ".cache", 0);
+        close(hfd);
+        if (cur < 0) return;
+    }
+    static const char *const steps[2] = { "bleed", "dawn" };
+    for (int i = 0; i < 2; i++) {
+        int next = bd_posix_step_dir(cur, steps[i], 1);
+        close(cur);
+        if (next < 0) return;
+        cur = next;
+    }
+#endif
+    g_cache_dir_fd = cur;
+}
+
+static int bd_posix_read_exact(int fd, uint8_t *dst, size_t n) {
+    while (n > 0u) {
+        ssize_t r = read(fd, dst, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        dst += (size_t)r;
+        n -= (size_t)r;
+    }
+    return 1;
+}
+
+static int bd_posix_write_exact(int fd, const uint8_t *src, size_t n) {
+    while (n > 0u) {
+        ssize_t w = write(fd, src, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return 0;
+        src += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 1;
+}
+
+static void bd_cache_prune_posix(void) {
+    if (pthread_mutex_trylock(&g_cache_prune_mu) != 0) return;
+    int dfd = openat(g_cache_dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) { pthread_mutex_unlock(&g_cache_prune_mu); return; }
+    DIR *dir = fdopendir(dfd);
+    if (!dir) { close(dfd); pthread_mutex_unlock(&g_cache_prune_mu); return; }
+    size_t cap = 128u, cnt = 0u;
+    uint64_t total = 0u;
+    BdCacheEnt *ents = (BdCacheEnt *)malloc(cap * sizeof(BdCacheEnt));
+    if (ents) {
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL) {
+            if (!bd_is_cache_bin_name(de->d_name)) continue;
+            struct stat st;
+            if (fstatat(g_cache_dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+            if (!S_ISREG(st.st_mode) || st.st_size < 0) continue;
+            if (cnt == cap) {
+                if (cap >= 4096u) break;
+                BdCacheEnt *ne = (BdCacheEnt *)realloc(ents, cap * 2u * sizeof(BdCacheEnt));
+                if (!ne) break;
+                ents = ne;
+                cap *= 2u;
+            }
+            memcpy(ents[cnt].name, de->d_name, 69u);
+            ents[cnt].size = (uint64_t)st.st_size;
+            ents[cnt].mtime = (int64_t)st.st_mtime;
+            total += (uint64_t)st.st_size;
+            cnt++;
+        }
+    }
+    closedir(dir);
+    if (ents && (cnt > BD_CACHE_MAX_FILES || total > BD_CACHE_MAX_BYTES)) {
+        qsort(ents, cnt, sizeof(BdCacheEnt), bd_cache_ent_cmp);
+        size_t left = cnt;
+        for (size_t i = 0; i < cnt && (left > BD_CACHE_KEEP_FILES || total > BD_CACHE_KEEP_BYTES); i++) {
+            if (unlinkat(g_cache_dir_fd, ents[i].name, 0) == 0) {
+                left--;
+                total -= ents[i].size;
+            }
+        }
+    }
+    free(ents);
+    pthread_mutex_unlock(&g_cache_prune_mu);
+}
+
+static size_t bd_cache_load(size_t key_size, const uint8_t *key, size_t val_size, uint8_t *val,
+                            void *u1, void *u2) {
+    (void)u1; (void)u2;
+    if (g_cache_dir_fd < 0 || !key || key_size == 0u || key_size > BD_CACHE_MAX_KEY) return 0u;
+    char hex[65], name[72];
+    bd_sha256_hex(key, key_size, hex);
+    snprintf(name, sizeof(name), "%s.bin", hex);
+    int fd = openat(g_cache_dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0u;
+    size_t ret = 0u;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+        uint64_t fsz = (uint64_t)st.st_size;
+        uint8_t hdr[BD_CACHE_HDR_SIZE];
+        if (fsz >= (uint64_t)BD_CACHE_HDR_SIZE + key_size &&
+            fsz <= (uint64_t)BD_CACHE_HDR_SIZE + BD_CACHE_MAX_KEY + BD_CACHE_MAX_VAL &&
+            bd_posix_read_exact(fd, hdr, sizeof(hdr))) {
+            uint32_t magic = bd_get_u32_le(hdr);
+            uint32_t ver = bd_get_u32_le(hdr + 4);
+            uint32_t klen = bd_get_u32_le(hdr + 8);
+            uint32_t vlen = bd_get_u32_le(hdr + 12);
+            if (magic == BD_CACHE_MAGIC && ver == BD_CACHE_VERSION &&
+                klen == (uint32_t)key_size && vlen > 0u && vlen <= BD_CACHE_MAX_VAL &&
+                fsz == (uint64_t)BD_CACHE_HDR_SIZE + (uint64_t)klen + (uint64_t)vlen) {
+                uint8_t kstack[512];
+                uint8_t *kbuf = key_size <= sizeof(kstack) ? kstack : (uint8_t *)malloc(key_size);
+                if (kbuf) {
+                    if (bd_posix_read_exact(fd, kbuf, key_size) && memcmp(kbuf, key, key_size) == 0) {
+                        if (!val || val_size == 0u) {
+                            ret = (size_t)vlen;
+                        } else if (val_size >= (size_t)vlen && bd_posix_read_exact(fd, val, (size_t)vlen)) {
+                            ret = (size_t)vlen;
+                        }
+                    }
+                    if (kbuf != kstack) free(kbuf);
+                }
+            }
+        }
+    }
+    close(fd);
+    return ret;
+}
+
+static void bd_cache_store(size_t key_size, const uint8_t *key, size_t val_size, const uint8_t *val,
+                           void *u1, void *u2) {
+    (void)u1; (void)u2;
+    if (g_cache_dir_fd < 0 || !key || !val || key_size == 0u || key_size > BD_CACHE_MAX_KEY ||
+        val_size == 0u || val_size > BD_CACHE_MAX_VAL) return;
+    char hex[65], name[72], tmp_name[64];
+    bd_sha256_hex(key, key_size, hex);
+    snprintf(name, sizeof(name), "%s.bin", hex);
+    unsigned seq = atomic_fetch_add_explicit(&g_cache_seq, 1u, memory_order_relaxed);
+    snprintf(tmp_name, sizeof(tmp_name), "tmp-%ld-%u", (long)getpid(), seq);
+    int fd = openat(g_cache_dir_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    uint8_t hdr[BD_CACHE_HDR_SIZE];
+    bd_put_u32_le(hdr, BD_CACHE_MAGIC);
+    bd_put_u32_le(hdr + 4, BD_CACHE_VERSION);
+    bd_put_u32_le(hdr + 8, (uint32_t)key_size);
+    bd_put_u32_le(hdr + 12, (uint32_t)val_size);
+    int ok = bd_posix_write_exact(fd, hdr, sizeof(hdr)) &&
+             bd_posix_write_exact(fd, key, key_size) &&
+             bd_posix_write_exact(fd, val, val_size);
+    if (close(fd) != 0) ok = 0;
+    if (ok && renameat(g_cache_dir_fd, tmp_name, g_cache_dir_fd, name) == 0) {
+        unsigned n = atomic_fetch_add_explicit(&g_cache_stores, 1u, memory_order_relaxed) + 1u;
+        if (n == 1u || (n % BD_CACHE_PRUNE_STEP) == 0u) bd_cache_prune_posix();
+    } else {
+        (void)unlinkat(g_cache_dir_fd, tmp_name, 0);
+    }
+}
+
+static int bd_cache_ready(void) {
+    pthread_once(&g_cache_once, bd_cache_init_posix);
+    return g_cache_dir_fd >= 0;
+}
+
+#endif /* _WIN32 */
+
+int bd_dawn_fill_cache_desc(void *out_cache_desc) {
+    if (!out_cache_desc || !bd_cache_ready()) return 0;
+    WGPUDawnCacheDeviceDescriptor *cd = (WGPUDawnCacheDeviceDescriptor *)out_cache_desc;
+    WGPUDawnCacheDeviceDescriptor init = WGPU_DAWN_CACHE_DEVICE_DESCRIPTOR_INIT;
+    *cd = init;
+    cd->isolationKey = SV("bleed-dawn-v1");
+    cd->dawnLoadCacheDataCallbackInfo.callback = bd_cache_load;
+    cd->dawnStoreCacheDataCallbackInfo.callback = bd_cache_store;
+    return 1;
+}
+
 uint64_t bd_dawn_create(uint64_t ui_host) {
     BdDawn *g = (BdDawn *)calloc(1, sizeof(BdDawn));
     if (!g) return 0;
@@ -338,7 +915,16 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
         have_limits = 1;
     }
 
+    static const char *const k_cache_toggles[1] = { "blob_cache_hash_validation" };
+    WGPUDawnTogglesDescriptor dev_toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
+    dev_toggles.enabledToggleCount = 1;
+    dev_toggles.enabledToggles = k_cache_toggles;
+    WGPUDawnCacheDeviceDescriptor cache_desc = WGPU_DAWN_CACHE_DEVICE_DESCRIPTOR_INIT;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
+    if (bd_dawn_fill_cache_desc(&cache_desc)) {
+        cache_desc.chain.next = &dev_toggles.chain;
+        dd.nextInChain = &cache_desc.chain;
+    }
     dd.label = SV("bleed-dawn");
     dd.requiredFeatureCount = req_feat_count;
     dd.requiredFeatures = req_feat_count ? req_feats : NULL;
@@ -825,56 +1411,137 @@ void bd_dawn_shader_release(uint64_t mod) {
     if (mod) wgpuShaderModuleRelease(P(WGPUShaderModule, mod));
 }
 
-uint64_t bd_dawn_pipeline_create(uint64_t ctx, uint64_t pl, uint64_t mod,
-                                 uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt,
-                                 uint32_t validate, uint8_t *err_out, size_t err_cap, uint32_t *err_len_out) {
-    if (err_len_out) *err_len_out = 0;
-    BdDawn *g = P(BdDawn *, ctx);
-    if (!g || !g->device || !pl || !mod) return 0;
+typedef struct BdPipeDesc {
+    WGPUVertexAttribute          attrs[4];
+    WGPUVertexBufferLayout       vbl;
+    WGPUBlendState               blend;
+    WGPUColorTargetState         target;
+    WGPUFragmentState            fs;
+    WGPURenderPipelineDescriptor pd;
+} BdPipeDesc;
 
-    WGPUVertexAttribute attrs[4] = {
-        { .format = WGPUVertexFormat_Float32x2, .offset = 0,  .shaderLocation = 0 },
-        { .format = WGPUVertexFormat_Float32x2, .offset = 8,  .shaderLocation = 1 },
-        { .format = WGPUVertexFormat_Uint32,    .offset = 16, .shaderLocation = 2 },
-        { .format = WGPUVertexFormat_Float32,   .offset = 20, .shaderLocation = 3 },
-    };
-    WGPUVertexBufferLayout vbl = {
+static void fill_pipe_desc(BdPipeDesc *d, uint64_t pl, uint64_t mod,
+                           uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt) {
+    memset(d, 0, sizeof(*d));
+    d->attrs[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0,  .shaderLocation = 0 };
+    d->attrs[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8,  .shaderLocation = 1 };
+    d->attrs[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Uint32,    .offset = 16, .shaderLocation = 2 };
+    d->attrs[3] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32,   .offset = 20, .shaderLocation = 3 };
+    d->vbl = (WGPUVertexBufferLayout){
         .stepMode = WGPUVertexStepMode_Vertex,
         .arrayStride = 24,
         .attributeCount = 4,
-        .attributes = attrs,
+        .attributes = d->attrs,
     };
     WGPUBlendComponent premul = {
         .operation = WGPUBlendOperation_Add,
         .srcFactor = WGPUBlendFactor_One,
         .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha,
     };
-    WGPUBlendState blend = { .color = premul, .alpha = premul };
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    target.format = map_fmt(fmt);
-    target.blend = premul_blend ? &blend : NULL;
-    target.writeMask = WGPUColorWriteMask_All;
+    d->blend = (WGPUBlendState){ .color = premul, .alpha = premul };
+    WGPUColorTargetState target_init = WGPU_COLOR_TARGET_STATE_INIT;
+    d->target = target_init;
+    d->target.format = map_fmt(fmt);
+    d->target.blend = premul_blend ? &d->blend : NULL;
+    d->target.writeMask = WGPUColorWriteMask_All;
 
-    WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
-    fs.module = P(WGPUShaderModule, mod);
-    fs.entryPoint = SV("fs_main");
-    fs.targetCount = 1;
-    fs.targets = &target;
+    WGPUFragmentState fs_init = WGPU_FRAGMENT_STATE_INIT;
+    d->fs = fs_init;
+    d->fs.module = P(WGPUShaderModule, mod);
+    d->fs.entryPoint = SV("fs_main");
+    d->fs.targetCount = 1;
+    d->fs.targets = &d->target;
 
-    WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    pd.layout = P(WGPUPipelineLayout, pl);
-    pd.vertex.module = P(WGPUShaderModule, mod);
-    pd.vertex.entryPoint = SV("vs_main");
-    pd.vertex.bufferCount = has_tris_vb ? 1 : 0;
-    pd.vertex.buffers = has_tris_vb ? &vbl : NULL;
-    pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    pd.primitive.cullMode = WGPUCullMode_None;
-    pd.multisample.count = 1;
-    pd.multisample.mask = 0xFFFFFFFFu;
-    pd.fragment = &fs;
+    WGPURenderPipelineDescriptor pd_init = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    d->pd = pd_init;
+    d->pd.layout = P(WGPUPipelineLayout, pl);
+    d->pd.vertex.module = P(WGPUShaderModule, mod);
+    d->pd.vertex.entryPoint = SV("vs_main");
+    d->pd.vertex.bufferCount = has_tris_vb ? 1 : 0;
+    d->pd.vertex.buffers = has_tris_vb ? &d->vbl : NULL;
+    d->pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    d->pd.primitive.cullMode = WGPUCullMode_None;
+    d->pd.multisample.count = 1;
+    d->pd.multisample.mask = 0xFFFFFFFFu;
+    d->pd.fragment = &d->fs;
+}
+
+typedef struct AsyncPipeReq {
+    WGPUFuture         fut;
+    WGPURenderPipeline pipe;
+    ErrBuf             err;
+    int                done;
+} AsyncPipeReq;
+
+static void on_pipe_async(WGPUCreatePipelineAsyncStatus st, WGPURenderPipeline pipe,
+                          WGPUStringView msg, void *u1, void *u2) {
+    (void)u2;
+    AsyncPipeReq *r = (AsyncPipeReq *)u1;
+    if (st == WGPUCreatePipelineAsyncStatus_Success && pipe) {
+        r->pipe = pipe;
+    } else {
+        if (pipe) wgpuRenderPipelineRelease(pipe);
+        r->err.has_err = 1;
+        if (msg.data && msg.length > 0) {
+            size_t n = msg.length < sizeof(r->err.buf) - 1 ? msg.length : sizeof(r->err.buf) - 1;
+            memcpy(r->err.buf, msg.data, n);
+            r->err.buf[n] = '\0';
+            r->err.len = n;
+        }
+    }
+    r->done = 1;
+}
+
+uint64_t bd_dawn_pipeline_create_async(uint64_t ctx, uint64_t pl, uint64_t mod,
+                                       uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt) {
+    BdDawn *g = P(BdDawn *, ctx);
+    if (!g || !g->device || !pl || !mod) return 0;
+    AsyncPipeReq *r = (AsyncPipeReq *)calloc(1, sizeof(AsyncPipeReq));
+    if (!r) return 0;
+    BdPipeDesc d;
+    fill_pipe_desc(&d, pl, mod, has_tris_vb, premul_blend, fmt);
+    WGPUCreateRenderPipelineAsyncCallbackInfo cb = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_WaitAnyOnly;
+    cb.callback = on_pipe_async;
+    cb.userdata1 = r;
+    r->fut = wgpuDeviceCreateRenderPipelineAsync(g->device, &d.pd, cb);
+    if (r->fut.id == 0) {
+        free(r);
+        return 0;
+    }
+    return H(r);
+}
+
+uint64_t bd_dawn_pipeline_wait_async(uint64_t ctx, uint64_t req,
+                                     uint8_t *err_out, size_t err_cap, uint32_t *err_len_out) {
+    if (err_len_out) *err_len_out = 0;
+    AsyncPipeReq *r = P(AsyncPipeReq *, req);
+    if (!r) return 0;
+    BdDawn *g = P(BdDawn *, ctx);
+    if (g && g->instance && !r->done) {
+        (void)wait_future(g->instance, r->fut);
+    }
+    WGPURenderPipeline pipe = r->pipe;
+    if (!pipe || r->err.has_err) {
+        copy_err(&r->err, NULL, err_out, err_cap, err_len_out);
+        if (pipe) { wgpuRenderPipelineRelease(pipe); pipe = NULL; }
+    }
+    // Only free once Dawn has delivered the callback so instance teardown cannot touch freed memory.
+    if (r->done) free(r);
+    return H(pipe);
+}
+
+uint64_t bd_dawn_pipeline_create(uint64_t ctx, uint64_t pl, uint64_t mod,
+                                 uint32_t has_tris_vb, uint32_t premul_blend, uint32_t fmt,
+                                 uint32_t validate, uint8_t *err_out, size_t err_cap, uint32_t *err_len_out) {
+    if (err_len_out) *err_len_out = 0;
+    BdDawn *g = P(BdDawn *, ctx);
+    if (!g || !g->device || !pl || !mod) return 0;
+    BdPipeDesc d;
+    fill_pipe_desc(&d, pl, mod, has_tris_vb, premul_blend, fmt);
 
     if (validate) wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
-    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(g->device, &pd);
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(g->device, &d.pd);
     if (!validate) return H(pipe);
 
     ErrBuf scope_err = { 0 };
