@@ -1431,7 +1431,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     "icc.load": (m) => {
       const uid = (m?.id || 0) >>> 0;
       const url = String(m?.url || "");
-      const spec = BUNDLED_ICC_ALLOWLIST[url];
+      const spec = Object.hasOwn(BUNDLED_ICC_ALLOWLIST, url) ? BUNDLED_ICC_ALLOWLIST[url] : null;
       if (!uid || !spec || (m?.sha256 && String(m.sha256).toLowerCase() !== spec.sha256)) {
         sendExt({ op: "icc.err", id: uid, error: "not_allowed" });
         return;
@@ -1473,8 +1473,10 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       const mime = String(m.mime || "application/octet-stream");
       if (typeof m.dataBase64 === "string" && m.dataBase64.length > 0) {
         try {
-          if (m.dataBase64.length > 24 * 1024 * 1024) throw new RangeError("inline file exceeds 16 MiB limit");
+          const maxInlineBytes = 16 * 1024 * 1024;
+          if (m.dataBase64.length > 22_369_624) throw new RangeError("inline file exceeds 16 MiB limit");
           const bin = atob(m.dataBase64);
+          if (bin.length > maxInlineBytes) throw new RangeError("inline file exceeds 16 MiB limit");
           const u8 = new Uint8Array(bin.length);
           for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
           const blob = typeof File === "function" ? new File([u8], name, { type: mime }) : new Blob([u8], { type: mime });
