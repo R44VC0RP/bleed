@@ -755,7 +755,7 @@ pub fn hi_sync_timer(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) {
         || !rt.app.peers.is_empty()
         || rt.app.cursor_chat_expires_ms > 0u64
         || (rt.coalescer.pending_len() > 0u64 && !(rt.app.bw_mode is .OfflineOnly))
-        || (!rt.blob_wanted.is_empty() && hi_in_room_ready(rt) && !(rt.app.bw_mode is .OfflineOnly))
+        || (hi_has_active_blob_retry(rt) && hi_in_room_ready(rt) && !(rt.app.bw_mode is .OfflineOnly))
         || !rt.pending_bleed.is_empty()
         || !rt.app.pending_psd.is_empty()
         || !rt.app.pending_shader_rpc.is_empty()
@@ -1019,6 +1019,7 @@ pub fn hi_housekeep(mut rt: EditorRuntime, now_ms: u64, mut cmds: web.Cmds<Msg>)
             let wh = wanted[wi]
             if rt.blob_have_local.contains(wh) {
                 let _ = rt.blob_wanted.remove(wh)
+                let _ = rt.blob_retry.remove(wh)
             } else if !rt.blob_inflight.contains(wh) {
                 hi_request_missing_blob(mut rt, wh, mut cmds)
             }
@@ -2268,9 +2269,76 @@ priv fn hi_emit_blob_op(mut cmds: web.Cmds<Msg>, op: str, url: str, cap: str, ha
     cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
 }
 
+/// Sentinel `due_ms` in `blob_retry`: stop polling until a peer sends `.AssetHave` or a new peer joins.
+priv const HI_BLOB_WAIT_PEER: u64 = 0xffff_ffff_ffff_ffffu64
+priv const HI_BLOB_MAX_UPLOAD_POLLS: u32 = 20u32
+priv const HI_BLOB_MAX_MISS_RETRIES: u32 = 6u32
+priv const HI_BLOB_RETRY_MAP_CAP: u64 = 4_096u64
+
+/// Computes `(next_attempts, due_ms, delay_ms)` for a failed room-blob `GET`.
+/// Uses gentle backoff while a peer is actively uploading (`X-Uploading: 1`), and
+/// exponential backoff (2 s..60 s, 6 retries) on plain 404/transient errors before pausing.
+priv fn hi_blob_next_retry(prev_attempts: u32, uploading: bool, now_ms: u64) -> (u32, u64, u64) {
+    let cap = if uploading { HI_BLOB_MAX_UPLOAD_POLLS } else { HI_BLOB_MAX_MISS_RETRIES }
+    if prev_attempts >= cap {
+        return (cap, HI_BLOB_WAIT_PEER, 0u64)
+    }
+    let delay: u64 = if uploading {
+        match prev_attempts {
+            0u32 => 350u64,
+            1u32 => 700u64,
+            2u32 => 1_400u64,
+            3u32 => 2_800u64,
+            _ => 5_000u64,
+        }
+    } else {
+        match prev_attempts {
+            0u32 => 2_000u64,
+            1u32 => 4_000u64,
+            2u32 => 8_000u64,
+            3u32 => 16_000u64,
+            4u32 => 30_000u64,
+            _ => 60_000u64,
+        }
+    }
+    let max_due = HI_BLOB_WAIT_PEER - 1u64
+    let due = if now_ms > max_due - delay { max_due } else { now_ms + delay }
+    (prev_attempts + 1u32, due, delay)
+}
+
+priv fn hi_blob_note_failure(mut rt: EditorRuntime, hash: str, uploading: bool) -> (u64, u64) {
+    let prev = match rt.blob_retry.lookup_str(hash) {
+        .Some((n, _)) => n,
+        .None => 0u32,
+    }
+    let (next, due, delay) = hi_blob_next_retry(prev, uploading, rt.app.now_ms)
+    if rt.blob_retry.len() < HI_BLOB_RETRY_MAP_CAP || (rt.blob_retry.lookup_str(hash) is .Some(_)) {
+        rt.blob_retry.insert(hash.clone(), (next, due))
+    }
+    (due, delay)
+}
+
+priv fn hi_has_active_blob_retry(rt: EditorRuntime) -> bool {
+    if rt.blob_wanted.is_empty() { return false }
+    let wanted = rt.blob_wanted.items()
+    for i in 0u64..wanted.len() {
+        let h = wanted[i]
+        if rt.blob_have_local.contains(h) || rt.blob_inflight.contains(h) { continue }
+        match rt.blob_retry.lookup_str(h) {
+            .Some((_, due)) => { if due != HI_BLOB_WAIT_PEER { return true } }
+            .None => return true,
+        }
+    }
+    false
+}
+
 priv fn hi_request_missing_blob(mut rt: EditorRuntime, hash: str, mut cmds: web.Cmds<Msg>) {
     if !hi_in_room_ready(rt) || !hi_is_valid_blob_hash(hash) { return }
     if rt.blob_inflight.contains(hash) || rt.blob_have_local.contains(hash) { return }
+    if rt.blob_retry.lookup_str(hash) is .Some((_, due_ms))
+        && (due_ms == HI_BLOB_WAIT_PEER || rt.app.now_ms < due_ms) {
+        return
+    }
     let size = match rt.app.d.assets.lookup_str(hash) {
         .Some(m) => m.bytes_len,
         .None => 0u64,
@@ -2697,6 +2765,26 @@ priv fn hi_handle_wire_bytes(mut rt: EditorRuntime, src: u32, src_id: u32, auth_
                 let hello = hi_make_hello(mut rt)
                 hi_send_to_src(mut rt, src, src_id, hello.view_of(), mut cmds)
             }
+            // Ask a newly joined room peer for any still-missing blobs once (and wake paused entries
+            // for one bounded fallback check; if the peer uploads, .AssetHave fetches immediately).
+            if is_new_room && !rt.blob_wanted.is_empty() && hi_in_room_ready(rt) && !(rt.app.bw_mode is .OfflineOnly) {
+                let wanted = rt.blob_wanted.items()
+                let lvl = rt.app.bw_mode.deflate_level()
+                let sent: u64 = 0u64
+                for wi in 0u64..wanted.len() {
+                    if sent >= 64u64 { break }
+                    let wh = wanted[wi]
+                    if rt.blob_have_local.contains(wh) { continue }
+                    if rt.blob_retry.lookup_str(wh) is .Some((_, due)) && due == HI_BLOB_WAIT_PEER {
+                        let max_due = HI_BLOB_WAIT_PEER - 1u64
+                        let wake = if rt.app.now_ms > max_due - 2_000u64 { max_due } else { rt.app.now_ms + 2_000u64 }
+                        rt.blob_retry.insert(wh.clone(), (HI_BLOB_MAX_MISS_RETRIES, wake))
+                    }
+                    let want = crdt.encode_msg_compact(.AssetWant { hash: wh.clone() }, lvl, mut rt.app.bw_stats)
+                    hi_send_to_src(mut rt, src, src_id, want.view_of(), mut cmds)
+                    sent += 1u64
+                }
+            }
             // Auto-upgrade small E2EE rooms (<= 6 peers) to direct WebRTC P2P.
             if src == 1u32 && rt.app.room_peer_count <= HI_P2P_MAX_ROOM_PEERS
                 && !(rt.app.bw_mode is .OfflineOnly)
@@ -2913,6 +3001,7 @@ priv fn hi_handle_wire_bytes(mut rt: EditorRuntime, src: u32, src_id: u32, auth_
                 }
                 if rt.blob_wanted.contains(h) || rt.blob_inflight.contains(h) || in_doc {
                     let _ = rt.blob_inflight.remove(h)
+                    let _ = rt.blob_retry.remove(h)
                     hi_request_missing_blob(mut rt, h, mut cmds)
                 }
             }
@@ -3012,6 +3101,7 @@ priv fn hi_leave_room(mut rt: EditorRuntime, room_id_hint: str, clear_hash: bool
     rt.blob_inflight.clear()
     rt.blob_uploading.clear()
     rt.blob_wanted.clear()
+    rt.blob_retry.clear()
     rt.room_cap = ""
     rt.room_relay_url = ""
     rt.room_key_ready = false
@@ -3091,6 +3181,7 @@ priv fn hi_on_room_ws_closed(mut rt: EditorRuntime, code: u64, mut cmds: web.Cmd
     // Transfers on the old socket will never finish; they start again once the room is back.
     rt.blob_inflight.clear()
     rt.blob_uploading.clear()
+    rt.blob_retry.clear()
     rt.room_reconnect_due_ms = rt.app.now_ms + crdt.reconnect_delay_ms(rt.room_reconnect_attempt).to_u64()
     if rt.room_reconnect_attempt < 1_000u32 { rt.room_reconnect_attempt += 1u32 }
     rt.app.chrome_dirty = true
@@ -3915,6 +4006,7 @@ priv fn hi_on_doc_switched(mut rt: EditorRuntime, clear_hash: bool, inherit_asse
     rt.blob_inflight.clear()
     rt.blob_uploading.clear()
     rt.blob_wanted.clear()
+    rt.blob_retry.clear()
     rt.blob_have_local = move kept_local
     rt.blob_upload_allowed = move kept_assets
 
@@ -9839,6 +9931,9 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
                 } else if !pa.is_enc && pa.kind == HI_AES_KIND_BLOB && !pa.blob_hash.is_empty() {
                     if pa.doc_gen == rt.app.doc_gen && pa.ws_id == rt.room_ws_id {
                         let _ = rt.blob_inflight.remove(pa.blob_hash)
+                        if hi_is_valid_blob_hash(pa.blob_hash) && !rt.blob_have_local.contains(pa.blob_hash) {
+                            let _ = hi_blob_note_failure(mut rt, pa.blob_hash, false)
+                        }
                     }
                 } else if pa.is_enc && pa.close_after && pa.ws_id != 0u32 {
                     hi_emit_ws_close(mut cmds, pa.ws_id, 1000u32, "leave")
@@ -9942,20 +10037,29 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
             } else if !hash.is_empty() {
                 if action == "get" {
                     let _ = rt.blob_inflight.remove(hash)
-                    if status == 404u64 && hi_in_room_ready(rt) && !rt.blob_have_local.contains(hash) {
+                    if status == 404u64 && hi_in_room_ready(rt) && hi_is_valid_blob_hash(hash) && !rt.blob_have_local.contains(hash) {
                         let _ = rt.blob_wanted.insert(hash.clone())
                         rt.last_tick_ms = rt.app.now_ms
                         let uploading = hi_j_bool(root, "uploading", false)
-                        if uploading {
-                            cmds.timeout(0u32, 350u32)
-                        } else {
-                            let lvl = rt.app.bw_mode.deflate_level()
-                            let want = crdt.encode_msg_compact(.AssetWant { hash }, lvl, mut rt.app.bw_stats)
-                            hi_send_wire_all(mut rt, want.view_of(), mut cmds)
+                        let (due, delay) = hi_blob_note_failure(mut rt, hash, uploading)
+                        if due != HI_BLOB_WAIT_PEER {
+                            if uploading {
+                                cmds.timeout(0u32, delay.to_u32())
+                            } else {
+                                let lvl = rt.app.bw_mode.deflate_level()
+                                let want = crdt.encode_msg_compact(.AssetWant { hash }, lvl, mut rt.app.bw_stats)
+                                hi_send_wire_all(mut rt, want.view_of(), mut cmds)
+                            }
                         }
-                    } else if !ok && (status == 400u64 || status == 401u64 || status == 403u64 || status == 503u64) {
+                    } else if !ok && (status == 400u64 || status == 401u64 || status == 403u64 || status == 410u64 || status == 503u64) {
                         let _ = rt.blob_wanted.remove(hash)
+                        if hi_is_valid_blob_hash(hash) && (rt.blob_retry.len() < HI_BLOB_RETRY_MAP_CAP || (rt.blob_retry.lookup_str(hash) is .Some(_))) {
+                            rt.blob_retry.insert(hash.clone(), (HI_BLOB_MAX_MISS_RETRIES, HI_BLOB_WAIT_PEER))
+                        }
+                    } else if !ok && hi_is_valid_blob_hash(hash) && !rt.blob_have_local.contains(hash) {
+                        let _ = hi_blob_note_failure(mut rt, hash, false)
                     }
+                    hi_sync_timer(mut rt, mut cmds)
                 } else if action == "claim" {
                     let state = hi_j_str(root, "state")
                     let (ext, has_url) = match rt.app.d.assets.lookup_str(hash) {
@@ -10806,9 +10910,14 @@ pub fn handle_host_bin(mut rt: EditorRuntime, data: [u8], mut cmds: web.Cmds<Msg
                 if same_room {
                     let _ = rt.blob_inflight.remove(hash)
                 }
-                if same_room && render.sha256_hex(plain) == hash {
+                if same_room && render.sha256_hex(plain) != hash {
+                    if hi_is_valid_blob_hash(hash) && !rt.blob_have_local.contains(hash) {
+                        let _ = hi_blob_note_failure(mut rt, hash, false)
+                    }
+                } else if same_room {
                     let already = rt.blob_have_local.contains(hash)
                     let _ = rt.blob_wanted.remove(hash)
+                    let _ = rt.blob_retry.remove(hash)
                     let _ = rt.blob_have_local.insert(hash.clone())
                     let _ = rt.blob_upload_allowed.insert(hash.clone())
                     rt.app.bw_stats.record_rx(plain.len(), plain.len() + 28u64)
@@ -11446,6 +11555,9 @@ pub fn handle_host_bin(mut rt: EditorRuntime, data: [u8], mut cmds: web.Cmds<Msg
             })
         } else {
             let _ = rt.blob_inflight.remove(hash)
+            if hi_in_room_ready(rt) && hi_is_valid_blob_hash(hash) && !rt.blob_have_local.contains(hash) {
+                let _ = hi_blob_note_failure(mut rt, hash, false)
+            }
         }
     } else if tag == HI_IB_FONT_MATCH_RGBA {
         if len < 9u64 { return false }
@@ -11606,4 +11718,14 @@ test "hi_splice_render_reply preserves MCP render metadata and strips __bd_rende
     assert c5 && u5
     let (c6, _, _, u6) = hi_check_dir_conflict("doc-b", false, false, true, "")
     assert c6 && !u6
+
+    // Room blob retry backoff: plain 404 backs off 2s..60s then pauses; X-Uploading polls 350ms..5s (cap 20).
+    assert hi_blob_next_retry(0u32, false, 1_000u64) == (1u32, 3_000u64, 2_000u64)
+    assert hi_blob_next_retry(1u32, false, 3_000u64) == (2u32, 7_000u64, 4_000u64)
+    assert hi_blob_next_retry(5u32, false, 10_000u64) == (6u32, 70_000u64, 60_000u64)
+    assert hi_blob_next_retry(6u32, false, 70_000u64) == (6u32, HI_BLOB_WAIT_PEER, 0u64)
+    assert hi_blob_next_retry(0u32, true, 1_000u64) == (1u32, 1_350u64, 350u64)
+    assert hi_blob_next_retry(4u32, true, 1_000u64) == (5u32, 6_000u64, 5_000u64)
+    assert hi_blob_next_retry(20u32, true, 1_000u64) == (20u32, HI_BLOB_WAIT_PEER, 0u64)
+    assert hi_blob_next_retry(0u32, false, HI_BLOB_WAIT_PEER - 500u64) == (1u32, HI_BLOB_WAIT_PEER - 1u64, 2_000u64)
 }
