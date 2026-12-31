@@ -27,6 +27,7 @@ RUN set -eu; \
     python3 /tmp/pack_bg_models.py --birefnet /tmp/model.safetensors -o /models/birefnet-lite-q8.bin; \
     rm -f /tmp/model.safetensors /tmp/pack_bg_models.py; \
     chmod 644 /models/birefnet-lite-q8.bin
+RUN printf '%s  %s\n' "12f0572c9adc41ac8e2d908cbe358ffa8e03157a3d638572227ea6808ed8db8b" /models/birefnet-lite-q8.bin | sha256sum -c -
 
 FROM ubuntu:24.04 AS builder
 ARG BLOOD_VERSION

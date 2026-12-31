@@ -2007,7 +2007,7 @@ export function createBdMl({ getDevice, baseUrl = "", onProgress } = {}) {
           emit({ model: modelId, loaded: u8.byteLength, total: u8.byteLength, pct: 100, phase: "download" });
           return { bytes: u8, fromCache: true };
         } catch (err) {
-          if (err?.name === "AbortError" || err?.code === "NO_SUBTLE_CRYPTO") throw err;
+          if (signal?.aborted || err?.name === "AbortError" || err?.code === "NO_SUBTLE_CRYPTO") throw err;
           // Evict mismatched or unreadable cached weights before re-fetching from network.
           try { await cache.delete(url); } catch {}
         }
