@@ -220,13 +220,14 @@ static void fill_limits(BdDawn *g) {
 #define BD_CACHE_MAGIC      0x43444442u /* "BDDC" little-endian */
 #define BD_CACHE_VERSION    1u
 #define BD_CACHE_HDR_SIZE   16u
-#define BD_CACHE_MAX_KEY    65536u
+#define BD_CACHE_MAX_KEY    (4u * 1024u * 1024u)
 #define BD_CACHE_MAX_VAL    (16u * 1024u * 1024u)
 #define BD_CACHE_MAX_FILES  512u
 #define BD_CACHE_KEEP_FILES 384u
 #define BD_CACHE_MAX_BYTES  (128uLL * 1024uLL * 1024uLL)
 #define BD_CACHE_KEEP_BYTES (96uLL * 1024uLL * 1024uLL)
 #define BD_CACHE_PRUNE_STEP 32u
+#define BD_CACHE_PRUNE_KIB  32768u
 
 static inline uint32_t bd_rotr32(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
@@ -327,6 +328,18 @@ static int bd_cache_ent_cmp(const void *pa, const void *pb) {
 
 static atomic_uint g_cache_seq = 0u;
 static atomic_uint g_cache_stores = 0u;
+static atomic_uint g_cache_store_kib = 0u;
+
+static int bd_cache_should_prune(size_t key_size, size_t val_size) {
+    unsigned n = atomic_fetch_add_explicit(&g_cache_stores, 1u, memory_order_relaxed) + 1u;
+    unsigned kib = (unsigned)(((uint64_t)key_size + (uint64_t)val_size + 1023uLL) >> 10);
+    unsigned prev_kib = atomic_fetch_add_explicit(&g_cache_store_kib, kib, memory_order_relaxed);
+    if (n == 1u || (n % BD_CACHE_PRUNE_STEP) == 0u || prev_kib + kib >= BD_CACHE_PRUNE_KIB) {
+        atomic_store_explicit(&g_cache_store_kib, 0u, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
+}
 
 #if defined(_WIN32)
 
@@ -361,6 +374,10 @@ static BOOL CALLBACK bd_cache_init_win(PINIT_ONCE once, PVOID param, PVOID *ctx)
     if (!buf) return TRUE;
     DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, need);
     if (got == 0u || got >= need) { free(buf); return TRUE; }
+    int is_drive_abs = got >= 3u &&
+        ((buf[0] >= L'A' && buf[0] <= L'Z') || (buf[0] >= L'a' && buf[0] <= L'z')) &&
+        buf[1] == L':' && (buf[2] == L'\\' || buf[2] == L'/');
+    if (!is_drive_abs) { free(buf); return TRUE; }
     size_t len = (size_t)got;
     while (len > 0u && (buf[len - 1u] == L'\\' || buf[len - 1u] == L'/')) len--;
     if (len == 0u) { free(buf); return TRUE; }
@@ -486,6 +503,7 @@ static size_t bd_cache_load(size_t key_size, const uint8_t *key, size_t val_size
     size_t ret = 0u;
     BY_HANDLE_FILE_INFORMATION fi;
     if (GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &fi) &&
+        fi.nNumberOfLinks == 1u &&
         (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
         uint64_t fsz = ((uint64_t)fi.nFileSizeHigh << 32) | (uint64_t)fi.nFileSizeLow;
         uint8_t hdr[BD_CACHE_HDR_SIZE];
@@ -527,7 +545,7 @@ static void bd_cache_store(size_t key_size, const uint8_t *key, size_t val_size,
     bd_sha256_hex(key, key_size, hex);
     snprintf(name, sizeof(name), "%s.bin", hex);
     unsigned seq = atomic_fetch_add_explicit(&g_cache_seq, 1u, memory_order_relaxed);
-    snprintf(tmp_name, sizeof(tmp_name), "tmp-%lu-%u", (unsigned long)GetCurrentProcessId(), seq);
+    snprintf(tmp_name, sizeof(tmp_name), "tmp-%lu-%u-%.8s", (unsigned long)GetCurrentProcessId(), seq, hex);
     wchar_t *tmp_path = bd_win_join_ascii(tmp_name);
     wchar_t *dst_path = bd_win_join_ascii(name);
     if (!tmp_path || !dst_path) { free(tmp_path); free(dst_path); return; }
@@ -544,8 +562,7 @@ static void bd_cache_store(size_t key_size, const uint8_t *key, size_t val_size,
                  bd_win_write_exact(h, val, val_size);
         if (!CloseHandle(h)) ok = 0;
         if (ok && MoveFileExW(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING)) {
-            unsigned n = atomic_fetch_add_explicit(&g_cache_stores, 1u, memory_order_relaxed) + 1u;
-            if (n == 1u || (n % BD_CACHE_PRUNE_STEP) == 0u) bd_cache_prune_win();
+            if (bd_cache_should_prune(key_size, val_size)) bd_cache_prune_win();
         } else {
             DeleteFileW(tmp_path);
         }
@@ -601,6 +618,11 @@ static void bd_cache_init_posix(void) {
         if (mkdir(xdg, 0700) != 0 && errno != EEXIST) return;
         cur = open(xdg, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (cur < 0) return;
+        struct stat xst;
+        if (fstat(cur, &xst) != 0 || !S_ISDIR(xst.st_mode) || xst.st_uid != geteuid()) {
+            close(cur);
+            return;
+        }
     } else {
         const char *home = getenv("HOME");
         if (!home || home[0] != '/') return;
@@ -618,6 +640,7 @@ static void bd_cache_init_posix(void) {
         cur = next;
     }
 #endif
+    (void)fchmod(cur, 0700);
     g_cache_dir_fd = cur;
 }
 
@@ -695,11 +718,12 @@ static size_t bd_cache_load(size_t key_size, const uint8_t *key, size_t val_size
     char hex[65], name[72];
     bd_sha256_hex(key, key_size, hex);
     snprintf(name, sizeof(name), "%s.bin", hex);
-    int fd = openat(g_cache_dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = openat(g_cache_dir_fd, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0u;
     size_t ret = 0u;
     struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink <= 1 &&
+        st.st_uid == geteuid() && st.st_size >= 0) {
         uint64_t fsz = (uint64_t)st.st_size;
         uint8_t hdr[BD_CACHE_HDR_SIZE];
         if (fsz >= (uint64_t)BD_CACHE_HDR_SIZE + key_size &&
@@ -740,7 +764,7 @@ static void bd_cache_store(size_t key_size, const uint8_t *key, size_t val_size,
     bd_sha256_hex(key, key_size, hex);
     snprintf(name, sizeof(name), "%s.bin", hex);
     unsigned seq = atomic_fetch_add_explicit(&g_cache_seq, 1u, memory_order_relaxed);
-    snprintf(tmp_name, sizeof(tmp_name), "tmp-%ld-%u", (long)getpid(), seq);
+    snprintf(tmp_name, sizeof(tmp_name), "tmp-%ld-%u-%.8s", (long)getpid(), seq, hex);
     int fd = openat(g_cache_dir_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     uint8_t hdr[BD_CACHE_HDR_SIZE];
@@ -753,8 +777,7 @@ static void bd_cache_store(size_t key_size, const uint8_t *key, size_t val_size,
              bd_posix_write_exact(fd, val, val_size);
     if (close(fd) != 0) ok = 0;
     if (ok && renameat(g_cache_dir_fd, tmp_name, g_cache_dir_fd, name) == 0) {
-        unsigned n = atomic_fetch_add_explicit(&g_cache_stores, 1u, memory_order_relaxed) + 1u;
-        if (n == 1u || (n % BD_CACHE_PRUNE_STEP) == 0u) bd_cache_prune_posix();
+        if (bd_cache_should_prune(key_size, val_size)) bd_cache_prune_posix();
     } else {
         (void)unlinkat(g_cache_dir_fd, tmp_name, 0);
     }
@@ -1467,16 +1490,18 @@ static void fill_pipe_desc(BdPipeDesc *d, uint64_t pl, uint64_t mod,
 }
 
 typedef struct AsyncPipeReq {
-    WGPUFuture         fut;
-    WGPURenderPipeline pipe;
-    ErrBuf             err;
-    int                done;
+    WGPUFuture                    fut;
+    WGPURenderPipeline            pipe;
+    WGPUCreatePipelineAsyncStatus status;
+    ErrBuf                        err;
+    int                           done;
 } AsyncPipeReq;
 
 static void on_pipe_async(WGPUCreatePipelineAsyncStatus st, WGPURenderPipeline pipe,
                           WGPUStringView msg, void *u1, void *u2) {
     (void)u2;
     AsyncPipeReq *r = (AsyncPipeReq *)u1;
+    r->status = st;
     if (st == WGPUCreatePipelineAsyncStatus_Success && pipe) {
         r->pipe = pipe;
     } else {
@@ -1523,6 +1548,11 @@ uint64_t bd_dawn_pipeline_wait_async(uint64_t ctx, uint64_t req,
     }
     WGPURenderPipeline pipe = r->pipe;
     if (!pipe || r->err.has_err) {
+        if (!r->done || r->status == WGPUCreatePipelineAsyncStatus_InternalError) {
+            if (g) atomic_fetch_add_explicit(&g->err_count, 1u, memory_order_relaxed);
+            fprintf(stderr, "bleed: dawn async pipeline compile failed (%s)\n",
+                    r->err.len > 0 ? r->err.buf : (!r->done ? "wait incomplete" : "internal error"));
+        }
         copy_err(&r->err, NULL, err_out, err_cap, err_len_out);
         if (pipe) { wgpuRenderPipelineRelease(pipe); pipe = NULL; }
     }
