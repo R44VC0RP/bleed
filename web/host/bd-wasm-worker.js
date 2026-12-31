@@ -303,6 +303,7 @@ export function createWasmWorkerCore(post, opts = {}) {
   let initGen = 0;
   let lastLiveBytes = 0;
   let lastHeartbeatAt = -Infinity;
+  let activeJobId = 0;
   let reportedPauseReason = PAUSE_REASON.RESUMED;
   let reportedPauseJobId = 0;
 
@@ -508,11 +509,15 @@ export function createWasmWorkerCore(post, opts = {}) {
 
   function invokeWasm(jobId, fn) {
     if (trapped || !ex) return { ok: false, trapped: true, value: undefined };
+    const prevJobId = activeJobId;
+    activeJobId = jobId >>> 0;
     try {
       return { ok: true, trapped: false, value: fn() };
     } catch (err) {
       retireOnTrap(err, jobId);
       return { ok: false, trapped: true, value: undefined };
+    } finally {
+      activeJobId = prevJobId;
     }
   }
 
@@ -565,6 +570,7 @@ export function createWasmWorkerCore(post, opts = {}) {
         return randDv.getBigUint64(0, true);
       },
       bdw_file_read_at(fileId, offset, dstPtr, dstLen) {
+        if (activeJobId) sendHeartbeat(activeJobId, false);
         const fid = fileId >>> 0;
         const ptr = dstPtr >>> 0;
         const len = dstLen >>> 0;
@@ -586,6 +592,7 @@ export function createWasmWorkerCore(post, opts = {}) {
               const take = Math.min(len - total, MAX_IO_CHUNK_BYTES);
               const view = new Uint8Array(ex.memory.buffer, ptr + total, take);
               const got = ent.sah.read(view, { at: off + total });
+              if (activeJobId) sendHeartbeat(activeJobId, false);
               if (!got || got <= 0) break;
               total += got;
               if (got < take) break;
@@ -602,6 +609,7 @@ export function createWasmWorkerCore(post, opts = {}) {
               const take = Math.min(want - total, MAX_IO_CHUNK_BYTES);
               const slice = ent.file.slice(off + total, off + total + take);
               const ab = readerSync.readAsArrayBuffer(slice);
+              if (activeJobId) sendHeartbeat(activeJobId, false);
               const got = ab ? Math.min(ab.byteLength, take) : 0;
               if (got <= 0) break;
               new Uint8Array(ex.memory.buffer, ptr + total, got).set(new Uint8Array(ab, 0, got));
@@ -616,6 +624,7 @@ export function createWasmWorkerCore(post, opts = {}) {
         }
       },
       bdw_file_write_at(fileId, offset, srcPtr, srcLen) {
+        if (activeJobId) sendHeartbeat(activeJobId, false);
         const fid = fileId >>> 0;
         const ptr = srcPtr >>> 0;
         const len = srcLen >>> 0;
@@ -637,6 +646,7 @@ export function createWasmWorkerCore(post, opts = {}) {
             const take = Math.min(len - total, MAX_IO_CHUNK_BYTES);
             const view = new Uint8Array(ex.memory.buffer, ptr + total, take);
             const wrote = ent.sah.write(view, { at: off + total });
+            if (activeJobId) sendHeartbeat(activeJobId, false);
             if (!wrote || wrote <= 0) return total > 0 ? total : FILE_ERR.IO;
             total += wrote;
           }
@@ -677,6 +687,7 @@ export function createWasmWorkerCore(post, opts = {}) {
         }
       },
       bdw_emit(kind, jobId, ptr, len) {
+        if (activeJobId) sendHeartbeat(activeJobId, false);
         const k = kind >>> 0;
         const jid = jobId >>> 0;
         const p = ptr >>> 0;

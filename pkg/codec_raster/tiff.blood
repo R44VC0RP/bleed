@@ -2599,6 +2599,18 @@ priv fn tf_gather_tile_rect(
                 .Some(af) => cr_read_tile_raw(spec.alpha_surface_tag, stx, sty, af, codec_psd.default_pixel_for(af, 0u8))?
                 .None => []
             }
+            if bps != 1u16 && plane is .None && sep_afmt is .None && !is_cielab && !inv_gray && src_bpp == unit_spp * bps_b {
+                let row_n = (ox1 - ox0) * src_bpp
+                let src_x = (ox0 - tb_x) * src_bpp
+                let dst_x = (ox0 - x0) * src_bpp
+                let ry = oy0
+                while ry < oy1 {
+                    out.copy_from_slice((ry - y0) * drb + dst_x, tile.view_of(), (ry - tb_y) * TILE_SIZE_U64 * src_bpp + src_x, row_n)
+                    ry += 1u64
+                }
+                stx += 1u64
+                continue
+            }
             let y = oy0
             while y < oy1 {
                 let ly = y - tb_y; let dy = y - y0
@@ -2730,6 +2742,153 @@ priv fn tf_write_tile_page_data(
         big, options, res_span, layer_span,
     )?
     tf_write_ifd(mut sw, tags.view_of(), big, options.byte_order)
+}
+
+/// Resumable single-page streaming TIFF/BigTIFF writer for cooperative workers.
+pub struct TiffTileWriter {
+    file_id: u32
+    spec: TiffTilePageSpec
+    options: TiffWriteOptions
+    big: bool
+    sw: codec_psd.StoreWriter
+    hdr_ptr: u64
+    bps: u16
+    spp16: u16
+    sf: TiffSampleFormat
+    pm: TiffPhotometric
+    has_a: bool
+    sep_afmt: Option<doc.PixelFormat>
+    is_planar: bool
+    unit_spp: u64
+    is_tiled: bool
+    tw: u32
+    tl: u32
+    rps: u32
+    ntx: u64
+    nty: u64
+    nstrips: u64
+    next_unit: u64
+    total_units: u64
+    offs: Vec<u64>
+    bcs: Vec<u64>
+}
+
+/// Validates and writes the TIFF/BigTIFF header, returning a resumable writer.
+pub fn TiffTileWriter.begin(
+    file_id: u32,
+    move spec: TiffTilePageSpec,
+    options: TiffWriteOptions = TiffWriteOptions {},
+) -> Result<TiffTileWriter, Error> needs { worker_proto.ByteStore } {
+    cr_check_writable(file_id)?
+    if spec.width == 0u32 || spec.height == 0u32 {
+        return .Err(Error.malformed("tiff.bad_dims", "TIFF page dimensions must be non-zero"))
+    }
+    check_icc_embed(spec.icc.view_of(), options.icc_policy, options.max_icc_bytes)?
+    let rb = cr_fmt_row_bytes(spec.fmt, spec.width.to_u64())?
+    let est = std.u64.saturating_add(1024u64, std.u64.saturating_mul(rb, spec.height.to_u64()))
+    let big = options.bigtiff || (options.auto_bigtiff && est > TF_AUTO_BIGTIFF_BYTES)
+    let (bps, spp16, sf, pm, has_a, sep_afmt) = tf_spec_params(spec)?
+    let w = spec.width.to_u64(); let h = spec.height.to_u64(); let spp = spp16.to_u64()
+    let is_planar = options.planar_config is .Planar && spp > 1u64
+    let nplanes = if is_planar { spp } else { 1u64 }
+    let unit_spp = if is_planar { 1u64 } else { spp }
+    let is_tiled = false
+    let tw: u32 = 0u32; let tl: u32 = 0u32; let rps: u32 = 0u32
+    let ntx: u64 = 0u64; let nty: u64 = 0u64; let nstrips: u64 = 0u64
+    let per_plane: u64 = if options.tile_size is .Some((stw, stl)) {
+        if stw == 0u32 || stl == 0u32 { return .Err(Error.malformed("tiff.bad_tile_dim", "zero tile size")) }
+        is_tiled = true; tw = stw; tl = stl
+        ntx = cr_ceil_div_u64(w, tw.to_u64()); nty = cr_ceil_div_u64(h, tl.to_u64())
+        cr_mul(ntx, nty, "TIFF tile count overflow")?
+    } else {
+        let r = if options.rows_per_strip == 0u32 {
+            let srb = tf_row_bytes(w, unit_spp, bps)?
+            let max_r = if srb == 0u64 { 64u64 } else { cr_max_u64(1u64, 8_388_608u64 / srb) }
+            cr_min_u64(cr_min_u64(64u64, max_r), h)
+        } else {
+            cr_min_u64(options.rows_per_strip.to_u64(), h)
+        }
+        rps = r.to_u32()
+        nstrips = cr_ceil_div_u64(h, r)
+        nstrips
+    }
+    let total_units = cr_mul(nplanes, per_plane, "TIFF unit count overflow")?
+    let sw = codec_psd.StoreWriter.new(file_id, options.max_file_bytes)
+    let hdr_ptr = tf_write_header(mut sw, options.byte_order, big)?
+    .Ok(TiffTileWriter {
+        file_id, spec: move spec, options, big, sw: move sw, hdr_ptr,
+        bps, spp16, sf, pm, has_a, sep_afmt, is_planar, unit_spp,
+        is_tiled, tw, tl, rps, ntx, nty, nstrips,
+        next_unit: 0u64, total_units, offs: [], bcs: [],
+    })
+}
+
+pub fn TiffTileWriter.progress(tw: TiffTileWriter) -> (u64, u64) {
+    (tw.next_unit, tw.total_units)
+}
+
+/// Encodes and appends one tile or strip. Returns `true` when all units are written.
+pub fn TiffTileWriter.step_unit(mut tw: TiffTileWriter) -> Result<bool, Error>
+    needs { worker_proto.ByteStore, codec_psd.TileSource }
+{
+    if tw.next_unit >= tw.total_units { return .Ok(true) }
+    let idx = tw.next_unit
+    let spp = tw.spp16.to_u64()
+    if tw.is_tiled {
+        let per = tw.ntx * tw.nty
+        let pl = idx / per
+        let rem = idx % per
+        let ty = rem / tw.ntx
+        let tx = rem % tw.ntx
+        let p_opt: Option<u64> = if tw.is_planar { .Some(pl) } else { .None }
+        let twu = tw.tw.to_u64(); let tlu = tw.tl.to_u64()
+        let rect = tf_gather_tile_rect(tw.spec, tw.bps, spp, tw.pm, tw.has_a, tw.sep_afmt, tx * twu, ty * tlu, twu, tlu, p_opt)?
+        let enc = tf_encode_unit(move rect, twu, tlu, tw.unit_spp, tw.bps, tw.options)?
+        tw.offs.push(tw.sw.pos); tw.bcs.push(enc.len())
+        tf_sw_write(mut tw.sw, enc.view_of())?
+    } else {
+        let pl = idx / tw.nstrips
+        let si = idx % tw.nstrips
+        let p_opt: Option<u64> = if tw.is_planar { .Some(pl) } else { .None }
+        let w = tw.spec.width.to_u64(); let h = tw.spec.height.to_u64()
+        let r = tw.rps.to_u64()
+        let y0 = si * r; let sh = cr_min_u64(r, h - y0)
+        let rect = tf_gather_tile_rect(tw.spec, tw.bps, spp, tw.pm, tw.has_a, tw.sep_afmt, 0u64, y0, w, sh, p_opt)?
+        let enc = tf_encode_unit(move rect, w, sh, tw.unit_spp, tw.bps, tw.options)?
+        tw.offs.push(tw.sw.pos); tw.bcs.push(enc.len())
+        tf_sw_write(mut tw.sw, enc.view_of())?
+    }
+    tw.next_unit = idx + 1u64
+    .Ok(tw.next_unit >= tw.total_units)
+}
+
+/// Writes the IFD, patches the header offset, flushes, and truncates the output file.
+pub fn TiffTileWriter.finish(move tw_in: TiffTileWriter) -> Result<u64, Error>
+    needs { worker_proto.ByteStore }
+{
+    let tw = move tw_in
+    if tw.next_unit < tw.total_units {
+        return .Err(Error.malformed("tiff.incomplete", "TiffTileWriter finished before all units were written"))
+    }
+    let extras: Vec<TiffExtraSample> = if tw.has_a {
+        [if tw.spec.alpha_is_assoc { .AssociatedAlpha } else { .UnassociatedAlpha }]
+    } else { [] }
+    let tags = tf_build_common_tags(
+        tw.spec.width, tw.spec.height, tw.bps, tw.spp16, tw.sf, tw.pm,
+        extras.view_of(), 1u16, tw.spec.color_map.view_of(),
+        tw.spec.orientation, tw.spec.x_resolution, tw.spec.y_resolution, tw.spec.resolution_unit,
+        tw.spec.icc.view_of(), tw.spec.xmp.view_of(), tw.spec.iptc.view_of(),
+        tw.is_tiled, tw.tw, tw.tl, tw.rps, tw.offs.view_of(), tw.bcs.view_of(),
+        tw.big, tw.options, .None, .None,
+    )?
+    let (ifd_off, _next) = tf_write_ifd(mut tw.sw, tags.view_of(), tw.big, tw.options.byte_order)?
+    tf_patch_off(mut tw.sw, tw.hdr_ptr, ifd_off, tw.big, tw.options.byte_order)?
+    match tw.sw.flush() { .Ok(()) => {}, .Err(e) => return .Err(Error.from_psd(e)) }
+    match worker_proto.ByteStore.truncate(tw.file_id, tw.sw.pos) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(Error.io(e, "truncating TIFF output"))
+    }
+    .Ok(tw.sw.pos)
 }
 
 /// Streams one or more `BDT2` surfaces from `TileSource` into a TIFF 6.0 or
@@ -2960,6 +3119,16 @@ test "codec_raster.tiff: TIFF/BigTIFF LE/BE, stripped/tiled, chunky/planar, pred
         assert emit_surface_tiles(SurfaceImage { width: 9u32, height: 1u32, fmt: .Bitmap1, alpha_mode: .Opaque, data: move bm_in }, 22u32) is .Ok(_)
     }
     provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSourceLayer(ts) } {
+        // Resumable TiffTileWriter matches write_tiff_from_tiles byte-for-byte (tiled + stripped).
+        assert bs.put_rw(2u32, []) is .Ok(())
+        let tw_opts = TiffWriteOptions { compression: .Deflate, tile_size: .Some((1u32, 1u32)) }
+        assert write_tiff_from_tiles(1u32, [TiffTilePageSpec { surface_tag: 20u32, width: 2u32, height: 1u32, fmt: .Cmyk8, include_alpha: false }], tw_opts) is .Ok(_)
+        let .Ok(twr) = TiffTileWriter.begin(2u32, TiffTilePageSpec { surface_tag: 20u32, width: 2u32, height: 1u32, fmt: .Cmyk8, include_alpha: false }, tw_opts) else { assert false; return }
+        assert twr.progress() == (0u64, 2u64)
+        assert twr.step_unit() == .Ok(false) && twr.progress() == (1u64, 2u64)
+        assert twr.step_unit() == .Ok(true)
+        assert TiffTileWriter.finish(move twr) is .Ok(_)
+        assert bs.get_bytes(1u32) == bs.get_bytes(2u32)
         assert write_tiff_from_tiles(1u32, [
             TiffTilePageSpec { surface_tag: 20u32, width: 2u32, height: 1u32, fmt: .Cmyk8, include_alpha: false },
             TiffTilePageSpec { surface_tag: 21u32, width: 2u32, height: 1u32, fmt: .Lab8, include_alpha: false, photometric: .Some(.CieLab) },

@@ -223,7 +223,11 @@ export function crc32(buf, offset = 0, len = buf.byteLength - offset) {
 
 export function isSameOriginPath(raw) {
   if (typeof raw !== "string" || raw.length === 0) return false;
-  if (raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\")) return true;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || c === 0x5c) return false;
+  }
+  if (raw.startsWith("/") && !raw.startsWith("//")) return true;
   if (raw.startsWith("./") || raw.startsWith("../")) return true;
   return false;
 }
