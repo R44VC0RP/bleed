@@ -163,7 +163,7 @@ rm -f "$archive"
 trap - EXIT
 # Prevent git from walking up into the enclosing repo (which causes git apply to
 # skip paths that do not start with the stage subdirectory prefix).
-for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch; do
+for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch; do
     GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "${ROOT}/apps/desktop/patches/${patch_name}"
 done
 grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
@@ -184,6 +184,10 @@ grep -q "blood_linux_clipboard_write_rich" "${STAGE_ABS}/pkg/ui/linux/shell_linu
 }
 grep -q "UI_CURSOR_COMMENT" "${STAGE_ABS}/pkg/ui/ui_host_abi.h" || {
     echo "error: pkg-ui-cursor.patch did not apply cleanly" >&2
+    exit 1
+}
+grep -q "blood_mac_next_open_path" "${STAGE_ABS}/pkg/ui/mac/shell_mac.m" || {
+    echo "error: pkg-ui-open-urls.patch did not apply cleanly" >&2
     exit 1
 }
 

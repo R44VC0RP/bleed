@@ -150,7 +150,8 @@ $patches = @(
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-magnify.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-hscroll.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-clipboard.patch'),
-    (Join-Path $Root 'apps\desktop\patches\pkg-ui-cursor.patch')
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-cursor.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-open-urls.patch')
 )
 $stageAbs = [System.IO.Path]::GetFullPath($StageDir)
 $prevCeil = $env:GIT_CEILING_DIRECTORIES
@@ -178,6 +179,9 @@ if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\shell
 }
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\ui_host_abi.h') -SimpleMatch 'UI_CURSOR_COMMENT')) {
     throw 'build-desktop: UI cursor patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\mac\shell_mac.m') -SimpleMatch 'blood_mac_next_open_path')) {
+    throw 'build-desktop: UI open-urls patch was skipped'
 }
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)

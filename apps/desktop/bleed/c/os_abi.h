@@ -7,6 +7,8 @@
 // kind: open = 0, folder = 1, save = 2. next_path: -1 pending, 0 end.
 uint32_t bd_os_dialog(uint32_t kind, uint32_t multiple, const uint8_t *name, size_t n, const uint8_t *accept, size_t a);
 int32_t bd_os_next_path(uint8_t *out, size_t cap);
+// Pops the next OS-delivered file path (macOS Finder/open -a); 0 when empty or unsupported.
+int32_t bd_os_next_open_path(uint8_t *out, size_t cap);
 uint32_t bd_os_open_url(const uint8_t *url, size_t n);
 uint32_t bd_os_clip_write(const uint8_t *text, size_t t, const uint8_t *html, size_t h,
                           const uint8_t *svg, size_t s, const uint8_t *png, size_t p);

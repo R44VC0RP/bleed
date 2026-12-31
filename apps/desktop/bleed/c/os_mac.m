@@ -3,6 +3,11 @@
 #include "os_abi.h"
 
 extern void *blood_mac_nswindow(uint64_t host);
+extern int32_t blood_mac_next_open_path(uint8_t *out, size_t cap);
+
+int32_t bd_os_next_open_path(uint8_t *out, size_t cap) {
+    return blood_mac_next_open_path(out, cap);
+}
 
 static NSString *utf8(const uint8_t *s, size_t n) {
     return n ? [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding] : @"";
