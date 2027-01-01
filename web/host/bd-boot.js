@@ -1263,6 +1263,16 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       try { history.replaceState(null, "", location.pathname + location.search + (m.hash || "")); } catch {}
     },
     "room.forget": (m) => { try { localStorage.removeItem("bd-owner-room:" + m.id); } catch {} },
+    "url.start": (m) => {
+      try {
+        const u = new URL(location.href);
+        for (const k of ["doc", "sample", "new", "view", "page", "state", "mode", "overlay"]) u.searchParams.delete(k);
+        if (m.sample) u.searchParams.set("sample", m.sample);
+        else u.searchParams.set("view", "home");
+        if (m.sample === "photo") u.searchParams.set("mode", "photo");
+        history.replaceState(null, "", "/app" + u.search);
+      } catch {}
+    },
     "url.set_doc": (m) => { try { if (!m.id) return; const u = new URL(location.href); u.pathname = "/app"; u.searchParams.delete("sample"); u.searchParams.delete("new"); u.searchParams.delete("view"); u.searchParams.set("doc", String(m.id)); const next = u.pathname + u.search + u.hash; if (next !== location.pathname + location.search + location.hash) history.replaceState(null, "", next); } catch {} },
     "url.open": (m) => {
       try {
