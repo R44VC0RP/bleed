@@ -1712,6 +1712,30 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (e.key === "Enter" && field.tagName === "INPUT" && !field.closest("form")) e.preventDefault();
     refocusTextAfterOverlay();
   }
+  // Return focus to the canvas (or active text edit) after a mouse pick from a native <select>
+  // so tool shortcuts work, while leaving keyboard-driven selects and modal dialogs alone.
+  let ptrSelect = null;
+  on(root, "pointerdown", (e) => {
+    const sel = e.target?.closest?.("select");
+    ptrSelect = sel && !sel.multiple && !(sel.size > 1) ? sel : null;
+  }, true);
+  on(root, "keydown", (e) => {
+    if (ptrSelect && e.target === ptrSelect && e.key !== "Enter") ptrSelect = null;
+  }, true);
+  on(root, "focusout", (e) => {
+    if (ptrSelect && e.target === ptrSelect) ptrSelect = null;
+  }, true);
+  on(root, "change", (e) => {
+    const sel = e.target;
+    if (sel?.tagName !== "SELECT" || sel !== ptrSelect) return;
+    ptrSelect = null;
+    if (sel.closest('[aria-modal="true"], .bd-dialog, dialog')) return;
+    win.setTimeout(() => {
+      if (destroyed || doc.activeElement !== sel || !canvasEl?.isConnected || canvasEl.inert) return;
+      if (text.isTextEditOpen()) text.focusTextEdit();
+      else focusCanvasPtr();
+    }, 0);
+  }, true);
   on(root, "keydown", returnFromInspector);
   // The DOM host stops Escape on the root in capture after reverting a field.
   on(root, "keydown", (e) => { if (e.cancelBubble) returnFromInspector(e); }, true);
