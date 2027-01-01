@@ -1,0 +1,3506 @@
+/// Full SVG 2 and `.svgz` (RFC 1952 gzip over `pkg/codec_io`) importer and
+/// `.svgz` exporter (W5.11, B-m28).
+///
+/// - Reuses `pkg/codec/svg_css.blood` (`CssStylesheet`, cascade, `var()`,
+///   units, CSS Color 4) with zero `pkg/codec <-> pkg/vecfmt` cycle.
+/// - Strictly iterative two-pass `pkg/xml` parser (explicit `Vec<SveJob>` stack
+///   for `<use>`/`<symbol>` and `data:image/svg+xml` — zero recursion!).
+/// - Strict security & bomb guards:
+///   * `.svgz` gzip decompression via `codec_io.ZlibStreamDecoder` (`.Raw`) with
+///     IEEE CRC-32 + ISIZE verification and strict byte + expansion-ratio caps.
+///   * Rejects XML `<!ENTITY` declarations and `<!DOCTYPE ... [` internal DTD
+///     subsets (billion-laughs / XXE defense).
+///   * `<use>`/`<symbol>` cycle guard, depth cap (16), AND total expansion cap
+///     (defeats diamond-DAG `<use>` billion-laughs bombs!).
+///   * Blocks `<script>`, `on*` attributes, `<foreignObject>`, and all external
+///     `http(s):`/`file:`/`javascript:`/`//` URLs (only `data:` and `#id`!).
+/// - SVG 2 features: `paint-order`, `context-fill`/`context-stroke`,
+///   `vector-effect="non-scaling-stroke"`, `<marker>` start/mid/end,
+///   `<pattern>`, `<mask>` (luminance/alpha), `<clipPath>`, `<use>`/`<symbol>`,
+///   `href` + `xlink:href`, `transform-origin`/`transform-box`, CSS `d: path()`,
+///   `mix-blend-mode`, `isolation`, `<textPath>`, `<tspan>` `dx`/`dy`/`rotate`,
+///   `white-space`, `<meshgradient>` -> `doc.GradientMeshData.Patches`,
+///   `<filter>` (via `svg_filter.blood`), and embedded `data:` images.
+namespace vecfmt
+
+pub const SVG_EXT_DEFAULT_MAX_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const SVG_EXT_DEFAULT_MAX_RATIO: u32 = 100u32
+pub const SVG_EXT_DEFAULT_RATIO_MIN_OUT: u64 = 65_536u64
+pub const SVG_EXT_MAX_USE_DEPTH: u32 = 16u32
+pub const SVG_EXT_DEFAULT_MAX_USE_EXPANSIONS: u32 = 4_096u32
+pub const SVG_EXT_DEFAULT_MAX_USE_BYTES: u64 = 67_108_864u64 // 64 MiB (browser)
+priv const SVE_DESKTOP_MAX_USE_BYTES: u64 = 268_435_456u64   // 256 MiB (desktop)
+priv const SVE_DESKTOP_MAX_CSS_STEPS: u64 = 8_000_000u64
+priv const SVE_MAX_TOKENS: u64 = 2_000_000u64
+priv const SVE_MAX_XML_TOKEN_BYTES: u64 = 67_108_864u64
+priv const SVE_GZIP_CHUNK: u64 = 65_536u64
+priv const SVE_MAX_DATA_SVG_DEPTH: u32 = 4u32
+
+/// Options for `import_svg_ext_bytes`.
+@derive(Eq, Show)
+pub struct SvgExtImportOptions {
+    pub doc_name: str = "Imported SVG"
+    pub source_name: str = ""
+    pub peer_id: u64 = 1u64
+    pub max_svg_bytes: u64 = 67_108_864u64
+    pub max_gzip_ratio: u32 = 100u32
+    pub gzip_ratio_min_out: u64 = 65_536u64
+    pub max_use_depth: u32 = 16u32
+    pub max_use_expansions: u32 = 4_096u32
+    pub max_css_rules: u32 = 16_384u32
+    pub prefers_dark: bool = false
+    pub limits: ImportLimits = ImportLimits {}
+}
+
+/// Result of `import_svg_ext_bytes`.
+pub struct SvgExtImportResult {
+    pub result: VecImportResult
+    pub was_gzip: bool
+    pub filters: Map<str, SvgFilterDef>
+    pub use_expansions: u32
+    pub blocked_scripts: u32
+    pub blocked_external_refs: u32
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1952 gzip (`.svgz`) over `pkg/codec_io` (streaming + IEEE CRC-32)
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn is_gzip_magic(data: [u8]) -> bool {
+    data.len() >= 2u64 && data[0u64] == 0x1Fu8 && data[1u64] == 0x8Bu8
+}
+
+priv fn sve_crc32_ieee(init_crc: u32, data: [u8]) -> u32 {
+    let crc = init_crc ^ 0xFFFF_FFFFu32
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            let mask = if (crc & 1u32) != 0u32 { 0xEDB8_8320u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Decompresses an RFC 1952 `.svgz` stream using `codec_io.ZlibStreamDecoder`
+/// (`.Raw`), verifying CRC-32 and ISIZE and enforcing strict byte + ratio caps.
+pub fn decompress_svgz(
+    data: [u8],
+    max_out: u64,
+    max_ratio: u32,
+    ratio_min_out: u64,
+) -> Result<Vec<u8>, FormatError> {
+    if !is_gzip_magic(data) {
+        return .Err(.InvalidMagic { expected: "gzip (1F 8B)" })
+    }
+    let n = data.len()
+    let le = codec_io.ByteOrder.Little
+    let out: Vec<u8> = []
+    let pos = 0u64
+    let members = 0u32
+
+    while pos < n {
+        if n - pos < 18u64 {
+            return .Err(.Malformed { at: pos, msg: "truncated gzip member" })
+        }
+        if data[pos] != 0x1Fu8 || data[pos + 1u64] != 0x8Bu8 {
+            if members > 0u32 { break }
+            return .Err(.InvalidMagic { expected: "gzip (1F 8B)" })
+        }
+        if data[pos + 2u64] != 8u8 {
+            return .Err(.UnsupportedFeature { what: "non-DEFLATE gzip compression method" })
+        }
+        let flg = data[pos + 3u64]
+        if (flg & 0xE0u8) != 0u8 {
+            return .Err(.Malformed { at: pos + 3u64, msg: "reserved gzip header flag set" })
+        }
+        pos += 10u64 // ID1, ID2, CM, FLG, MTIME(4), XFL, OS
+        if (flg & 0x04u8) != 0u8 { // FEXTRA
+            if pos + 2u64 > n { return .Err(.Malformed { at: pos, msg: "truncated gzip FEXTRA" }) }
+            let xlen = le.load_u16(data, pos).to_u64()
+            pos += 2u64
+            if pos + xlen > n { return .Err(.Malformed { at: pos, msg: "truncated gzip FEXTRA body" }) }
+            pos += xlen
+        }
+        if (flg & 0x08u8) != 0u8 { // FNAME
+            while pos < n && data[pos] != 0u8 { pos += 1u64 }
+            if pos >= n { return .Err(.Malformed { at: pos, msg: "unterminated gzip FNAME" }) }
+            pos += 1u64
+        }
+        if (flg & 0x10u8) != 0u8 { // FCOMMENT
+            while pos < n && data[pos] != 0u8 { pos += 1u64 }
+            if pos >= n { return .Err(.Malformed { at: pos, msg: "unterminated gzip FCOMMENT" }) }
+            pos += 1u64
+        }
+        if (flg & 0x02u8) != 0u8 { // FHCRC
+            if pos + 2u64 > n { return .Err(.Malformed { at: pos, msg: "truncated gzip FHCRC" }) }
+            pos += 2u64
+        }
+
+        let rem_cap = if out.len() < max_out { max_out - out.len() } else { 0u64 }
+        let dec = codec_io.ZlibStreamDecoder.with_options(codec_io.ZlibDecodeOptions {
+            format: .Raw,
+            max_out: rem_cap,
+            max_blocks: 4_000_000u64,
+            max_ratio,
+            ratio_min_out,
+        })
+        let member_crc = 0u32
+        let member_len = 0u64
+        let step_buf: Vec<u8> = []
+        while !dec.is_finished() {
+            step_buf.clear()
+            let (consumed, produced) = match dec.push_bounded(data[pos..n], SVE_GZIP_CHUNK, mut step_buf) {
+                .Ok(pair) => pair,
+                .Err(e) => {
+                    return match e {
+                        .OutputTooLarge | .RatioExceeded | .BlockLimit => .Err(.LimitExceeded {
+                            limit: if e is .RatioExceeded { "max_svgz_ratio" } else { "max_svg_bytes" },
+                            observed: out.len() + produced_hint(rem_cap),
+                            max: max_out,
+                            suggest_desktop: true,
+                        }),
+                        _ => .Err(.Malformed { at: pos, msg: e.message() }),
+                    }
+                },
+            }
+            pos += consumed
+            if produced > 0u64 {
+                let next_len = std.u64.saturating_add(out.len(), produced)
+                if next_len > max_out {
+                    return .Err(.LimitExceeded { limit: "max_svg_bytes", observed: next_len, max: max_out, suggest_desktop: true })
+                }
+                if max_ratio > 0u32 && codec_io.exceeds_inflate_ratio(n, next_len, max_ratio, ratio_min_out) {
+                    return .Err(.LimitExceeded { limit: "max_svgz_ratio", observed: next_len, max: std.u64.saturating_mul(n, max_ratio.to_u64()), suggest_desktop: false })
+                }
+                member_crc = sve_crc32_ieee(member_crc, step_buf.view_of())
+                member_len += produced
+                vf_push_bytes(mut out, step_buf.view_of())
+            }
+            if consumed == 0u64 && produced == 0u64 { break }
+        }
+        if !dec.is_finished() {
+            return .Err(.Malformed { at: pos, msg: "truncated gzip DEFLATE payload" })
+        }
+        if pos + 8u64 > n {
+            return .Err(.Malformed { at: pos, msg: "truncated gzip trailer" })
+        }
+        let want_crc = le.load_u32(data, pos)
+        let want_isize = le.load_u32(data, pos + 4u64)
+        pos += 8u64
+        if member_crc != want_crc || (member_len & 0xFFFF_FFFFu64).to_u32() != want_isize {
+            return .Err(.Malformed { at: pos - 8u64, msg: "gzip CRC-32 or ISIZE mismatch" })
+        }
+        members += 1u32
+        if members > 16u32 {
+            return .Err(.LimitExceeded { limit: "max_svgz_members", observed: members.to_u64(), max: 16u64, suggest_desktop: false })
+        }
+    }
+    .Ok(move out)
+}
+
+@inline
+priv fn produced_hint(rem_cap: u64) -> u64 { std.u64.saturating_add(rem_cap, 1u64) }
+
+/// Deterministically compresses SVG bytes into an RFC 1952 `.svgz` stream via
+/// `codec_io.ZlibStreamEncoder.raw` (`MTIME = 0`, `OS = 255`).
+pub fn compress_svgz(svg_bytes: [u8], level: u8) -> Result<Vec<u8>, FormatError> {
+    let lv = if level > 9u8 { 9u8 } else { level }
+    let out: Vec<u8> = Vec.with_capacity(svg_bytes.len() / 2u64 + 32u64)
+    // 10-byte deterministic RFC 1952 header.
+    out.push(0x1Fu8); out.push(0x8Bu8); out.push(8u8); out.push(0u8)
+    out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8) // MTIME = 0
+    out.push(0u8); out.push(255u8) // XFL = 0, OS = unknown
+    let enc = codec_io.ZlibStreamEncoder.raw(lv)
+    if enc.push(svg_bytes, mut out) is .Err(e) {
+        return .Err(.WorkerFault { msg: e.message() })
+    }
+    if enc.finish(mut out) is .Err(e) {
+        return .Err(.WorkerFault { msg: e.message() })
+    }
+    let crc = sve_crc32_ieee(0u32, svg_bytes)
+    let isize = (svg_bytes.len() & 0xFFFF_FFFFu64).to_u32()
+    let le = codec_io.ByteOrder.Little
+    le.push_u32(mut out, crc)
+    le.push_u32(mut out, isize)
+    .Ok(move out)
+}
+
+priv const SVE_MAX_EMBED_IMAGE_BYTES: u64 = 67_108_864u64
+priv const SVE_MAX_EMBED_TOTAL_BYTES: u64 = 134_217_728u64
+
+/// Result of `export_svgz_doc`.
+@derive(Eq, Show)
+pub struct SvgzExportResult {
+    pub bytes: Vec<u8>
+    pub issues: Vec<doc.ExportIssue>
+}
+
+priv struct SveClipSpec {
+    pub path_d: str
+    pub even_odd: bool
+}
+
+priv struct SveExtVmEntry {
+    pub id: geom.NodeId
+    pub path: doc.VectorData
+    pub inverted: bool
+    pub empty: bool
+}
+
+priv struct SveExportScan {
+    pub pixels: Vec<geom.NodeId> = []
+    pub image_uses: Vec<(geom.NodeId, str)> = []
+    pub ext_vms: Vec<SveExtVmEntry> = []
+    pub sib_containers: Vec<geom.NodeId> = []
+    pub mask_errs: Vec<doc.ExportIssue> = []
+    pub other_drawable: bool = false
+    pub resolved_has_sib_mask: bool = false
+    pub has_zero_group_root: bool = false
+}
+
+priv fn sve_is_safe_raster_data_uri(s: str) -> bool {
+    if s.len() < 22u64 { return false }
+    let head = std.text.ascii_lower_str(s[0u64..if s.len() < 32u64 { s.len() } else { 32u64 }].clone())
+    if s.contains("&#") { return false }
+    head.starts_with("data:image/png;base64,")
+        || head.starts_with("data:image/jpeg;base64,")
+        || head.starts_with("data:image/jpg;base64,")
+        || head.starts_with("data:image/webp;base64,")
+        || head.starts_with("data:image/gif;base64,")
+}
+
+priv fn sve_is_png_magic(b: [u8]) -> bool {
+    b.len() >= 8u64 && b[0u64] == 0x89u8 && b[1u64] == 0x50u8 && b[2u64] == 0x4Eu8 && b[3u64] == 0x47u8
+        && b[4u64] == 0x0Du8 && b[5u64] == 0x0Au8 && b[6u64] == 0x1Au8 && b[7u64] == 0x0Au8
+}
+
+priv fn sve_make_data_uri(mime: str, bytes: [u8]) -> str {
+    let prefix = "data:$mime;base64,"
+    let uri = std.text.with_capacity(prefix.len() + std.enc.base64_encoded_len(bytes.len(), .Standard))
+    uri.push(prefix)
+    std.enc.push_base64(mut uri, bytes, bytes.len(), .Standard)
+    uri
+}
+
+/// Validates and classifies `n.ext.vector_mask` for standalone SVGZ export.
+/// Returns `.Some(.Ok(.Some((path, inverted, empty))))` when active and
+/// representable (in `n`'s local space if `in_local`, else `n`'s parent space),
+/// `.Some(.Err(reason))` when unsupported, or `.None` when inactive.
+priv fn sve_eval_ext_vector_mask(
+    d: doc.Doc,
+    n: doc.Node,
+    in_local: bool,
+) -> Option<Result<(doc.VectorData, bool, bool), str>> {
+    let .Some(eb) = n.ext else { return .None }
+    if eb.is_empty() { return .None }
+    let .Some(vb) = eb.view().vector_mask else { return .None }
+    if vb.is_empty() { return .None }
+    let vm = vb.view()
+    let dens = if std.f32.is_finite(vm.density) { geom.clamp_f32(vm.density, 0.0f32, 1.0f32) } else { 1.0f32 }
+    if !vm.enabled || dens <= 0.0005f32 { return .None }
+    if vm.path.verbs.is_empty() && vm.inverted { return .None }
+    if dens.to_f64() < PF_ALPHA_OPAQUE {
+        return .Some(.Err("a partial-density vector mask"))
+    }
+    if vm.path.verbs.is_empty() {
+        return .Some(.Ok((doc.VectorData {}, false, true)))
+    }
+    let feath = if std.f32.is_finite(vm.feather) { vm.feather.to_f64() } else { 0.0 }
+    if feath > 0.001 {
+        return .Some(.Err("a feathered vector mask"))
+    }
+    if vm.inverted && !(vm.path.fill_rule is .EvenOdd) {
+        return .Some(.Err("an inverted non-zero vector mask"))
+    }
+    let xf_opt = if in_local { px_vector_mask_to_local(d, n) } else { px_vector_mask_to_parent(d, n) }
+    let .Some(xf) = xf_opt else {
+        return .Some(.Err("a vector mask under a non-invertible transform"))
+    }
+    let mvd = vector.transform_path(vm.path, xf)
+    mvd.fill_rule = vm.path.fill_rule
+    .Some(.Ok((move mvd, vm.inverted, false)))
+}
+
+priv fn sve_push_mask_err(mut errs: Vec<doc.ExportIssue>, reason: str, nid: geom.NodeId) {
+    if errs.len() >= 64u64 { return }
+    errs.push(doc.ExportIssue { severity: .Error, code: "svgz.unsupported_mask", args: [reason.clone()], nodes: [nid] })
+}
+
+priv fn sve_scan_export(d: doc.Doc, roots: [geom.NodeId]) -> SveExportScan {
+    let scan = SveExportScan {}
+    let sole_root = if roots.len() == 1u64 { roots[0u64] } else { geom.NodeId.none() }
+    if roots.len() >= 2u64 {
+        let same_parent = true
+        let p0 = geom.NodeId.none()
+        let any_mask = false
+        for i in 0u64..roots.len() {
+            let .Some(ri) = d.idx_of(roots[i]) else { continue }
+            let rn = d.nodes[ri]
+            if i == 0u64 { p0 = rn.parent } else if rn.parent != p0 { same_parent = false }
+            if rn.visible && !(rn.kind is .Page) && !(rn.mask is .None) { any_mask = true }
+        }
+        if same_parent && p0.is_some() && any_mask { scan.resolved_has_sib_mask = true }
+    }
+    for i in 0u64..roots.len() {
+        if d.idx_of(roots[i]) is .Some(ri) {
+            let rn = d.nodes[ri]
+            if rn.kind is .Group && (rn.w <= 0.0 || rn.h <= 0.0) {
+                scan.has_zero_group_root = true
+            } else if rn.kind is .Page {
+                for ci in 0u64..rn.children.len() {
+                    if d.idx_of(rn.children[ci]) is .Some(ki) {
+                        let cn = d.nodes[ki]
+                        if !cn.deleted && cn.visible && cn.kind is .Group && (cn.w <= 0.0 || cn.h <= 0.0) {
+                            scan.has_zero_group_root = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let stack: Vec<(geom.NodeId, u32, bool)> = Vec.with_capacity(roots.len())
+    for i in 0u64..roots.len() { stack.push((roots[i], 0u32, false)) }
+    let visited: Set<geom.NodeId> = Set.new()
+    while !stack.is_empty() && visited.len() < 200_000u64 {
+        let .Some((nid, depth, in_lazy)) = stack.try_pop() else { break }
+        if visited.contains(nid) { continue }
+        let .Some(ni) = d.idx_of(nid) else { continue }
+        let n = d.nodes[ni]
+        if n.deleted || (!(n.kind is .Page) && !n.visible) { continue }
+        if n.kind is .Slice || n.kind is .Adjustment { continue }
+        visited.insert(nid)
+
+        if n.clipped_to_below {
+            sve_push_mask_err(mut scan.mask_errs, "a clip-to-below mask", nid)
+        }
+        if n.ext is .Some(eb) && !eb.is_empty() && eb.view().opacity_mask is .Some(om) && om.enabled && om.mask_node.is_some() {
+            if d.idx_of(om.mask_node) is .Some(mi) && !d.nodes[mi].deleted {
+                sve_push_mask_err(mut scan.mask_errs, "an opacity mask", nid)
+            }
+        }
+
+        let is_sib_mask = !(n.mask is .None) && (nid != sole_root) && (depth > 0u32 || scan.resolved_has_sib_mask)
+        if is_sib_mask {
+            if in_lazy {
+                sve_push_mask_err(mut scan.mask_errs, "a mask inside a component instance", nid)
+                continue
+            }
+            if n.mask is .Alpha {
+                sve_push_mask_err(mut scan.mask_errs, "an alpha mask", nid)
+                continue
+            }
+            if n.mask is .Luminance {
+                sve_push_mask_err(mut scan.mask_errs, "a luminance mask", nid)
+                continue
+            }
+            if !px_can_emit_vector_mask_node(n) {
+                sve_push_mask_err(mut scan.mask_errs, "a non-path vector mask", nid)
+                continue
+            }
+            if sve_eval_ext_vector_mask(d, n, false) is .Some(.Err(reason)) {
+                sve_push_mask_err(mut scan.mask_errs, reason, nid)
+            }
+            // Sibling vector mask supplies clip geometry only; its own fills are not drawn.
+            continue
+        }
+
+        if !(n.kind is .Page) {
+            match sve_eval_ext_vector_mask(d, n, true) {
+                .Some(.Ok((mvd, inv, is_empty))) => {
+                    if in_lazy {
+                        sve_push_mask_err(mut scan.mask_errs, "a vector mask inside a component instance", nid)
+                    } else {
+                        scan.ext_vms.push(SveExtVmEntry { id: nid, path: move mvd, inverted: inv, empty: is_empty })
+                        if is_empty { continue }
+                    }
+                },
+                .Some(.Err(reason)) => sve_push_mask_err(mut scan.mask_errs, reason, nid),
+                .None => {},
+            }
+        }
+
+        if n.kind is .Pixel {
+            scan.pixels.push(nid)
+            continue
+        }
+        if !(n.kind is .Page) && !(n.kind is .Group) && !(n.kind is .Text) {
+            for fi in 0u64..n.fills.len() {
+                let p = n.fills[fi]
+                if p.visible && p.opacity > 0.0001f32 && p.kind is .Image && !p.asset_hash.is_empty() {
+                    scan.image_uses.push((nid, p.asset_hash.clone()))
+                }
+            }
+        }
+        if n.kind is .Page || n.kind is .Group {
+            // Container only; children determine drawability.
+        } else if n.kind.is_frame_like() {
+            for fi in 0u64..n.fills.len() {
+                if n.fills[fi].visible && n.fills[fi].opacity > 0.0001f32 { scan.other_drawable = true; break }
+            }
+            if !scan.other_drawable {
+                for si in 0u64..n.strokes.len() {
+                    if n.strokes[si].paint.visible && n.strokes[si].weight > 0.0 { scan.other_drawable = true; break }
+                }
+            }
+        } else {
+            scan.other_drawable = true
+        }
+        if depth < 128u32 && n.kind.is_container() && !(n.kind is .Boolean) {
+            if n.lazy_children && n.component_id.is_some() {
+                stack.push((n.component_id, depth + 1u32, true))
+            } else {
+                let has_child_mask = false
+                for ci in 0u64..n.children.len() {
+                    let cid = n.children[ci]
+                    if !in_lazy && d.idx_of(cid) is .Some(ki) {
+                        let cn = d.nodes[ki]
+                        if !cn.deleted && cn.visible && !(cn.kind is .Slice) && !(cn.kind is .Adjustment) && !(cn.mask is .None) {
+                            has_child_mask = true
+                        }
+                    }
+                    stack.push((cid, depth + 1u32, in_lazy))
+                }
+                if has_child_mask { scan.sib_containers.push(nid) }
+            }
+        }
+    }
+    scan
+}
+
+priv fn sve_embed_image_paints(
+    src: doc.Doc,
+    mut scratch: doc.Doc,
+    uses: [(geom.NodeId, str)],
+    images: [PdfImageAsset],
+    mut total_bytes: u64,
+) -> Result<(), FormatError> {
+    let encoded_len: Map<str, u64> = Map.new()
+    let errs: Vec<doc.ExportIssue> = []
+    for i in 0u64..uses.len() {
+        let (nid, h) = uses[i]
+        if encoded_len.lookup(h) is .Some(blen) {
+            let next_t = std.u64.saturating_add(total_bytes, blen)
+            if next_t > SVE_MAX_EMBED_TOTAL_BYTES {
+                return .Err(.LimitExceeded { limit: "max_svgz_embed_bytes", observed: next_t, max: SVE_MAX_EMBED_TOTAL_BYTES, suggest_desktop: true })
+            }
+            total_bytes = next_t
+            continue
+        }
+        if sve_is_safe_raster_data_uri(h) {
+            encoded_len.insert(h.clone(), 0u64)
+            continue
+        }
+        let meta_opt = src.assets.lookup_str(h)
+        if meta_opt is .Some(am) {
+            if !am.embed_policy.can_embed_when_used() {
+                if errs.len() < 64u64 {
+                    errs.push(doc.ExportIssue { severity: .Error, code: "svgz.image_restricted", args: [h.clone()], nodes: [nid] })
+                }
+                encoded_len.insert(h.clone(), 0u64)
+                continue
+            }
+            if !am.url.is_empty() && sve_is_safe_raster_data_uri(am.url) {
+                encoded_len.insert(h.clone(), 0u64)
+                continue
+            }
+        }
+        let .Some(ii) = pp_find_image_idx(images, h) else {
+            if errs.len() < 64u64 {
+                errs.push(doc.ExportIssue { severity: .Error, code: "svgz.image_missing", args: [h.clone()], nodes: [nid] })
+            }
+            encoded_len.insert(h.clone(), 0u64)
+            continue
+        }
+        let ia = images[ii]
+        if !ia.embed_policy.can_embed_when_used() {
+            if errs.len() < 64u64 {
+                errs.push(doc.ExportIssue { severity: .Error, code: "svgz.image_restricted", args: [h.clone()], nodes: [nid] })
+            }
+            encoded_len.insert(h.clone(), 0u64)
+            continue
+        }
+        if ia.bytes.is_empty() {
+            if errs.len() < 64u64 {
+                errs.push(doc.ExportIssue { severity: .Error, code: "svgz.image_missing", args: [h.clone()], nodes: [nid] })
+            }
+            encoded_len.insert(h.clone(), 0u64)
+            continue
+        }
+        let bv = ia.bytes.view_of()
+        let pass_mime: Option<str> = match ia.color_space {
+            .Auto | .JpegRgb | .JpegGray => {
+                if sve_is_png_magic(bv) {
+                    .Some("image/png")
+                } else if px_is_jpeg_magic(bv) && px_jpeg_sof_info(bv) is .Some((_, _, ch)) && (ch == 1u8 || ch == 3u8) {
+                    .Some("image/jpeg")
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        }
+        let (mime, raw_len, uri_opt): (str, u64, Option<str>) = match pass_mime {
+            .Some(mm) => {
+                if bv.len() > SVE_MAX_EMBED_IMAGE_BYTES {
+                    return .Err(.LimitExceeded { limit: "max_svgz_image_bytes", observed: bv.len(), max: SVE_MAX_EMBED_IMAGE_BYTES, suggest_desktop: true })
+                }
+                let next_t = std.u64.saturating_add(total_bytes, bv.len())
+                if next_t > SVE_MAX_EMBED_TOTAL_BYTES {
+                    return .Err(.LimitExceeded { limit: "max_svgz_embed_bytes", observed: next_t, max: SVE_MAX_EMBED_TOTAL_BYTES, suggest_desktop: true })
+                }
+                (mm, bv.len(), .Some(sve_make_data_uri(mm, bv)))
+            },
+            .None => {
+                let dpx = std.u64.saturating_mul(ia.width.to_u64(), ia.height.to_u64())
+                if dpx > FLATTEN_HARD_MAX_PIXELS {
+                    return .Err(.LimitExceeded { limit: "max_image_pixels", observed: dpx, max: FLATTEN_HARD_MAX_PIXELS, suggest_desktop: true })
+                }
+                let (dec, _) = pp_decode_images_for_raster(images[ii..ii + 1u64], FLATTEN_HARD_MAX_PIXELS)
+                if dec.get_view(h) is .Some(di) {
+                    if raster.encode_png(raster.RasterOut { w: di.w, h: di.h, rgba: di.rgba.clone() }) is .Ok(png) {
+                        if png.len() > SVE_MAX_EMBED_IMAGE_BYTES {
+                            return .Err(.LimitExceeded { limit: "max_svgz_image_bytes", observed: png.len(), max: SVE_MAX_EMBED_IMAGE_BYTES, suggest_desktop: true })
+                        }
+                        let next_t = std.u64.saturating_add(total_bytes, png.len())
+                        if next_t > SVE_MAX_EMBED_TOTAL_BYTES {
+                            return .Err(.LimitExceeded { limit: "max_svgz_embed_bytes", observed: next_t, max: SVE_MAX_EMBED_TOTAL_BYTES, suggest_desktop: true })
+                        }
+                        ("image/png", png.len(), .Some(sve_make_data_uri("image/png", png.view_of())))
+                    } else { ("", 0u64, .None) }
+                } else { ("", 0u64, .None) }
+            },
+        }
+        let .Some(uri) = uri_opt else {
+            if errs.len() < 64u64 {
+                errs.push(doc.ExportIssue { severity: .Error, code: "svgz.image_missing", args: [h.clone()], nodes: [nid] })
+            }
+            encoded_len.insert(h.clone(), 0u64)
+            continue
+        }
+        total_bytes += raw_len
+        encoded_len.insert(h.clone(), raw_len)
+        // `codec.export_svg` emits `AssetMeta.url` directly when it is a safe
+        // raster `data:image/*;base64,` URI, keeping plain SVG export untouched.
+        let am = match meta_opt {
+            .Some(prev) => {
+                let m = prev.clone()
+                m.url = uri
+                m
+            },
+            .None => {
+                let ext_s = if mime == "image/jpeg" { "jpg" } else { "png" }
+                doc.AssetMeta {
+                    hash: h.clone(),
+                    name: h.clone(),
+                    mime,
+                    ext: ext_s,
+                    width: ia.width,
+                    height: ia.height,
+                    bytes_len: raw_len,
+                    url: uri,
+                    kind: .Image,
+                }
+            },
+        }
+        scratch.put_asset(move am)
+    }
+    if !errs.is_empty() {
+        return .Err(.PreflightFailed { errors: move errs })
+    }
+    .Ok(())
+}
+
+priv fn sve_pick_unique_prefix(d: doc.Doc, base: str) -> str {
+    let salt = 0u32
+    while salt < 10_000u32 {
+        let cand = if salt == 0u32 { "${base}_" } else { "${base}${salt}_" }
+        let hit = false
+        for i in 0u64..d.nodes.len() {
+            if d.nodes[i].name.contains(cand) { hit = true; break }
+        }
+        if !hit { return cand }
+        salt += 1u32
+    }
+    "${base}x_"
+}
+
+priv fn sve_make_clip_spec(vd: doc.VectorData, inverted: bool) -> Option<SveClipSpec> {
+    if vd.verbs.is_empty() { return .None }
+    let d_str = vector.to_svg_d(vd, 4u32)
+    if d_str.is_empty() { return .None }
+    if inverted {
+        let outer = geom.Rect.new(-100_000.0, -100_000.0, 200_000.0, 200_000.0)
+        let mb = vector.path_bounds(vd)
+        if mb.is_valid() && !mb.is_empty() { outer = outer.union(mb.expand(1000.0)) }
+        let ox = geom.fmt_num(outer.x, 2u32)
+        let oy = geom.fmt_num(outer.y, 2u32)
+        let or_ = geom.fmt_num(outer.right(), 2u32)
+        let ob = geom.fmt_num(outer.bottom(), 2u32)
+        return .Some(SveClipSpec { path_d: "M$ox ${oy}H${or_}V${ob}H${ox}Z $d_str", even_odd: true })
+    }
+    .Some(SveClipSpec { path_d: move d_str, even_odd: vd.fill_rule is .EvenOdd })
+}
+
+priv fn sve_order_less(d: doc.Doc, a: geom.NodeId, b: geom.NodeId) -> bool {
+    let .Some(ia) = d.idx_of(a) else { return false }
+    let .Some(ib) = d.idx_of(b) else { return true }
+    let ka = d.nodes[ia].order_key
+    let kb = d.nodes[ib].order_key
+    if ka != kb { return ka < kb }
+    if a.peer != b.peer { a.peer < b.peer } else { a.seq < b.seq }
+}
+
+priv fn sve_sorted_visible_children(d: doc.Doc, parent_id: geom.NodeId) -> Vec<geom.NodeId> {
+    let .Some(pi) = d.idx_of(parent_id) else { return [] }
+    let out: Vec<geom.NodeId> = []
+    let raw = d.nodes[pi].children.view_of()
+    for i in 0u64..raw.len() {
+        if d.idx_of(raw[i]) is .Some(ci) {
+            let cn = d.nodes[ci]
+            if !cn.deleted && cn.visible && !(cn.kind is .Slice) && !(cn.kind is .Adjustment) {
+                out.push(raw[i])
+            }
+        }
+    }
+    for i in 1u64..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && sve_order_less(d, key, out[j - 1u64]) {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    out
+}
+
+priv fn sve_mask_node_path(mn: doc.Node) -> doc.VectorData {
+    let (is_pr, vd) = px_node_shape(mn)
+    let bw = geom.max_f64(0.0, mn.w)
+    let bh = geom.max_f64(0.0, mn.h)
+    let raw = if is_pr {
+        if bw > 0.0 && bh > 0.0 {
+            vector.shape_to_path(.Rect, bw, bh, geom.Radii.zero(), mn.shape)
+        } else {
+            doc.VectorData {}
+        }
+    } else {
+        vd
+    }
+    if raw.verbs.is_empty() { return doc.VectorData {} }
+    let tvd = vector.transform_path(raw, mn.local_transform())
+    tvd.fill_rule = raw.fill_rule
+    tvd
+}
+
+priv fn sve_run_bounds(d: doc.Doc, run: [geom.NodeId], clip_vd: doc.VectorData) -> geom.Rect {
+    let bb = geom.Rect.empty()
+    for i in 0u64..run.len() {
+        let .Some(ci) = d.idx_of(run[i]) else { continue }
+        let cn = d.nodes[ci]
+        let lr = if cn.kind is .Group && (cn.w <= 0.0 || cn.h <= 0.0) {
+            pp_children_content_bounds(d, run[i], .None)
+        } else {
+            geom.Rect.new(0.0, 0.0, geom.max_f64(0.0, cn.w), geom.max_f64(0.0, cn.h))
+        }
+        if !lr.is_valid() || (lr.w <= 0.0 && lr.h <= 0.0) { continue }
+        let r = cn.local_transform().transform_rect(lr)
+        if r.is_valid() { bb = if bb.is_empty() { r } else { bb.union(r) } }
+    }
+    if !clip_vd.verbs.is_empty() && !bb.is_empty() {
+        let cb = vector.path_bounds(clip_vd)
+        if cb.is_valid() && cb.w > 0.0 && cb.h > 0.0 {
+            let inter = pf_intersect_clip(bb, cb)
+            if !inter.is_empty() { bb = inter }
+        }
+    }
+    bb
+}
+
+/// Wraps `run` (non-empty, in paint order) in a sentinel `.Group` under
+/// `parent_id` carrying `clip_vd` (in `parent_id` space). When `is_root_level`
+/// is true, sizes and offsets the wrapper to the run's bounds so
+/// `codec.export_svg` computes the right `viewBox`.
+priv fn sve_wrap_run_with_clip(
+    mut scratch: doc.Doc,
+    parent_id: geom.NodeId,
+    run: [geom.NodeId],
+    clip_vd: doc.VectorData,
+    inverted: bool,
+    is_root_level: bool,
+    wrap_prefix: str,
+    mut clips: Vec<SveClipSpec>,
+) -> Option<geom.NodeId> {
+    if run.is_empty() { return .None }
+    let (wx, wy, ww, wh, shifted_vd): (f64, f64, f64, f64, doc.VectorData) = if is_root_level {
+        let br = sve_run_bounds(scratch, run, if inverted { doc.VectorData {} } else { clip_vd })
+        if br.is_valid() && !br.is_empty() && (br.w > 0.0 || br.h > 0.0) {
+            let svd = vector.transform_path(clip_vd, geom.Affine.translate(-br.x, -br.y))
+            svd.fill_rule = clip_vd.fill_rule
+            (br.x, br.y, geom.max_f64(0.0, br.w), geom.max_f64(0.0, br.h), move svd)
+        } else {
+            (0.0, 0.0, 0.0, 0.0, clip_vd.clone())
+        }
+    } else {
+        (0.0, 0.0, 0.0, 0.0, clip_vd.clone())
+    }
+    let .Some(spec) = sve_make_clip_spec(shifted_vd, inverted) else {
+        for i in 0u64..run.len() {
+            if scratch.idx_of(run[i]) is .Some(ci) { scratch.nodes[ci].visible = false }
+        }
+        return .None
+    }
+    let cidx = clips.len()
+    clips.push(move spec)
+    let wg = doc.Node.new(geom.NodeId.none(), .Group, "${wrap_prefix}${cidx}")
+    wg.x = wx; wg.y = wy; wg.w = ww; wg.h = wh
+    let wid = scratch.add_node(parent_id, move wg)
+    let wkids: Vec<geom.NodeId> = Vec.with_capacity(run.len())
+    for i in 0u64..run.len() {
+        let cid = run[i]
+        if scratch.idx_of(cid) is .Some(ci) {
+            if wx != 0.0 || wy != 0.0 {
+                scratch.nodes[ci].x -= wx
+                scratch.nodes[ci].y -= wy
+            }
+            scratch.nodes[ci].parent = wid
+            scratch.nodes[ci].order_key = geom.frac_for_index(i)
+            wkids.push(cid)
+        }
+    }
+    if scratch.idx_of(wid) is .Some(wi) {
+        scratch.nodes[wi].children = move wkids
+    }
+    .Some(wid)
+}
+
+priv fn sve_flush_sib_run(
+    src: doc.Doc,
+    mut scratch: doc.Doc,
+    parent_id: geom.NodeId,
+    mask_id: geom.NodeId,
+    run: [geom.NodeId],
+    is_root_level: bool,
+    wrap_prefix: str,
+    mut clips: Vec<SveClipSpec>,
+) -> Option<geom.NodeId> {
+    if run.is_empty() { return .None }
+    let .Some(mi) = src.idx_of(mask_id) else { return .None }
+    let mn = src.nodes[mi]
+    let mvd = sve_mask_node_path(mn)
+    let ext_opt = sve_eval_ext_vector_mask(src, mn, false)
+    if ext_opt is .Some(.Ok((_, _, true))) || mvd.verbs.is_empty() {
+        for i in 0u64..run.len() {
+            if scratch.idx_of(run[i]) is .Some(ci) { scratch.nodes[ci].visible = false }
+        }
+        return .None
+    }
+    let has_ext = ext_opt is .Some(.Ok((_, _, false)))
+    let .Some(inner_id) = sve_wrap_run_with_clip(
+        mut scratch, parent_id, run, mvd, false, is_root_level && !has_ext, wrap_prefix, mut clips,
+    ) else { return .None }
+    if ext_opt is .Some(.Ok((evd, einv, false))) {
+        return sve_wrap_run_with_clip(
+            mut scratch, parent_id, [inner_id], evd, einv, is_root_level, wrap_prefix, mut clips,
+        )
+    }
+    .Some(inner_id)
+}
+
+priv fn sve_group_sibling_masks(
+    src: doc.Doc,
+    mut scratch: doc.Doc,
+    parent_id: geom.NodeId,
+    paint_kids: [geom.NodeId],
+    is_root_level: bool,
+    wrap_prefix: str,
+    mut clips: Vec<SveClipSpec>,
+) -> Vec<geom.NodeId> {
+    let out: Vec<geom.NodeId> = Vec.with_capacity(paint_kids.len())
+    let active_mask = geom.NodeId.none()
+    let run: Vec<geom.NodeId> = []
+    for i in 0u64..paint_kids.len() {
+        let cid = paint_kids[i]
+        let .Some(ci) = scratch.idx_of(cid) else { continue }
+        if scratch.nodes[ci].deleted || !scratch.nodes[ci].visible
+            || (scratch.nodes[ci].kind is .Slice) || (scratch.nodes[ci].kind is .Adjustment) { continue }
+        let cmask = scratch.nodes[ci].mask
+        if !(cmask is .None) {
+            if active_mask.is_some() {
+                if sve_flush_sib_run(src, mut scratch, parent_id, active_mask, run.view_of(), is_root_level, wrap_prefix, mut clips) is .Some(wid) {
+                    out.push(wid)
+                }
+                run.clear()
+            }
+            if scratch.idx_of(cid) is .Some(mci) { scratch.nodes[mci].visible = false }
+            active_mask = if cmask is .Vector { cid } else { geom.NodeId.none() }
+        } else if active_mask.is_some() {
+            run.push(cid)
+        } else {
+            out.push(cid)
+        }
+    }
+    if active_mask.is_some() {
+        if sve_flush_sib_run(src, mut scratch, parent_id, active_mask, run.view_of(), is_root_level, wrap_prefix, mut clips) is .Some(wid) {
+            out.push(wid)
+        }
+    }
+    out
+}
+
+priv fn sve_is_visible_under_roots(d: doc.Doc, nid: geom.NodeId, roots: [geom.NodeId]) -> bool {
+    let cur = nid
+    let steps = 0u32
+    while cur.is_some() && steps < 256u32 {
+        let .Some(ci) = d.idx_of(cur) else { return false }
+        let cn = d.nodes[ci]
+        if cn.deleted || (!(cn.kind is .Page) && !cn.visible) { return false }
+        for i in 0u64..roots.len() {
+            if roots[i] == cur { return true }
+        }
+        cur = cn.parent
+        steps += 1u32
+    }
+    false
+}
+
+/// Wraps `nid` in a sentinel `.Group` that inherits `nid`'s box and local
+/// transform, resetting `nid` to the origin so `spec` (in `nid`'s local space)
+/// stays valid for roots, `Page` children, and nested nodes alike.
+priv fn sve_wrap_node_local_clip(
+    mut scratch: doc.Doc,
+    nid: geom.NodeId,
+    move spec: SveClipSpec,
+    wrap_prefix: str,
+    mut clips: Vec<SveClipSpec>,
+    mut resolved: Vec<geom.NodeId>,
+) {
+    let .Some(ni0) = scratch.idx_of(nid) else { return }
+    let orig_parent = scratch.nodes[ni0].parent
+    let orig_key = scratch.nodes[ni0].order_key.clone()
+    let ox = scratch.nodes[ni0].x; let oy = scratch.nodes[ni0].y
+    let ow = scratch.nodes[ni0].w; let oh = scratch.nodes[ni0].h
+    let orot = scratch.nodes[ni0].rotation
+    let ofx = scratch.nodes[ni0].flip_x; let ofy = scratch.nodes[ni0].flip_y
+
+    let cidx = clips.len()
+    clips.push(move spec)
+    let wg = doc.Node.new(geom.NodeId.none(), .Group, "${wrap_prefix}${cidx}")
+    wg.x = ox; wg.y = oy; wg.w = ow; wg.h = oh
+    wg.rotation = orot; wg.flip_x = ofx; wg.flip_y = ofy
+    let wid = scratch.add_node(orig_parent, move wg)
+
+    if scratch.idx_of(nid) is .Some(ni) {
+        scratch.nodes[ni].x = 0.0; scratch.nodes[ni].y = 0.0
+        scratch.nodes[ni].rotation = 0.0; scratch.nodes[ni].flip_x = false; scratch.nodes[ni].flip_y = false
+        scratch.nodes[ni].parent = wid
+        scratch.nodes[ni].order_key = geom.frac_for_index(0u64)
+    }
+    if scratch.idx_of(wid) is .Some(wi) {
+        scratch.nodes[wi].order_key = orig_key
+        scratch.nodes[wi].children = [nid]
+    }
+    if orig_parent.is_some() && scratch.idx_of(orig_parent) is .Some(pi) {
+        let old_ch = scratch.nodes[pi].children.clone()
+        let new_ch: Vec<geom.NodeId> = Vec.with_capacity(old_ch.len())
+        let placed = false
+        for i in 0u64..old_ch.len() {
+            if old_ch[i] == nid {
+                new_ch.push(wid); placed = true
+            } else if old_ch[i] != wid {
+                new_ch.push(old_ch[i])
+            }
+        }
+        if !placed { new_ch.push(wid) }
+        scratch.nodes[pi].children = move new_ch
+    }
+    for i in 0u64..resolved.len() {
+        if resolved[i] == nid { resolved[i] = wid }
+    }
+}
+
+/// Gives an unrotated 0x0 `Group` root (such as a PDF-imported clip group) an
+/// outer plain `.Group` sized to its visible content so `codec.export_svg`
+/// emits a matching `viewBox` without altering any inner clip-path space.
+priv fn sve_size_zero_group_root(mut scratch: doc.Doc, gid: geom.NodeId, mut resolved: Vec<geom.NodeId>) {
+    let .Some(gi0) = scratch.idx_of(gid) else { return }
+    let g = scratch.nodes[gi0]
+    if !(g.kind is .Group) || (g.w > 0.0 && g.h > 0.0) { return }
+    if std.f64.abs(g.rotation) > 1.0e-7 || g.flip_x || g.flip_y { return }
+    let br = pp_children_content_bounds(scratch, gid, .None)
+    if !br.is_valid() || br.is_empty() || br.w <= 0.0 || br.h <= 0.0 { return }
+    let orig_parent = g.parent
+    let orig_key = g.order_key.clone()
+    let gx = g.x; let gy = g.y
+    let og = doc.Node.new(geom.NodeId.none(), .Group, "")
+    og.x = gx + br.x; og.y = gy + br.y; og.w = br.w; og.h = br.h
+    let oid = scratch.add_node(orig_parent, move og)
+    if scratch.idx_of(gid) is .Some(gi) {
+        scratch.nodes[gi].x = -br.x; scratch.nodes[gi].y = -br.y
+        scratch.nodes[gi].parent = oid
+        scratch.nodes[gi].order_key = geom.frac_for_index(0u64)
+    }
+    if scratch.idx_of(oid) is .Some(oi) {
+        scratch.nodes[oi].order_key = orig_key
+        scratch.nodes[oi].children = [gid]
+    }
+    if orig_parent.is_some() && scratch.idx_of(orig_parent) is .Some(pi) {
+        let old_ch = scratch.nodes[pi].children.clone()
+        let new_ch: Vec<geom.NodeId> = Vec.with_capacity(old_ch.len())
+        let placed = false
+        for i in 0u64..old_ch.len() {
+            if old_ch[i] == gid { new_ch.push(oid); placed = true }
+            else if old_ch[i] != oid { new_ch.push(old_ch[i]) }
+        }
+        if !placed { new_ch.push(oid) }
+        scratch.nodes[pi].children = move new_ch
+    }
+    for i in 0u64..resolved.len() {
+        if resolved[i] == gid { resolved[i] = oid }
+    }
+}
+
+/// Single-pass O(N) injection of `<clipPath>` defs and replacement of sentinel
+/// `<g id="<wrap_prefix><idx>"` tags with `<g clip-path="url(#<cp_prefix><idx>)"`.
+priv fn sve_inject_clip_paths(
+    svg: str,
+    wrap_prefix: str,
+    cp_prefix: str,
+    clips: [SveClipSpec],
+) -> Result<str, FormatError> {
+    let svg_gt = std.text.find_from(svg, ">", 0u64) catch {
+        NotFound {} => return .Err(.WorkerFault { msg: "malformed SVG output" }),
+    }
+    let defs_xml = std.bytes.Bytes.new()
+    for i in 0u64..clips.len() {
+        defs_xml.push_str("<clipPath id=\"")
+        defs_xml.push_str(cp_prefix)
+        defs_xml.push_u64(i)
+        defs_xml.push_str("\"><path d=\"")
+        defs_xml.push_str(clips[i].path_d)
+        if clips[i].even_odd {
+            defs_xml.push_str("\" clip-rule=\"evenodd\"/></clipPath>")
+        } else {
+            defs_xml.push_str("\"/></clipPath>")
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(svg.len() + defs_xml.len() + clips.len() * 24u64 + 16u64)
+    let after_svg = svg_gt + 1u64
+    let has_defs = after_svg + 6u64 <= svg.len() && svg[after_svg..after_svg + 6u64] == "<defs>"
+    let pos = if has_defs {
+        out.push_str(svg[0u64..after_svg + 6u64])
+        out.push_bytes(defs_xml.view_of())
+        after_svg + 6u64
+    } else {
+        out.push_str(svg[0u64..after_svg])
+        out.push_str("<defs>")
+        out.push_bytes(defs_xml.view_of())
+        out.push_str("</defs>")
+        after_svg
+    }
+
+    let needle = "<g id=\"$wrap_prefix"
+    let nlen = needle.len()
+    let seen: Vec<bool> = Vec.filled(clips.len(), false)
+    let seen_cnt = 0u64
+    while pos < svg.len() {
+        let hit = std.text.find_from(svg, needle, pos) catch { NotFound {} => break }
+        out.push_str(svg[pos..hit])
+        let d0 = hit + nlen
+        let d1 = d0
+        let idx = 0u64
+        while d1 < svg.len() && d1 - d0 < 12u64 {
+            let b = svg.byte(d1)
+            if b < '0' || b > '9' { break }
+            idx = idx * 10u64 + (b - '0').to_u64()
+            d1 += 1u64
+        }
+        if d1 > d0 && d1 < svg.len() && svg.byte(d1) == '"' && idx < clips.len() {
+            out.push_str("<g clip-path=\"url(#")
+            out.push_str(cp_prefix)
+            out.push_u64(idx)
+            out.push_str(")\"")
+            if !seen[idx] { seen[idx] = true; seen_cnt += 1u64 }
+            pos = d1 + 1u64
+        } else {
+            out.push_str(needle)
+            pos = d0
+        }
+    }
+    if pos < svg.len() { out.push_str(svg[pos..svg.len()]) }
+    if seen_cnt != clips.len() {
+        return .Err(.PreflightFailed { errors: [doc.ExportIssue {
+            severity: .Error, code: "svgz.unsupported_mask",
+            args: ["mask nesting beyond SVG export depth"],
+        }] })
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Exports `d` (`ids`, or resolved document frames/pages when empty) as
+/// standalone, deterministic gzip-compressed `.svgz`:
+/// - embeds `.Image` fill assets and `.Pixel` layers as `data:image/*;base64,`
+///   URIs (failing before writing if an image paint is missing or `EmbedNever`);
+/// - preserves `NodeExt.vector_mask` and sibling `MaskKind.Vector` runs as
+///   `<clipPath>` elements without changing plain `codec.export_svg`, refusing
+///   unsupported masks (feathered, partial-density, inverted non-zero,
+///   alpha/luminance, opacity, clip-to-below, or non-path vector masks).
+pub fn export_svgz_doc(
+    d: doc.Doc,
+    ids: [geom.NodeId],
+    level: u8,
+    assets: PdfExportAssets,
+) -> Result<SvgzExportResult, FormatError> {
+    if vector.eval_live_doc_for_ex(d, ids) is .Some((ed, trunc)) {
+        let res = sve_export_svgz_eval(ed, ids, level, assets)?
+        if trunc {
+            res.issues.push(doc.ExportIssue { severity: .Warning, code: "vector.live_eval_truncated" })
+        }
+        return .Ok(move res)
+    }
+    sve_export_svgz_eval(d, ids, level, assets)
+}
+
+priv fn sve_export_svgz_eval(
+    d: doc.Doc,
+    ids: [geom.NodeId],
+    level: u8,
+    assets: PdfExportAssets,
+) -> Result<SvgzExportResult, FormatError> {
+    let resolved: Vec<geom.NodeId> = if ids.is_empty() {
+        pp_resolve_export_pages(d, ids)
+    } else {
+        let v: Vec<geom.NodeId> = Vec.with_capacity(ids.len())
+        let seen_r: Set<geom.NodeId> = Set.new()
+        for i in 0u64..ids.len() {
+            if d.idx_of(ids[i]) is .Some(ni) && !d.nodes[ni].deleted && seen_r.insert(ids[i]) {
+                v.push(ids[i])
+            }
+        }
+        v
+    }
+    if resolved.is_empty() {
+        return .Err(.PreflightFailed { errors: [doc.ExportIssue { severity: .Error, code: "svgz.no_pages" }] })
+    }
+    let scan = sve_scan_export(d, resolved.view_of())
+    if !scan.mask_errs.is_empty() {
+        return .Err(.PreflightFailed { errors: move scan.mask_errs })
+    }
+    if scan.pixels.is_empty() && scan.image_uses.is_empty()
+        && scan.ext_vms.is_empty() && scan.sib_containers.is_empty()
+        && !scan.resolved_has_sib_mask && !scan.has_zero_group_root
+    {
+        let svg = codec.export_svg(d, resolved.view_of())
+        let bytes = compress_svgz(svg, level)?
+        return .Ok(SvgzExportResult { bytes: move bytes, issues: [] })
+    }
+
+    let scratch = d.clone()
+    let total_embed = 0u64
+    if !scan.image_uses.is_empty() {
+        sve_embed_image_paints(d, mut scratch, scan.image_uses.view_of(), assets.images.view_of(), mut total_embed)?
+    }
+
+    let empty_decoded: Map<str, raster.DecodedImage> = Map.new()
+    let ib = codec.ExportIssueBuilder.new()
+    let missing_errs: Vec<doc.ExportIssue> = []
+    let embedded_any = false
+    for i in 0u64..scan.pixels.len() {
+        let pid = scan.pixels[i]
+        let .Some(ni) = scratch.idx_of(pid) else { continue }
+        let nm = scratch.nodes[ni].name.clone()
+        let pdata = match scratch.nodes[ni].pixel {
+            .Some(pr) => match assets.photo_store {
+                .Some(ps) => px_extract_pixel_rgba(d, pr, ps, empty_decoded),
+                .None => PxPixelData.Missing,
+            },
+            .None => PxPixelData.Missing,
+        }
+        let ok_embed = false
+        match pdata {
+            .Ok { w: pw, h: ph, rgba } => {
+                if raster.encode_png(raster.RasterOut { w: pw, h: ph, rgba: rgba.clone() }) is .Ok(png) {
+                    let next_total = std.u64.saturating_add(total_embed, png.len())
+                    if png.len() <= SVE_MAX_EMBED_IMAGE_BYTES && next_total <= SVE_MAX_EMBED_TOTAL_BYTES {
+                        total_embed = next_total
+                        let uri = sve_make_data_uri("image/png", png.view_of())
+                        scratch.nodes[ni].fills = [doc.Paint.image(uri, pw, ph, .Stretch)]
+                        embedded_any = true
+                        ok_embed = true
+                    }
+                }
+            },
+            .TooLarge { pixels } => {
+                if !scan.other_drawable && scan.pixels.len() == 1u64 {
+                    return .Err(.LimitExceeded {
+                        limit: "max_image_pixels", observed: pixels,
+                        max: FLATTEN_HARD_MAX_PIXELS, suggest_desktop: true,
+                    })
+                }
+            },
+            .Missing => {},
+        }
+        if !ok_embed {
+            scratch.nodes[ni].visible = false
+            missing_errs.push(doc.ExportIssue { severity: .Error, code: "svgz.pixel_missing", args: [nm.clone()], nodes: [pid] })
+            ib.push(doc.ExportIssue { severity: .Skipped, code: "svgz.pixel_omitted", args: [nm], nodes: [pid] })
+        }
+    }
+    if !embedded_any && !scan.other_drawable && !missing_errs.is_empty() {
+        return .Err(.PreflightFailed { errors: move missing_errs })
+    }
+
+    // Hide nodes clipped by an empty non-inverted NodeExt.vector_mask first so
+    // they do not generate unused sibling-mask or clip wrappers.
+    for i in 0u64..scan.ext_vms.len() {
+        if scan.ext_vms[i].empty {
+            if scratch.idx_of(scan.ext_vms[i].id) is .Some(ni) {
+                scratch.nodes[ni].visible = false
+            }
+        }
+    }
+
+    let need_masks = !scan.ext_vms.is_empty() || !scan.sib_containers.is_empty() || scan.resolved_has_sib_mask
+    let wrap_prefix = if need_masks { sve_pick_unique_prefix(scratch, "bdsvgzw") } else { "" }
+    let cp_prefix = if need_masks { sve_pick_unique_prefix(scratch, "bdcp") } else { "" }
+    let clips: Vec<SveClipSpec> = []
+
+    // 1. Sibling MaskKind.Vector runs (top-level resolved list and containers).
+    if scan.resolved_has_sib_mask && !resolved.is_empty() {
+        if scratch.idx_of(resolved[0u64]) is .Some(r0i) {
+            let pid = scratch.nodes[r0i].parent
+            let grouped = sve_group_sibling_masks(d, mut scratch, pid, resolved.view_of(), true, wrap_prefix, mut clips)
+            resolved = move grouped
+        }
+    }
+    for i in 0u64..scan.sib_containers.len() {
+        let cid = scan.sib_containers[i]
+        if !sve_is_visible_under_roots(scratch, cid, resolved.view_of()) { continue }
+        let .Some(ci) = scratch.idx_of(cid) else { continue }
+        let is_page = scratch.nodes[ci].kind is .Page
+        let fot = scratch.nodes[ci].kind.is_frame_like() && scratch.nodes[ci].layout.first_on_top
+        let kids = sve_sorted_visible_children(scratch, cid)
+        if fot { kids.reverse() }
+        let grouped = sve_group_sibling_masks(d, mut scratch, cid, kids.view_of(), is_page, wrap_prefix, mut clips)
+        if fot { grouped.reverse() }
+        for k in 0u64..grouped.len() {
+            if scratch.idx_of(grouped[k]) is .Some(ki) {
+                scratch.nodes[ki].order_key = geom.frac_for_index(k)
+            }
+        }
+        if scratch.idx_of(cid) is .Some(ci2) {
+            scratch.nodes[ci2].children = move grouped
+        }
+    }
+
+    // 2. NodeExt.vector_mask wrappers (in each node's own local space).
+    for i in 0u64..scan.ext_vms.len() {
+        let ev = scan.ext_vms[i]
+        if ev.empty { continue }
+        if !sve_is_visible_under_roots(scratch, ev.id, resolved.view_of()) { continue }
+        match sve_make_clip_spec(ev.path, ev.inverted) {
+            .Some(spec) => sve_wrap_node_local_clip(mut scratch, ev.id, move spec, wrap_prefix, mut clips, mut resolved),
+            .None => {
+                if scratch.idx_of(ev.id) is .Some(ni) { scratch.nodes[ni].visible = false }
+            },
+        }
+    }
+
+    // 3. Size any unrotated 0x0 Group root (or direct Page child) to its content.
+    if scan.has_zero_group_root {
+        let rcopy = resolved.clone()
+        for i in 0u64..rcopy.len() {
+            let rid = rcopy[i]
+            let .Some(ri) = scratch.idx_of(rid) else { continue }
+            if scratch.nodes[ri].kind is .Page {
+                let pch = scratch.nodes[ri].children.clone()
+                for k in 0u64..pch.len() {
+                    sve_size_zero_group_root(mut scratch, pch[k], mut resolved)
+                }
+            } else {
+                sve_size_zero_group_root(mut scratch, rid, mut resolved)
+            }
+        }
+    }
+
+    let raw_svg = codec.export_svg(scratch, resolved.view_of())
+    let svg = if !clips.is_empty() {
+        sve_inject_clip_paths(raw_svg, wrap_prefix, cp_prefix, clips.view_of())?
+    } else {
+        raw_svg
+    }
+    let bytes = compress_svgz(svg, level)?
+    .Ok(SvgzExportResult { bytes: move bytes, issues: ib.finish() })
+}
+
+/// Exports `d` (`ids`, or resolved frames/pages when empty) as deterministic
+/// gzip-compressed `.svgz` without external pixel-surface assets. Returns
+/// `PreflightFailed` if any visible `.Pixel` layer would be omitted.
+pub fn export_svgz(d: doc.Doc, ids: [geom.NodeId], level: u8 = 6u8) -> Result<Vec<u8>, FormatError> {
+    let r = export_svgz_doc(d, ids, level, PdfExportAssets {})?
+    if !r.issues.is_empty() {
+        let errs: Vec<doc.ExportIssue> = []
+        for i in 0u64..r.issues.len() {
+            let iss = r.issues[i]
+            if iss.code == "svgz.pixel_omitted" {
+                errs.push(doc.ExportIssue { severity: .Error, code: "svgz.pixel_missing", args: iss.args.clone(), nodes: iss.nodes.clone() })
+            }
+        }
+        if !errs.is_empty() { return .Err(.PreflightFailed { errors: move errs }) }
+    }
+    .Ok(move r.bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Security helpers (DTD/entity bomb rejection, external URL filter, data: URI)
+// ---------------------------------------------------------------------------
+
+priv fn sve_check_no_dtd_entities(src: str) -> Result<(), FormatError> {
+    let n = src.len()
+    let i = 0u64
+    while i + 2u64 < n {
+        if src.byte(i) == '<' && src.byte(i + 1u64) == '!' {
+            // Skip XML comments and CDATA.
+            if i + 3u64 < n && src.byte(i + 2u64) == '-' && src.byte(i + 3u64) == '-' {
+                i += 4u64
+                while i + 2u64 < n && !(src.byte(i) == '-' && src.byte(i + 1u64) == '-' && src.byte(i + 2u64) == '>') {
+                    i += 1u64
+                }
+                i += 3u64; continue
+            }
+            let end = if i + 10u64 < n { i + 10u64 } else { n }
+            let head = std.text.ascii_upper_str(src[i..end].clone())
+            if head.starts_with("<![CDATA[") {
+                i += 9u64
+                while i + 2u64 < n && !(src.byte(i) == ']' && src.byte(i + 1u64) == ']' && src.byte(i + 2u64) == '>') {
+                    i += 1u64
+                }
+                i += 3u64; continue
+            }
+            if head.starts_with("<!ENTITY") || head.starts_with("<!ELEMENT") || head.starts_with("<!ATTLIST") || head.starts_with("<!NOTATION") {
+                return .Err(.Malformed { at: i, msg: "XML DTD/ENTITY declaration rejected" })
+            }
+            if head.starts_with("<!DOCTYPE") {
+                // Reject any DOCTYPE with an internal subset `[` (entity bombs / XXE).
+                let j = i + 9u64
+                let q = 0u8
+                while j < n {
+                    let b = src.byte(j)
+                    if q != 0u8 { if b == q { q = 0u8 } }
+                    else if b == '"' || b == '\'' { q = b }
+                    else if b == '[' {
+                        return .Err(.Malformed { at: j, msg: "XML DOCTYPE internal subset rejected" })
+                    } else if b == '>' { break }
+                    j += 1u64
+                }
+                i = j + 1u64; continue
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn sve_is_external_url(u: str) -> bool {
+    let t = u.trim()
+    if t.is_empty() || t.starts_with("#") { return false }
+    if vf_starts_with_ascii_ci(t, "data:") { return false }
+    true // Block http:, https:, file:, ftp:, javascript:, //, and relative paths!
+}
+
+priv fn sve_decode_data_uri(uri: str, max_bytes: u64) -> Option<(str, Vec<u8>)> {
+    let t = uri.trim()
+    if t.len() < 6u64 { return .None }
+    if !vf_starts_with_ascii_ci(t, "data:") { return .None }
+    let comma = std.text.find_from(t, ",", 5u64) catch { NotFound {} => return .None }
+    if comma > 128u64 { return .None }
+    let meta = std.text.ascii_lower_str(t[5u64..comma].clone())
+    let is_b64 = meta.ends_with(";base64")
+    let semi = std.text.find_from(meta, ";", 0u64) catch { NotFound {} => meta.len() }
+    let mime = meta[0u64..semi].clone().trim()
+    let payload = t[comma + 1u64..t.len()]
+    if is_b64 {
+        let clean = std.bytes.Bytes.with_capacity(payload.len())
+        for i in 0u64..payload.len() {
+            let b = payload.byte(i)
+            if b != ' ' && b != '\t' && b != '\r' && b != '\n' { clean.push_byte(b) }
+        }
+        let cv = std.bytes.Bytes.into_vec(move clean)
+        if (cv.len() / 4u64) * 3u64 > max_bytes { return .None }
+        if (try std.enc.base64_decode_vec(cv.view_of(), .Standard)) is .Ok(v) {
+            if v.len() <= max_bytes { return .Some((mime, move v)) }
+        }
+        if (try std.enc.base64_decode_vec(cv.view_of(), .StandardNoPad)) is .Ok(v) {
+            if v.len() <= max_bytes { return .Some((mime, move v)) }
+        }
+        return .None
+    }
+    // Percent-decoded payload (e.g. `data:image/svg+xml;utf8,...`).
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < payload.len() {
+        if out.len() >= max_bytes { return .None }
+        let b = payload.byte(i)
+        if b == '%' && i + 2u64 < payload.len() {
+            if pdf_hex_val(payload.byte(i + 1u64)) is .Some(hi) && pdf_hex_val(payload.byte(i + 2u64)) is .Some(lo) {
+                out.push((hi << 4u8) | lo); i += 3u64; continue
+            }
+        }
+        out.push(b); i += 1u64
+    }
+    .Some((mime, move out))
+}
+
+// ---------------------------------------------------------------------------
+// Defs & style types
+// ---------------------------------------------------------------------------
+
+priv struct SveGrad {
+    pub is_radial: bool = false
+    pub user_space: bool = false
+    pub x1: str = "0"
+    pub y1: str = "0"
+    pub x2: str = "1"
+    pub y2: str = "0"
+    pub cx: str = "0.5"
+    pub cy: str = "0.5"
+    pub r: str = "0.5"
+    pub fx: str = ""
+    pub fy: str = ""
+    pub fr: str = "0"
+    pub spread: doc.SpreadMethod = .Pad
+    pub href: str = ""
+    pub xf: geom.Affine = geom.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+    pub stops: Vec<doc.GradStop> = []
+}
+
+@derive(Eq, Show)
+priv struct SveMarkerDef {
+    pub id: str = ""
+    pub node_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub ref_x: f64 = 0.0
+    pub ref_y: f64 = 0.0
+    pub width: f64 = 3.0
+    pub height: f64 = 3.0
+    pub orient: doc.MarkerOrient = .Auto
+    pub angle_deg: f64 = 0.0
+    pub stroke_width_units: bool = true
+}
+
+@derive(Eq, Show)
+priv struct SvePatternDef {
+    pub node_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub width: f64 = 16.0
+    pub height: f64 = 16.0
+    pub xf: geom.Affine = geom.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+}
+
+@derive(Eq, Show)
+priv struct SveClipDef {
+    pub user_space: bool = true
+    pub paths: Vec<doc.VectorData> = []
+}
+
+@derive(Copy, Eq, Show)
+priv struct SveMaskDef {
+    pub is_alpha: bool = false
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub node_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+}
+
+@derive(Eq, Show)
+priv struct SveMeshStop {
+    pub path: str = ""
+    pub color: geom.Color = geom.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+}
+
+priv struct SveDefs {
+    pub sheet: codec.CssStylesheet = codec.CssStylesheet.new()
+    pub grads: Map<str, SveGrad> = Map.new()
+    pub meshes: Map<str, geom.NodeId> = Map.new()
+    pub patterns: Map<str, SvePatternDef> = Map.new()
+    pub markers: Map<str, SveMarkerDef> = Map.new()
+    pub clips: Map<str, SveClipDef> = Map.new()
+    pub masks: Map<str, SveMaskDef> = Map.new()
+    pub filters: Map<str, SvgFilterDef> = Map.new()
+    pub filter_images: Map<str, FilterImage> = Map.new()
+    pub paths: Map<str, doc.VectorData> = Map.new()
+    pub id_spans: Map<str, (u64, u64)> = Map.new()
+    /// Keyed by `StartTag` byte offset: low 31 bits = direct element-child count,
+    /// bit 31 = has any child element or non-empty text/CDATA node.
+    pub elem_meta: Map<u64, u32> = Map.new()
+}
+
+@derive(Eq, Show)
+priv struct SveStyle {
+    pub fill: str = "#000000"
+    pub fill_opacity: f64 = 1.0
+    pub fill_rule: doc.FillRule = .NonZero
+    pub stroke: str = "none"
+    pub stroke_opacity: f64 = 1.0
+    pub stroke_width: f64 = 1.0
+    pub stroke_cap: doc.StrokeCap = .None
+    pub stroke_join: doc.StrokeJoin = .Miter
+    pub stroke_miter: f64 = 4.0
+    pub stroke_dash: Vec<f64> = []
+    pub stroke_dash_off: f64 = 0.0
+    pub color: geom.Color = geom.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub context_fill: str = ""
+    pub context_stroke: str = ""
+    pub paint_order: u8 = 0u8
+    pub marker_start: str = ""
+    pub marker_mid: str = ""
+    pub marker_end: str = ""
+    pub font_family: str = "Inter"
+    pub font_size: f64 = 16.0
+    pub font_weight: u16 = 400u16
+    pub font_italic: bool = false
+    pub text_anchor: doc.TextAlignH = .Left
+    pub text_decor: doc.TextDecor = .None
+    pub letter_spacing: f64 = 0.0
+    pub white_space: str = "normal"
+    pub visible: bool = true
+    pub vars: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show)
+priv struct SveLocal {
+    pub opacity: f64 = 1.0
+    pub blend: doc.BlendMode = .Normal
+    pub isolated: bool = false
+    pub clip_id: str = ""
+    pub mask_id: str = ""
+    pub filter_id: str = ""
+    pub display_none: bool = false
+    pub non_scaling_stroke: bool = false
+    pub transform_str: str = ""
+    pub transform_origin: str = ""
+    pub transform_box: str = "view-box"
+    pub css_d: str = ""
+    pub has_css_d: bool = false
+}
+
+priv fn sve_collect_attrs(tok: xml.Token, buf: [u8], mut blocked_scripts: u32) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let local = std.text.from_utf8_lossy(a.local(buf))
+        let lo = std.text.ascii_lower_str(local)
+        // Strip all `on*` event handler attributes (e.g. onload, onclick).
+        if lo.len() > 2u64 && lo.starts_with("on") {
+            blocked_scripts += 1u32
+            continue
+        }
+        let val = a.value(buf)
+        let pfx = std.text.from_utf8_lossy(a.prefix(buf))
+        // Keep unprefixed `href` ahead of `xlink:href`.
+        if local == "href" && pfx == "xlink" {
+            out.push(("xlink:href", val))
+        } else {
+            out.push((local, val))
+        }
+    }
+    out
+}
+
+priv fn sve_attr(attrs: [(str, str)], key: str) -> Option<str> {
+    for i in 0u64..attrs.len() {
+        let (k, v) = attrs[i]
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn sve_attr_or(attrs: [(str, str)], key: str, fb: str) -> str {
+    sve_attr(attrs, key) ?? fb.clone()
+}
+
+priv fn sve_href(attrs: [(str, str)]) -> str {
+    if sve_attr(attrs, "href") is .Some(h) && !h.trim().is_empty() { return h }
+    if sve_attr(attrs, "xlink:href") is .Some(h) && !h.trim().is_empty() { return h }
+    ""
+}
+
+priv fn sve_url_id(raw: str, mut blocked_ext: u32) -> str {
+    let (u, _) = codec.parse_css_url_and_fallback(raw)
+    let t = if !u.is_empty() { u } else { raw.trim().clone() }
+    if t.starts_with("#") && t.len() > 1u64 { return t[1u64..t.len()].clone() }
+    if !t.is_empty() && t != "none" && sve_is_external_url(t) { blocked_ext += 1u32 }
+    ""
+}
+
+/// Packs SVG 2 `paint-order` into 3x2-bit `NodeExt.paint_order`
+/// (`1=fill, 2=stroke, 3=markers`; `0` = default `fill stroke markers`).
+pub fn pack_svg_paint_order(val: str) -> u8 {
+    let lo = std.text.ascii_lower_str(val.trim())
+    if lo.is_empty() || lo == "normal" { return 0u8 }
+    let toks = std.text.split_whitespace(lo)
+    let order: Vec<u8> = []
+    for i in 0u64..toks.len() {
+        let code: u8 = if toks[i] == "fill" { 1u8 }
+            else if toks[i] == "stroke" { 2u8 }
+            else if toks[i] == "markers" { 3u8 }
+            else { 0u8 }
+        if code != 0u8 && !order.contains(code) { order.push(code) }
+    }
+    if order.is_empty() { return 0u8 }
+    for c in 1u8..=3u8 { if !order.contains(c) { order.push(c) } }
+    if order[0u64] == 1u8 && order[1u64] == 2u8 && order[2u64] == 3u8 { return 0u8 }
+    order[0u64] | (order[1u64] << 2u8) | (order[2u64] << 4u8)
+}
+
+priv fn sve_parse_css_d(val: str) -> Option<str> {
+    let t = val.trim()
+    if std.text.eq_ignore_ascii_case(t, "none") { return .Some("") }
+    if vf_starts_with_ascii_ci(t, "path(") && t.ends_with(")") && t.len() >= 7u64 {
+        let inner = t[5u64..t.len() - 1u64].clone().trim()
+        if inner.len() >= 2u64 && ((inner.starts_with("\"") && inner.ends_with("\"")) || (inner.starts_with("'") && inner.ends_with("'"))) {
+            return .Some(inner[1u64..inner.len() - 1u64].clone())
+        }
+        return .Some(inner)
+    }
+    .None
+}
+
+priv fn sve_apply_white_space(raw: str, mode: str) -> str {
+    if mode == "pre" || mode == "pre-wrap" || mode == "break-spaces" { return raw.clone() }
+    let keep_nl = mode == "pre-line"
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_sp = false
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if keep_nl && b == '\n' {
+            out.push_byte('\n'); prev_sp = true
+        } else if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !prev_sp { out.push_byte(' '); prev_sp = true }
+        } else {
+            out.push_byte(b); prev_sp = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn sve_transform_with_origin(xf: geom.Affine, origin_s: str, box_s: str, local_bb: geom.Rect, vp: geom.Rect, fs: f64) -> geom.Affine {
+    let t = origin_s.trim()
+    if t.is_empty() { return xf }
+    let ref_r = if box_s == "fill-box" || box_s == "stroke-box" || box_s == "content-box" || box_s == "border-box" {
+        local_bb
+    } else {
+        vp
+    }
+    let toks = std.text.split_whitespace(std.text.ascii_lower_str(t))
+    if toks.is_empty() { return xf }
+    let ux = codec.CssUnitCtx { ref_len: ref_r.w, font_size: fs, root_font_size: 16.0, viewport_w: vp.w, viewport_h: vp.h }
+    let uy = codec.CssUnitCtx { ref_len: ref_r.h, font_size: fs, root_font_size: 16.0, viewport_w: vp.w, viewport_h: vp.h }
+    let ox_rel = match toks[0u64] {
+        "left" => 0.0, "center" => ref_r.w * 0.5, "right" => ref_r.w,
+        _ => codec.parse_css_length(toks[0u64], ux) ?? 0.0,
+    }
+    let oy_rel = if toks.len() >= 2u64 {
+        match toks[1u64] {
+            "top" => 0.0, "center" => ref_r.h * 0.5, "bottom" => ref_r.h,
+            _ => codec.parse_css_length(toks[1u64], uy) ?? 0.0,
+        }
+    } else {
+        ref_r.h * 0.5
+    }
+    let ox = ref_r.x + ox_rel
+    let oy = ref_r.y + oy_rel
+    pdf_safe_affine(geom.Affine.translate(ox, oy).mul(xf).mul(geom.Affine.translate(-ox, -oy)))
+}
+
+priv fn sve_apply_prop(mut st: SveStyle, mut loc: SveLocal, k: str, v_in: str, vp: geom.Rect, mut blocked_ext: u32) {
+    let v = v_in.trim()
+    if v.is_empty() { return }
+    let lo = std.text.ascii_lower_str(v)
+    let uctx = codec.CssUnitCtx { ref_len: vp.w, font_size: st.font_size, root_font_size: 16.0, viewport_w: vp.w, viewport_h: vp.h }
+    if k == "color" {
+        if codec.parse_svg_css_color(v, st.color) is .Some(c) { st.color = c }
+    } else if k == "fill" { st.fill = v.clone() }
+    else if k == "fill-opacity" { if codec.parse_css_alpha(v) is .Some(a) { st.fill_opacity = a } }
+    else if k == "fill-rule" { st.fill_rule = if lo == "evenodd" { .EvenOdd } else { .NonZero } }
+    else if k == "stroke" { st.stroke = v.clone() }
+    else if k == "stroke-opacity" { if codec.parse_css_alpha(v) is .Some(a) { st.stroke_opacity = a } }
+    else if k == "stroke-width" { if codec.parse_css_length(v, uctx) is .Some(w) { st.stroke_width = geom.max_f64(0.0, w) } }
+    else if k == "stroke-linecap" { st.stroke_cap = match lo { "round" => .Round, "square" => .Square, _ => .None } }
+    else if k == "stroke-linejoin" { st.stroke_join = match lo { "round" => .Round, "bevel" => .Bevel, _ => .Miter } }
+    else if k == "stroke-miterlimit" { if codec.parse_css_f64(v) is .Some(m) { st.stroke_miter = geom.max_f64(1.0, m) } }
+    else if k == "stroke-dasharray" { st.stroke_dash = if lo == "none" { [] } else { codec.parse_css_num_list(v) } }
+    else if k == "stroke-dashoffset" { if codec.parse_css_length(v, uctx) is .Some(o) { st.stroke_dash_off = o } }
+    else if k == "paint-order" { st.paint_order = pack_svg_paint_order(v) }
+    else if k == "marker-start" { st.marker_start = sve_url_id(v, mut blocked_ext) }
+    else if k == "marker-mid" { st.marker_mid = sve_url_id(v, mut blocked_ext) }
+    else if k == "marker-end" { st.marker_end = sve_url_id(v, mut blocked_ext) }
+    else if k == "marker" {
+        let mid = sve_url_id(v, mut blocked_ext)
+        st.marker_start = mid.clone(); st.marker_mid = mid.clone(); st.marker_end = mid
+    } else if k == "opacity" { if codec.parse_css_alpha(v) is .Some(a) { loc.opacity = a } }
+    else if k == "mix-blend-mode" { loc.blend = doc.BlendMode.from_tag(lo) }
+    else if k == "isolation" { loc.isolated = lo == "isolate" }
+    else if k == "clip-path" { loc.clip_id = sve_url_id(v, mut blocked_ext) }
+    else if k == "mask" { loc.mask_id = sve_url_id(v, mut blocked_ext) }
+    else if k == "filter" { loc.filter_id = sve_url_id(v, mut blocked_ext) }
+    else if k == "display" { loc.display_none = lo == "none" }
+    else if k == "visibility" { st.visible = !(lo == "hidden" || lo == "collapse") }
+    else if k == "vector-effect" { loc.non_scaling_stroke = lo.contains("non-scaling-stroke") }
+    else if k == "transform" { loc.transform_str = if lo == "none" { "" } else { v.clone() } }
+    else if k == "transform-origin" { loc.transform_origin = v.clone() }
+    else if k == "transform-box" { loc.transform_box = lo }
+    else if k == "d" {
+        if sve_parse_css_d(v) is .Some(ds) { loc.css_d = ds; loc.has_css_d = true }
+    } else if k == "white-space" { st.white_space = lo }
+    else if k == "font-family" {
+        let comma = std.text.find_from(v, ",", 0u64) catch { NotFound {} => v.len() }
+        let f = v[0u64..comma].trim()
+        if f.len() >= 2u64 && ((f.starts_with("\"") && f.ends_with("\"")) || (f.starts_with("'") && f.ends_with("'"))) {
+            f = f[1u64..f.len() - 1u64].clone()
+        }
+        let cf = vf_sanitize_font_family(f)
+        if !cf.is_empty() { st.font_family = cf }
+    } else if k == "font-size" {
+        let fctx = codec.CssUnitCtx { ref_len: st.font_size, font_size: st.font_size, root_font_size: 16.0, viewport_w: vp.w, viewport_h: vp.h }
+        if codec.parse_css_length(v, fctx) is .Some(fs) && fs > 0.0 { st.font_size = geom.clamp_f64(fs, 0.5, 10_000.0) }
+    } else if k == "font-weight" {
+        st.font_weight = if lo == "bold" || lo == "bolder" { 700u16 }
+            else if lo == "normal" { 400u16 }
+            else if codec.parse_css_f64(lo) is .Some(w) { geom.clamp_f64(std.f64.round(w), 100.0, 900.0).to_u16() }
+            else { 400u16 }
+    } else if k == "font-style" { st.font_italic = lo == "italic" || lo == "oblique" }
+    else if k == "text-anchor" { st.text_anchor = match lo { "middle" => .Center, "end" => .Right, _ => .Left } }
+    else if k == "text-decoration" {
+        let u = lo.contains("underline"); let s = lo.contains("line-through")
+        st.text_decor = if u && s { .Both } else if u { .Underline } else if s { .Strikethrough } else { .None }
+    } else if k == "letter-spacing" {
+        st.letter_spacing = if lo == "normal" { 0.0 } else { codec.parse_css_length(v, uctx) ?? 0.0 }
+    }
+}
+
+priv fn sve_resolve_style(
+    parent: SveStyle,
+    anc: [codec.CssElement],
+    prev_sibs: [codec.CssElement],
+    elem: codec.CssElement,
+    attrs: [(str, str)],
+    sheet: codec.CssStylesheet,
+    vp: geom.Rect,
+    mut blocked_ext: u32,
+    mut css_steps: u64,
+    max_css_steps: u64,
+    is_desktop: bool,
+) -> Result<(SveStyle, SveLocal), FormatError> {
+    let st = parent.clone()
+    let loc = SveLocal {}
+    let inl = sve_attr_or(attrs, "style", "")
+    let cas = codec.css_cascade_element_budgeted(sheet, anc, prev_sibs, elem, inl, parent.vars, codec.CSS_MAX_VAR_DEPTH, mut css_steps, max_css_steps)
+    if cas.budget_exceeded {
+        return .Err(.LimitExceeded { limit: "max_css_cascade_steps", observed: css_steps, max: max_css_steps, suggest_desktop: !is_desktop })
+    }
+    st.vars = cas.vars.clone()
+    if sve_attr(attrs, "color") is .Some(cv) {
+        if codec.css_resolve_var(cv, st.vars, codec.CSS_MAX_VAR_DEPTH) is .Some(rv) {
+            sve_apply_prop(mut st, mut loc, "color", rv, vp, mut blocked_ext)
+        }
+    }
+    if sve_attr(attrs, "font-size") is .Some(fv) {
+        if codec.css_resolve_var(fv, st.vars, codec.CSS_MAX_VAR_DEPTH) is .Some(rv) {
+            sve_apply_prop(mut st, mut loc, "font-size", rv, vp, mut blocked_ext)
+        }
+    }
+    for i in 0u64..attrs.len() {
+        let (k, v) = attrs[i]
+        if k == "style" || k == "color" || k == "font-size" || k == "id" || k == "class" || k == "d" { continue }
+        if std.text.eq_ignore_ascii_case(v.trim(), "inherit") { continue }
+        if codec.css_resolve_var(v, st.vars, codec.CSS_MAX_VAR_DEPTH) is .Some(rv) {
+            sve_apply_prop(mut st, mut loc, k, rv, vp, mut blocked_ext)
+        }
+    }
+    for i in 0u64..cas.decls.len() {
+        let (k, v) = cas.decls[i]
+        let vt = v.trim()
+        if std.text.eq_ignore_ascii_case(vt, "inherit")
+            || (std.text.eq_ignore_ascii_case(vt, "unset") && codec.is_css_inherited_prop(k)) {
+            if k == "fill" { st.fill = parent.fill.clone() }
+            else if k == "stroke" { st.stroke = parent.stroke.clone() }
+            else if k == "color" { st.color = parent.color }
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(vt, "initial") || std.text.eq_ignore_ascii_case(vt, "unset") {
+            if codec.css_initial_value(k) is .Some(iv) {
+                sve_apply_prop(mut st, mut loc, k, iv, vp, mut blocked_ext)
+            }
+            continue
+        }
+        sve_apply_prop(mut st, mut loc, k, vt, vp, mut blocked_ext)
+    }
+    .Ok((st, loc))
+}
+
+priv fn sve_shape_vd(tag: str, attrs: [(str, str)], loc: SveLocal, fs: f64, vp: geom.Rect) -> doc.VectorData {
+    let ux = codec.CssUnitCtx { ref_len: vp.w, font_size: fs, root_font_size: 16.0, viewport_w: vp.w, viewport_h: vp.h }
+    let uy = codec.CssUnitCtx { ref_len: vp.h, font_size: fs, root_font_size: 16.0, viewport_w: vp.w, viewport_h: vp.h }
+    if tag == "path" {
+        let ds = if loc.has_css_d { loc.css_d.clone() } else { sve_attr_or(attrs, "d", "") }
+        return if ds.is_empty() { doc.VectorData {} } else { vector.parse_svg_d(ds) }
+    }
+    if tag == "rect" {
+        let x = codec.parse_css_length(sve_attr_or(attrs, "x", "0"), ux) ?? 0.0
+        let y = codec.parse_css_length(sve_attr_or(attrs, "y", "0"), uy) ?? 0.0
+        let w = codec.parse_css_length(sve_attr_or(attrs, "width", "0"), ux) ?? 0.0
+        let h = codec.parse_css_length(sve_attr_or(attrs, "height", "0"), uy) ?? 0.0
+        if w <= 0.0 || h <= 0.0 { return doc.VectorData {} }
+        let rx_s = sve_attr(attrs, "rx")
+        let ry_s = sve_attr(attrs, "ry")
+        let r = if rx_s is .Some(s) { codec.parse_css_length(s, ux) ?? 0.0 }
+            else if ry_s is .Some(s) { codec.parse_css_length(s, uy) ?? 0.0 }
+            else { 0.0 }
+        let vd = vector.shape_to_path(.Rect, w, h, geom.Radii.all(geom.max_f64(0.0, r)), doc.ShapeGeom {})
+        return vector.transform_path(vd, geom.Affine.translate(x, y))
+    }
+    if tag == "circle" || tag == "ellipse" {
+        let cx = codec.parse_css_length(sve_attr_or(attrs, "cx", "0"), ux) ?? 0.0
+        let cy = codec.parse_css_length(sve_attr_or(attrs, "cy", "0"), uy) ?? 0.0
+        let (rx, ry) = if tag == "circle" {
+            let r = codec.parse_css_length(sve_attr_or(attrs, "r", "0"), ux) ?? 0.0
+            (r, r)
+        } else {
+            (codec.parse_css_length(sve_attr_or(attrs, "rx", "0"), ux) ?? 0.0,
+             codec.parse_css_length(sve_attr_or(attrs, "ry", "0"), uy) ?? 0.0)
+        }
+        if rx <= 0.0 || ry <= 0.0 { return doc.VectorData {} }
+        let pb = vector.PathBuilder.new()
+        dxf_append_arc_rad(mut pb, cx, cy, rx, ry, 0.0, 0.0, geom.TAU, true)
+        pb.close()
+        return pb.build()
+    }
+    if tag == "line" {
+        let x1 = codec.parse_css_length(sve_attr_or(attrs, "x1", "0"), ux) ?? 0.0
+        let y1 = codec.parse_css_length(sve_attr_or(attrs, "y1", "0"), uy) ?? 0.0
+        let x2 = codec.parse_css_length(sve_attr_or(attrs, "x2", "0"), ux) ?? 0.0
+        let y2 = codec.parse_css_length(sve_attr_or(attrs, "y2", "0"), uy) ?? 0.0
+        let pb = vector.PathBuilder.new()
+        pb.move_to(x1, y1); pb.line_to(x2, y2)
+        return pb.build()
+    }
+    if tag == "polyline" || tag == "polygon" {
+        let nums = codec.parse_css_num_list(sve_attr_or(attrs, "points", ""))
+        let pb = vector.PathBuilder.new()
+        let i = 0u64
+        while i + 1u64 < nums.len() {
+            if i == 0u64 { pb.move_to(nums[i], nums[i + 1u64]) } else { pb.line_to(nums[i], nums[i + 1u64]) }
+            i += 2u64
+        }
+        if tag == "polygon" && nums.len() >= 4u64 { pb.close() }
+        return pb.build()
+    }
+    doc.VectorData {}
+}
+
+/// Converts one SVG `<meshpatch>` (4 `<stop>` edges) into a `doc.TensorPatch`
+/// via `new_tensor_patch` (Coons -> 16-point bicubic tensor-product patch).
+priv fn sve_build_mesh_patch(stops: [SveMeshStop], start_pt: geom.Pt, xf: geom.Affine) -> Option<doc.TensorPatch> {
+    if stops.len() < 4u64 { return .None }
+    let ring: [geom.Pt; 12] = [start_pt; 12]
+    let cur = start_pt
+    for si in 0u64..4u64 {
+        let ps = stops[si].path.trim()
+        let cmd = if !ps.is_empty() { ps.byte(0u64) } else { 'l' }
+        let nums = if ps.len() > 1u64 { codec.parse_css_num_list(ps[1u64..ps.len()].clone()) } else { [] }
+        let rel = cmd == 'c' || cmd == 'l'
+        let (c1, c2, ep) = if (cmd == 'c' || cmd == 'C') && nums.len() >= 6u64 {
+            let p1 = if rel { geom.Pt.new(cur.x + nums[0u64], cur.y + nums[1u64]) } else { geom.Pt.new(nums[0u64], nums[1u64]) }
+            let p2 = if rel { geom.Pt.new(cur.x + nums[2u64], cur.y + nums[3u64]) } else { geom.Pt.new(nums[2u64], nums[3u64]) }
+            let p3 = if rel { geom.Pt.new(cur.x + nums[4u64], cur.y + nums[5u64]) } else { geom.Pt.new(nums[4u64], nums[5u64]) }
+            (p1, p2, p3)
+        } else if (cmd == 'c' || cmd == 'C') && nums.len() >= 4u64 && si == 3u64 {
+            let p1 = if rel { geom.Pt.new(cur.x + nums[0u64], cur.y + nums[1u64]) } else { geom.Pt.new(nums[0u64], nums[1u64]) }
+            let p2 = if rel { geom.Pt.new(cur.x + nums[2u64], cur.y + nums[3u64]) } else { geom.Pt.new(nums[2u64], nums[3u64]) }
+            (p1, p2, start_pt)
+        } else if (cmd == 'l' || cmd == 'L') && nums.len() >= 2u64 {
+            let p3 = if rel { geom.Pt.new(cur.x + nums[0u64], cur.y + nums[1u64]) } else { geom.Pt.new(nums[0u64], nums[1u64]) }
+            (cur.lerp(p3, 1.0 / 3.0), cur.lerp(p3, 2.0 / 3.0), p3)
+        } else {
+            let p3 = if si == 3u64 { start_pt } else { cur }
+            (cur.lerp(p3, 1.0 / 3.0), cur.lerp(p3, 2.0 / 3.0), p3)
+        }
+        ring[si * 3u64] = xf.apply(cur)
+        ring[si * 3u64 + 1u64] = xf.apply(c1)
+        ring[si * 3u64 + 2u64] = xf.apply(c2)
+        cur = ep
+    }
+    let cols: [ResolvedColor; 4] = [
+        ResolvedColor { rgba: stops[0u64].color },
+        ResolvedColor { rgba: stops[1u64].color },
+        ResolvedColor { rgba: stops[2u64].color },
+        ResolvedColor { rgba: stops[3u64].color },
+    ]
+    .Some(new_tensor_patch(ring, .None, cols))
+}
+
+priv fn sve_parse_edge_mode(s: str) -> FilterEdgeMode {
+    match std.text.ascii_lower_str(s.trim()) {
+        "wrap" => .Wrap, "none" => .None, _ => .Duplicate,
+    }
+}
+
+priv fn sve_parse_channel(s: str) -> FilterChannel {
+    match std.text.ascii_upper_str(s.trim()) {
+        "R" => .R, "G" => .G, "B" => .B, _ => .A,
+    }
+}
+
+priv fn sve_parse_transfer_func(attrs: [(str, str)]) -> FilterTransferFunc {
+    let kind = match std.text.ascii_lower_str(sve_attr_or(attrs, "type", "identity").trim()) {
+        "table" => FilterFuncKind.Table,
+        "discrete" => FilterFuncKind.Discrete,
+        "linear" => FilterFuncKind.Linear,
+        "gamma" => FilterFuncKind.Gamma,
+        _ => FilterFuncKind.Identity,
+    }
+    let tbl = codec.parse_css_num_list(sve_attr_or(attrs, "tableValues", ""))
+    if tbl.len() > SVF_MAX_TABLE_VALS { tbl.truncate(SVF_MAX_TABLE_VALS) }
+    FilterTransferFunc {
+        kind,
+        table: move tbl,
+        slope: codec.parse_css_f64(sve_attr_or(attrs, "slope", "1")) ?? 1.0,
+        intercept: codec.parse_css_f64(sve_attr_or(attrs, "intercept", "0")) ?? 0.0,
+        amplitude: codec.parse_css_f64(sve_attr_or(attrs, "amplitude", "1")) ?? 1.0,
+        exponent: codec.parse_css_f64(sve_attr_or(attrs, "exponent", "1")) ?? 1.0,
+        offset: codec.parse_css_f64(sve_attr_or(attrs, "offset", "0")) ?? 0.0,
+    }
+}
+
+priv fn sve_parse_filter_prim(tag: str, attrs: [(str, str)], mut defs: SveDefs, mut blocked_ext: u32) -> Option<FilterPrim> {
+    let in1 = sve_attr_or(attrs, "in", "")
+    let in2 = sve_attr_or(attrs, "in2", "")
+    let result = sve_attr_or(attrs, "result", "")
+    let lin_ov: Option<bool> = match sve_attr(attrs, "color-interpolation-filters") {
+        .Some(v) => if std.text.eq_ignore_ascii_case(v.trim(), "srgb") { .Some(false) }
+            else if std.text.eq_ignore_ascii_case(v.trim(), "linearrgb") { .Some(true) }
+            else { .None },
+        .None => .None,
+    }
+    let kind: Option<FilterPrimKind> = if tag == "feGaussianBlur" {
+        let ns = codec.parse_css_num_list(sve_attr_or(attrs, "stdDeviation", "0"))
+        let sx = if !ns.is_empty() { ns[0u64] } else { 0.0 }
+        let sy = if ns.len() >= 2u64 { ns[1u64] } else { sx }
+        .Some(.GaussianBlur { std_x: sx, std_y: sy, edge_mode: sve_parse_edge_mode(sve_attr_or(attrs, "edgeMode", "none")) })
+    } else if tag == "feOffset" {
+        .Some(.Offset {
+            dx: codec.parse_css_f64(sve_attr_or(attrs, "dx", "0")) ?? 0.0,
+            dy: codec.parse_css_f64(sve_attr_or(attrs, "dy", "0")) ?? 0.0,
+        })
+    } else if tag == "feFlood" {
+        let c = codec.parse_svg_css_color(sve_attr_or(attrs, "flood-color", "#000000"), geom.Color.black()) ?? geom.Color.black()
+        let op = codec.parse_css_alpha(sve_attr_or(attrs, "flood-opacity", "1")) ?? 1.0
+        .Some(.Flood { color: c, opacity: op })
+    } else if tag == "feMerge" {
+        .Some(.Merge { inputs: [] })
+    } else if tag == "feBlend" {
+        let mode: FilterBlendMode = match std.text.ascii_lower_str(sve_attr_or(attrs, "mode", "normal").trim()) {
+            "multiply" => FilterBlendMode.Multiply, "screen" => .Screen, "darken" => .Darken,
+            "lighten" => .Lighten, "overlay" => .Overlay, "color-dodge" => .ColorDodge,
+            "color-burn" => .ColorBurn, "hard-light" => .HardLight, "soft-light" => .SoftLight,
+            "difference" => .Difference, "exclusion" => .Exclusion, "hue" => .Hue,
+            "saturation" => .Saturation, "color" => .Color, "luminosity" => .Luminosity,
+            _ => .Normal,
+        }
+        .Some(.Blend { mode })
+    } else if tag == "feComposite" {
+        let op: FilterCompositeOp = match std.text.ascii_lower_str(sve_attr_or(attrs, "operator", "over").trim()) {
+            "in" => FilterCompositeOp.In, "out" => .Out, "atop" => .Atop,
+            "xor" => .Xor, "lighter" => .Lighter, "arithmetic" => .Arithmetic,
+            _ => .Over,
+        }
+        .Some(.Composite {
+            op,
+            k1: codec.parse_css_f64(sve_attr_or(attrs, "k1", "0")) ?? 0.0,
+            k2: codec.parse_css_f64(sve_attr_or(attrs, "k2", "0")) ?? 0.0,
+            k3: codec.parse_css_f64(sve_attr_or(attrs, "k3", "0")) ?? 0.0,
+            k4: codec.parse_css_f64(sve_attr_or(attrs, "k4", "0")) ?? 0.0,
+        })
+    } else if tag == "feColorMatrix" {
+        let mk: FilterColorMatrixKind = match std.text.ascii_lower_str(sve_attr_or(attrs, "type", "matrix").trim()) {
+            "saturate" => FilterColorMatrixKind.Saturate,
+            "huerotate" => .HueRotate,
+            "luminancetoalpha" => .LuminanceToAlpha,
+            _ => .Matrix,
+        }
+        .Some(.ColorMatrix { kind: mk, values: codec.parse_css_num_list(sve_attr_or(attrs, "values", "")) })
+    } else if tag == "feComponentTransfer" {
+        .Some(.ComponentTransfer {
+            func_r: FilterTransferFunc {}, func_g: FilterTransferFunc {},
+            func_b: FilterTransferFunc {}, func_a: FilterTransferFunc {},
+        })
+    } else if tag == "feDropShadow" {
+        let ns = codec.parse_css_num_list(sve_attr_or(attrs, "stdDeviation", "2"))
+        let sx = if !ns.is_empty() { ns[0u64] } else { 2.0 }
+        let sy = if ns.len() >= 2u64 { ns[1u64] } else { sx }
+        let c = codec.parse_svg_css_color(sve_attr_or(attrs, "flood-color", "#000000"), geom.Color.black()) ?? geom.Color.black()
+        let op = codec.parse_css_alpha(sve_attr_or(attrs, "flood-opacity", "1")) ?? 1.0
+        .Some(.DropShadow {
+            dx: codec.parse_css_f64(sve_attr_or(attrs, "dx", "2")) ?? 2.0,
+            dy: codec.parse_css_f64(sve_attr_or(attrs, "dy", "2")) ?? 2.0,
+            std_x: sx, std_y: sy, color: c, opacity: op,
+        })
+    } else if tag == "feMorphology" {
+        let ns = codec.parse_css_num_list(sve_attr_or(attrs, "radius", "0"))
+        let rx = if !ns.is_empty() { ns[0u64] } else { 0.0 }
+        let ry = if ns.len() >= 2u64 { ns[1u64] } else { rx }
+        let dil = std.text.eq_ignore_ascii_case(sve_attr_or(attrs, "operator", "erode").trim(), "dilate")
+        .Some(.Morphology { dilate: dil, rx, ry })
+    } else if tag == "feConvolveMatrix" {
+        let ord = codec.parse_css_num_list(sve_attr_or(attrs, "order", "3"))
+        let ox = geom.clamp_f64(if !ord.is_empty() { ord[0u64] } else { 3.0 }, 1.0, 9.0).to_u32()
+        let oy = geom.clamp_f64(if ord.len() >= 2u64 { ord[1u64] } else { ox.to_f64() }, 1.0, 9.0).to_u32()
+        .Some(.ConvolveMatrix {
+            order_x: ox, order_y: oy,
+            kernel: codec.parse_css_num_list(sve_attr_or(attrs, "kernelMatrix", "")),
+            divisor: codec.parse_css_f64(sve_attr_or(attrs, "divisor", "0")) ?? 0.0,
+            bias: codec.parse_css_f64(sve_attr_or(attrs, "bias", "0")) ?? 0.0,
+            target_x: geom.clamp_f64(codec.parse_css_f64(sve_attr_or(attrs, "targetX", "1")) ?? (ox / 2u32).to_f64(), 0.0, 8.0).to_u32(),
+            target_y: geom.clamp_f64(codec.parse_css_f64(sve_attr_or(attrs, "targetY", "1")) ?? (oy / 2u32).to_f64(), 0.0, 8.0).to_u32(),
+            edge_mode: sve_parse_edge_mode(sve_attr_or(attrs, "edgeMode", "duplicate")),
+            preserve_alpha: std.text.eq_ignore_ascii_case(sve_attr_or(attrs, "preserveAlpha", "false").trim(), "true"),
+        })
+    } else if tag == "feTurbulence" {
+        let bf = codec.parse_css_num_list(sve_attr_or(attrs, "baseFrequency", "0"))
+        let bfx = if !bf.is_empty() { bf[0u64] } else { 0.0 }
+        let bfy = if bf.len() >= 2u64 { bf[1u64] } else { bfx }
+        .Some(.Turbulence {
+            fractal: std.text.eq_ignore_ascii_case(sve_attr_or(attrs, "type", "turbulence").trim(), "fractalnoise"),
+            base_freq_x: bfx, base_freq_y: bfy,
+            num_octaves: geom.clamp_f64(codec.parse_css_f64(sve_attr_or(attrs, "numOctaves", "1")) ?? 1.0, 0.0, 8.0).to_u32(),
+            seed: pdf_f64_to_i32(codec.parse_css_f64(sve_attr_or(attrs, "seed", "0")) ?? 0.0),
+            stitch_tiles: std.text.eq_ignore_ascii_case(sve_attr_or(attrs, "stitchTiles", "noStitch").trim(), "stitch"),
+        })
+    } else if tag == "feDisplacementMap" {
+        .Some(.DisplacementMap {
+            scale: codec.parse_css_f64(sve_attr_or(attrs, "scale", "0")) ?? 0.0,
+            x_ch: sve_parse_channel(sve_attr_or(attrs, "xChannelSelector", "A")),
+            y_ch: sve_parse_channel(sve_attr_or(attrs, "yChannelSelector", "A")),
+        })
+    } else if tag == "feTile" {
+        .Some(.Tile)
+    } else if tag == "feImage" {
+        let hr = sve_href(attrs)
+        if sve_is_external_url(hr) {
+            blocked_ext += 1u32
+            .Some(.Image { key: "" })
+        } else if sve_decode_data_uri(hr, 16_777_216u64) is .Some((_, bytes)) {
+            let key = pdf_sha256_hex(bytes.view_of())
+            if raster.decode_image_bytes(bytes.view_of()) is .Ok(di) {
+                if di.w <= SVG_FILTER_MAX_SIDE && di.h <= SVG_FILTER_MAX_SIDE {
+                    defs.filter_images.insert(key.clone(), FilterImage { w: di.w, h: di.h, rgba: di.rgba })
+                }
+            }
+            .Some(.Image { key })
+        } else {
+            .Some(.Image { key: hr })
+        }
+    } else if tag == "feDiffuseLighting" {
+        let c = codec.parse_svg_css_color(sve_attr_or(attrs, "lighting-color", "#ffffff"), geom.Color.white()) ?? geom.Color.white()
+        .Some(.DiffuseLighting {
+            surface_scale: codec.parse_css_f64(sve_attr_or(attrs, "surfaceScale", "1")) ?? 1.0,
+            kd: codec.parse_css_f64(sve_attr_or(attrs, "diffuseConstant", "1")) ?? 1.0,
+            color: c,
+            light: .Distant { azimuth_deg: 0.0, elevation_deg: 45.0 },
+        })
+    } else if tag == "feSpecularLighting" {
+        let c = codec.parse_svg_css_color(sve_attr_or(attrs, "lighting-color", "#ffffff"), geom.Color.white()) ?? geom.Color.white()
+        .Some(.SpecularLighting {
+            surface_scale: codec.parse_css_f64(sve_attr_or(attrs, "surfaceScale", "1")) ?? 1.0,
+            ks: codec.parse_css_f64(sve_attr_or(attrs, "specularConstant", "1")) ?? 1.0,
+            exponent: codec.parse_css_f64(sve_attr_or(attrs, "specularExponent", "1")) ?? 1.0,
+            color: c,
+            light: .Distant { azimuth_deg: 0.0, elevation_deg: 45.0 },
+        })
+    } else {
+        .None
+    }
+    let k = kind?
+    .Some(FilterPrim { kind: move k, in1, in2, result, linear_override: lin_ov })
+}
+
+priv fn sve_resolve_paint(
+    raw_in: str,
+    opacity: f64,
+    st: SveStyle,
+    defs: SveDefs,
+    local_bb: geom.Rect,
+    mut blocked_ext: u32,
+) -> Option<doc.Paint> {
+    let raw = raw_in.trim()
+    if raw.is_empty() || std.text.eq_ignore_ascii_case(raw, "none") { return .None }
+    let eff = if std.text.eq_ignore_ascii_case(raw, "context-fill") {
+        if st.context_fill.is_empty() { return .None } else { st.context_fill.clone() }
+    } else if std.text.eq_ignore_ascii_case(raw, "context-stroke") {
+        if st.context_stroke.is_empty() { return .None } else { st.context_stroke.clone() }
+    } else { raw.clone() }
+
+    let (u, fb) = codec.parse_css_url_and_fallback(eff)
+    if !u.is_empty() {
+        if u.starts_with("#") && u.len() > 1u64 {
+            let id = u[1u64..u.len()].clone()
+            if defs.meshes.lookup(id) is .Some(mid) {
+                let pnt = doc.Paint.solid(geom.Color.white())
+                pnt.opacity = geom.clamp_f64(opacity, 0.0, 1.0).to_f32()
+                pnt.ext = .Some(std.Box.new(doc.PaintExt { mesh_id: mid }))
+                return .Some(move pnt)
+            }
+            if defs.patterns.lookup(id) is .Some(pd) {
+                let pnt = doc.Paint.solid(geom.Color.rgb_u32(0x808080u32))
+                pnt.opacity = geom.clamp_f64(opacity, 0.0, 1.0).to_f32()
+                pnt.ext = .Some(std.Box.new(doc.PaintExt {
+                    pattern: .Some(doc.PatternPaint { pattern_id: pd.node_id, xf: pd.xf }),
+                }))
+                return .Some(move pnt)
+            }
+            if defs.grads.lookup(id) is .Some(gd_in) {
+                let gd = gd_in
+                // Follow bounded `href` chain for stops.
+                let hops = 0u32
+                let cur_href = gd.href.clone()
+                while gd.stops.is_empty() && cur_href.starts_with("#") && hops < 8u32 {
+                    hops += 1u32
+                    let hid = cur_href[1u64..cur_href.len()].clone()
+                    if defs.grads.lookup(hid) is .Some(pg) {
+                        if !pg.stops.is_empty() { gd.stops = pg.stops.clone() }
+                        cur_href = pg.href.clone()
+                    } else { break }
+                }
+                if !gd.stops.is_empty() {
+                    let bw = geom.max_f64(1.0e-6, local_bb.w)
+                    let bh = geom.max_f64(1.0e-6, local_bb.h)
+                    let ux = codec.CssUnitCtx { ref_len: if gd.user_space { bw } else { 1.0 } }
+                    let uy = codec.CssUnitCtx { ref_len: if gd.user_space { bh } else { 1.0 } }
+                    let pnt = if gd.is_radial {
+                        let cx = codec.parse_css_length(gd.cx, ux) ?? 0.5
+                        let cy = codec.parse_css_length(gd.cy, uy) ?? 0.5
+                        let r = codec.parse_css_length(gd.r, ux) ?? 0.5
+                        let q0 = gd.xf.apply(geom.Pt.new(cx, cy))
+                        let q1 = gd.xf.apply(geom.Pt.new(cx + r, cy))
+                        let q2 = gd.xf.apply(geom.Pt.new(cx, cy + r))
+                        let p0 = if gd.user_space { geom.Pt.new((q0.x - local_bb.x) / bw, (q0.y - local_bb.y) / bh) } else { q0 }
+                        let p1 = if gd.user_space { geom.Pt.new((q1.x - local_bb.x) / bw, (q1.y - local_bb.y) / bh) } else { q1 }
+                        let p2 = if gd.user_space { geom.Pt.new((q2.x - local_bb.x) / bw, (q2.y - local_bb.y) / bh) } else { q2 }
+                        doc.Paint { kind: .Radial, opacity: geom.clamp_f64(opacity, 0.0, 1.0).to_f32(), stops: gd.stops, p0, p1, p2 }
+                    } else {
+                        let x1 = codec.parse_css_length(gd.x1, ux) ?? 0.0
+                        let y1 = codec.parse_css_length(gd.y1, uy) ?? 0.0
+                        let x2 = codec.parse_css_length(gd.x2, ux) ?? 1.0
+                        let y2 = codec.parse_css_length(gd.y2, uy) ?? 0.0
+                        let q0 = gd.xf.apply(geom.Pt.new(x1, y1))
+                        let q1 = gd.xf.apply(geom.Pt.new(x2, y2))
+                        let p0 = if gd.user_space { geom.Pt.new((q0.x - local_bb.x) / bw, (q0.y - local_bb.y) / bh) } else { q0 }
+                        let p1 = if gd.user_space { geom.Pt.new((q1.x - local_bb.x) / bw, (q1.y - local_bb.y) / bh) } else { q1 }
+                        doc.Paint { kind: .Linear, opacity: geom.clamp_f64(opacity, 0.0, 1.0).to_f32(), stops: gd.stops, p0, p1 }
+                    }
+                    let pe = doc.PaintExt { spread: gd.spread }
+                    if gd.is_radial && (!gd.fx.is_empty() || !gd.fy.is_empty()) {
+                        let fx = (codec.parse_css_length(if gd.fx.is_empty() { gd.cx } else { gd.fx }, ux) ?? 0.5).to_f32()
+                        let fy = (codec.parse_css_length(if gd.fy.is_empty() { gd.cy } else { gd.fy }, uy) ?? 0.5).to_f32()
+                        let fr = (codec.parse_css_length(gd.fr, ux) ?? 0.0).to_f32()
+                        pe.focal = .Some((fx, fy, fr))
+                    }
+                    if !pe.is_default() { pnt.ext = .Some(std.Box.new(move pe)) }
+                    return .Some(move pnt)
+                }
+            }
+        } else if sve_is_external_url(u) {
+            blocked_ext += 1u32
+        }
+        if !fb.is_empty() && !std.text.eq_ignore_ascii_case(fb, "none") {
+            if codec.parse_svg_css_color(fb, st.color) is .Some(c) {
+                let pnt = doc.Paint.solid(c)
+                pnt.opacity = geom.clamp_f64(opacity, 0.0, 1.0).to_f32()
+                return .Some(move pnt)
+            }
+        }
+        return .None
+    }
+    if codec.parse_svg_css_color(eff, st.color) is .Some(c) {
+        let pnt = doc.Paint.solid(c)
+        pnt.opacity = geom.clamp_f64(opacity, 0.0, 1.0).to_f32()
+        return .Some(move pnt)
+    }
+    .None
+}
+
+priv fn sve_marker_ref(defs: SveDefs, id: str) -> Option<doc.MarkerRef> {
+    if id.is_empty() { return .None }
+    let .Some(m) = defs.markers.lookup(id) else { return .None }
+    .Some(doc.MarkerRef {
+        marker_id: m.node_id, ref_x: m.ref_x, ref_y: m.ref_y,
+        width: m.width, height: m.height, orient: m.orient,
+        angle_deg: m.angle_deg, stroke_width_units: m.stroke_width_units,
+    })
+}
+
+priv fn sve_charge_clip_verbs(
+    loc: SveLocal,
+    defs: SveDefs,
+    mut verb_count: u64,
+    limits: ImportLimits,
+) -> Result<(), FormatError> {
+    if !loc.clip_id.is_empty() {
+        if defs.clips.lookup(loc.clip_id) is .Some(cd) && !cd.paths.is_empty() {
+            let add = 0u64
+            for i in 0u64..cd.paths.len() {
+                add = std.u64.saturating_add(add, cd.paths[i].verbs.len())
+            }
+            let nv = std.u64.saturating_add(verb_count, add)
+            if nv > limits.max_path_verbs {
+                return .Err(.LimitExceeded { limit: "max_path_verbs", observed: nv, max: limits.max_path_verbs, suggest_desktop: !limits.is_desktop })
+            }
+            verb_count = nv
+        }
+    }
+    .Ok(())
+}
+
+priv fn sve_attach_node_meta(
+    mut node: doc.Node,
+    st: SveStyle,
+    loc: SveLocal,
+    defs: SveDefs,
+    ctm: geom.Affine,
+    local_bbox: geom.Rect,
+    is_group: bool,
+) {
+    node.visible = st.visible && !loc.display_none
+    node.opacity = geom.clamp_f64(loc.opacity, 0.0, 1.0).to_f32()
+    node.blend = if is_group && loc.blend is .Normal && !loc.isolated { .PassThrough } else { loc.blend }
+    let ne = doc.NodeExt {}
+    let touched = false
+    if st.paint_order != 0u8 { ne.paint_order = st.paint_order; touched = true }
+    if loc.isolated {
+        ne.blend_ext = .Some(doc.BlendExt { flags: doc.BF_DEFAULT | doc.BF_ISOLATED })
+        touched = true
+    }
+    if !loc.clip_id.is_empty() {
+        if defs.clips.lookup(loc.clip_id) is .Some(cd) && !cd.paths.is_empty() {
+            let joined = vector.join_paths(cd.paths.view_of())
+            // `NodeExt.vector_mask` lives in the nearest enclosing frame's space
+            // (skipping leaf origin and intermediate `.Group` offsets); `ctm`
+            // already maps element-local user space into the root SVG frame.
+            let clip_xf = if !cd.user_space && local_bbox.is_valid() && local_bbox.w > 0.0 && local_bbox.h > 0.0 {
+                ctm.mul(geom.Affine.translate(local_bbox.x, local_bbox.y)).mul(geom.Affine.scale(local_bbox.w, local_bbox.h))
+            } else {
+                ctm
+            }
+            let mapped = vector.transform_path(joined, clip_xf)
+            ne.vector_mask = .Some(std.Box.new(doc.VectorMask { path: move mapped, enabled: true }))
+            touched = true
+        }
+    }
+    if !loc.mask_id.is_empty() {
+        if defs.masks.lookup(loc.mask_id) is .Some(md) && !md.node_id.is_none() {
+            ne.opacity_mask = .Some(doc.OpacityMaskRef { mask_node: md.node_id, clip: true, invert: false, linked: true, enabled: true })
+            touched = true
+        }
+    }
+    if !loc.filter_id.is_empty() {
+        if defs.filters.lookup(loc.filter_id) is .Some(fd) {
+            if lift_svg_filter_effects(fd) is .Some(efs) {
+                for i in 0u64..efs.len() { node.effects.push(efs[i]) }
+            } else {
+                ne.filter_graph = .Some(std.Box.new(svg_filter_to_doc_graph(fd)))
+                touched = true
+            }
+        }
+    }
+    if touched {
+        node.ext = .Some(std.Box.new(move ne))
+    }
+}
+
+priv fn sve_xml_options() -> xml.Options {
+    let o = xml.Options.standard()
+    o.max_token_bytes = SVE_MAX_XML_TOKEN_BYTES
+    o
+}
+
+priv struct SveFrame {
+    pub node_id: geom.NodeId
+    pub is_group: bool
+    pub ctm: geom.Affine
+    pub style: SveStyle
+    pub tag: str
+    pub css_elem: codec.CssElement
+    pub sibs: codec.CssSiblingCtx = codec.CssSiblingCtx {}
+}
+
+priv struct SveTextAcc {
+    pub active: bool = false
+    pub name: str = ""
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub ctm: geom.Affine = geom.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+    pub base_style: SveStyle = SveStyle {}
+    pub loc: SveLocal = SveLocal {}
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub spans: Vec<doc.TextSpan> = []
+    pub overrides: Vec<doc.GlyphOverride> = []
+    pub tspan_stack: Vec<(SveStyle, u64, f64, f64, f64)> = []
+    pub tspan_sibs: Vec<codec.CssSiblingCtx> = []
+    pub on_path: Option<doc.TypeOnPath> = .None
+    pub css_elem: codec.CssElement = codec.CssElement {}
+    pub sibs: codec.CssSiblingCtx = codec.CssSiblingCtx {}
+}
+
+priv struct SveJob {
+    pub start: u64
+    pub end: u64
+    pub parent: geom.NodeId
+    pub ctm: geom.Affine
+    pub style: SveStyle
+    pub is_top: bool
+    pub use_w: f64
+    pub use_h: f64
+    pub use_depth: u32
+    pub active_uses: Vec<str>
+    pub sc: xml.Scanner
+    pub stack: Vec<SveFrame>
+    pub skip_depth: u32
+    pub first_elem: bool
+    pub tacc: SveTextAcc
+}
+
+/// Imports an SVG 1.1/2 or `.svgz` byte slice into a `doc.Doc`.
+pub fn import_svg_ext_bytes(data: [u8], options: SvgExtImportOptions) -> Result<SvgExtImportResult, FormatError> {
+    if data.len() > options.limits.max_file_bytes {
+        return .Err(.LimitExceeded { limit: "max_file_bytes", observed: data.len(), max: options.limits.max_file_bytes, suggest_desktop: !options.limits.is_desktop })
+    }
+    let max_svg = if options.max_svg_bytes == 0u64 { SVG_EXT_DEFAULT_MAX_BYTES } else { options.max_svg_bytes }
+    let was_gzip = is_gzip_magic(data)
+    let raw_bytes = if was_gzip {
+        decompress_svgz(data, max_svg, options.max_gzip_ratio, options.gzip_ratio_min_out)?
+    } else {
+        if data.len() > max_svg {
+            return .Err(.LimitExceeded { limit: "max_svg_bytes", observed: data.len(), max: max_svg, suggest_desktop: !options.limits.is_desktop })
+        }
+        vf_copy_bytes(data)
+    }
+    let src_all = std.text.from_utf8_lossy(raw_bytes.view_of())
+    let src = if src_all.len() >= 3u64 && src_all.byte(0u64) == 0xEFu8 && src_all.byte(1u64) == 0xBBu8 && src_all.byte(2u64) == 0xBFu8 {
+        src_all[3u64..src_all.len()].clone()
+    } else { src_all }
+    if src.trim().is_empty() {
+        return .Err(.Malformed { at: 0u64, msg: "empty SVG input" })
+    }
+    // Strict XML DTD / entity bomb check!
+    sve_check_no_dtd_entities(src)?
+
+    let d = doc.Doc.empty("svg-import", options.doc_name, options.peer_id)
+    let page_id = d.add_page("Page 1")
+    let doc_ext = doc.DocExt {}
+    let rep = codec.ImportReportBuilder.new(if was_gzip { "svgz" } else { "svg" }, vf_sanitize_source_name(options.source_name), data.len())
+    let defs = SveDefs {}
+    let blocked_scripts = 0u32
+    let blocked_ext = 0u32
+    let vp = geom.Rect.new(0.0, 0.0, 100.0, 100.0)
+
+    // ---------------- Pass 1: collect defs, CSS, filters, meshes, id spans ----------------
+    let sc1 = xml.Scanner.with_options(sve_xml_options())
+    sc1.push(src); sc1.finish()
+    let depth = 0u32
+    let open_ids: Vec<(str, u64, u32)> = []
+    let open_elems: Vec<(u64, u32, bool)> = []
+    let elem_overflow = 0u32
+    let in_style = false
+    let style_buf = std.bytes.Bytes.new()
+    let in_grad = false; let cur_grad_id = ""; let cur_grad = SveGrad {}
+    let in_clip = false; let cur_clip_id = ""; let cur_clip = SveClipDef {}
+    let in_filt = false; let cur_filt_id = ""; let cur_filt = SvgFilterDef {}
+    let in_mesh = false; let cur_mesh_id = ""; let mesh_origin = geom.Pt.zero()
+    let mesh_xf = geom.Affine.identity(); let mesh_patches: Vec<doc.TensorPatch> = []
+    let in_patch = false; let patch_stops: Vec<SveMeshStop> = []
+    let in_mask = false; let cur_mask_id = ""; let cur_mask_alpha = false; let cur_mask_start = 0u64
+    let tok_count = 0u64
+
+    while true {
+        tok_count += 1u64
+        if tok_count > SVE_MAX_TOKENS {
+            return .Err(.LimitExceeded { limit: "max_svg_tokens", observed: tok_count, max: SVE_MAX_TOKENS, suggest_desktop: !options.limits.is_desktop })
+        }
+        let step = sc1.next() catch { e => return .Err(.Malformed { at: 0u64, msg: "SVG XML error: $e" }) }
+        let tok = match step { .Token { token } => token, .Eof | .NeedMore => break }
+        let buf = sc1.buffer()
+        if tok.kind is .Text || tok.kind is .Cdata {
+            if elem_overflow == 0u32 && !open_elems.is_empty() && !tok.content(buf).is_empty() {
+                let li = open_elems.len() - 1u64
+                let (os, cnt, _) = open_elems[li]
+                open_elems[li] = (os, cnt, true)
+            }
+            if in_style { style_buf.push_bytes(tok.content(buf)) }
+            continue
+        }
+        if tok.kind is .StartTag || tok.kind is .EmptyTag {
+            let is_empty = tok.kind is .EmptyTag
+            if elem_overflow == 0u32 && !open_elems.is_empty() {
+                let li = open_elems.len() - 1u64
+                let (os, cnt, _) = open_elems[li]
+                open_elems[li] = (os, std.u32.saturating_add(cnt, 1u32), true)
+            }
+            if !is_empty {
+                if elem_overflow == 0u32 && open_elems.len() < 4096u64 {
+                    open_elems.push((tok.start, 0u32, false))
+                } else {
+                    elem_overflow = std.u32.saturating_add(elem_overflow, 1u32)
+                }
+            }
+            let tag = std.text.from_utf8_lossy(tok.local(buf))
+            let attrs = sve_collect_attrs(tok, buf, mut blocked_scripts)
+            let id = sve_attr_or(attrs.view_of(), "id", "")
+            if !id.is_empty() {
+                if is_empty { defs.id_spans.insert(id.clone(), (tok.start, tok.end)) }
+                else { open_ids.push((id.clone(), tok.start, depth + 1u32)) }
+            }
+            if tag == "script" || tag == "foreignObject" {
+                blocked_scripts += 1u32
+            } else if tag == "style" && !is_empty {
+                in_style = true; style_buf = std.bytes.Bytes.new()
+            } else if tag == "path" && !id.is_empty() {
+                let ds = sve_attr_or(attrs.view_of(), "d", "")
+                if !ds.is_empty() { defs.paths.insert(id.clone(), vector.parse_svg_d(ds)) }
+            } else if tag == "linearGradient" || tag == "radialGradient" {
+                let sp: doc.SpreadMethod = match std.text.ascii_lower_str(sve_attr_or(attrs.view_of(), "spreadMethod", "pad").trim()) {
+                    "reflect" => doc.SpreadMethod.Reflect, "repeat" => .Repeat, _ => .Pad,
+                }
+                let gtf = sve_attr_or(attrs.view_of(), "gradientTransform", "")
+                let gd = SveGrad {
+                    is_radial: tag == "radialGradient",
+                    user_space: sve_attr_or(attrs.view_of(), "gradientUnits", "") == "userSpaceOnUse",
+                    x1: sve_attr_or(attrs.view_of(), "x1", "0"), y1: sve_attr_or(attrs.view_of(), "y1", "0"),
+                    x2: sve_attr_or(attrs.view_of(), "x2", "1"), y2: sve_attr_or(attrs.view_of(), "y2", "0"),
+                    cx: sve_attr_or(attrs.view_of(), "cx", "0.5"), cy: sve_attr_or(attrs.view_of(), "cy", "0.5"),
+                    r: sve_attr_or(attrs.view_of(), "r", "0.5"),
+                    fx: sve_attr_or(attrs.view_of(), "fx", ""), fy: sve_attr_or(attrs.view_of(), "fy", ""),
+                    fr: sve_attr_or(attrs.view_of(), "fr", "0"),
+                    spread: sp, href: sve_href(attrs.view_of()),
+                    xf: if gtf.is_empty() { geom.Affine.identity() } else { codec.parse_css_transform(gtf) },
+                }
+                if is_empty { if !id.is_empty() { defs.grads.insert(id, move gd) } }
+                else { in_grad = true; cur_grad_id = id; cur_grad = move gd }
+            } else if tag == "meshgradient" && !is_empty {
+                in_mesh = true; cur_mesh_id = id
+                let mx = codec.parse_css_f64(sve_attr_or(attrs.view_of(), "x", "0")) ?? 0.0
+                let my = codec.parse_css_f64(sve_attr_or(attrs.view_of(), "y", "0")) ?? 0.0
+                mesh_origin = geom.Pt.new(mx, my)
+                let mtf = sve_attr_or(attrs.view_of(), "transform", "")
+                mesh_xf = if mtf.is_empty() { geom.Affine.identity() } else { codec.parse_css_transform(mtf) }
+                mesh_patches = []
+            } else if tag == "meshpatch" && in_mesh && !is_empty {
+                in_patch = true; patch_stops = []
+            } else if tag == "stop" && (in_grad || in_patch) {
+                let col_s = sve_attr_or(attrs.view_of(), "stop-color", "#000000")
+                let op_s = sve_attr_or(attrs.view_of(), "stop-opacity", "1")
+                if sve_attr(attrs.view_of(), "style") is .Some(inl) {
+                    let ds = codec.parse_css_inline_decls(inl)
+                    for di in 0u64..ds.len() {
+                        if ds[di].name == "stop-color" { col_s = ds[di].value.clone() }
+                        else if ds[di].name == "stop-opacity" { op_s = ds[di].value.clone() }
+                    }
+                }
+                let c = codec.parse_svg_css_color(col_s, geom.Color.black()) ?? geom.Color.black()
+                let op = codec.parse_css_alpha(op_s) ?? 1.0
+                let fc = c.with_alpha(geom.clamp_f32(c.a * op.to_f32(), 0.0f32, 1.0f32))
+                if in_patch {
+                    patch_stops.push(SveMeshStop { path: sve_attr_or(attrs.view_of(), "path", ""), color: fc })
+                } else {
+                    let off = codec.parse_css_alpha(sve_attr_or(attrs.view_of(), "offset", "0")) ?? 0.0
+                    cur_grad.stops.push(doc.GradStop.new(off.to_f32(), fc))
+                }
+            } else if tag == "pattern" && !id.is_empty() {
+                let pid = d.alloc_id()
+                let pw = geom.max_f64(1.0, codec.parse_css_f64(sve_attr_or(attrs.view_of(), "width", "16")) ?? 16.0)
+                let ph = geom.max_f64(1.0, codec.parse_css_f64(sve_attr_or(attrs.view_of(), "height", "16")) ?? 16.0)
+                let ptf = sve_attr_or(attrs.view_of(), "patternTransform", "")
+                let pxf = if ptf.is_empty() { geom.Affine.identity() } else { codec.parse_css_transform(ptf) }
+                if doc_ext.patterns.len() < 1_024u64 {
+                    doc_ext.patterns.push(doc.PatternDef { id: pid, name: id.clone(), is_vector: true, width: pw, height: ph })
+                }
+                defs.patterns.insert(id, SvePatternDef { node_id: pid, width: pw, height: ph, xf: pxf })
+            } else if tag == "marker" && !id.is_empty() {
+                let os = std.text.ascii_lower_str(sve_attr_or(attrs.view_of(), "orient", "0").trim())
+                let (orient, ang): (doc.MarkerOrient, f64) = if os == "auto" { (doc.MarkerOrient.Auto, 0.0) }
+                    else if os == "auto-start-reverse" { (doc.MarkerOrient.AutoStartReverse, 0.0) }
+                    else { (doc.MarkerOrient.Angle, codec.parse_css_angle_deg(os) ?? 0.0) }
+                let mid = d.alloc_id()
+                defs.markers.insert(id.clone(), SveMarkerDef {
+                    id, node_id: mid,
+                    ref_x: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "refX", "0")) ?? 0.0,
+                    ref_y: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "refY", "0")) ?? 0.0,
+                    width: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "markerWidth", "3")) ?? 3.0,
+                    height: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "markerHeight", "3")) ?? 3.0,
+                    orient, angle_deg: ang,
+                    stroke_width_units: sve_attr_or(attrs.view_of(), "markerUnits", "strokeWidth") != "userSpaceOnUse",
+                })
+            } else if tag == "clipPath" && !is_empty {
+                in_clip = true; cur_clip_id = id
+                cur_clip = SveClipDef { user_space: sve_attr_or(attrs.view_of(), "clipPathUnits", "userSpaceOnUse") != "objectBoundingBox" }
+            } else if in_clip && (tag == "path" || tag == "rect" || tag == "circle" || tag == "ellipse" || tag == "polygon") {
+                let vd = sve_shape_vd(tag, attrs.view_of(), SveLocal {}, 16.0, vp)
+                if !vd.verbs.is_empty() && cur_clip.paths.len() < 64u64 {
+                    let cvd = vd
+                    if sve_attr_or(attrs.view_of(), "clip-rule", "") == "evenodd" { cvd.fill_rule = .EvenOdd }
+                    cur_clip.paths.push(move cvd)
+                }
+            } else if tag == "mask" && !is_empty && !id.is_empty() {
+                in_mask = true; cur_mask_id = id; cur_mask_start = tok.start
+                let mt = std.text.ascii_lower_str(sve_attr_or(attrs.view_of(), "mask-type", "luminance").trim())
+                cur_mask_alpha = mt == "alpha"
+            } else if tag == "filter" && !is_empty {
+                in_filt = true; cur_filt_id = id
+                let fu: FilterUnits = if sve_attr_or(attrs.view_of(), "filterUnits", "") == "userSpaceOnUse" { .UserSpaceOnUse } else { .ObjectBoundingBox }
+                let pu: FilterUnits = if sve_attr_or(attrs.view_of(), "primitiveUnits", "") == "objectBoundingBox" { .ObjectBoundingBox } else { .UserSpaceOnUse }
+                let cif = std.text.ascii_lower_str(sve_attr_or(attrs.view_of(), "color-interpolation-filters", "linearRGB").trim())
+                let is_user = fu is .UserSpaceOnUse
+                let rw = if is_user { vp.w } else { 1.0 }
+                let rh = if is_user { vp.h } else { 1.0 }
+                let cx = codec.CssUnitCtx { ref_len: rw, font_size: 16.0, root_font_size: 16.0, viewport_w: vp.w, viewport_h: vp.h }
+                let cy = codec.CssUnitCtx { ref_len: rh, font_size: 16.0, root_font_size: 16.0, viewport_w: vp.w, viewport_h: vp.h }
+                let fx = match sve_attr(attrs.view_of(), "x") { .Some(s) => codec.parse_css_length(s, cx) ?? (-0.1 * rw), .None => -0.1 * rw }
+                let fy = match sve_attr(attrs.view_of(), "y") { .Some(s) => codec.parse_css_length(s, cy) ?? (-0.1 * rh), .None => -0.1 * rh }
+                let fw = match sve_attr(attrs.view_of(), "width") { .Some(s) => codec.parse_css_length(s, cx) ?? (1.2 * rw), .None => 1.2 * rw }
+                let fh = match sve_attr(attrs.view_of(), "height") { .Some(s) => codec.parse_css_length(s, cy) ?? (1.2 * rh), .None => 1.2 * rh }
+                let fb = geom.Rect.new(
+                    geom.finite_or(fx, -0.1 * rw),
+                    geom.finite_or(fy, -0.1 * rh),
+                    geom.max_f64(0.0, geom.finite_or(fw, 1.2 * rw)),
+                    geom.max_f64(0.0, geom.finite_or(fh, 1.2 * rh)),
+                )
+                cur_filt = SvgFilterDef { id: vf_sanitize_label(cur_filt_id), bounds: fb, filter_units: fu, primitive_units: pu, color_interp_linear: cif != "srgb" }
+            } else if in_filt {
+                if tag == "feMergeNode" && !cur_filt.prims.is_empty() {
+                    let li = cur_filt.prims.len() - 1u64
+                    if cur_filt.prims[li].kind is .Merge { inputs } && inputs.len() <= SVF_MAX_MERGE_INPUTS {
+                        let ni = inputs.clone()
+                        ni.push(sve_attr_or(attrs.view_of(), "in", ""))
+                        cur_filt.prims[li].kind = .Merge { inputs: move ni }
+                    }
+                } else if (tag == "feFuncR" || tag == "feFuncG" || tag == "feFuncB" || tag == "feFuncA") && !cur_filt.prims.is_empty() {
+                    let li = cur_filt.prims.len() - 1u64
+                    let tf = sve_parse_transfer_func(attrs.view_of())
+                    if cur_filt.prims[li].kind is .ComponentTransfer { func_r, func_g, func_b, func_a } {
+                        let fr = if tag == "feFuncR" { tf.clone() } else { func_r.clone() }
+                        let fg = if tag == "feFuncG" { tf.clone() } else { func_g.clone() }
+                        let fb = if tag == "feFuncB" { tf.clone() } else { func_b.clone() }
+                        let fa = if tag == "feFuncA" { tf } else { func_a.clone() }
+                        cur_filt.prims[li].kind = .ComponentTransfer { func_r: fr, func_g: fg, func_b: fb, func_a: fa }
+                    }
+                } else if (tag == "feDistantLight" || tag == "fePointLight" || tag == "feSpotLight") && !cur_filt.prims.is_empty() {
+                    let lt = if tag == "feDistantLight" {
+                        FilterLight.Distant {
+                            azimuth_deg: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "azimuth", "0")) ?? 0.0,
+                            elevation_deg: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "elevation", "0")) ?? 0.0,
+                        }
+                    } else if tag == "fePointLight" {
+                        FilterLight.Point {
+                            x: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "x", "0")) ?? 0.0,
+                            y: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "y", "0")) ?? 0.0,
+                            z: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "z", "0")) ?? 0.0,
+                        }
+                    } else {
+                        let lca: Option<f64> = match sve_attr(attrs.view_of(), "limitingConeAngle") { .Some(s) => codec.parse_css_f64(s), .None => .None }
+                        FilterLight.Spot {
+                            x: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "x", "0")) ?? 0.0,
+                            y: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "y", "0")) ?? 0.0,
+                            z: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "z", "0")) ?? 0.0,
+                            px: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "pointsAtX", "0")) ?? 0.0,
+                            py: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "pointsAtY", "0")) ?? 0.0,
+                            pz: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "pointsAtZ", "0")) ?? 0.0,
+                            specular_exponent: codec.parse_css_f64(sve_attr_or(attrs.view_of(), "specularExponent", "1")) ?? 1.0,
+                            limiting_cone_deg: lca,
+                        }
+                    }
+                    let li = cur_filt.prims.len() - 1u64
+                    match cur_filt.prims[li].kind {
+                        .DiffuseLighting { surface_scale, kd, color, .. } => {
+                            cur_filt.prims[li].kind = .DiffuseLighting { surface_scale, kd, color, light: lt }
+                        },
+                        .SpecularLighting { surface_scale, ks, exponent, color, .. } => {
+                            cur_filt.prims[li].kind = .SpecularLighting { surface_scale, ks, exponent, color, light: lt }
+                        },
+                        _ => {},
+                    }
+                } else if cur_filt.prims.len() < SVG_FILTER_MAX_PRIMITIVES.to_u64() {
+                    if sve_parse_filter_prim(tag, attrs.view_of(), mut defs, mut blocked_ext) is .Some(fp) {
+                        cur_filt.prims.push(move fp)
+                    }
+                }
+            }
+            if !is_empty { depth += 1u32 }
+        } else if tok.kind is .EndTag {
+            if elem_overflow > 0u32 {
+                elem_overflow -= 1u32
+            } else if open_elems.try_pop() is .Some((os, cnt, has_c)) {
+                if defs.elem_meta.len() < 262_144u64 {
+                    defs.elem_meta.insert(os, std.num.min(cnt, 0x7fff_ffffu32) | (if has_c { 0x8000_0000u32 } else { 0u32 }))
+                }
+            }
+            let tag = std.text.from_utf8_lossy(tok.local(buf))
+            if tag == "style" && in_style {
+                let css = std.bytes.Bytes.into_str_lossy(std.mem.replace(mut style_buf, std.bytes.Bytes.new()))
+                defs.sheet.parse_into(css, codec.CssParseOptions {
+                    max_rules: options.max_css_rules,
+                    media: codec.CssMediaEnv { media_type: "screen", prefers_dark: options.prefers_dark },
+                })
+                in_style = false
+            } else if (tag == "linearGradient" || tag == "radialGradient") && in_grad {
+                if !cur_grad_id.is_empty() { defs.grads.insert(cur_grad_id.clone(), std.mem.replace(mut cur_grad, SveGrad {})) }
+                in_grad = false
+            } else if tag == "meshpatch" && in_patch {
+                if mesh_patches.len() < options.limits.max_mesh_patches.to_u64() {
+                    if sve_build_mesh_patch(patch_stops.view_of(), mesh_origin, mesh_xf) is .Some(tp) {
+                        mesh_patches.push(move tp)
+                    }
+                }
+                in_patch = false; patch_stops = []
+            } else if tag == "meshgradient" && in_mesh {
+                if !cur_mesh_id.is_empty() && !mesh_patches.is_empty() {
+                    let mid = d.alloc_id()
+                    doc_ext.meshes.insert(mid, doc.GradientMesh {
+                        id: mid,
+                        data: .Patches { patches: std.mem.replace(mut mesh_patches, []) },
+                        interp: .Srgb,
+                    })
+                    defs.meshes.insert(cur_mesh_id.clone(), mid)
+                }
+                in_mesh = false
+            } else if tag == "clipPath" && in_clip {
+                if !cur_clip_id.is_empty() { defs.clips.insert(cur_clip_id.clone(), std.mem.replace(mut cur_clip, SveClipDef {})) }
+                in_clip = false
+            } else if tag == "mask" && in_mask {
+                let mn = doc.Node.new(geom.NodeId.none(), .Group, vf_sanitize_label(cur_mask_id))
+                mn.visible = false
+                mn.mask = if cur_mask_alpha { .Alpha } else { .Luminance }
+                let mnid = d.add_node(page_id, move mn)
+                defs.masks.insert(cur_mask_id.clone(), SveMaskDef { is_alpha: cur_mask_alpha, start: cur_mask_start, end: tok.end, node_id: mnid })
+                in_mask = false
+            } else if tag == "filter" && in_filt {
+                if !cur_filt_id.is_empty() { defs.filters.insert(cur_filt_id.clone(), std.mem.replace(mut cur_filt, SvgFilterDef {})) }
+                in_filt = false
+            }
+            while !open_ids.is_empty() {
+                let li = open_ids.len() - 1u64
+                let (oid, os, od) = open_ids[li]
+                if od >= depth {
+                    if od == depth && tok.end >= os { defs.id_spans.insert(oid.clone(), (os, tok.end)) }
+                    open_ids.truncate(li)
+                } else { break }
+            }
+            if depth > 0u32 { depth -= 1u32 }
+        }
+    }
+    blocked_ext += defs.sheet.blocked_imports
+
+    // ---------------- Pass 2: strictly iterative emission + <use> expansion ----------------
+    let assets: Vec<codec.ImportedAsset> = []
+    let asset_seen: Set<str> = Set.new()
+    let assets_bytes = 0u64
+    let node_count = 0u32
+    let verb_count = 0u64
+    let use_expansions = 0u32
+    let use_bytes = 0u64
+    let css_steps = 0u64
+    let max_use_depth = if options.max_use_depth == 0u32 || options.max_use_depth > SVG_EXT_MAX_USE_DEPTH { SVG_EXT_MAX_USE_DEPTH } else { options.max_use_depth }
+    let max_use_exp = if options.max_use_expansions == 0u32 { SVG_EXT_DEFAULT_MAX_USE_EXPANSIONS } else { options.max_use_expansions }
+    let def_use_bytes = if options.limits.is_desktop { SVE_DESKTOP_MAX_USE_BYTES } else { SVG_EXT_DEFAULT_MAX_USE_BYTES }
+    let max_use_bytes = if options.limits.max_stream_decode < def_use_bytes { options.limits.max_stream_decode } else { def_use_bytes }
+    let def_css_steps = if options.limits.is_desktop { SVE_DESKTOP_MAX_CSS_STEPS } else { codec.CSS_MAX_CASCADE_STEPS }
+    let max_css_steps = if options.limits.max_vm_fuel < def_css_steps { options.limits.max_vm_fuel } else { def_css_steps }
+    let root_id: Option<geom.NodeId> = .None
+
+    let sc0 = xml.Scanner.with_options(sve_xml_options())
+    sc0.push(src); sc0.finish()
+    let jobs: Vec<SveJob> = [SveJob {
+        start: 0u64, end: src.len(), parent: page_id, ctm: geom.Affine.identity(),
+        style: SveStyle {}, is_top: true, use_w: 0.0, use_h: 0.0, use_depth: 0u32,
+        active_uses: [], sc: move sc0, stack: [], skip_depth: 0u32, first_elem: true, tacc: SveTextAcc {},
+    }]
+
+    let p2_tokens = 0u64
+    let dummy_blocked = 0u32
+    while !jobs.is_empty() {
+        p2_tokens += 1u64
+        if p2_tokens > SVE_MAX_TOKENS {
+            return .Err(.LimitExceeded { limit: "max_svg_tokens", observed: p2_tokens, max: SVE_MAX_TOKENS, suggest_desktop: !options.limits.is_desktop })
+        }
+        let ji = jobs.len() - 1u64
+        let step = jobs[ji].sc.next() catch { e => return .Err(.Malformed { at: 0u64, msg: "SVG XML error: $e" }) }
+        let tok = match step {
+            .Token { token } => token,
+            .Eof | .NeedMore => {
+                while !jobs[ji].stack.is_empty() {
+                    let .Some(fr) = jobs[ji].stack.try_pop() else { break }
+                    if fr.is_group { d.fit_group_if_needed(fr.node_id) }
+                }
+                let _ = jobs.try_pop()
+                continue
+            },
+        }
+        let buf = jobs[ji].sc.buffer()
+        if tok.kind is .Text || tok.kind is .Cdata {
+            if jobs[ji].skip_depth == 0u32 && jobs[ji].tacc.active {
+                let raw_t = if tok.kind is .Cdata { std.text.from_utf8_lossy(tok.content(buf)) } else { xml.decode(tok.content(buf)) }
+                let ws_mode = if jobs[ji].tacc.tspan_stack.is_empty() {
+                    jobs[ji].tacc.base_style.white_space.clone()
+                } else {
+                    jobs[ji].tacc.tspan_stack[jobs[ji].tacc.tspan_stack.len() - 1u64].0.white_space.clone()
+                }
+                jobs[ji].tacc.buf.push_str(sve_apply_white_space(raw_t, ws_mode))
+            }
+            continue
+        }
+        if tok.kind is .StartTag || tok.kind is .EmptyTag {
+            let is_empty = tok.kind is .EmptyTag
+            let tag = std.text.from_utf8_lossy(tok.local(buf))
+            if jobs[ji].skip_depth > 0u32 {
+                if !is_empty { jobs[ji].skip_depth += 1u32 }
+                continue
+            }
+            let has_css = !defs.sheet.is_empty()
+            let em = if is_empty { 0u32 } else { defs.elem_meta.lookup(jobs[ji].start + tok.start) ?? 0u32 }
+            let elem_children = em & 0x7fff_ffffu32
+            let elem_is_empty = is_empty || (em & 0x8000_0000u32) == 0u32
+            let allow_sym = !jobs[ji].is_top && jobs[ji].first_elem
+            let is_skip = tag == "defs" || tag == "style" || tag == "script" || tag == "foreignObject"
+                || tag == "title" || tag == "desc" || tag == "metadata" || tag == "linearGradient"
+                || tag == "radialGradient" || tag == "meshgradient" || tag == "pattern"
+                || tag == "marker" || tag == "clipPath" || tag == "mask" || tag == "filter"
+                || (tag == "symbol" && !allow_sym)
+            if is_skip {
+                let sk_elem = if has_css {
+                    let sa = sve_collect_attrs(tok, buf, mut dummy_blocked)
+                    codec.CssElement.from_attrs(tag, sa.view_of(), false)
+                } else { codec.CssElement {} }
+                if jobs[ji].tacc.active {
+                    if !jobs[ji].tacc.tspan_sibs.is_empty() {
+                        let ti = jobs[ji].tacc.tspan_sibs.len() - 1u64
+                        jobs[ji].tacc.tspan_sibs[ti].stamp(mut sk_elem, elem_is_empty)
+                        jobs[ji].tacc.tspan_sibs[ti].record(sk_elem, has_css)
+                    } else {
+                        jobs[ji].tacc.sibs.stamp(mut sk_elem, elem_is_empty)
+                        jobs[ji].tacc.sibs.record(sk_elem, has_css)
+                    }
+                } else if !jobs[ji].stack.is_empty() {
+                    let li = jobs[ji].stack.len() - 1u64
+                    jobs[ji].stack[li].sibs.stamp(mut sk_elem, elem_is_empty)
+                    jobs[ji].stack[li].sibs.record(sk_elem, has_css)
+                }
+                if !is_empty { jobs[ji].skip_depth = 1u32 }
+                continue
+            }
+            let attrs = sve_collect_attrs(tok, buf, mut dummy_blocked)
+            let (cur_parent, cur_ctm, cur_style) = if jobs[ji].stack.is_empty() {
+                (jobs[ji].parent, jobs[ji].ctm, jobs[ji].style.clone())
+            } else {
+                let top = jobs[ji].stack[jobs[ji].stack.len() - 1u64]
+                (top.node_id, top.ctm, top.style.clone())
+            }
+            let anc: Vec<codec.CssElement> = Vec.with_capacity(jobs[ji].stack.len() + 1u64)
+            for ai in 0u64..jobs[ji].stack.len() { anc.push(jobs[ji].stack[ai].css_elem.clone()) }
+            let css_elem = codec.CssElement.from_attrs(tag, attrs.view_of(), jobs[ji].is_top && jobs[ji].stack.is_empty() && !jobs[ji].tacc.active)
+
+            if jobs[ji].tacc.active {
+                let has_ts = !jobs[ji].tacc.tspan_sibs.is_empty()
+                if has_ts {
+                    let ti = jobs[ji].tacc.tspan_sibs.len() - 1u64
+                    jobs[ji].tacc.tspan_sibs[ti].stamp(mut css_elem, elem_is_empty)
+                } else {
+                    jobs[ji].tacc.sibs.stamp(mut css_elem, elem_is_empty)
+                }
+                if tag == "tspan" || tag == "textPath" {
+                    anc.push(jobs[ji].tacc.css_elem.clone())
+                    let pst = if jobs[ji].tacc.tspan_stack.is_empty() {
+                        jobs[ji].tacc.base_style.clone()
+                    } else {
+                        jobs[ji].tacc.tspan_stack[jobs[ji].tacc.tspan_stack.len() - 1u64].0.clone()
+                    }
+                    let (tst, _) = if has_ts {
+                        let ti = jobs[ji].tacc.tspan_sibs.len() - 1u64
+                        sve_resolve_style(pst, anc.view_of(), jobs[ji].tacc.tspan_sibs[ti].prev.view_of(), css_elem, attrs.view_of(), defs.sheet, vp, mut blocked_ext, mut css_steps, max_css_steps, options.limits.is_desktop)?
+                    } else {
+                        sve_resolve_style(pst, anc.view_of(), jobs[ji].tacc.sibs.prev.view_of(), css_elem, attrs.view_of(), defs.sheet, vp, mut blocked_ext, mut css_steps, max_css_steps, options.limits.is_desktop)?
+                    }
+                    if has_ts {
+                        let ti = jobs[ji].tacc.tspan_sibs.len() - 1u64
+                        jobs[ji].tacc.tspan_sibs[ti].record(css_elem, has_css)
+                    } else {
+                        jobs[ji].tacc.sibs.record(css_elem, has_css)
+                    }
+                    if tag == "textPath" {
+                        let hr = sve_href(attrs.view_of())
+                        if hr.starts_with("#") && hr.len() > 1u64 {
+                            let pid = hr[1u64..hr.len()].clone()
+                            let so_s = sve_attr_or(attrs.view_of(), "startOffset", "0")
+                            let st_t = if so_s.ends_with("%") { codec.parse_css_alpha(so_s) ?? 0.0 }
+                                else { geom.clamp_f64((codec.parse_css_f64(so_s) ?? 0.0) * 0.01, 0.0, 1.0) }
+                            let flip = sve_attr_or(attrs.view_of(), "side", "left") == "right"
+                            let tp_opt = defs.paths.lookup(pid)
+                            if tp_opt is .Some(tp) {
+                                let nv = std.u64.saturating_add(verb_count, tp.verbs.len())
+                                if nv > options.limits.max_path_verbs {
+                                    return .Err(.LimitExceeded { limit: "max_path_verbs", observed: nv, max: options.limits.max_path_verbs, suggest_desktop: !options.limits.is_desktop })
+                                }
+                                verb_count = nv
+                            }
+                            jobs[ji].tacc.on_path = .Some(doc.TypeOnPath {
+                                inline_path: move tp_opt,
+                                start_t: st_t,
+                                flip,
+                            })
+                        } else if sve_is_external_url(hr) { blocked_ext += 1u32 }
+                    }
+                    let dxs = codec.parse_css_num_list(sve_attr_or(attrs.view_of(), "dx", ""))
+                    let dys = codec.parse_css_num_list(sve_attr_or(attrs.view_of(), "dy", ""))
+                    let rots = codec.parse_css_num_list(sve_attr_or(attrs.view_of(), "rotate", ""))
+                    let dx0 = if !dxs.is_empty() { dxs[0u64] } else { 0.0 }
+                    let dy0 = if !dys.is_empty() { dys[0u64] } else { 0.0 }
+                    let r0 = if !rots.is_empty() { rots[0u64] } else { 0.0 }
+                    if !is_empty {
+                        let bo = jobs[ji].tacc.buf.len()
+                        jobs[ji].tacc.tspan_stack.push((move tst, bo, dx0, dy0, r0))
+                        jobs[ji].tacc.tspan_sibs.push(codec.CssSiblingCtx { total: elem_children })
+                    }
+                } else {
+                    if has_ts {
+                        let ti = jobs[ji].tacc.tspan_sibs.len() - 1u64
+                        jobs[ji].tacc.tspan_sibs[ti].record(css_elem, has_css)
+                    } else {
+                        jobs[ji].tacc.sibs.record(css_elem, has_css)
+                    }
+                    if !is_empty { jobs[ji].skip_depth = 1u32 }
+                }
+                continue
+            }
+
+            let (st, loc) = if !jobs[ji].stack.is_empty() {
+                let li = jobs[ji].stack.len() - 1u64
+                jobs[ji].stack[li].sibs.stamp(mut css_elem, elem_is_empty)
+                let pair = sve_resolve_style(cur_style, anc.view_of(), jobs[ji].stack[li].sibs.prev.view_of(), css_elem, attrs.view_of(), defs.sheet, vp, mut blocked_ext, mut css_steps, max_css_steps, options.limits.is_desktop)?
+                jobs[ji].stack[li].sibs.record(css_elem, has_css)
+                pair
+            } else {
+                css_elem.child_index = 1u32
+                css_elem.is_last_child = true
+                css_elem.is_empty = elem_is_empty
+                sve_resolve_style(cur_style, anc.view_of(), [], css_elem, attrs.view_of(), defs.sheet, vp, mut blocked_ext, mut css_steps, max_css_steps, options.limits.is_desktop)?
+            }
+            let raw_xf = if loc.transform_str.is_empty() { geom.Affine.identity() } else { codec.parse_css_transform(loc.transform_str) }
+            let id_name = vf_sanitize_label(sve_attr_or(attrs.view_of(), "id", ""))
+            let was_first = jobs[ji].first_elem
+            jobs[ji].first_elem = false
+
+            if tag == "svg" || (tag == "symbol" && allow_sym) {
+                let vb = codec.parse_css_num_list(sve_attr_or(attrs.view_of(), "viewBox", ""))
+                let dw = if vb.len() >= 4u64 && vb[2u64] > 0.0 { vb[2u64] } else { 100.0 }
+                let dh = if vb.len() >= 4u64 && vb[3u64] > 0.0 { vb[3u64] } else { 100.0 }
+                let ux = codec.CssUnitCtx { ref_len: dw, font_size: st.font_size }
+                let uy = codec.CssUnitCtx { ref_len: dh, font_size: st.font_size }
+                let fw = if tag == "symbol" && jobs[ji].use_w > 0.0 { jobs[ji].use_w }
+                    else { geom.max_f64(1.0, codec.parse_css_length(sve_attr_or(attrs.view_of(), "width", ""), ux) ?? dw) }
+                let fh = if tag == "symbol" && jobs[ji].use_h > 0.0 { jobs[ji].use_h }
+                    else { geom.max_f64(1.0, codec.parse_css_length(sve_attr_or(attrs.view_of(), "height", ""), uy) ?? dh) }
+                let vb_xf = if vb.len() >= 4u64 && vb[2u64] > 0.0 && vb[3u64] > 0.0 {
+                    geom.Affine.scale(fw / vb[2u64], fh / vb[3u64]).mul(geom.Affine.translate(-vb[0u64], -vb[1u64]))
+                } else { geom.Affine.identity() }
+                if jobs[ji].is_top && was_first {
+                    vp = geom.Rect.new(0.0, 0.0, dw, dh)
+                    if node_count >= options.limits.max_nodes {
+                        return .Err(.LimitExceeded { limit: "max_nodes", observed: node_count.to_u64() + 1u64, max: options.limits.max_nodes.to_u64(), suggest_desktop: !options.limits.is_desktop })
+                    }
+                    let fr = doc.Node.new(geom.NodeId.none(), .Frame, if id_name.is_empty() { "SVG" } else { id_name })
+                    fr.w = fw; fr.h = fh; fr.clip_content = true
+                    sve_charge_clip_verbs(loc, defs, mut verb_count, options.limits)?
+                    sve_attach_node_meta(mut fr, st, loc, defs, vb_xf, vp, false)
+                    let nid = d.add_node(cur_parent, move fr)
+                    node_count += 1u32; root_id = .Some(nid)
+                    if !is_empty {
+                        jobs[ji].stack.push(SveFrame { node_id: nid, is_group: false, ctm: vb_xf, style: move st, tag, css_elem: move css_elem, sibs: codec.CssSiblingCtx { total: elem_children } })
+                    }
+                } else {
+                    if node_count >= options.limits.max_nodes {
+                        return .Err(.LimitExceeded { limit: "max_nodes", observed: node_count.to_u64() + 1u64, max: options.limits.max_nodes.to_u64(), suggest_desktop: !options.limits.is_desktop })
+                    }
+                    let g = doc.Node.new(geom.NodeId.none(), .Group, if id_name.is_empty() { tag.clone() } else { id_name })
+                    g.w = fw; g.h = fh
+                    let ctm = pdf_safe_affine(cur_ctm.mul(raw_xf).mul(vb_xf))
+                    sve_charge_clip_verbs(loc, defs, mut verb_count, options.limits)?
+                    sve_attach_node_meta(mut g, st, loc, defs, ctm, geom.Rect.empty(), true)
+                    let nid = d.add_node(cur_parent, move g)
+                    node_count += 1u32
+                    if !is_empty {
+                        jobs[ji].stack.push(SveFrame { node_id: nid, is_group: true, ctm, style: move st, tag, css_elem: move css_elem, sibs: codec.CssSiblingCtx { total: elem_children } })
+                    }
+                }
+            } else if tag == "g" || tag == "a" || tag == "switch" {
+                if node_count >= options.limits.max_nodes {
+                    return .Err(.LimitExceeded { limit: "max_nodes", observed: node_count.to_u64() + 1u64, max: options.limits.max_nodes.to_u64(), suggest_desktop: !options.limits.is_desktop })
+                }
+                let elem_xf = sve_transform_with_origin(raw_xf, loc.transform_origin, loc.transform_box, vp, vp, st.font_size)
+                let ctm = pdf_safe_affine(cur_ctm.mul(elem_xf))
+                let g = doc.Node.new(geom.NodeId.none(), .Group, if id_name.is_empty() { "Group" } else { id_name })
+                g.w = 0.0; g.h = 0.0
+                sve_charge_clip_verbs(loc, defs, mut verb_count, options.limits)?
+                sve_attach_node_meta(mut g, st, loc, defs, ctm, geom.Rect.empty(), true)
+                let nid = d.add_node(cur_parent, move g)
+                node_count += 1u32
+                if !is_empty {
+                    if jobs[ji].stack.len() >= options.limits.max_nest_depth.to_u64() {
+                        return .Err(.LimitExceeded { limit: "max_nest_depth", observed: jobs[ji].stack.len() + 1u64, max: options.limits.max_nest_depth.to_u64(), suggest_desktop: false })
+                    }
+                    jobs[ji].stack.push(SveFrame { node_id: nid, is_group: true, ctm, style: move st, tag, css_elem: move css_elem, sibs: codec.CssSiblingCtx { total: elem_children } })
+                }
+            } else if tag == "path" || tag == "rect" || tag == "circle" || tag == "ellipse" || tag == "line" || tag == "polyline" || tag == "polygon" {
+                let raw_vd = sve_shape_vd(tag, attrs.view_of(), loc, st.font_size, vp)
+                if !raw_vd.verbs.is_empty() {
+                    let nv = std.u64.saturating_add(verb_count, raw_vd.verbs.len())
+                    if nv > options.limits.max_path_verbs {
+                        return .Err(.LimitExceeded { limit: "max_path_verbs", observed: nv, max: options.limits.max_path_verbs, suggest_desktop: !options.limits.is_desktop })
+                    }
+                    if node_count >= options.limits.max_nodes {
+                        return .Err(.LimitExceeded { limit: "max_nodes", observed: node_count.to_u64() + 1u64, max: options.limits.max_nodes.to_u64(), suggest_desktop: !options.limits.is_desktop })
+                    }
+                    verb_count = nv
+                    let lbb = vector.path_bounds(raw_vd)
+                    let elem_xf = sve_transform_with_origin(raw_xf, loc.transform_origin, loc.transform_box, lbb, vp, st.font_size)
+                    let ctm = pdf_safe_affine(cur_ctm.mul(elem_xf))
+                    let (nvd, bb) = vector.normalize_path(vector.transform_path(raw_vd, ctm))
+                    if bb.is_valid() {
+                        let node = doc.Node.new(geom.NodeId.none(), .Vector, if id_name.is_empty() { tag.clone() } else { id_name })
+                        node.x = pdf_safe_coord(bb.x); node.y = pdf_safe_coord(bb.y)
+                        node.w = geom.max_f64(0.0, bb.w); node.h = geom.max_f64(0.0, bb.h)
+                        let vo = nvd; vo.fill_rule = st.fill_rule
+                        node.vector = .Some(move vo)
+                        if sve_resolve_paint(st.fill, st.fill_opacity, st, defs, lbb, mut blocked_ext) is .Some(fp) {
+                            node.fills.push(move fp)
+                        }
+                        if sve_resolve_paint(st.stroke, st.stroke_opacity, st, defs, lbb, mut blocked_ext) is .Some(sp) {
+                            let ssc = if loc.non_scaling_stroke { 1.0 } else { geom.max_f64(1.0e-4, 0.5 * (ctm.scale_x() + ctm.scale_y())) }
+                            let sk = doc.Stroke {
+                                paint: move sp,
+                                weight: geom.max_f64(0.0, st.stroke_width * ssc),
+                                align: .Center, cap_start: st.stroke_cap, cap_end: st.stroke_cap,
+                                join: st.stroke_join, miter_limit: st.stroke_miter,
+                                dash_offset: st.stroke_dash_off * ssc,
+                            }
+                            for di in 0u64..st.stroke_dash.len() { sk.dash.push(geom.max_f64(0.0, st.stroke_dash[di] * ssc)) }
+                            let se = doc.StrokeExt {
+                                non_scaling: loc.non_scaling_stroke,
+                                marker_start: sve_marker_ref(defs, st.marker_start),
+                                marker_mid: sve_marker_ref(defs, st.marker_mid),
+                                marker_end: sve_marker_ref(defs, st.marker_end),
+                            }
+                            if !se.is_default() { sk.ext = .Some(std.Box.new(move se)) }
+                            node.strokes.push(move sk)
+                        }
+                        sve_charge_clip_verbs(loc, defs, mut verb_count, options.limits)?
+                        sve_attach_node_meta(mut node, st, loc, defs, ctm, lbb, false)
+                        let _ = d.add_node(cur_parent, move node)
+                        node_count += 1u32
+                    }
+                }
+                if !is_empty { jobs[ji].skip_depth = 1u32 }
+            } else if tag == "text" {
+                if !is_empty {
+                    let ux = codec.CssUnitCtx { ref_len: vp.w, font_size: st.font_size }
+                    let uy = codec.CssUnitCtx { ref_len: vp.h, font_size: st.font_size }
+                    let tx = codec.parse_css_length(sve_attr_or(attrs.view_of(), "x", "0"), ux) ?? 0.0
+                    let ty = codec.parse_css_length(sve_attr_or(attrs.view_of(), "y", "0"), uy) ?? 0.0
+                    let ctm = pdf_safe_affine(cur_ctm.mul(raw_xf))
+                    jobs[ji].tacc = SveTextAcc { active: true, name: id_name, x: tx, y: ty, ctm, base_style: move st, loc: move loc, css_elem: move css_elem, sibs: codec.CssSiblingCtx { total: elem_children } }
+                }
+            } else if tag == "use" {
+                let hr = sve_href(attrs.view_of())
+                if !is_empty { jobs[ji].skip_depth = 1u32 }
+                if hr.starts_with("#") && hr.len() > 1u64 {
+                    let tid = hr[1u64..hr.len()].clone()
+                    if jobs[ji].active_uses.contains(tid) {
+                        rep.push_args(.Warning, codec.IMP_SOURCE_CYCLE, [tid])
+                    } else if jobs[ji].use_depth >= max_use_depth {
+                        return .Err(.LimitExceeded { limit: "max_svg_use_depth", observed: jobs[ji].use_depth.to_u64() + 1u64, max: max_use_depth.to_u64(), suggest_desktop: false })
+                    } else if defs.id_spans.lookup(tid) is .Some((sp_s, sp_e)) && sp_s < sp_e && sp_e <= src.len() {
+                        use_expansions += 1u32
+                        if use_expansions > max_use_exp {
+                            return .Err(.LimitExceeded { limit: "max_svg_use_expansions", observed: use_expansions.to_u64(), max: max_use_exp.to_u64(), suggest_desktop: false })
+                        }
+                        let next_ub = std.u64.saturating_add(use_bytes, sp_e - sp_s)
+                        if next_ub > max_use_bytes {
+                            return .Err(.LimitExceeded { limit: "max_svg_use_bytes", observed: next_ub, max: max_use_bytes, suggest_desktop: !options.limits.is_desktop })
+                        }
+                        use_bytes = next_ub
+                        let ux = codec.CssUnitCtx { ref_len: vp.w, font_size: st.font_size }
+                        let uy = codec.CssUnitCtx { ref_len: vp.h, font_size: st.font_size }
+                        let x0 = codec.parse_css_length(sve_attr_or(attrs.view_of(), "x", "0"), ux) ?? 0.0
+                        let y0 = codec.parse_css_length(sve_attr_or(attrs.view_of(), "y", "0"), uy) ?? 0.0
+                        let uw = codec.parse_css_length(sve_attr_or(attrs.view_of(), "width", "0"), ux) ?? 0.0
+                        let uh = codec.parse_css_length(sve_attr_or(attrs.view_of(), "height", "0"), uy) ?? 0.0
+                        let uctm = pdf_safe_affine(cur_ctm.mul(raw_xf).mul(geom.Affine.translate(x0, y0)))
+                        // Propagate `context-fill` / `context-stroke` into `<use>` target!
+                        let ust = st.clone()
+                        if !std.text.eq_ignore_ascii_case(st.fill, "context-fill") { ust.context_fill = st.fill.clone() }
+                        if !std.text.eq_ignore_ascii_case(st.stroke, "context-stroke") { ust.context_stroke = st.stroke.clone() }
+                        let na = jobs[ji].active_uses.clone()
+                        na.push(tid)
+                        let sub_sc = xml.Scanner.with_options(sve_xml_options())
+                        sub_sc.push(src[sp_s..sp_e]); sub_sc.finish()
+                        let nd = jobs[ji].use_depth + 1u32
+                        jobs.push(SveJob {
+                            start: sp_s, end: sp_e, parent: cur_parent, ctm: uctm, style: move ust,
+                            is_top: false, use_w: uw, use_h: uh, use_depth: nd, active_uses: move na,
+                            sc: move sub_sc, stack: [], skip_depth: 0u32, first_elem: true, tacc: SveTextAcc {},
+                        })
+                    }
+                } else if !hr.trim().is_empty() {
+                    blocked_ext += 1u32
+                }
+            } else if tag == "image" {
+                let hr = sve_href(attrs.view_of())
+                if sve_is_external_url(hr) {
+                    blocked_ext += 1u32
+                } else if sve_decode_data_uri(hr, options.limits.max_assets_total) is .Some((mime, bytes)) {
+                    if mime == "image/png" || mime == "image/jpeg" || mime == "image/jpg" || mime == "image/webp" || mime == "image/gif" || mime == "image/bmp" {
+                        if raster.decode_image_bytes(bytes.view_of()) is .Ok(di) {
+                            let (iw, ih) = vm_check_image_dims(di.w.to_i64(), di.h.to_i64(), options.limits)?
+                            let hash = pdf_sha256_hex(bytes.view_of())
+                            if !asset_seen.contains(hash) {
+                                let bl = bytes.len()
+                                if assets_bytes + bl > options.limits.max_assets_total {
+                                    return .Err(.LimitExceeded { limit: "max_assets_total", observed: assets_bytes + bl, max: options.limits.max_assets_total, suggest_desktop: !options.limits.is_desktop })
+                                }
+                                assets_bytes += bl
+                                asset_seen.insert(hash.clone())
+                                let ext = if mime == "image/jpeg" || mime == "image/jpg" { "jpg" } else { "png" }
+                                d.put_asset(doc.AssetMeta { hash: hash.clone(), name: "svg_image.$ext", mime: mime.clone(), ext: ext.clone(), width: iw, height: ih, bytes_len: bl, kind: .Image })
+                                assets.push(codec.ImportedAsset { hash: hash.clone(), name: "svg_image.$ext", ext, mime, bytes: move bytes })
+                            }
+                            if node_count >= options.limits.max_nodes {
+                                return .Err(.LimitExceeded { limit: "max_nodes", observed: node_count.to_u64() + 1u64, max: options.limits.max_nodes.to_u64(), suggest_desktop: !options.limits.is_desktop })
+                            }
+                            let ux = codec.CssUnitCtx { ref_len: vp.w, font_size: st.font_size }
+                            let uy = codec.CssUnitCtx { ref_len: vp.h, font_size: st.font_size }
+                            let x0 = codec.parse_css_length(sve_attr_or(attrs.view_of(), "x", "0"), ux) ?? 0.0
+                            let y0 = codec.parse_css_length(sve_attr_or(attrs.view_of(), "y", "0"), uy) ?? 0.0
+                            let rw = codec.parse_css_length(sve_attr_or(attrs.view_of(), "width", ""), ux) ?? iw.to_f64()
+                            let rh = codec.parse_css_length(sve_attr_or(attrs.view_of(), "height", ""), uy) ?? ih.to_f64()
+                            let ctm = pdf_safe_affine(cur_ctm.mul(raw_xf))
+                            let bb = ctm.transform_rect(geom.Rect.new(x0, y0, geom.max_f64(1.0, rw), geom.max_f64(1.0, rh)))
+                            let node = doc.Node.new(geom.NodeId.none(), .Rect, if id_name.is_empty() { "Image" } else { id_name })
+                            node.x = pdf_safe_coord(bb.x); node.y = pdf_safe_coord(bb.y)
+                            node.w = geom.max_f64(1.0, bb.w); node.h = geom.max_f64(1.0, bb.h)
+                            node.fills.push(doc.Paint.image(hash, iw, ih, .Fit))
+                            sve_charge_clip_verbs(loc, defs, mut verb_count, options.limits)?
+                            sve_attach_node_meta(mut node, st, loc, defs, ctm, geom.Rect.new(x0, y0, geom.max_f64(1.0, rw), geom.max_f64(1.0, rh)), false)
+                            let _ = d.add_node(cur_parent, move node)
+                            node_count += 1u32
+                        }
+                    }
+                }
+                if !is_empty { jobs[ji].skip_depth = 1u32 }
+            } else if !is_empty {
+                jobs[ji].skip_depth = 1u32
+            }
+        } else if tok.kind is .EndTag {
+            if jobs[ji].skip_depth > 0u32 { jobs[ji].skip_depth -= 1u32; continue }
+            let tag = std.text.from_utf8_lossy(tok.local(buf))
+            if jobs[ji].tacc.active {
+                if (tag == "tspan" || tag == "textPath") && !jobs[ji].tacc.tspan_stack.is_empty() {
+                    let .Some((tst, s_off, dx0, dy0, r0)) = jobs[ji].tacc.tspan_stack.try_pop() else { continue }
+                    let _ = jobs[ji].tacc.tspan_sibs.try_pop()
+                    let e_off = jobs[ji].tacc.buf.len()
+                    if e_off > s_off {
+                        let sc = geom.max_f64(1.0e-3, jobs[ji].tacc.ctm.scale_y())
+                        let col = codec.parse_svg_css_color(tst.fill, tst.color) ?? tst.color
+                        let ts = doc.TextStyle {
+                            font_family: tst.font_family, font_weight: tst.font_weight, italic: tst.font_italic,
+                            font_size: geom.max_f64(1.0, tst.font_size * sc), letter_spacing: tst.letter_spacing * sc,
+                            decor: tst.text_decor, color: col, has_color: true,
+                        }
+                        jobs[ji].tacc.spans.push(doc.TextSpan { start: s_off.to_u32(), end: e_off.to_u32(), style: move ts })
+                        if std.f64.abs(dx0) > 1.0e-6 || std.f64.abs(dy0) > 1.0e-6 || std.f64.abs(r0) > 1.0e-6 {
+                            jobs[ji].tacc.overrides.push(doc.GlyphOverride {
+                                byte_start: s_off.to_u32(), byte_end: e_off.to_u32(),
+                                dx: (dx0 * sc).to_f32(), dy: (dy0 * sc).to_f32(), rot_deg: r0.to_f32(),
+                            })
+                        }
+                    }
+                } else if tag == "text" {
+                    let ta = std.mem.replace(mut jobs[ji].tacc, SveTextAcc {})
+                    let content = std.bytes.Bytes.into_str_lossy(move ta.buf)
+                    if !content.is_empty() {
+                        if node_count >= options.limits.max_nodes {
+                            return .Err(.LimitExceeded { limit: "max_nodes", observed: node_count.to_u64() + 1u64, max: options.limits.max_nodes.to_u64(), suggest_desktop: !options.limits.is_desktop })
+                        }
+                        let sc = geom.max_f64(1.0e-3, ta.ctm.scale_y())
+                        let fs = geom.max_f64(1.0, ta.base_style.font_size * sc)
+                        let pt = ta.ctm.apply(geom.Pt.new(ta.x, ta.y))
+                        let col = codec.parse_svg_css_color(ta.base_style.fill, ta.base_style.color) ?? ta.base_style.color
+                        let node = doc.Node.new(geom.NodeId.none(), .Text, if ta.name.is_empty() { "Text" } else { ta.name })
+                        node.x = pdf_safe_coord(pt.x); node.y = pdf_safe_coord(pt.y - fs * 0.8)
+                        node.w = geom.max_f64(fs, content.len().to_f64() * fs * 0.58)
+                        node.h = fs * 1.25
+                        node.text = .Some(doc.TextData {
+                            content,
+                            style: doc.TextStyle {
+                                font_family: ta.base_style.font_family.clone(),
+                                font_weight: ta.base_style.font_weight,
+                                italic: ta.base_style.font_italic,
+                                font_size: fs,
+                                letter_spacing: ta.base_style.letter_spacing * sc,
+                                decor: ta.base_style.text_decor,
+                                color: col, has_color: true,
+                            },
+                            spans: ta.spans,
+                            align_h: ta.base_style.text_anchor,
+                        })
+                        node.fills.push(doc.Paint.solid(col))
+                        sve_charge_clip_verbs(ta.loc, defs, mut verb_count, options.limits)?
+                        sve_attach_node_meta(mut node, ta.base_style, ta.loc, defs, ta.ctm, geom.Rect.new(ta.x, ta.y - ta.base_style.font_size * 0.8, node.w / sc, node.h / sc), false)
+                        if ta.on_path is .Some(_) || !ta.overrides.is_empty() {
+                            let prev = std.mem.replace(mut node.ext, .None)
+                            let ne = if prev is .Some(b) && !b.is_empty() { b.get() } else { doc.NodeExt {} }
+                            ne.text_ext = .Some(std.Box.new(doc.TextExt { on_path: ta.on_path, glyph_overrides: ta.overrides }))
+                            node.ext = .Some(std.Box.new(move ne))
+                        }
+                        let cp = if jobs[ji].stack.is_empty() { jobs[ji].parent } else { jobs[ji].stack[jobs[ji].stack.len() - 1u64].node_id }
+                        let _ = d.add_node(cp, move node)
+                        node_count += 1u32
+                    }
+                }
+                continue
+            }
+            if !jobs[ji].stack.is_empty() {
+                let li = jobs[ji].stack.len() - 1u64
+                if jobs[ji].stack[li].tag == tag {
+                    let .Some(fr) = jobs[ji].stack.try_pop() else { continue }
+                    if fr.is_group { d.fit_group_if_needed(fr.node_id) }
+                }
+            }
+        }
+    }
+
+    if root_id is .None {
+        return .Err(.Malformed { at: 0u64, msg: "no <svg> root element found" })
+    }
+    if blocked_scripts > 0u32 {
+        rep.push_many(.Warning, codec.IMP_SECURITY_SCRIPT_BLOCKED, blocked_scripts)
+    }
+    if blocked_ext > 0u32 {
+        rep.push_many(.Warning, codec.IMP_SECURITY_EXTERNAL_REF_BLOCKED, blocked_ext)
+    }
+    let final_rep = rep.finish()
+    let issues = final_rep.issues.clone()
+    doc_ext.import_notes = issues.clone()
+    if !doc_ext.is_default() { d.ext = .Some(std.Box.new(move doc_ext)) }
+    d.recompute_all_transforms()
+
+    let vr = VecImportResult {
+        doc: move d,
+        assets: move assets,
+        fonts: [],
+        icc_profiles: [],
+        report: move final_rep,
+        issues: move issues,
+        node_count,
+        page_count: 1u32,
+        peak_bytes: raw_bytes.len(),
+        repaired: false,
+        route: .OwnedDirect,
+        auth_role: .None,
+        suggest_desktop: !options.limits.is_desktop && raw_bytes.len() > 33_554_432u64,
+    }
+    .Ok(SvgExtImportResult {
+        result: move vr,
+        was_gzip,
+        filters: move defs.filters,
+        use_expansions,
+        blocked_scripts,
+        blocked_external_refs: blocked_ext,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests (SVG 2, .svgz round-trip & bomb, <use> billion-laughs, security)
+// ---------------------------------------------------------------------------
+
+test "vecfmt.svg_ext SVG 2 features, meshgradient, .svgz round-trip, bombs, and security" {
+    // 1. SVG 2: paint-order, CSS d:path(), non-scaling-stroke, marker, mask,
+    //    isolation, context-fill, textPath, tspan dx/dy/rotate, meshgradient,
+    //    plus blocked <script>, onclick, <foreignObject>, and external URL!
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 100 100\" onload=\"evil()\">
+      <style>
+        #cssd { d: path('M 0 0 L 10 0 L 10 10 Z'); paint-order: stroke fill markers; }
+        #iso { mix-blend-mode: multiply; isolation: isolate; }
+      </style>
+      <defs>
+        <marker id=\"arr\" refX=\"5\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"/>
+        <mask id=\"mk\" mask-type=\"alpha\"><rect width=\"100\" height=\"100\" fill=\"#fff\"/></mask>
+        <path id=\"curve\" d=\"M 0 50 C 25 0 75 100 100 50\"/>
+        <symbol id=\"sym\" viewBox=\"0 0 10 10\"><rect id=\"ctxr\" width=\"10\" height=\"10\" fill=\"context-fill\"/></symbol>
+        <meshgradient id=\"mg\" x=\"0\" y=\"0\"><meshrow><meshpatch>
+          <stop path=\"l 50 0\" stop-color=\"#ff0000\"/>
+          <stop path=\"l 0 50\" stop-color=\"#00ff00\"/>
+          <stop path=\"l -50 0\" stop-color=\"#0000ff\"/>
+          <stop path=\"l 0 -50\" stop-color=\"#ffff00\"/>
+        </meshpatch></meshrow></meshgradient>
+        <filter id=\"fx\"><feGaussianBlur stdDeviation=\"2\"/></filter>
+      </defs>
+      <script>alert(1)</script>
+      <foreignObject width=\"10\" height=\"10\"><div>x</div></foreignObject>
+      <image href=\"https://example.invalid/x.png\" width=\"10\" height=\"10\"/>
+      <g id=\"iso\" mask=\"url(#mk)\">
+        <path id=\"cssd\" stroke=\"#000\" stroke-width=\"2\" vector-effect=\"non-scaling-stroke\" marker-end=\"url(#arr)\" filter=\"url(#fx)\"/>
+        <rect id=\"mrect\" x=\"0\" y=\"0\" width=\"50\" height=\"50\" fill=\"url(#mg)\"/>
+        <use href=\"#sym\" x=\"10\" y=\"10\" width=\"20\" height=\"20\" fill=\"#12ab34\"/>
+        <text id=\"tp\"><textPath href=\"#curve\" startOffset=\"25%\">Hi<tspan dx=\"3\" dy=\"-2\" rotate=\"15\">!</tspan></textPath></text>
+      </g>
+    </svg>"
+
+    // Compress to .svgz via codec_io and import back!
+    let .Ok(gz) = compress_svgz(svg, 6u8) else { assert false; return }
+    assert is_gzip_magic(gz.view_of())
+    let .Ok(res) = import_svg_ext_bytes(gz.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    assert res.was_gzip
+    assert res.blocked_scripts >= 3u32 // onload + <script> + <foreignObject>
+    assert res.blocked_external_refs >= 1u32 // https:// <image>
+    assert res.result.doc.ext is .Some(de) && de.view().meshes.len() == 1u64
+
+    let saw_cssd = false; let saw_ctx = false; let saw_tp = false; let saw_iso = false; let saw_mesh = false
+    for i in 0u64..res.result.doc.nodes.len() {
+        let n = res.result.doc.nodes[i]
+        if n.name == "cssd" {
+            assert n.strokes.len() == 1u64 && geom.approx_eq(n.strokes[0u64].weight, 2.0, 0.01) // non-scaling!
+            assert n.strokes[0u64].ext is .Some(se) && se.view().non_scaling && se.view().marker_end is .Some(_)
+            assert n.ext is .Some(ne) && ne.view().paint_order != 0u8
+            assert n.effects.len() == 1u64 && n.effects[0u64].kind is .LayerBlur
+            saw_cssd = true
+        } else if n.name == "ctxr" && !n.fills.is_empty() {
+            assert n.fills[0u64].color.r8() == 0x12u8 && n.fills[0u64].color.g8() == 0xabu8
+            saw_ctx = true
+        } else if n.name == "tp" {
+            assert n.ext is .Some(ne) && ne.view().text_ext is .Some(te)
+                && te.view().on_path is .Some(_) && !te.view().glyph_overrides.is_empty()
+            saw_tp = true
+        } else if n.name == "iso" {
+            assert n.blend is .Multiply
+            assert n.ext is .Some(ne) && ne.view().blend_ext is .Some(be) && (be.flags & doc.BF_ISOLATED) != 0u8
+            assert n.ext is .Some(ne2) && ne2.view().opacity_mask is .Some(_)
+            saw_iso = true
+        } else if n.name == "mrect" && !n.fills.is_empty() {
+            assert n.fills[0u64].ext is .Some(pe) && !pe.view().mesh_id.is_none()
+            saw_mesh = true
+        }
+    }
+    assert saw_cssd && saw_ctx && saw_tp && saw_iso && saw_mesh
+
+    // 2. .svgz decompression-bomb refusal (ratio + byte cap).
+    let zeros = Vec.zeroed_u8(200_000u64)
+    let .Ok(bomb_gz) = compress_svgz(zeros.view_of(), 6u8) else { assert false; return }
+    assert decompress_svgz(bomb_gz.view_of(), 1_000_000u64, 10u32, 4096u64) is .Err(.LimitExceeded { .. })
+    assert decompress_svgz(bomb_gz.view_of(), 1024u64, 0u32, 0u64) is .Err(.LimitExceeded { .. })
+
+    // 3. XML ENTITY / DTD internal subset bomb refusal.
+    let xxe = "<!DOCTYPE svg [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;\">]><svg/>"
+    assert import_svg_ext_bytes(xxe, SvgExtImportOptions {}) is .Err(.Malformed { .. })
+
+    // 4. `<use>` diamond-DAG billion-laughs refusal (2^12 = 4096 > cap 64!).
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><rect id=\"u0\" width=\"1\" height=\"1\"/>")
+    for k in 1u64..=12u64 {
+        let p = k - 1u64
+        sb.push_str("<g id=\"u$k\"><use href=\"#u$p\"/><use href=\"#u$p\"/></g>")
+    }
+    sb.push_str("</defs><use href=\"#u12\"/></svg>")
+    let use_bomb = std.bytes.Bytes.into_vec(move sb)
+    assert import_svg_ext_bytes(use_bomb.view_of(), SvgExtImportOptions { max_use_expansions: 64u32 }) is .Err(.LimitExceeded { .. })
+
+    // 5. export_svgz refuses unsupported opacity masks instead of silently dropping them,
+    //    and resolves empty ids to document content (not 0x0) on supported docs.
+    let .Err(om_err) = export_svgz(res.result.doc, []) else { assert false; return }
+    assert om_err.message().contains("opacity mask")
+    let plain_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\"><rect width=\"60\" height=\"40\" fill=\"#123456\"/></svg>"
+    let .Ok(pres) = import_svg_ext_bytes(plain_svg, SvgExtImportOptions {}) else { assert false; return }
+    let .Ok(egz) = export_svgz(pres.result.doc, []) else { assert false; return }
+    assert is_gzip_magic(egz.view_of())
+    let .Ok(edec) = decompress_svgz(egz.view_of(), 1_000_000u64, 0u32, 0u64) else { assert false; return }
+    let esvg = std.text.from_utf8_lossy(edec.view_of())
+    assert !esvg.contains("width=\"0\" height=\"0\"")
+
+    // 6. Leaf clip-path stays in enclosing root-frame coordinates (R1A-M1), including transform and objectBoundingBox.
+    let clip_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"600\" viewBox=\"0 0 800 600\"><defs><clipPath id=\"c\"><circle cx=\"600\" cy=\"200\" r=\"120\"/></clipPath><clipPath id=\"ob\" clipPathUnits=\"objectBoundingBox\"><rect x=\"0.25\" y=\"0.25\" width=\"0.5\" height=\"0.5\"/></clipPath></defs><g><rect id=\"r\" x=\"460\" y=\"60\" width=\"280\" height=\"280\" fill=\"#111\" clip-path=\"url(#c)\"/></g><rect id=\"ro\" x=\"100\" y=\"100\" width=\"200\" height=\"100\" fill=\"#222\" clip-path=\"url(#ob)\"/></svg>"
+    let .Ok(cr) = import_svg_ext_bytes(clip_svg, SvgExtImportOptions {}) else { assert false; return }
+    let saw_r = false; let saw_ro = false
+    for i in 0u64..cr.result.doc.nodes.len() {
+        let n = cr.result.doc.nodes[i]
+        if n.ext is .Some(eb) && !eb.is_empty() && eb.view().vector_mask is .Some(vb) && !vb.is_empty() {
+            let mb = vector.path_bounds(vb.view().path)
+            if n.name == "r" {
+                assert std.f64.abs(mb.x - 480.0) < 1.0 && std.f64.abs(mb.right() - 720.0) < 1.0
+                assert std.f64.abs(mb.y - 80.0) < 1.0 && std.f64.abs(mb.bottom() - 320.0) < 1.0
+                saw_r = true
+            } else if n.name == "ro" {
+                assert std.f64.abs(mb.x - 150.0) < 1.0 && std.f64.abs(mb.right() - 250.0) < 1.0
+                assert std.f64.abs(mb.y - 125.0) < 1.0 && std.f64.abs(mb.bottom() - 175.0) < 1.0
+                saw_ro = true
+            }
+        }
+    }
+    assert saw_r && saw_ro
+
+    // 7. CSS sibling context in SVGZ importer (R1A-M10).
+    let sib_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"160\"><style>rect:first-child{fill:#00ff00} rect:last-child{fill:#ff00ff} rect:nth-child(2){stroke:#112233} rect+circle{fill:#00ff00}</style><rect id=\"top_r\" x=\"20\" y=\"30\" width=\"80\" height=\"100\" fill=\"#ff0000\"/><circle id=\"top_c\" cx=\"170\" cy=\"80\" r=\"40\" fill=\"#0000ff\"/><g><rect id=\"g1\" width=\"10\" height=\"10\" fill=\"#ff0000\"/><rect id=\"g2\" width=\"10\" height=\"10\" fill=\"#0000ff\"/></g></svg>"
+    let .Ok(sib_gz) = compress_svgz(sib_svg, 6u8) else { assert false; return }
+    let .Ok(sr) = import_svg_ext_bytes(sib_gz.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    let sh = 0u32
+    for i in 0u64..sr.result.doc.nodes.len() {
+        let n = sr.result.doc.nodes[i]
+        if n.name == "top_c" { assert n.fills[0u64].color.g8() == 0xffu8 && n.fills[0u64].color.b8() == 0u8; sh += 1u32 }
+        else if n.name == "g1" { assert n.fills[0u64].color.g8() == 0xffu8 && n.fills[0u64].color.r8() == 0u8 && n.strokes.is_empty(); sh += 1u32 }
+        else if n.name == "g2" { assert n.fills[0u64].color.r8() == 0xffu8 && n.fills[0u64].color.b8() == 0xffu8 && !n.strokes.is_empty(); sh += 1u32 }
+    }
+    assert sh == 3u32
+}
+
+test "vecfmt.svg_ext export_svgz_doc resolves empty ids, embeds pixel layers, and reports missing surfaces" {
+    let d = doc.Doc.new("svgz-px", "Px", 1u64)
+    let pg = d.pages[0u64]
+    let store = photo.PhotoStore.new()
+    let sid = store.create_from_rgba(2u32, 2u32, [
+        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 255u8,
+    ])
+    let pn = doc.Node.new(geom.NodeId.none(), .Pixel, "Logo")
+    pn.w = 16.0; pn.h = 16.0
+    pn.pixel = .Some(doc.PixelRef { surface_id: sid, width: 2u32, height: 2u32 })
+    let pid = d.add_node(pg, move pn)
+
+    // Without photo_store, pixel-only export fails cleanly instead of writing an empty <g>.
+    let .Err(e_miss) = export_svgz(d, []) else { assert false; return }
+    assert e_miss.message().starts_with("SVGZ export failed: ") && e_miss.message().contains("Logo")
+
+    // With photo_store, pixel layer is embedded as a PNG data URI and round-trips.
+    let assets = PdfExportAssets { photo_store: .Some(move store) }
+    let .Ok(ok_res) = export_svgz_doc(d, [], 6u8, assets) else { assert false; return }
+    assert ok_res.issues.is_empty()
+    let .Ok(raw) = decompress_svgz(ok_res.bytes.view_of(), 1_000_000u64, 0u32, 0u64) else { assert false; return }
+    let txt = std.text.from_utf8_lossy(raw.view_of())
+    assert txt.contains("<image href=\"data:image/png;base64,") && txt.contains("width=\"16\"")
+    let .Ok(rt) = import_svg_ext_bytes(ok_res.bytes.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    assert !rt.result.assets.is_empty()
+
+    // Mixed doc (rect + pixel) without photo_store omits the pixel layer with an issue and no empty <g>.
+    let r = doc.Node.new(geom.NodeId.none(), .Rect, "Bg")
+    r.w = 32.0; r.h = 32.0
+    r.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x112233u32)))
+    let _ = d.add_node(pg, move r)
+    let .Ok(mix) = export_svgz_doc(d, [pg], 6u8, PdfExportAssets {}) else { assert false; return }
+    assert mix.issues.len() == 1u64 && mix.issues[0u64].code == "svgz.pixel_omitted"
+    let .Ok(mraw) = decompress_svgz(mix.bytes.view_of(), 1_000_000u64, 0u32, 0u64) else { assert false; return }
+    let mtxt = std.text.from_utf8_lossy(mraw.view_of())
+    assert mtxt.contains("<rect") && !mtxt.contains("id=\"Logo\"")
+    // Direct pixel-only selection still fails without photo_store.
+    assert export_svgz_doc(d, [pid], 6u8, PdfExportAssets {}) is .Err(.PreflightFailed { .. })
+    // Empty doc fails with svgz.no_pages.
+    let empty_d = doc.Doc.new("e", "E", 1u64)
+    assert export_svgz(empty_d, []) is .Err(.PreflightFailed { .. })
+}
+
+test "vecfmt.svg_ext export_svgz_doc embeds image paints and preserves both vector mask forms (R2A-C4)" {
+    let store = photo.PhotoStore.new()
+    let no_imgs: Map<str, raster.DecodedImage> = Map.new()
+
+    // 1. Group NodeExt.vector_mask round-trip (R2A-C2/C4): white rect clipped to circle over black.
+    let c2 = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"120\" viewBox=\"0 0 200 120\"><defs><clipPath id=\"disc\"><circle cx=\"45\" cy=\"50\" r=\"26\"/></clipPath></defs><rect width=\"200\" height=\"120\" fill=\"#000\"/><g clip-path=\"url(#disc)\"><rect width=\"200\" height=\"120\" fill=\"white\"/></g></svg>"
+    let .Ok(c2_in) = import_svg_ext_bytes(c2, SvgExtImportOptions {}) else { assert false; return }
+    let .Ok(c2_gz) = export_svgz_doc(c2_in.result.doc, [], 6u8, PdfExportAssets {}) else { assert false; return }
+    let .Ok(c2_rt) = import_svg_ext_bytes(c2_gz.bytes.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    let r_c2 = raster.render_rect(c2_rt.result.doc, c2_rt.result.doc.pages[0u64], geom.Rect.new(0.0, 0.0, 200.0, 120.0), store, no_imgs, raster.RenderOpts { scale: 1.0, bg: .Some(geom.Color.white()), max_dim: 256u32 })
+    // (150, 60) outside disc stays black; (45, 50) inside disc is white.
+    let o_out = (60u64 * 200u64 + 150u64) * 4u64
+    let o_in = (50u64 * 200u64 + 45u64) * 4u64
+    assert r_c2.rgba[o_out] < 10u8 && r_c2.rgba[o_in] > 245u8
+
+    // 2. Translated clipped leaf (both inside frame and exported directly as root).
+    let leaf = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"120\" viewBox=\"0 0 200 120\"><defs><clipPath id=\"d\"><rect x=\"80\" y=\"40\" width=\"40\" height=\"40\"/></clipPath></defs><rect width=\"200\" height=\"120\" fill=\"#000\"/><rect id=\"lf\" x=\"40\" y=\"10\" width=\"120\" height=\"100\" fill=\"#fff\" clip-path=\"url(#d)\"/></svg>"
+    let .Ok(lf_in) = import_svg_ext_bytes(leaf, SvgExtImportOptions {}) else { assert false; return }
+    let .Ok(lf_gz) = export_svgz_doc(lf_in.result.doc, [], 6u8, PdfExportAssets {}) else { assert false; return }
+    let .Ok(lf_rt) = import_svg_ext_bytes(lf_gz.bytes.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    let r_lf = raster.render_rect(lf_rt.result.doc, lf_rt.result.doc.pages[0u64], geom.Rect.new(0.0, 0.0, 200.0, 120.0), store, no_imgs, raster.RenderOpts { scale: 1.0, bg: .Some(geom.Color.white()), max_dim: 256u32 })
+    assert r_lf.rgba[(20u64 * 200u64 + 50u64) * 4u64] < 10u8
+    assert r_lf.rgba[(60u64 * 200u64 + 100u64) * 4u64] > 245u8
+
+    // 3. Sibling MaskKind.Vector runs (EvenOdd + replacement) and top-level resolved sibling list.
+    let ds = doc.Doc.new("sib", "Sib", 1u64)
+    let fr = doc.Node.new(geom.NodeId.none(), .Frame, "F")
+    fr.w = 120.0; fr.h = 60.0
+    let fid = ds.add_node(ds.pages[0u64], move fr)
+    let bg = doc.Node.new(geom.NodeId.none(), .Rect, "Bg")
+    bg.w = 120.0; bg.h = 60.0
+    bg.fills.push(doc.Paint.solid(geom.Color.black()))
+    let bg_id = ds.add_node(fid, move bg)
+    let mp = vector.PathBuilder.with_fill_rule(.EvenOdd)
+    mp.move_to(0.0, 0.0); mp.line_to(30.0, 0.0); mp.line_to(30.0, 30.0); mp.line_to(0.0, 30.0); mp.close()
+    mp.move_to(10.0, 10.0); mp.line_to(20.0, 10.0); mp.line_to(20.0, 20.0); mp.line_to(10.0, 20.0); mp.close()
+    let m1 = doc.Node.new(geom.NodeId.none(), .Vector, "M1")
+    m1.x = 10.0; m1.y = 10.0; m1.w = 30.0; m1.h = 30.0; m1.mask = .Vector
+    m1.vector = .Some(mp.build())
+    let m1_id = ds.add_node(fid, move m1)
+    let w1 = doc.Node.new(geom.NodeId.none(), .Rect, "W1")
+    w1.w = 120.0; w1.h = 60.0
+    w1.fills.push(doc.Paint.solid(geom.Color.white()))
+    let w1_id = ds.add_node(fid, move w1)
+    let m2 = doc.Node.new(geom.NodeId.none(), .Rect, "M2")
+    m2.x = 70.0; m2.y = 10.0; m2.w = 20.0; m2.h = 20.0; m2.mask = .Vector
+    let _ = ds.add_node(fid, move m2)
+    let w2 = doc.Node.new(geom.NodeId.none(), .Rect, "W2")
+    w2.w = 120.0; w2.h = 60.0
+    w2.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xff0000u32)))
+    let _ = ds.add_node(fid, move w2)
+
+    let .Ok(s_gz) = export_svgz_doc(ds, [fid], 6u8, PdfExportAssets {}) else { assert false; return }
+    let .Ok(s_raw) = decompress_svgz(s_gz.bytes.view_of(), 1_000_000u64, 0u32, 0u64) else { assert false; return }
+    assert std.text.from_utf8_lossy(s_raw.view_of()).contains("clip-rule=\"evenodd\"")
+    let .Ok(s_rt) = import_svg_ext_bytes(s_gz.bytes.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    let r_s = raster.render_rect(s_rt.result.doc, s_rt.result.doc.pages[0u64], geom.Rect.new(0.0, 0.0, 120.0, 60.0), store, no_imgs, raster.RenderOpts { scale: 1.0, bg: .Some(geom.Color.white()), max_dim: 256u32 })
+    // Ring (15,15) white, EvenOdd hole (25,25) black, outside (55,30) black, second run (80,20) red.
+    assert r_s.rgba[(15u64 * 120u64 + 15u64) * 4u64] > 245u8
+    assert r_s.rgba[(25u64 * 120u64 + 25u64) * 4u64] < 10u8
+    assert r_s.rgba[(30u64 * 120u64 + 55u64) * 4u64] < 10u8
+    assert r_s.rgba[(20u64 * 120u64 + 80u64) * 4u64] > 245u8 && r_s.rgba[(20u64 * 120u64 + 80u64) * 4u64 + 1u64] < 10u8
+    // Top-level sibling list [bg, m1, w1] (as passed by CLI default ids) also clips.
+    let .Ok(tl_gz) = export_svgz_doc(ds, [bg_id, m1_id, w1_id], 6u8, PdfExportAssets {}) else { assert false; return }
+    let .Ok(tl_rt) = import_svg_ext_bytes(tl_gz.bytes.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    let r_tl = raster.render_rect(tl_rt.result.doc, tl_rt.result.doc.pages[0u64], geom.Rect.new(0.0, 0.0, 120.0, 60.0), store, no_imgs, raster.RenderOpts { scale: 1.0, bg: .Some(geom.Color.white()), max_dim: 256u32 })
+    assert r_tl.rgba[(15u64 * 120u64 + 15u64) * 4u64] > 245u8 && r_tl.rgba[(30u64 * 120u64 + 55u64) * 4u64] < 10u8
+
+    // 4. Image-paint embedding (encoded PNG passthrough + raw Rgb8 -> PNG) + missing/EmbedNever refusal.
+    let .Ok(png_b) = raster.encode_png(raster.RasterOut { w: 2u32, h: 2u32, rgba: [
+        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 255u8,
+    ] }) else { assert false; return }
+    let di = doc.Doc.new("im", "Im", 1u64)
+    let ifr = doc.Node.new(geom.NodeId.none(), .Frame, "F")
+    ifr.w = 40.0; ifr.h = 20.0
+    let ifid = di.add_node(di.pages[0u64], move ifr)
+    let ir1 = doc.Node.new(geom.NodeId.none(), .Rect, "P1")
+    ir1.w = 20.0; ir1.h = 20.0
+    ir1.fills.push(doc.Paint.image("h_png", 2u32, 2u32, .Stretch))
+    let _ = di.add_node(ifid, move ir1)
+    let ir2 = doc.Node.new(geom.NodeId.none(), .Rect, "P2")
+    ir2.x = 20.0; ir2.w = 20.0; ir2.h = 20.0
+    ir2.fills.push(doc.Paint.image("h_rgb", 1u32, 1u32, .Stretch))
+    let _ = di.add_node(ifid, move ir2)
+    // Plain SVG export stays unchanged (relative assets/ link).
+    assert codec.export_svg(di, [ifid]).contains("href=\"assets/h_png.png\"")
+    // Missing asset refuses instead of writing a broken assets/ link.
+    let .Err(im_miss) = export_svgz_doc(di, [ifid], 6u8, PdfExportAssets {}) else { assert false; return }
+    assert im_miss.message().contains("h_png")
+    // EmbedNever refuses cleanly.
+    let .Err(im_rest) = export_svgz_doc(di, [ifid], 6u8, PdfExportAssets {
+        images: [
+            PdfImageAsset { hash: "h_png", embed_policy: .EmbedNever, bytes: png_b.clone() },
+            PdfImageAsset { hash: "h_rgb", width: 1u32, height: 1u32, color_space: .Rgb8, bytes: [0u8, 128u8, 255u8] },
+        ],
+    }) else { assert false; return }
+    assert im_rest.message().contains("EmbedNever")
+    // Supplied assets embed as data URIs and round-trip.
+    let .Ok(im_gz) = export_svgz_doc(di, [ifid], 6u8, PdfExportAssets {
+        images: [
+            PdfImageAsset { hash: "h_png", mime: "image/png", width: 2u32, height: 2u32, bytes: png_b },
+            PdfImageAsset { hash: "h_rgb", width: 1u32, height: 1u32, color_space: .Rgb8, bytes: [0u8, 128u8, 255u8] },
+        ],
+    }) else { assert false; return }
+    let .Ok(im_raw) = decompress_svgz(im_gz.bytes.view_of(), 1_000_000u64, 0u32, 0u64) else { assert false; return }
+    let im_txt = std.text.from_utf8_lossy(im_raw.view_of())
+    assert !im_txt.contains("href=\"assets/") && im_txt.contains("href=\"data:image/png;base64,")
+    let .Ok(im_rt) = import_svg_ext_bytes(im_gz.bytes.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    assert im_rt.result.assets.len() == 2u64
+
+    // 5. Unsupported masks (feathered vector_mask, sibling Alpha mask) are refused clearly.
+    let du = doc.Doc.new("u", "U", 1u64)
+    let uf = doc.Node.new(geom.NodeId.none(), .Frame, "F")
+    uf.w = 50.0; uf.h = 50.0
+    let ufid = du.add_node(du.pages[0u64], move uf)
+    let fp = vector.PathBuilder.new()
+    fp.move_to(0.0, 0.0); fp.line_to(20.0, 0.0); fp.line_to(20.0, 20.0); fp.close()
+    let ur = doc.Node.new(geom.NodeId.none(), .Rect, "R")
+    ur.w = 50.0; ur.h = 50.0
+    ur.fills.push(doc.Paint.solid(geom.Color.black()))
+    ur.ext = .Some(std.Box.new(doc.NodeExt {
+        vector_mask: .Some(std.Box.new(doc.VectorMask { path: fp.build(), enabled: true, feather: 3.0f32 })),
+    }))
+    let _ = du.add_node(ufid, move ur)
+    let .Err(fe_err) = export_svgz(du, [ufid]) else { assert false; return }
+    assert fe_err.message().contains("feathered vector mask")
+
+    let da = doc.Doc.new("a", "A", 1u64)
+    let af = doc.Node.new(geom.NodeId.none(), .Frame, "F")
+    af.w = 50.0; af.h = 50.0
+    let afid = da.add_node(da.pages[0u64], move af)
+    let am = doc.Node.new(geom.NodeId.none(), .Rect, "AM")
+    am.w = 20.0; am.h = 20.0; am.mask = .Alpha
+    let _ = da.add_node(afid, move am)
+    let .Err(al_err) = export_svgz(da, [afid]) else { assert false; return }
+    assert al_err.message().contains("alpha mask")
+}
+
+test "vecfmt.svg_ext bounds clip verbs, textPath verbs, use bytes, and CSS cascade steps" {
+    let cb = std.bytes.Bytes.new()
+    cb.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><clipPath id=\"c\"><path d=\"M0 0")
+    for i in 1u64..100u64 { cb.push_str(" L$i 0") }
+    cb.push_str(" Z\"/></clipPath></defs>")
+    for _ in 0u64..10u64 { cb.push_str("<rect width=\"5\" height=\"5\" clip-path=\"url(#c)\"/>") }
+    cb.push_str("</svg>")
+    let clip_svg = std.bytes.Bytes.into_vec(move cb)
+    assert import_svg_ext_bytes(clip_svg.view_of(), SvgExtImportOptions { limits: ImportLimits { max_path_verbs: 500u64 } }) is .Err(.LimitExceeded { limit: "max_path_verbs", .. })
+
+    let tb = std.bytes.Bytes.new()
+    tb.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><path id=\"p\" d=\"M0 0")
+    for i in 1u64..100u64 { tb.push_str(" L$i 0") }
+    tb.push_str("\"/></defs>")
+    for _ in 0u64..10u64 { tb.push_str("<text><textPath href=\"#p\">hi</textPath></text>") }
+    tb.push_str("</svg>")
+    let tp_svg = std.bytes.Bytes.into_vec(move tb)
+    assert import_svg_ext_bytes(tp_svg.view_of(), SvgExtImportOptions { limits: ImportLimits { max_path_verbs: 500u64 } }) is .Err(.LimitExceeded { limit: "max_path_verbs", .. })
+
+    let ub = std.bytes.Bytes.new()
+    ub.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><g id=\"g\"><!-- ")
+    for _ in 0u64..50u64 { ub.push_str("0123456789") }
+    ub.push_str(" --><rect width=\"1\" height=\"1\"/></g></defs>")
+    for _ in 0u64..10u64 { ub.push_str("<use href=\"#g\"/>") }
+    ub.push_str("</svg>")
+    let use_svg = std.bytes.Bytes.into_vec(move ub)
+    assert import_svg_ext_bytes(use_svg.view_of(), SvgExtImportOptions { limits: ImportLimits { max_stream_decode: 2_000u64 } }) is .Err(.LimitExceeded { limit: "max_svg_use_bytes", .. })
+
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>")
+    for _ in 0u64..100u64 { sb.push_str("* { fill: #123456; }") }
+    sb.push_str("</style>")
+    for _ in 0u64..10u64 { sb.push_str("<rect width=\"1\" height=\"1\"/>") }
+    sb.push_str("</svg>")
+    let css_svg = std.bytes.Bytes.into_vec(move sb)
+    assert import_svg_ext_bytes(css_svg.view_of(), SvgExtImportOptions { limits: ImportLimits { max_vm_fuel: 500u64 } }) is .Err(.LimitExceeded { limit: "max_css_cascade_steps", .. })
+
+    // Oversized font-family values are capped to 256 bytes on a UTF-8 boundary.
+    let fb = std.bytes.Bytes.new()
+    fb.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" font-family=\"")
+    fb.push_byte(0x41u8) // 'A', so byte 256 lands on the 0xA9 continuation byte of U+00E9
+    for _ in 0u64..200u64 { fb.push_byte(0xC3u8); fb.push_byte(0xA9u8) }
+    fb.push_str("\"><text>hi</text></svg>")
+    let ff_svg = std.bytes.Bytes.into_vec(move fb)
+    let .Ok(ff_r) = import_svg_ext_bytes(ff_svg.view_of(), SvgExtImportOptions {}) else { assert false; return }
+    let saw_ff = false
+    for i in 0u64..ff_r.result.doc.nodes.len() {
+        if ff_r.result.doc.nodes[i].text is .Some(td) {
+            assert td.style.font_family.len() == 255u64
+            saw_ff = true
+        }
+    }
+    assert saw_ff
+}

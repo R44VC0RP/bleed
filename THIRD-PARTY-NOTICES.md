@@ -24,6 +24,14 @@ third-party components carry their own permissive licenses and notices:
 - **Khronos PBR Neutral tone mapper (`pkg/cms/tonemap.blood`)**: Derived from
   `KhronosGroup/ToneMapping` (`PBR_Neutral/pbrNeutral.glsl`). Apache License 2.0
   — The Khronos Group Inc.
+- **Glyph-name mapping table (`pkg/vecfmt/glyph_names.blood`)**: Derived from
+  `adobe-type-tools/agl-aglfn` (`glyphlist.txt` v2.0 and `aglfn.txt` v1.7).
+  BSD 3-Clause License — Copyright 2002-2019 Adobe.
+- **US English hyphenation patterns (`pkg/sfnt/hyphen_en_us.blood`)**: Derived
+  from `hyph-en-us.tex` (`hyphenation/tex-hyphen`, version 2005-05-30), combining
+  Gerard D.C. Kuiken's `ushyphmax.tex` additions and the original Plain TeX
+  `hyphen.tex` patterns and exceptions by Franklin M. Liang and Donald E. Knuth.
+  Permissive notice — Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken.
 
 Additional component notices (such as glyph-list, hyphenation, CMap, tone-mapper,
 and codec provenance) are appended here as those components are added.
@@ -262,4 +270,53 @@ The Khronos Group Inc.):
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+```
+
+## BSD 3-Clause License (agl-aglfn)
+
+Applies to the embedded glyph-name-to-Unicode lookup table in
+`pkg/vecfmt/glyph_names.blood`, derived from `adobe-type-tools/agl-aglfn`
+(`glyphlist.txt` v2.0 and `aglfn.txt` v1.7):
+
+```text
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be used to
+endorse or promote products derived from this software without specific
+prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```
+
+## US English Hyphenation Patterns Notice (hyph-en-us)
+
+Applies to the embedded American English (`en-US`) Liang hyphenation patterns
+and exceptions in `pkg/sfnt/hyphen_en_us.blood`, derived from `hyph-en-us.tex`
+(`hyphenation/tex-hyphen`, version 2005-05-30):
+
+```text
+Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken
+Copying and distribution of this file, with or without modification,
+are permitted in any medium without royalty provided the copyright
+notice and this notice are preserved.
 ```

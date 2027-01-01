@@ -1,0 +1,1111 @@
+/// TrueType (`glyf` + optional `gvar`/`HVAR`/`VVAR` static instancing) and
+/// OpenType CFF1/CFF2 desubroutinizing font subsetter, producing valid
+/// checksummed SFNT binaries, optional bare CFF streams (for PDF `/FontFile3`),
+/// deterministic 6-letter `SHA-256` subset tags, dense or retained GID remaps,
+/// and ISO 32000-1 §9.10.3 `ToUnicode` CMap output.
+namespace sfnt
+
+/// Options controlling `subset_font` and `subset_for_text`.
+@derive(Eq, Show)
+pub struct SubsetOptions {
+    /// Optional user-space variation coordinates. When non-empty on a variable
+    /// font, outlines and metrics are statically instanced and variation tables
+    /// are stripped.
+    pub axes: Vec<AxisCoord> = []
+    /// When `true`, keeps original GID numbering (filling dropped slots with
+    /// empty glyphs) instead of densely remapping `old_gid -> new_gid`.
+    pub retain_gids: bool = false
+    /// When `true`, writes a rebuilt `cmap` table (format 4 + format 12 if
+    /// non-BMP codepoints are present) for the retained glyphs.
+    pub include_cmap: bool = true
+    /// When `true`, bypasses `OS/2.fsType` enforcement (for internal display
+    /// or caller-authorized inspection only; keep `false` for PDF/X export).
+    pub allow_restricted: bool = false
+    /// When `true` and `OS/2.fsType` sets `no_subsetting` (bit 8) while still
+    /// permitting outline embedding, preserves the complete unmodified decoded
+    /// face (all tables, identity GID mapping) instead of rebuilding a subset.
+    /// Returns `.Err(.SubsettingForbidden)` when the requested variation
+    /// instance or output format (non-default axes, CFF2 lowering, or
+    /// `force_cid_cff` on a non-identity-CID CFF) cannot carry the face intact.
+    pub embed_full_if_no_subset: bool = false
+    /// When `true` on a `CFF2` font, emits a static desubroutinized `CFF2`
+    /// table; when `false` (default), lowers `CFF2` to static `CFF ` (v1) for
+    /// PDF 1.3+ / PDF/X-1a compatibility.
+    pub preserve_cff2: bool = false
+    /// When `true` and emitting `CFF ` (v1), converts name-keyed CFF1, lowered
+    /// CFF2, or CID-keyed CFF1 into a CID-keyed CFF1 program with
+    /// `Adobe-Identity-0` `ROS`, identity `charset`, `FDArray`, and `FDSelect`
+    /// for PDF `/FontFile3` `/Subtype /CIDFontType0C`.
+    pub force_cid_cff: bool = false
+    /// Optional seed bytes (e.g. SHA-256 of the source font) mixed into the
+    /// deterministic 6-letter subset tag prefix. If empty, hashes `data`.
+    pub font_hash_seed: Vec<u8> = []
+}
+
+pub fn SubsetOptions.default() -> SubsetOptions { SubsetOptions {} }
+
+/// One `old_gid -> new_gid` entry in a subset remap table (sorted by `old_gid`).
+@derive(Copy, Eq, Show)
+pub struct GidMapping {
+    pub old_gid: u16
+    pub new_gid: u16
+}
+
+/// Unicode mapping for one subsetted glyph (supports multi-scalar ligatures
+/// such as `fi` -> `[0x66, 0x69]` and supplementary-plane scalars).
+@derive(Eq, Show)
+pub struct ToUnicodeEntry {
+    pub new_gid: u16
+    pub scalars: Vec<u32>
+}
+
+/// Result of subsetting a face.
+@derive(Eq, Show)
+pub struct SubsetResult {
+    /// Complete, checksummed SFNT (`0x00010000` TTF or `OTTO` CFF/CFF2).
+    pub sfnt: Vec<u8>
+    /// Raw desubroutinized `CFF ` or `CFF2` table bytes when `is_cff` is true
+    /// (ready for PDF `/FontFile3`).
+    pub raw_cff: Option<Vec<u8>>
+    /// Deterministic 6-letter uppercase subset tag (without trailing `+`).
+    pub tag_prefix: str
+    /// Sorted by `old_gid`.
+    pub old_to_new: Vec<GidMapping>
+    /// Indexed by `new_gid` (for `retain_gids` empty holes, holds `0`).
+    pub new_to_old: Vec<u16>
+    /// Sorted by `new_gid`, ready for `build_to_unicode_cmap`.
+    pub to_unicode: Vec<ToUnicodeEntry>
+    pub is_cff: bool
+    pub is_cff2: bool
+    pub is_cid_cff: bool = false
+    pub was_instanced: bool
+    pub embedded_full: bool
+    pub fs_type: FsTypePolicy
+}
+
+/// Looks up `new_gid` for `old_gid` in a `SubsetResult` via binary search.
+pub fn SubsetResult.remap_gid(r: SubsetResult, old_gid: u16) -> Option<u16> {
+    lookup_gid_map(r.old_to_new.view_of(), old_gid)
+}
+
+priv fn lookup_gid_map(map: [GidMapping], old_gid: u16) -> Option<u16> {
+    let lo = 0u64
+    let hi = map.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let g = map[mid].old_gid
+        if g < old_gid { lo = mid + 1u64 }
+        else if g > old_gid { hi = mid }
+        else { return .Some(map[mid].new_gid) }
+    }
+    .None
+}
+
+/// Computes a deterministic 6-letter uppercase subset tag (`A..Z`) from the
+/// first 6 bytes of `SHA-256(seed || sorted_old_gids_be)`.
+pub fn subset_tag_prefix(seed: [u8], sorted_old_gids: [u16]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(seed)
+    let buf: [u8; 2] = [0u8, 0u8]
+    for i in 0u64..sorted_old_gids.len() {
+        let g = sorted_old_gids[i]
+        buf[0u64] = (g >> 8u16).to_u8()
+        buf[1u64] = (g & 0xFFu16).to_u8()
+        h.update(buf)
+    }
+    let digest = h.finish()
+    let out = std.text.with_capacity(6u64)
+    for i in 0u64..6u64 {
+        out.push_byte(0x41u8 + (digest[i] % 26u8))
+    }
+    out
+}
+
+/// Iterative transitive closure over TrueType composite `glyf` components.
+priv fn collect_glyf_closure(f: Face, data: [u8], mut kept: Vec<bool>, limits: Limits) -> Result<(), Error> {
+    let (go, ge) = f.table_range(data, TAG_GLYF)?
+    let glyf = data[go..ge]
+    let max_depth = eff_compound_depth(limits)
+    let work: Vec<(u16, u64)> = []
+    for i in 0u64..kept.len() {
+        if kept[i] { work.push((i.to_u16(), 0u64)) }
+    }
+    let wi = 0u64
+    while wi < work.len() {
+        let (gid, depth) = work[wi]
+        wi += 1u64
+        let (gs, ge_rel) = glyf_range(f, data, gid)?
+        if gs == ge_rel { continue }
+        let rec = glyf[gs..ge_rel]
+        let nc = rd_i16_be(rec, 0u64)?
+        if nc >= 0i16 { continue }
+        if depth >= max_depth { return .Err(.DepthLimit) }
+        let comps = parse_glyf_components(rec, f.maxp.num_glyphs, limits)?
+        for k in 0u64..comps.len() {
+            let cg = comps[k].gid
+            if !kept[cg.to_u64()] {
+                kept[cg.to_u64()] = true
+                work.push((cg, depth + 1u64))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Returns `true` iff `f` carries a `CFF ` (v1) table that is already an
+/// `Adobe-Identity-0` CID-keyed font with an explicit identity charset.
+pub fn Face.is_identity_cid_cff(f: Face, data: [u8], limits: Limits) -> bool {
+    if !f.has_cff || f.has_cff2 { return false }
+    let .Ok((co, ce)) = f.table_range(data, TAG_CFF) else { return false }
+    let cb = data[co..ce]
+    let .Ok(cf) = parse_cff(cb, limits) else { return false }
+    cf.is_identity_cid(cb)
+}
+
+/// Copies the complete decoded SFNT face verbatim. Standalone SFNTs return an
+/// exact byte-for-byte copy of `data`; a face inside a TTC collection keeps
+/// every table record of that face verbatim in a standalone SFNT container.
+priv fn extract_full_face_sfnt(f: Face, data: [u8], limits: Limits) -> Result<Vec<u8>, Error> {
+    if !f.is_collection {
+        if data.len() > limits.max_font_bytes { return .Err(.LimitExceeded) }
+        return .Ok(copy_slice(data, 0u64, data.len()))
+    }
+    let all: Vec<RawTable> = std.Vec.with_capacity(f.tables.len())
+    for i in 0u64..f.tables.len() {
+        let tr = f.tables[i]
+        let end = check_span(data.len(), tr.offset, tr.length)?
+        all.push(RawTable { tag: tr.tag, data: copy_slice(data, tr.offset, end) })
+    }
+    build_sfnt(f.flavor, move all, limits.max_font_bytes)
+}
+
+priv struct SubsetInstMeta {
+    weight: Option<u16> = .None
+    width: Option<u16> = .None
+    italic: bool = false
+    italic_set: bool = false
+    subfamily: str = ""
+    ps_name: str = ""
+}
+
+priv fn wdth_to_width_class(wdth: f64) -> u16 {
+    if wdth <= 56.25 { 1u16 }
+    else if wdth <= 68.75 { 2u16 }
+    else if wdth <= 81.25 { 3u16 }
+    else if wdth <= 93.75 { 4u16 }
+    else if wdth <= 106.25 { 5u16 }
+    else if wdth <= 118.75 { 6u16 }
+    else if wdth <= 137.5 { 7u16 }
+    else if wdth <= 175.0 { 8u16 }
+    else { 9u16 }
+}
+
+priv fn weight_subfamily_label(weight: u16, italic: bool) -> str {
+    let base = if weight <= 150u16 { "Thin" }
+        else if weight <= 250u16 { "ExtraLight" }
+        else if weight <= 350u16 { "Light" }
+        else if weight <= 450u16 { "Regular" }
+        else if weight <= 550u16 { "Medium" }
+        else if weight <= 650u16 { "SemiBold" }
+        else if weight <= 750u16 { "Bold" }
+        else if weight <= 850u16 { "ExtraBold" }
+        else { "Black" }
+    if italic {
+        if base == "Regular" { "Italic" } else { "$base Italic" }
+    } else {
+        base
+    }
+}
+
+priv fn sanitize_ps_name_part(s: str) -> str {
+    let out = std.text.with_capacity(if s.len() > 63u64 { 63u64 } else { s.len() })
+    for i in 0u64..s.len() {
+        if out.len() >= 63u64 { break }
+        let b = s.byte(i)
+        let bad = b == '[' || b == ']' || b == '(' || b == ')' || b == '{' || b == '}'
+            || b == '<' || b == '>' || b == '/' || b == '%'
+        if b >= 0x21u8 && b <= 0x7Eu8 && !bad {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+priv fn strip_regular_ps_suffix(ps: str) -> str {
+    if ps.ends_with("-Regular") && ps.len() > 8u64 {
+        ps[0u64..(ps.len() - 8u64)].clone()
+    } else {
+        ps.clone()
+    }
+}
+
+priv fn resolve_instance_meta(
+    f: Face,
+    data: [u8],
+    user_axes: [AxisCoord],
+    base_ps: str,
+    limits: Limits,
+) -> Result<SubsetInstMeta, Error> {
+    let m = SubsetInstMeta { italic: f.is_italic() }
+    if f.fvar(data, limits)? is .Some(fv) {
+        let clamped: Vec<f64> = std.Vec.with_capacity(fv.axes.len())
+        for i in 0u64..fv.axes.len() {
+            let ax = fv.axes[i]
+            let val = ax.default_value
+            for j in 0u64..user_axes.len() {
+                if user_axes[j].tag == ax.tag && std.f64.is_finite(user_axes[j].value) {
+                    val = user_axes[j].value
+                }
+            }
+            if val < ax.min_value { val = ax.min_value }
+            if val > ax.max_value { val = ax.max_value }
+            clamped.push(val)
+            if ax.tag == AXIS_WGHT {
+                let w = round_to_i64(geom.clamp_f64(val, 1.0, 1000.0))
+                m.weight = .Some(w.to_u16())
+            } else if ax.tag == AXIS_WDTH {
+                if std.f64.abs(val - ax.default_value) > 1.0e-3 {
+                    m.width = .Some(wdth_to_width_class(val))
+                }
+            } else if ax.tag == AXIS_ITAL {
+                m.italic = val >= 0.5
+                m.italic_set = true
+            } else if ax.tag == AXIS_SLNT {
+                if !m.italic_set && std.f64.abs(val) >= 1.0 {
+                    m.italic = true
+                    m.italic_set = true
+                }
+            }
+        }
+        for i in 0u64..fv.instances.len() {
+            let inst = fv.instances[i]
+            if inst.coords.len() != clamped.len() { continue }
+            let hit = true
+            for k in 0u64..clamped.len() {
+                if std.f64.abs(inst.coords[k] - clamped[k]) > 1.0e-2 { hit = false; break }
+            }
+            if !hit { continue }
+            if inst.subfamily_name_id != 0u16 && inst.subfamily_name_id != 0xFFFFu16 {
+                if f.name_by_id(data, inst.subfamily_name_id, limits)? is .Some(sn) && !sn.trim().is_empty() {
+                    m.subfamily = sn.trim().clone()
+                }
+            }
+            if inst.postscript_name_id is .Some(pid) && pid != 0u16 && pid != 0xFFFFu16 {
+                if f.name_by_id(data, pid, limits)? is .Some(pn) && !pn.trim().is_empty() {
+                    m.ps_name = sanitize_ps_name_part(strip_subset_prefix(pn.trim()))
+                }
+            }
+            break
+        }
+    }
+    let eff_w = m.weight ?? f.weight_class()
+    if m.subfamily.is_empty() {
+        m.subfamily = weight_subfamily_label(eff_w, m.italic)
+    }
+    if m.ps_name.is_empty() {
+        let stem = sanitize_ps_name_part(strip_regular_ps_suffix(base_ps))
+        let sub_part = sanitize_ps_name_part(m.subfamily)
+        m.ps_name = if sub_part.is_empty() || sub_part == "Regular" {
+            stem
+        } else {
+            sanitize_ps_name_part("$stem-$sub_part")
+        }
+    }
+    .Ok(m)
+}
+
+/// Builds a sorted format-0 `name` table for a statically instanced subset,
+/// preserving copyright/version/license notices while updating subfamily,
+/// full name, and PostScript name to match the instance.
+priv fn build_instance_name_table(names: FontNames, family: str, subfamily: str, ps_name: str) -> Vec<u8> {
+    let full_name = if subfamily.is_empty() || subfamily == "Regular" {
+        family.clone()
+    } else {
+        "$family $subfamily"
+    }
+    let typo_fam = if !names.typographic_family.is_empty() {
+        names.typographic_family.clone()
+    } else {
+        family.clone()
+    }
+    let cands: [(u16, str, bool); 10] = [
+        (NAME_COPYRIGHT, names.copyright.clone(), false),
+        (NAME_FAMILY, family.clone(), true),
+        (NAME_SUBFAMILY, subfamily.clone(), true),
+        (NAME_FULL_NAME, full_name, true),
+        (NAME_VERSION, names.version.clone(), false),
+        (NAME_POSTSCRIPT, ps_name.clone(), true),
+        (NAME_LICENSE, names.license.clone(), false),
+        (NAME_LICENSE_URL, names.license_url.clone(), false),
+        (NAME_TYPO_FAMILY, typo_fam, true),
+        (NAME_TYPO_SUBFAMILY, subfamily.clone(), true),
+    ]
+    let recs: Vec<(u16, u16, u16)> = []
+    let storage = std.bytes.Bytes.new()
+    for i in 0u64..10u64 {
+        let (nid, val, req) = cands[i]
+        if val.is_empty() { continue }
+        let u16s = std.utf16.utf8_to_utf16(val)
+        let blen = u16s.len() * 2u64
+        let cap = if req { 65_535u64 } else { 60_000u64 }
+        if blen > cap || storage.len() > cap - blen { continue }
+        let off = storage.len()
+        for j in 0u64..u16s.len() { storage.push_u16_be(u16s[j]) }
+        recs.push((nid, blen.to_u16(), off.to_u16()))
+    }
+    let b = std.bytes.Bytes.with_capacity(6u64 + recs.len() * 12u64 + storage.len())
+    b.push_u16_be(0u16)
+    b.push_u16_be(recs.len().to_u16())
+    b.push_u16_be((6u64 + recs.len() * 12u64).to_u16())
+    for i in 0u64..recs.len() {
+        let (nid, blen, off) = recs[i]
+        b.push_u16_be(PLATFORM_WIN)
+        b.push_u16_be(1u16)
+        b.push_u16_be(0x0409u16)
+        b.push_u16_be(nid)
+        b.push_u16_be(blen)
+        b.push_u16_be(off)
+    }
+    b.push_bytes(storage.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Subsets `face` to cover every Unicode scalar present in `text` (plus GID 0).
+pub fn subset_for_text(f: Face, data: [u8], text: str, options: SubsetOptions, limits: Limits) -> Result<SubsetResult, Error> {
+    let gids: Vec<u16> = [0u16]
+    let pos = 0u64
+    while pos < text.len() {
+        let (cp, next) = next_utf8_scalar(text, pos)
+        pos = next
+        let g = f.glyph_id(data, cp)
+        if g != 0u16 { gids.push(g) }
+    }
+    subset_font(f, data, gids.view_of(), [], options, limits)
+}
+
+/// Subsets a TrueType (`glyf`) or OpenType (`CFF ` / `CFF2`) face to `gids`
+/// (always including GID 0 `.notdef`). `extra_unicode` supplies caller-known
+/// mappings keyed by **old** GID (for example multi-scalar ligatures produced
+/// during shaping); they override single-scalar `cmap` entries in `to_unicode`.
+pub fn subset_font(
+    f: Face,
+    data: [u8],
+    gids: [u16],
+    extra_unicode: [ToUnicodeEntry],
+    options: SubsetOptions,
+    limits: Limits,
+) -> Result<SubsetResult, Error> {
+    let fs = f.fs_type()
+    let embedded_full = false
+    if !options.allow_restricted {
+        if !fs.can_embed_outlines { return .Err(.EmbeddingRestricted) }
+        if fs.no_subsetting {
+            if options.embed_full_if_no_subset {
+                embedded_full = true
+            } else {
+                return .Err(.SubsettingForbidden)
+            }
+        }
+    }
+    let ng_old = f.maxp.num_glyphs.to_u64()
+    if ng_old == 0u64 { return .Err(.InvalidTable) }
+    if !f.has_glyf && !f.has_cff && !f.has_cff2 { return .Err(.UnsupportedFormat) }
+
+    let norm = normalize_coords(f, data, options.axes.view_of(), limits)?
+    let do_instance = f.has_fvar && (!options.axes.is_empty() && has_nonzero_coord(norm.view_of()))
+    // A no-subsetting full embedding must preserve the unmodified face; fail
+    // closed when a non-default variation instance or format rewrite is needed.
+    if embedded_full {
+        if do_instance { return .Err(.SubsettingForbidden) }
+        if !f.has_glyf {
+            if f.has_cff2 && !options.preserve_cff2 { return .Err(.SubsettingForbidden) }
+            if options.force_cid_cff && !f.is_identity_cid_cff(data, limits) {
+                return .Err(.SubsettingForbidden)
+            }
+        }
+    }
+
+    let kept: Vec<bool> = std.Vec.filled(ng_old, embedded_full)
+    kept[0u64] = true
+    for i in 0u64..gids.len() {
+        let g = gids[i]
+        if g.to_u64() >= ng_old { return .Err(.InvalidGlyph) }
+        kept[g.to_u64()] = true
+    }
+
+    // For uninstanced TTF, include all transitive composite components.
+    // (When instancing TTF, composites are flattened directly into simple glyphs.)
+    if f.has_glyf && !do_instance && !embedded_full {
+        collect_glyf_closure(f, data, mut kept, limits)?
+    }
+
+    let sorted_old: Vec<u16> = []
+    for i in 0u64..ng_old {
+        if kept[i] { sorted_old.push(i.to_u16()) }
+    }
+
+    let old_to_new: Vec<GidMapping> = std.Vec.with_capacity(sorted_old.len())
+    let new_to_old_opt: Vec<Option<u16>> = []
+    let new_to_old: Vec<u16> = []
+    if options.retain_gids || embedded_full {
+        let max_g = sorted_old[sorted_old.len() - 1u64].to_u64()
+        let total = if embedded_full { ng_old } else { max_g + 1u64 }
+        for i in 0u64..total {
+            if kept[i] {
+                let g = i.to_u16()
+                old_to_new.push(GidMapping { old_gid: g, new_gid: g })
+                new_to_old_opt.push(.Some(g))
+                new_to_old.push(g)
+            } else {
+                new_to_old_opt.push(.None)
+                new_to_old.push(0u16)
+            }
+        }
+    } else {
+        for i in 0u64..sorted_old.len() {
+            let og = sorted_old[i]
+            let ng = i.to_u16()
+            old_to_new.push(GidMapping { old_gid: og, new_gid: ng })
+            new_to_old_opt.push(.Some(og))
+            new_to_old.push(og)
+        }
+    }
+
+    let seed_digest = if options.font_hash_seed.is_empty() {
+        let d = std.crypto.sha256(data)
+        copy_slice(d, 0u64, 32u64)
+    } else {
+        copy_slice(options.font_hash_seed.view_of(), 0u64, options.font_hash_seed.len())
+    }
+    if f.face_index != 0u64 || do_instance {
+        let sb = std.bytes.Bytes.from_vec(move seed_digest)
+        if f.face_index != 0u64 {
+            sb.push_byte(0x01u8)
+            sb.push_u32_be((f.face_index & 0xFFFF_FFFFu64).to_u32())
+        }
+        if do_instance {
+            sb.push_byte(0x02u8)
+            sb.push_u16_be((norm.len() & 0xFFFFu64).to_u16())
+            for i in 0u64..norm.len() {
+                let c = geom.clamp_f64(norm[i], -1.0, 1.0)
+                push_i16_be(mut sb, clamp_i16(round_to_i64(c * 16384.0)))
+            }
+        }
+        seed_digest = std.bytes.Bytes.into_vec(move sb)
+    }
+    let tag_prefix = subset_tag_prefix(seed_digest.view_of(), sorted_old.view_of())
+
+    // Build remapped cmap entries and ToUnicode mappings.
+    let new_cmap_entries: Vec<CmapEntry> = []
+    let ng_new = new_to_old_opt.len()
+    let tu_first: Vec<u32> = std.Vec.filled(ng_new, 0xFFFF_FFFFu32)
+    if f.cmap is .Some(_) {
+        let src_cmap = f.enumerate_cmap(data, limits)?
+        for i in 0u64..src_cmap.len() {
+            let e = src_cmap[i]
+            if lookup_gid_map(old_to_new.view_of(), e.gid) is .Some(ng) {
+                if !embedded_full && options.include_cmap {
+                    new_cmap_entries.push(CmapEntry { codepoint: e.codepoint, gid: ng })
+                }
+                if tu_first[ng.to_u64()] == 0xFFFF_FFFFu32 {
+                    tu_first[ng.to_u64()] = e.codepoint
+                }
+            }
+        }
+    }
+    let to_unicode: Vec<ToUnicodeEntry> = []
+    for i in 0u64..ng_new {
+        if tu_first[i] != 0xFFFF_FFFFu32 {
+            to_unicode.push(ToUnicodeEntry { new_gid: i.to_u16(), scalars: [tu_first[i]] })
+        }
+    }
+    for i in 0u64..extra_unicode.len() {
+        let ex = extra_unicode[i]
+        if ex.scalars.is_empty() { continue }
+        if lookup_gid_map(old_to_new.view_of(), ex.new_gid) is .Some(ng) {
+            let sc_copy: Vec<u32> = []
+            for k in 0u64..ex.scalars.len() { sc_copy.push(ex.scalars[k]) }
+            let replaced = for k in 0u64..to_unicode.len() {
+                if to_unicode[k].new_gid == ng {
+                    to_unicode[k].scalars = move sc_copy
+                    break true
+                }
+            } else { false }
+            if !replaced {
+                let sc2: Vec<u32> = []
+                for k in 0u64..ex.scalars.len() { sc2.push(ex.scalars[k]) }
+                to_unicode.push(ToUnicodeEntry { new_gid: ng, scalars: move sc2 })
+            }
+        }
+    }
+    to_unicode.sort_by({ a, z =>
+        if a.new_gid < z.new_gid { .Less } else if a.new_gid > z.new_gid { .Greater } else { .Equal }
+    })
+
+    if embedded_full {
+        let full_sfnt = extract_full_face_sfnt(f, data, limits)?
+        if f.has_glyf {
+            return .Ok(SubsetResult {
+                sfnt: full_sfnt, raw_cff: .None, tag_prefix: "",
+                old_to_new, new_to_old, to_unicode,
+                is_cff: false, is_cff2: false, is_cid_cff: false,
+                was_instanced: false, embedded_full: true, fs_type: fs,
+            })
+        }
+        let src_tag = if f.has_cff2 { TAG_CFF2 } else { TAG_CFF }
+        let (co, ce) = f.table_range(data, src_tag)?
+        let cff_src = data[co..ce]
+        let cf = parse_cff(cff_src, limits)?
+        let raw_cff_full = copy_slice(cff_src, 0u64, cff_src.len())
+        return .Ok(SubsetResult {
+            sfnt: full_sfnt, raw_cff: .Some(raw_cff_full), tag_prefix: "",
+            old_to_new, new_to_old, to_unicode,
+            is_cff: true, is_cff2: cf.is_v2, is_cid_cff: !cf.is_v2 && cf.is_cid,
+            was_instanced: false, embedded_full: true, fs_type: fs,
+        })
+    }
+
+    // Common metadata tables (OS/2, post v3, name, optional cmap).
+    let names = f.names(data, limits)?
+    let base_ps = if !names.postscript_name.is_empty() {
+        strip_subset_prefix(names.postscript_name)
+    } else if !names.family.is_empty() {
+        names.family.clone()
+    } else {
+        "BleedFont"
+    }
+    let inst_meta = if do_instance {
+        resolve_instance_meta(f, data, options.axes.view_of(), base_ps, limits)?
+    } else {
+        SubsetInstMeta {}
+    }
+    let tables: Vec<RawTable> = []
+    if f.find_table(TAG_OS2) is .Some(or_) {
+        if do_instance && or_.length >= 68u64 {
+            let ob = std.bytes.Bytes.from_vec(copy_slice(data, or_.offset, or_.offset + or_.length))
+            if inst_meta.weight is .Some(w) { ob.put_u16_be(4u64, w) }
+            if inst_meta.width is .Some(wd) { ob.put_u16_be(6u64, wd) }
+            if inst_meta.weight.is_some() || inst_meta.italic_set {
+                let fsel = rd_u16_be(ob.view_of(), 62u64)? & 0xFF9Eu16
+                let eff_w = inst_meta.weight ?? f.weight_class()
+                let is_bold = eff_w >= 700u16
+                if inst_meta.italic { fsel = fsel | 0x0001u16 }
+                if is_bold { fsel = fsel | 0x0020u16 }
+                if !is_bold && !inst_meta.italic && eff_w == 400u16 { fsel = fsel | 0x0040u16 }
+                ob.put_u16_be(62u64, fsel)
+            }
+            tables.push(RawTable { tag: TAG_OS2, data: std.bytes.Bytes.into_vec(move ob) })
+        } else {
+            tables.push(RawTable { tag: TAG_OS2, data: copy_slice(data, or_.offset, or_.offset + or_.length) })
+        }
+    }
+    let post_b = if f.post is .Some(pt) {
+        build_post_v3(pt.italic_angle, pt.underline_position, pt.underline_thickness, pt.is_fixed_pitch)
+    } else {
+        build_post_v3(0.0, -100i16, 50i16, false)
+    }
+    tables.push(RawTable { tag: TAG_POST, data: post_b })
+    let eff_ps = if do_instance && !inst_meta.ps_name.is_empty() {
+        inst_meta.ps_name.clone()
+    } else {
+        base_ps.clone()
+    }
+    let sub_ps: str = "$tag_prefix+$eff_ps"
+    if do_instance {
+        let fam = if !names.family.is_empty() {
+            names.family.clone()
+        } else if !names.typographic_family.is_empty() {
+            names.typographic_family.clone()
+        } else {
+            base_ps.clone()
+        }
+        tables.push(RawTable { tag: TAG_NAME, data: build_instance_name_table(names, fam, inst_meta.subfamily, eff_ps) })
+    } else if f.find_table(TAG_NAME) is .Some(nr) {
+        tables.push(RawTable { tag: TAG_NAME, data: copy_slice(data, nr.offset, nr.offset + nr.length) })
+    } else {
+        tables.push(RawTable { tag: TAG_NAME, data: build_minimal_name(base_ps, sub_ps) })
+    }
+    if options.include_cmap {
+        tables.push(RawTable { tag: TAG_CMAP, data: build_cmap_table(new_cmap_entries.view_of())? })
+    }
+
+    // Optional vhea/vmtx subset.
+    let has_vmtx = (f.vhea is .Some(_)) && (f.find_table(TAG_VMTX) is .Some(_))
+    if has_vmtx {
+        let vmtx_out = std.bytes.Bytes.with_capacity(ng_new * 4u64)
+        for i in 0u64..ng_new {
+            if new_to_old_opt[i] is .Some(og) {
+                let vm = f.v_metric_or_default(data, og)?
+                let ah = vm.advance_height.to_f64()
+                let tsb = vm.tsb.to_f64()
+                if do_instance {
+                    if vvar_deltas(f, data, og, norm.view_of(), limits)? is .Some((ad, td)) {
+                        ah = geom.max_f64(0.0, ah + ad)
+                        if td is .Some(tv) { tsb = tsb + tv }
+                    }
+                }
+                vmtx_out.push_u16_be(round_to_u16(ah))
+                push_i16_be(mut vmtx_out, round_to_i16(tsb))
+            } else {
+                vmtx_out.push_u16_be(0u16)
+                push_i16_be(mut vmtx_out, 0i16)
+            }
+        }
+        let (vo, ve) = f.table_range(data, TAG_VHEA)?
+        let vb = std.bytes.Bytes.from_vec(copy_slice(data, vo, ve))
+        vb.put_u16_be(34u64, ng_new.to_u16())
+        tables.push(RawTable { tag: TAG_VHEA, data: std.bytes.Bytes.into_vec(move vb) })
+        tables.push(RawTable { tag: TAG_VMTX, data: std.bytes.Bytes.into_vec(move vmtx_out) })
+    }
+
+    let (ho, he) = f.table_range(data, TAG_HEAD)?
+    let head_b = std.bytes.Bytes.from_vec(copy_slice(data, ho, he))
+    if do_instance && (inst_meta.weight.is_some() || inst_meta.italic_set) && head_b.len() >= 46u64 {
+        let ms = rd_u16_be(head_b.view_of(), 44u64)? & 0xFFFCu16
+        let eff_w = inst_meta.weight ?? f.weight_class()
+        if eff_w >= 700u16 { ms = ms | 0x0001u16 }
+        if inst_meta.italic { ms = ms | 0x0002u16 }
+        head_b.put_u16_be(44u64, ms)
+    }
+    let (hho, hhe) = f.table_range(data, TAG_HHEA)?
+    let hhea_b = std.bytes.Bytes.from_vec(copy_slice(data, hho, hhe))
+    let hmtx_out = std.bytes.Bytes.with_capacity(ng_new * 4u64)
+
+    if f.has_glyf {
+        let (go, ge) = f.table_range(data, TAG_GLYF)?
+        let src_glyf = data[go..ge]
+        let glyf_out = std.bytes.Bytes.new()
+        let offsets: Vec<u64> = std.Vec.with_capacity(ng_new + 1u64)
+        let g_xmin = 0i16; let g_ymin = 0i16; let g_xmax = 0i16; let g_ymax = 0i16
+        let have_bbox = false
+        let adv_max = 0u16
+        let min_lsb = 0i16; let min_rsb = 0i16; let max_ext = 0i16
+        let max_pts = 0u16; let max_cnt = 0u16
+
+        for i in 0u64..ng_new {
+            offsets.push(glyf_out.len())
+            if new_to_old_opt[i] is .Some(og) {
+                let adv = 0u16
+                let lsb = 0i16
+                let rec_bytes: Vec<u8> = []
+                let x0 = 0i16; let y0 = 0i16; let x1 = 0i16; let y1 = 0i16
+                if do_instance {
+                    let rg = resolve_glyf(f, data, og, norm.view_of(), limits)?
+                    let (af, lf) = glyf_varied_h_metric(f, data, og, norm.view_of(), rg, limits)?
+                    adv = round_to_u16(af)
+                    lsb = round_to_i16(lf)
+                    let (rb, bx0, by0, bx1, by1, np, nc) = encode_simple_glyf(rg)?
+                    rec_bytes = move rb
+                    x0 = bx0; y0 = by0; x1 = bx1; y1 = by1
+                    if np > max_pts { max_pts = np }
+                    if nc > max_cnt { max_cnt = nc }
+                } else {
+                    let hm = f.h_metric(data, og)?
+                    adv = hm.advance_width
+                    lsb = hm.lsb
+                    let (gs, ge_rel) = glyf_range(f, data, og)?
+                    if ge_rel > gs {
+                        let rb = std.bytes.Bytes.from_vec(copy_slice(src_glyf, gs, ge_rel))
+                        let nc = rd_i16_be(rb.view_of(), 0u64)?
+                        x0 = rd_i16_be(rb.view_of(), 2u64)?
+                        y0 = rd_i16_be(rb.view_of(), 4u64)?
+                        x1 = rd_i16_be(rb.view_of(), 6u64)?
+                        y1 = rd_i16_be(rb.view_of(), 8u64)?
+                        if nc < 0i16 {
+                            let comps = parse_glyf_components(rb.view_of(), f.maxp.num_glyphs, limits)?
+                            for k in 0u64..comps.len() {
+                                let .Some(new_cg) = lookup_gid_map(old_to_new.view_of(), comps[k].gid) else {
+                                    return .Err(.InvalidGlyph)
+                                }
+                                rb.put_u16_be(comps[k].gid_offset, new_cg)
+                            }
+                        }
+                        rec_bytes = std.bytes.Bytes.into_vec(move rb)
+                    }
+                }
+                if !rec_bytes.is_empty() {
+                    if rec_bytes.len() > limits.max_font_bytes || glyf_out.len() > limits.max_font_bytes - rec_bytes.len() {
+                        return .Err(.LimitExceeded)
+                    }
+                    glyf_out.push_bytes(rec_bytes.view_of())
+                    if (glyf_out.len() & 1u64) != 0u64 { glyf_out.push_byte(0u8) }
+                    let rsb = clamp_i16(adv.to_i64() - (lsb.to_i64() + x1.to_i64() - x0.to_i64()))
+                    let ext = clamp_i16(lsb.to_i64() + x1.to_i64() - x0.to_i64())
+                    if !have_bbox {
+                        g_xmin = x0; g_ymin = y0; g_xmax = x1; g_ymax = y1
+                        min_lsb = lsb; min_rsb = rsb; max_ext = ext
+                        have_bbox = true
+                    } else {
+                        if x0 < g_xmin { g_xmin = x0 }
+                        if y0 < g_ymin { g_ymin = y0 }
+                        if x1 > g_xmax { g_xmax = x1 }
+                        if y1 > g_ymax { g_ymax = y1 }
+                        if lsb < min_lsb { min_lsb = lsb }
+                        if rsb < min_rsb { min_rsb = rsb }
+                        if ext > max_ext { max_ext = ext }
+                    }
+                }
+                if adv > adv_max { adv_max = adv }
+                hmtx_out.push_u16_be(adv)
+                push_i16_be(mut hmtx_out, lsb)
+            } else {
+                hmtx_out.push_u16_be(0u16)
+                push_i16_be(mut hmtx_out, 0i16)
+            }
+        }
+        offsets.push(glyf_out.len())
+
+        let short_loca = glyf_out.len() <= 131_070u64
+        let loca_out = std.bytes.Bytes.with_capacity((ng_new + 1u64) * (if short_loca { 2u64 } else { 4u64 }))
+        for i in 0u64..offsets.len() {
+            if short_loca { loca_out.push_u16_be((offsets[i] / 2u64).to_u16()) }
+            else { loca_out.push_u32_be(offsets[i].to_u32()) }
+        }
+
+        put_i16_be(mut head_b, 36u64, g_xmin)
+        put_i16_be(mut head_b, 38u64, g_ymin)
+        put_i16_be(mut head_b, 40u64, g_xmax)
+        put_i16_be(mut head_b, 42u64, g_ymax)
+        put_i16_be(mut head_b, 50u64, if short_loca { 0i16 } else { 1i16 })
+
+        hhea_b.put_u16_be(10u64, adv_max)
+        put_i16_be(mut hhea_b, 12u64, min_lsb)
+        put_i16_be(mut hhea_b, 14u64, min_rsb)
+        put_i16_be(mut hhea_b, 16u64, max_ext)
+        hhea_b.put_u16_be(34u64, ng_new.to_u16())
+
+        let maxp_b = if do_instance {
+            build_maxp_v10(ng_new.to_u16(), max_pts, max_cnt, 0u16, 0u16, 0u16, 0u16)
+        } else {
+            let (mo, me) = f.table_range(data, TAG_MAXP)?
+            if me - mo >= 32u64 {
+                let mb = std.bytes.Bytes.from_vec(copy_slice(data, mo, me))
+                mb.put_u16_be(4u64, ng_new.to_u16())
+                std.bytes.Bytes.into_vec(move mb)
+            } else {
+                build_maxp_v10(ng_new.to_u16(), f.maxp.max_points, f.maxp.max_contours,
+                    f.maxp.max_composite_points, f.maxp.max_composite_contours,
+                    f.maxp.max_component_elements, f.maxp.max_component_depth)
+            }
+        }
+
+        tables.push(RawTable { tag: TAG_HEAD, data: std.bytes.Bytes.into_vec(move head_b) })
+        tables.push(RawTable { tag: TAG_HHEA, data: std.bytes.Bytes.into_vec(move hhea_b) })
+        tables.push(RawTable { tag: TAG_HMTX, data: std.bytes.Bytes.into_vec(move hmtx_out) })
+        tables.push(RawTable { tag: TAG_MAXP, data: maxp_b })
+        tables.push(RawTable { tag: TAG_GLYF, data: std.bytes.Bytes.into_vec(move glyf_out) })
+        tables.push(RawTable { tag: TAG_LOCA, data: std.bytes.Bytes.into_vec(move loca_out) })
+
+        if !do_instance {
+            let hint_tags: [u32; 3] = [TAG_CVT, TAG_FPGM, TAG_PREP]
+            for k in 0u64..3u64 {
+                if f.find_table(hint_tags[k]) is .Some(hr) {
+                    tables.push(RawTable { tag: hint_tags[k], data: copy_slice(data, hr.offset, hr.offset + hr.length) })
+                }
+            }
+        }
+
+        let sfnt = build_sfnt(FLAVOR_TTF, move tables, limits.max_font_bytes)?
+        return .Ok(SubsetResult {
+            sfnt, raw_cff: .None, tag_prefix, old_to_new, new_to_old, to_unicode,
+            is_cff: false, is_cff2: false, was_instanced: do_instance, embedded_full, fs_type: fs,
+        })
+    }
+
+    // CFF1 or CFF2 path.
+    let src_tag = if f.has_cff2 { TAG_CFF2 } else { TAG_CFF }
+    let (co, ce) = f.table_range(data, src_tag)?
+    let cff_src = data[co..ce]
+    let cf = parse_cff(cff_src, limits)?
+    let emit_v2 = cf.is_v2 && options.preserve_cff2
+
+    let widths: Vec<u16> = std.Vec.with_capacity(ng_new)
+    let adv_max = 0u16
+    for i in 0u64..ng_new {
+        if new_to_old_opt[i] is .Some(og) {
+            let hm = f.h_metric(data, og)?
+            let af = hm.advance_width.to_f64()
+            let lf = hm.lsb.to_f64()
+            if do_instance {
+                if hvar_deltas(f, data, og, norm.view_of(), limits)? is .Some((ad, ld)) {
+                    af = geom.max_f64(0.0, af + ad)
+                    if ld is .Some(lv) { lf = lf + lv }
+                }
+            }
+            let adv = round_to_u16(af)
+            let lsb = round_to_i16(lf)
+            if adv > adv_max { adv_max = adv }
+            widths.push(adv)
+            hmtx_out.push_u16_be(adv)
+            push_i16_be(mut hmtx_out, lsb)
+        } else {
+            widths.push(0u16)
+            hmtx_out.push_u16_be(0u16)
+            push_i16_be(mut hmtx_out, 0i16)
+        }
+    }
+
+    let bbox: [i16; 4] = [f.head.x_min, f.head.y_min, f.head.x_max, f.head.y_max]
+    let emit_cid_cff = !emit_v2 && (cf.is_cid || options.force_cid_cff)
+    let cff_out = if emit_v2 {
+        build_cff2_subset(cf, cff_src, new_to_old_opt.view_of(), norm.view_of(), limits)?
+    } else {
+        build_cff1_subset(
+            cf, cff_src, new_to_old_opt.view_of(), widths.view_of(), norm.view_of(),
+            sub_ps, bbox, limits, options.force_cid_cff, f.head.units_per_em,
+        )?
+    }
+    let raw_cff_copy = copy_slice(cff_out.view_of(), 0u64, cff_out.len())
+
+    put_i16_be(mut head_b, 50u64, 0i16)
+    hhea_b.put_u16_be(10u64, adv_max)
+    hhea_b.put_u16_be(34u64, ng_new.to_u16())
+
+    tables.push(RawTable { tag: TAG_HEAD, data: std.bytes.Bytes.into_vec(move head_b) })
+    tables.push(RawTable { tag: TAG_HHEA, data: std.bytes.Bytes.into_vec(move hhea_b) })
+    tables.push(RawTable { tag: TAG_HMTX, data: std.bytes.Bytes.into_vec(move hmtx_out) })
+    tables.push(RawTable { tag: TAG_MAXP, data: build_maxp_v05(ng_new.to_u16()) })
+    tables.push(RawTable { tag: if emit_v2 { TAG_CFF2 } else { TAG_CFF }, data: move cff_out })
+
+    let sfnt = build_sfnt(FLAVOR_OTTO, move tables, limits.max_font_bytes)?
+    .Ok(SubsetResult {
+        sfnt, raw_cff: .Some(raw_cff_copy), tag_prefix, old_to_new, new_to_old, to_unicode,
+        is_cff: true, is_cff2: emit_v2, is_cid_cff: emit_cid_cff,
+        was_instanced: do_instance || (cf.is_v2 && !emit_v2),
+        embedded_full, fs_type: fs,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ISO 32000-1 §9.10.3 ToUnicode CMap generator (<= 100 entries per chunk)
+// ---------------------------------------------------------------------------
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    let hex: str = "0123456789ABCDEF"
+    out.push_byte(hex.byte(((v >> 12u16) & 0xFu16).to_u64()))
+    out.push_byte(hex.byte(((v >> 8u16) & 0xFu16).to_u64()))
+    out.push_byte(hex.byte(((v >> 4u16) & 0xFu16).to_u64()))
+    out.push_byte(hex.byte((v & 0xFu16).to_u64()))
+}
+
+priv fn push_ascii_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_bytes(b)
+}
+
+/// Generates an ISO 32000-1 §9.10.3 `ToUnicode` CMap stream mapping 2-byte
+/// big-endian subset GIDs to UTF-16BE (including surrogate pairs for `U+10000+`
+/// and multi-scalar ligatures), chunked into at most 100 entries per
+/// `beginbfchar` block.
+pub fn build_to_unicode_cmap(entries: [ToUnicodeEntry]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_ascii_str(mut out, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n")
+    // ISO 32000-1 §9.10.3 mandatory PDF CMap wire literal.
+    push_ascii_str(mut out, "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    push_ascii_str(mut out, "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
+    push_ascii_str(mut out, "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+
+    let valid: Vec<u64> = []
+    for i in 0u64..entries.len() {
+        if !entries[i].scalars.is_empty() { valid.push(i) }
+    }
+    let pos = 0u64
+    while pos < valid.len() {
+        let rem = valid.len() - pos
+        let chunk = if rem > 100u64 { 100u64 } else { rem }
+        push_ascii_str(mut out, "$chunk beginbfchar\n")
+        for k in 0u64..chunk {
+            let e = entries[valid[pos + k]]
+            out.push_byte(0x3Cu8) // '<'
+            push_hex_u16(mut out, e.new_gid)
+            push_ascii_str(mut out, "> <")
+            for s in 0u64..e.scalars.len() {
+                let cp = e.scalars[s]
+                if cp <= 0xFFFFu32 {
+                    if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+                        push_hex_u16(mut out, 0xFFFDu16)
+                    } else {
+                        push_hex_u16(mut out, cp.to_u16())
+                    }
+                } else if cp <= 0x10_FFFFu32 {
+                    let u = cp - 0x1_0000u32
+                    let hi = (0xD800u32 + (u >> 10u32)).to_u16()
+                    let lo = (0xDC00u32 + (u & 0x3FFu32)).to_u16()
+                    push_hex_u16(mut out, hi)
+                    push_hex_u16(mut out, lo)
+                } else {
+                    push_hex_u16(mut out, 0xFFFDu16)
+                }
+            }
+            push_ascii_str(mut out, ">\n")
+        }
+        push_ascii_str(mut out, "endbfchar\n")
+        pos += chunk
+    }
+    push_ascii_str(mut out, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "sfnt.subset TTF composite closure, instancing, fsType gates, CFF1/CFF2, and ToUnicode" {
+    let lim = Limits.default()
+    let .Ok(ttf) = test_build_var_ttf(0u16) else { assert false; return }
+    let .Ok(face) = Face.parse_default(ttf.view_of()) else { assert false; return }
+
+    // Subsetting only composite 'B' (gid 2) must pull in component 'A' (gid 1) + .notdef (0), dropping 'C' (3).
+    let .Ok(res) = subset_for_text(face, ttf.view_of(), "B", SubsetOptions.default(), lim) else { assert false; return }
+    assert res.tag_prefix.len() == 6u64
+    assert res.new_to_old.len() == 3u64
+    assert res.remap_gid(0u16) is .Some(0u16)
+    assert res.remap_gid(1u16) is .Some(1u16)
+    assert res.remap_gid(2u16) is .Some(2u16)
+    assert res.remap_gid(3u16) is .None
+    let .Ok(sf) = Face.parse_default(res.sfnt.view_of()) else { assert false; return }
+    assert sf.verify_checksums(res.sfnt.view_of()) is .Ok(_)
+    let .Ok(orig_b) = glyf_outline_norm(face, ttf.view_of(), 2u16, [], lim) else { assert false; return }
+    let .Ok(sub_b) = glyf_outline_norm(sf, res.sfnt.view_of(), 2u16, [], lim) else { assert false; return }
+    assert orig_b == sub_b
+
+    // Subsetting 'B' at wght=700 flattens composite (only 2 glyphs: 0 and B!) and strips fvar/gvar.
+    let opts_v = SubsetOptions { axes: [AxisCoord { tag: AXIS_WGHT, value: 700.0 }] }
+    let .Ok(res_v) = subset_for_text(face, ttf.view_of(), "B", opts_v, lim) else { assert false; return }
+    assert res_v.was_instanced && res_v.new_to_old.len() == 2u64
+    let .Ok(sfv) = Face.parse_default(res_v.sfnt.view_of()) else { assert false; return }
+    assert sfv.verify_checksums(res_v.sfnt.view_of()) is .Ok(_)
+    assert !sfv.has_fvar && !sfv.has_gvar
+    let .Ok(sub_bv) = glyf_outline_norm(sfv, res_v.sfnt.view_of(), 1u16, [], lim) else { assert false; return }
+    assert geom.approx_eq(sub_bv.bounds.x + sub_bv.bounds.w, 550.0, 1.0e-6)
+
+    // Distinct variation instances over the same glyph set get distinct subset tags and hmtx advances.
+    let .Ok(ra400) = subset_for_text(face, ttf.view_of(), "A", SubsetOptions { axes: [AxisCoord { tag: AXIS_WGHT, value: 400.0 }] }, lim) else { assert false; return }
+    let .Ok(ra550) = subset_for_text(face, ttf.view_of(), "A", SubsetOptions { axes: [AxisCoord { tag: AXIS_WGHT, value: 550.0 }] }, lim) else { assert false; return }
+    let .Ok(ra700) = subset_for_text(face, ttf.view_of(), "A", SubsetOptions { axes: [AxisCoord { tag: AXIS_WGHT, value: 700.0 }] }, lim) else { assert false; return }
+    assert !ra400.was_instanced && ra550.was_instanced && ra700.was_instanced
+    assert ra400.tag_prefix != ra550.tag_prefix && ra550.tag_prefix != ra700.tag_prefix && ra400.tag_prefix != ra700.tag_prefix
+    let .Ok(fa400) = Face.parse_default(ra400.sfnt.view_of()) else { assert false; return }
+    let .Ok(fa700) = Face.parse_default(ra700.sfnt.view_of()) else { assert false; return }
+    let .Ok(hm400) = fa400.h_metric(ra400.sfnt.view_of(), 1u16) else { assert false; return }
+    let .Ok(hm700) = fa700.h_metric(ra700.sfnt.view_of(), 1u16) else { assert false; return }
+    assert hm400.advance_width == 240u16 && hm700.advance_width == 340u16
+    // Static instance metadata (OS/2.usWeightClass, fsSelection, head.macStyle, name) matches each instance.
+    let .Ok(fa550) = Face.parse_default(ra550.sfnt.view_of()) else { assert false; return }
+    assert fa400.weight_class() == 400u16 && fa550.weight_class() == 550u16 && fa700.weight_class() == 700u16
+    assert (fa700.head.mac_style & 0x0001u16) != 0u16
+    let .Some(os2_700) = fa700.os2 else { assert false; return }
+    assert (os2_700.fs_selection & 0x0020u16) != 0u16 && (os2_700.fs_selection & 0x0040u16) == 0u16
+    let .Ok(nm550) = fa550.names(ra550.sfnt.view_of(), lim) else { assert false; return }
+    let .Ok(nm700) = fa700.names(ra700.sfnt.view_of(), lim) else { assert false; return }
+    assert nm550.family == "BleedVar" && nm550.subfamily == "Medium"
+    assert nm700.family == "BleedVar" && nm700.subfamily == "Bold" && nm700.postscript_name == "BleedVar-Bold"
+
+    // fsType enforcement: restricted (0x0002), bitmap-only (0x0200), no-subset (0x0100)
+    let .Ok(t_rest) = test_build_var_ttf(0x0002u16) else { assert false; return }
+    let .Ok(f_rest) = Face.parse_default(t_rest.view_of()) else { assert false; return }
+    assert subset_for_text(f_rest, t_rest.view_of(), "A", SubsetOptions.default(), lim) is .Err(.EmbeddingRestricted)
+
+    let .Ok(t_bmp) = test_build_var_ttf(0x0200u16) else { assert false; return }
+    let .Ok(f_bmp) = Face.parse_default(t_bmp.view_of()) else { assert false; return }
+    assert subset_for_text(f_bmp, t_bmp.view_of(), "A", SubsetOptions.default(), lim) is .Err(.EmbeddingRestricted)
+
+    let .Ok(t_ns) = test_build_var_ttf(0x0100u16) else { assert false; return }
+    let .Ok(f_ns) = Face.parse_default(t_ns.view_of()) else { assert false; return }
+    assert subset_for_text(f_ns, t_ns.view_of(), "A", SubsetOptions.default(), lim) is .Err(.SubsettingForbidden)
+    let .Ok(r_full) = subset_for_text(f_ns, t_ns.view_of(), "A", SubsetOptions { embed_full_if_no_subset: true }, lim) else {
+        assert false; return
+    }
+    assert r_full.embedded_full && !r_full.was_instanced && r_full.tag_prefix.is_empty()
+    assert r_full.new_to_old.len() == 4u64 && r_full.sfnt == t_ns
+    for g in 0u16..4u16 { assert r_full.remap_gid(g) is .Some(ng) && ng == g }
+    let .Ok(ff_ns) = Face.parse_default(r_full.sfnt.view_of()) else { assert false; return }
+    assert ff_ns.has_fvar && ff_ns.has_gvar && ff_ns.tables.len() == f_ns.tables.len()
+    // Non-default variation instance cannot be carried by an unmodified full embedding.
+    assert subset_for_text(f_ns, t_ns.view_of(), "A", SubsetOptions {
+        axes: [AxisCoord { tag: AXIS_WGHT, value: 700.0 }],
+        embed_full_if_no_subset: true,
+    }, lim) is .Err(.SubsettingForbidden)
+
+    // TTC-wrapped no-subsetting face preserves every table (including fvar/gvar) verbatim.
+    let ttc_hdr_len = 16u64
+    let ttc_b = std.bytes.Bytes.with_capacity(ttc_hdr_len + t_ns.len())
+    ttc_b.push_u32_be(TAG_TTCF)
+    ttc_b.push_u16_be(1u16); ttc_b.push_u16_be(0u16)
+    ttc_b.push_u32_be(1u32)
+    ttc_b.push_u32_be(ttc_hdr_len.to_u32())
+    ttc_b.push_bytes(t_ns.view_of())
+    let ttc_nt = f_ns.tables.len()
+    for ti in 0u64..ttc_nt {
+        let off_pos = ttc_hdr_len + 12u64 + ti * 16u64 + 8u64
+        let old_off = std.bytes.load_u32_be(ttc_b.view_of(), off_pos)
+        ttc_b.put_u32_be(off_pos, old_off + ttc_hdr_len.to_u32())
+    }
+    let ttc_v = std.bytes.Bytes.into_vec(move ttc_b)
+    let .Ok(f_ttc) = Face.parse(ttc_v.view_of(), 0u64, lim) else { assert false; return }
+    assert f_ttc.is_collection
+    let .Ok(r_ttc) = subset_for_text(f_ttc, ttc_v.view_of(), "A", SubsetOptions { embed_full_if_no_subset: true }, lim) else {
+        assert false; return
+    }
+    let .Ok(ff_ttc) = Face.parse_default(r_ttc.sfnt.view_of()) else { assert false; return }
+    assert !ff_ttc.is_collection && ff_ttc.has_fvar && ff_ttc.has_gvar
+    assert ff_ttc.tables.len() == f_ns.tables.len()
+    assert ff_ttc.verify_checksums(r_ttc.sfnt.view_of()) is .Ok(_)
+    for ti in 0u64..f_ns.tables.len() {
+        let tr = f_ns.tables[ti]
+        let .Ok((so, se)) = ff_ttc.table_range(r_ttc.sfnt.view_of(), tr.tag) else { assert false; return }
+        assert se - so == tr.length
+        if tr.tag != TAG_HEAD {
+            assert copy_slice(r_ttc.sfnt.view_of(), so, se) == copy_slice(t_ns.view_of(), tr.offset, tr.offset + tr.length)
+        }
+    }
+
+    // CFF1 SFNT subset
+    let .Ok(c1) = test_build_cff1_with_subrs() else { assert false; return }
+    let .Ok(otf) = wrap_bare_cff_as_sfnt(c1.view_of(), [
+        CmapEntry { codepoint: 0x41u32, gid: 1u16 },
+        CmapEntry { codepoint: 0x42u32, gid: 2u16 },
+    ], lim) else { assert false; return }
+    let .Ok(of) = Face.parse_default(otf.view_of()) else { assert false; return }
+    let .Ok(rc) = subset_for_text(of, otf.view_of(), "B", SubsetOptions.default(), lim) else { assert false; return }
+    assert rc.is_cff && !rc.is_cff2 && rc.new_to_old.len() == 2u64 && rc.raw_cff is .Some(_)
+    let .Ok(sof) = Face.parse_default(rc.sfnt.view_of()) else { assert false; return }
+    assert sof.verify_checksums(rc.sfnt.view_of()) is .Ok(_)
+    assert sof.glyph_id(rc.sfnt.view_of(), 0x42u32) == 1u16
+    assert !rc.is_cid_cff
+    let .Ok(rc_cid) = subset_for_text(of, otf.view_of(), "B", SubsetOptions { force_cid_cff: true }, lim) else { assert false; return }
+    assert rc_cid.is_cff && !rc_cid.is_cff2 && rc_cid.is_cid_cff
+    let .Some(rc_raw) = rc_cid.raw_cff.clone() else { assert false; return }
+    let .Ok(rc_cf) = parse_cff(rc_raw.view_of(), lim) else { assert false; return }
+    assert rc_cf.is_identity_cid(rc_raw.view_of())
+
+    // No-subsetting name-keyed CFF1 preserves exact bytes standalone, rejects force_cid_cff rewrite.
+    let otf_ns = otf.clone()
+    let .Some(os2_r) = of.find_table(TAG_OS2) else { assert false; return }
+    otf_ns[os2_r.offset + 8u64] = 0x01u8
+    otf_ns[os2_r.offset + 9u64] = 0x00u8
+    let .Ok(of_ns) = Face.parse_default(otf_ns.view_of()) else { assert false; return }
+    let .Ok(rc_full) = subset_for_text(of_ns, otf_ns.view_of(), "B", SubsetOptions { embed_full_if_no_subset: true }, lim) else {
+        assert false; return
+    }
+    assert rc_full.embedded_full && !rc_full.is_cid_cff && rc_full.sfnt == otf_ns
+    let .Some(rc_full_cff) = rc_full.raw_cff.clone() else { assert false; return }
+    assert rc_full_cff == c1
+    assert subset_for_text(of_ns, otf_ns.view_of(), "B", SubsetOptions {
+        embed_full_if_no_subset: true, force_cid_cff: true,
+    }, lim) is .Err(.SubsettingForbidden)
+
+    // ToUnicode CMap: 105 entries -> chunks of 100 and 5, plus surrogate pair & ligature
+    let tu: Vec<ToUnicodeEntry> = []
+    for i in 1u64..104u64 {
+        tu.push(ToUnicodeEntry { new_gid: i.to_u16(), scalars: [0x40u32 + i.to_u32()] })
+    }
+    tu.push(ToUnicodeEntry { new_gid: 104u16, scalars: [0x66u32, 0x69u32] }) // "fi"
+    tu.push(ToUnicodeEntry { new_gid: 105u16, scalars: [0x1F600u32] })       // U+1F600 -> D83D DE00
+    let cmap_bytes = build_to_unicode_cmap(tu.view_of())
+    let cmap_str = std.text.from_utf8_lossy(cmap_bytes.view_of())
+    assert cmap_str.contains("100 beginbfchar")
+    assert cmap_str.contains("5 beginbfchar")
+    assert cmap_str.contains("<0068> <00660069>")
+    assert cmap_str.contains("<0069> <D83DDE00>")
+}

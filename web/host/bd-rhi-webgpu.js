@@ -110,7 +110,7 @@ const tf = (b, dim = "2d", st = "float") => ({ b, dim, st });
 // PK 0..11 are 100% unchanged from BDGP v1.
 const PK_SPEC = [
   [1, 0,   0, [], -1, 0, 0],                                                         // 0: PK_SHAPE
-  [1, 16,  0, [], -1, 1, 0],                                                         // 1: PK_TRIS
+  [1, 16,  1, [], -1, 1, 0],                                                         // 1: PK_TRIS
   [1, 160, 1, [tf(1), tf(3)], 2, 0, 0],                                              // 2: PK_TEX
   [1, 0,   0, [], -1, 0, 0],                                                         // 3: PK_BG
   [1, 0,   0, [], -1, 0, 0],                                                         // 4: PK_GRID

@@ -1,0 +1,1424 @@
+/// Wave 5 (`W5.12a`) sans-I/O vector & print format engine for `worker_codecs_core`:
+/// - `OP_CODECS_VECFMT_INSPECT` (`0x0003_0401`)
+/// - `OP_CODECS_VECFMT_IMPORT` (`0x0003_0402`)
+/// - `OP_CODECS_VECFMT_EXPORT` (`0x0003_0403`)
+/// - `OP_CODECS_VECFMT_PREFLIGHT` (`0x0003_0404`)
+///
+/// Wires `pkg/vecfmt` for PDF 1.4–2.0 & PDF/X-1a/3/4/4p (`"beta"`), `.ai`/`.ait`,
+/// sandboxed `.eps`/`.ps` L2/3 VM, `.dxf` R12–2018, and SVG 2 / `.svgz`.
+///
+/// Security:
+/// - Passwords enter strictly via one-shot `secret_id: u32` backed by
+///   `vecfmt.SecretVault` (populated via `BDW_FEED_SECRET` or
+///   `CodecsWorker.insert_secret`), consumed and wiped with
+///   `std.mem.volatile_zero` on completion, error, or cancellation.
+/// - Extracted PDF fonts are unconditionally emitted as `display_only`
+///   (`W5_BLOB_KIND_FONT_DISPLAY_ONLY`, `EmbedNever`, B-L5).
+/// - `RED-18`: refuses `rules.json` source names and sanitizes all metadata.
+/// - Zero FFI, strictly iterative, `caps: []`.
+namespace worker_codecs_core
+
+priv const CW5_MAX_DOC_JSON_BYTES: u64 = 134_217_728u64 // 128 MiB
+priv const CW5_MAX_MEM_INPUT_BYTES: u64 = 134_217_728u64 // 128 MiB (EPS/PS/DXF/SVG/SVGZ/legacy AI)
+priv const CW5_MAX_FONT_BYTES: u64 = 67_108_864u64
+priv const CW5_MAX_ICC_BYTES: u64 = 33_554_432u64
+priv const CW5_INLINE_BUDGET_BYTES: u64 = 1_572_864u64 // 1.5 MiB
+
+// ---------------------------------------------------------------------------
+// Job state structs
+// ---------------------------------------------------------------------------
+
+priv struct CwVecfmtImportState {
+    req: worker_proto.VecfmtReadReq
+    queue: CwEmitQueue
+    done_payload: Option<Vec<u8>> = .None
+}
+
+priv struct CwVecfmtExportState {
+    req: worker_proto.VecfmtExportReq
+    stage: Cw4Stage
+    queue: CwEmitQueue
+    done_payload: Option<Vec<u8>> = .None
+}
+
+priv struct CwVecfmtPreflightState {
+    req: worker_proto.VecfmtPreflightReq
+    stage: Cw4Stage
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: error mapping, secrets, enums, limits, RED-18, delivery
+// ---------------------------------------------------------------------------
+
+priv fn cw5_wipe_secret_id(mut vault: vecfmt.SecretVault, secret_id: u32) {
+    if secret_id == 0u32 { return }
+    if vault.take(secret_id) is .Some(raw) {
+        let b = move raw
+        if !b.is_empty() {
+            let s = b.slice_mut(0u64, b.len())
+            std.mem.volatile_zero(mut s)
+        }
+    }
+}
+
+priv fn cw5_fmt_err_status(e: vecfmt.FormatError) -> u32 {
+    match e {
+        .Io { at: _, kind } => kind.to_worker_status(),
+        .LimitExceeded { .. } | .FuelExhausted { .. } => worker_proto.WORKER_STATUS_TOO_LARGE,
+        .SecretUnavailable { .. } => worker_proto.WORKER_STATUS_NOT_FOUND,
+        .WorkerFault { .. } => worker_proto.WORKER_STATUS_ERR,
+        _ => worker_proto.WORKER_STATUS_BAD_ARG,
+    }
+}
+
+priv fn cw5_emit_fmt_err(job_id: u32, e: vecfmt.FormatError) needs { worker_proto.JobSink } {
+    cw_emit_err(job_id, cw5_fmt_err_status(e), e.code(), e.message())
+}
+
+priv fn cw5_embed_policy(v: u8) -> doc.EmbedPolicy {
+    match v {
+        0u8 => .AllowCopying,
+        1u8 => .EmbedIfUsed,
+        2u8 => .EmbedNever,
+        _ => .NoRestrictions,
+    }
+}
+
+priv fn cw5_pdf_preset(v: u8) -> vecfmt.PdfPreset {
+    match v {
+        0u8 => .Pdf14,
+        1u8 => .Pdf16,
+        3u8 => .Pdf20,
+        4u8 => .PdfX1a2001,
+        5u8 => .PdfX1a2003,
+        6u8 => .PdfX32002,
+        7u8 => .PdfX32003,
+        8u8 => .PdfX4,
+        9u8 => .PdfX4p,
+        _ => .Pdf17,
+    }
+}
+
+priv fn cw5_dxf_version(v: u8) -> vecfmt.DxfVersion {
+    match v {
+        0u8 => .R12,
+        1u8 => .R2000,
+        3u8 => .R2013,
+        _ => .R2010,
+    }
+}
+
+priv fn cw5_layout(v: u8) -> vecfmt.PageLayoutMode {
+    match v { 1u8 => .Pages, 2u8 => .Single, _ => .Frames }
+}
+
+priv fn cw5_box_kind(v: u8) -> vecfmt.PageBoxKind {
+    match v { 0u8 => .Media, 2u8 => .Bleed, 3u8 => .Trim, 4u8 => .Art, _ => .Crop }
+}
+
+priv fn cw5_text_mode(v: u8) -> vecfmt.TextImportMode {
+    match v { 1u8 => .EditableOnly, 2u8 => .Outlines, _ => .EditableWithOutlineFallback }
+}
+
+priv fn cw5_units(v: u8) -> vecfmt.UnitPolicy {
+    match v { 1u8 => .CssPixels96, 2u8 => .Millimeters, 3u8 => .Custom, _ => .KeepPoints }
+}
+
+priv fn cw5_trapped(v: u8) -> vecfmt.PdfTrapped {
+    match v { 1u8 => .True, 2u8 => .Unknown, _ => .False }
+}
+
+priv fn cw5_img_cs(v: u8) -> vecfmt.PdfImageColorSpace {
+    match v {
+        1u8 => .Rgba8,
+        2u8 => .Rgb8,
+        3u8 => .Gray8,
+        4u8 => .Cmyk8,
+        5u8 => .JpegRgb,
+        6u8 => .JpegGray,
+        7u8 => .JpegCmyk,
+        _ => .Auto,
+    }
+}
+
+priv fn cw5_vecfmt_to_u8(f: vecfmt.VecFormat) -> u8 {
+    match f {
+        .Pdf => worker_proto.W5_VECFMT_PDF,
+        .Ai => worker_proto.W5_VECFMT_AI,
+        .Ait => worker_proto.W5_VECFMT_AIT,
+        .Eps => worker_proto.W5_VECFMT_EPS,
+        .Ps => worker_proto.W5_VECFMT_PS,
+        .Dxf => worker_proto.W5_VECFMT_DXF,
+        .Svg => worker_proto.W5_VECFMT_SVG,
+        .Svgz => worker_proto.W5_VECFMT_SVGZ,
+    }
+}
+
+priv fn cw5_import_limits(req: worker_proto.VecfmtReadReq, max_heap: u64) -> vecfmt.ImportLimits {
+    let is_desk = (req.flags & worker_proto.W5_VFR_FLAG_DESKTOP) != 0u32
+    let lim = if is_desk { vecfmt.ImportLimits.desktop() } else { vecfmt.ImportLimits.browser() }
+    if req.max_file_bytes > 0u64 && req.max_file_bytes < lim.max_file_bytes {
+        lim.max_file_bytes = req.max_file_bytes
+    }
+    if max_heap > 0u64 {
+        let half = max_heap / 2u64
+        if half >= 65_536u64 && half < lim.max_assets_total {
+            lim.max_assets_total = half
+        }
+    }
+    if req.max_fuel > 0u64 && req.max_fuel < lim.max_vm_fuel {
+        lim.max_vm_fuel = req.max_fuel
+    }
+    lim
+}
+
+priv fn cw5_ext_lower(name: str) -> str {
+    let n = name.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let ch = name.byte(i)
+        if ch == '/' || ch == '\\' { return "" }
+        if ch == '.' {
+            if i + 1u64 >= n { return "" }
+            return std.text.ascii_lower_str(name[i + 1u64..n].clone())
+        }
+    }
+    ""
+}
+
+priv fn cw5_resolve_format(req: worker_proto.VecfmtReadReq, head: [u8]) -> u8 {
+    if req.format != worker_proto.W5_VECFMT_AUTO { return req.format }
+    let ext = cw5_ext_lower(req.source_name)
+    if ext == "ait" { return worker_proto.W5_VECFMT_AIT }
+    if ext == "ai" { return worker_proto.W5_VECFMT_AI }
+    if ext == "svgz" || vecfmt.is_gzip_magic(head) { return worker_proto.W5_VECFMT_SVGZ }
+    if ext == "svg" { return worker_proto.W5_VECFMT_SVG }
+    if ext == "dxf" { return worker_proto.W5_VECFMT_DXF }
+    if ext == "eps" || ext == "epsf" || vecfmt.is_dos_eps_magic(head) { return worker_proto.W5_VECFMT_EPS }
+    if ext == "ps" { return worker_proto.W5_VECFMT_PS }
+    if head.len() >= 5u64 && head[0u64] == '%' && head[1u64] == 'P' && head[2u64] == 'D' && head[3u64] == 'F' && head[4u64] == '-' {
+        return worker_proto.W5_VECFMT_PDF
+    }
+    if head.len() >= 2u64 && head[0u64] == '%' && head[1u64] == '!' {
+        return worker_proto.W5_VECFMT_EPS
+    }
+    if ext == "pdf" { return worker_proto.W5_VECFMT_PDF }
+    // Peek trimmed leading '<' for SVG.
+    let k = 0u64
+    while k < head.len() && (head[k] == ' ' || head[k] == '\t' || head[k] == '\r' || head[k] == '\n') { k += 1u64 }
+    if k < head.len() && head[k] == '<' { return worker_proto.W5_VECFMT_SVG }
+    worker_proto.W5_VECFMT_AUTO
+}
+
+priv fn cw5_read_head(req: worker_proto.VecfmtReadReq) -> Result<(Vec<u8>, u64), (u32, str, str)>
+    needs { worker_proto.ByteStore }
+{
+    if req.in_file_id == 0u32 {
+        let sz = req.inline_data.len()
+        let take = if sz > 4096u64 { 4096u64 } else { sz }
+        return .Ok((cw_copy_vec(req.inline_data.view_of()[0u64..take]), sz))
+    }
+    let sz = match worker_proto.ByteStore.size(req.in_file_id) {
+        .Ok(n) => n,
+        .Err(ie) => return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "reading input file size")),
+    }
+    let take = if sz > 4096u64 { 4096u64 } else { sz }
+    let buf = Vec.zeroed_u8(take)
+    if take > 0u64 {
+        let sl = buf.slice_mut(0u64, take)
+        if worker_proto.read_exact_at(req.in_file_id, 0u64, mut sl) is .Err(ie) {
+            return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "reading input file header"))
+        }
+    }
+    .Ok((move buf, sz))
+}
+
+priv fn cw5_read_all_input(req: worker_proto.VecfmtReadReq, sz: u64, cap: u64) -> Result<Vec<u8>, (u32, str, str)>
+    needs { worker_proto.ByteStore }
+{
+    if req.in_file_id == 0u32 {
+        if req.inline_data.len() > cap {
+            return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "inline input exceeds limit"))
+        }
+        return .Ok(cw_copy_vec(req.inline_data.view_of()))
+    }
+    cw4_read_file_capped(req.in_file_id, sz, cap)
+}
+
+priv fn cw5_fin_rect(r: geom.Rect) -> geom.Rect {
+    geom.Rect {
+        x: worker_proto.w4_fin_f64(r.x, 0.0),
+        y: worker_proto.w4_fin_f64(r.y, 0.0),
+        w: worker_proto.w4_fin_f64(r.w, 0.0),
+        h: worker_proto.w4_fin_f64(r.h, 0.0),
+    }
+}
+
+priv fn cw5_fin_opt_rect(r: Option<geom.Rect>) -> Option<geom.Rect> {
+    match r { .Some(rr) => .Some(cw5_fin_rect(rr)), .None => .None }
+}
+
+priv fn cw5_clamp_import_issues(src: [doc.ImportIssue]) -> Vec<doc.ImportIssue> {
+    let n = if src.len() > worker_proto.W5_MAX_ISSUES { worker_proto.W5_MAX_ISSUES } else { src.len() }
+    let out: Vec<doc.ImportIssue> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(cw4_sanitize_issue(src[i])) }
+    out
+}
+
+priv fn cw5_clamp_export_issues(src: [doc.ExportIssue]) -> Vec<doc.ExportIssue> {
+    let n = if src.len() > worker_proto.W5_MAX_ISSUES { worker_proto.W5_MAX_ISSUES } else { src.len() }
+    let out: Vec<doc.ExportIssue> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let it = src[i]
+        let an = if it.args.len() > 16u64 { 16u64 } else { it.args.len() }
+        let args: Vec<str> = Vec.with_capacity(an)
+        for j in 0u64..an { args.push(worker_proto.w4_sanitize_text(it.args[j], 256u64)) }
+        let nn = if it.nodes.len() > 64u64 { 64u64 } else { it.nodes.len() }
+        let nodes: Vec<geom.NodeId> = Vec.with_capacity(nn)
+        for j in 0u64..nn { nodes.push(it.nodes[j]) }
+        out.push(doc.ExportIssue {
+            severity: it.severity,
+            code: worker_proto.w4_sanitize_text(it.code, 128u64),
+            args: move args,
+            nodes: move nodes,
+        })
+    }
+    out
+}
+
+priv fn cw5_deliver_bytes(
+    mut q: CwEmitQueue,
+    job_id: u32,
+    mut next_blob_id: u32,
+    out_file_id: u32,
+    blob_kind: u8,
+    move data: Vec<u8>,
+    mut inline_rem: u64,
+) -> Result<worker_proto.W5BlobOut, (u32, str, str)>
+    needs { worker_proto.ByteStore, worker_proto.JobSink }
+{
+    let sha = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    if out_file_id != 0u32 {
+        let n = cw4_write_file_bytes(out_file_id, data.view_of())?
+        return .Ok(worker_proto.W5BlobOut.in_file(out_file_id, n, sha))
+    }
+    if data.len() <= inline_rem && data.len() <= worker_proto.W5_INLINE_DATA_MAX_BYTES {
+        inline_rem -= data.len()
+        return .Ok(worker_proto.W5BlobOut.inline_vec(move data, sha))
+    }
+    match cw4_emit_blob_bytes(mut q, job_id, mut next_blob_id, blob_kind, data.view_of()) {
+        .Ok(e) => .Ok(worker_proto.W5BlobOut.from_blob(move e)),
+        .Err(m) => {
+            let st = if q.last_err_status != 0u32 { q.last_err_status } else { worker_proto.WORKER_STATUS_IO }
+            .Err((st, worker_proto.ERR_WORKER_SINK_FAILED, m))
+        }
+    }
+}
+
+priv fn cw5_finish_queue(
+    job_id: u32,
+    mut q: CwEmitQueue,
+    mut done_payload: Option<Vec<u8>>,
+) -> u32 needs { worker_proto.JobSink } {
+    match cw_eq_drain(mut q, job_id) {
+        .Ok(false) => return worker_proto.BDW_STEP_MORE,
+        .Err(m) => {
+            let st = if q.last_err_status != 0u32 { q.last_err_status } else { worker_proto.WORKER_STATUS_IO }
+            cw_emit_err(job_id, st, worker_proto.ERR_WORKER_SINK_FAILED, m)
+            return worker_proto.BDW_STEP_ERR
+        }
+        .Ok(true) => {}
+    }
+    let .Some(pl) = std.mem.replace(mut done_payload, .None) else { return worker_proto.BDW_STEP_ERR }
+    if worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, pl.view_of()).is_ok_or_bp() {
+        worker_proto.BDW_STEP_DONE
+    } else {
+        worker_proto.BDW_STEP_ERR
+    }
+}
+
+priv fn cw5_export_has_alias(r: worker_proto.VecfmtExportReq) -> bool {
+    let ofid = r.out_file_id
+    let sfid = r.scratch_file_id
+    if ofid != 0u32 && ofid == sfid { return true }
+    if cw4_data_aliases(r.doc_json, ofid, sfid) || cw4_data_aliases(r.output_profile, ofid, sfid)
+        || cw4_data_aliases(r.surfaces_bundle, ofid, sfid) { return true }
+    for i in 0u64..r.fonts.len() { if cw4_data_aliases(r.fonts[i].data, ofid, sfid) { return true } }
+    for i in 0u64..r.images.len() { if cw4_data_aliases(r.images[i].data, ofid, sfid) { return true } }
+    for i in 0u64..r.icc_profiles.len() { if cw4_data_aliases(r.icc_profiles[i].data, ofid, sfid) { return true } }
+    false
+}
+
+priv fn cw5_collect_export_ids(r: worker_proto.VecfmtExportReq, mut ids: Vec<u64>) {
+    cw4_push_data_ids(mut ids, r.doc_json)
+    cw4_push_data_ids(mut ids, r.output_profile)
+    cw4_push_data_ids(mut ids, r.surfaces_bundle)
+    for i in 0u64..r.fonts.len() { cw4_push_data_ids(mut ids, r.fonts[i].data) }
+    for i in 0u64..r.images.len() { cw4_push_data_ids(mut ids, r.images[i].data) }
+    for i in 0u64..r.icc_profiles.len() { cw4_push_data_ids(mut ids, r.icc_profiles[i].data) }
+}
+
+// ---------------------------------------------------------------------------
+// Submit builder
+// ---------------------------------------------------------------------------
+
+priv fn cw5_make_job_kind(op: u32, payload: [u8], max_heap: u64) -> Result<CwJobKind, (str, str)> {
+    match op {
+        worker_proto.OP_CODECS_VECFMT_INSPECT => {
+            let .Ok(req) = worker_proto.decode_vecfmt_read_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed VecfmtReadReq"))
+            }
+            if req.out_doc_file_id != 0u32 && req.out_doc_file_id == req.in_file_id {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "out_doc_file_id aliases in_file_id"))
+            }
+            .Ok(.VecfmtInspect(move req))
+        }
+        worker_proto.OP_CODECS_VECFMT_IMPORT => {
+            let .Ok(req) = worker_proto.decode_vecfmt_read_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed VecfmtReadReq"))
+            }
+            if req.out_doc_file_id != 0u32 && req.out_doc_file_id == req.in_file_id {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "out_doc_file_id aliases in_file_id"))
+            }
+            let clean_name = worker_proto.w4_sanitize_text(req.source_name, 255u64)
+            if codec_psd.is_red18_forbidden_name(clean_name) {
+                return .Err((worker_proto.ERR_VECFMT_RULES_REFUSED, "rules.json cannot be imported (RED-18)"))
+            }
+            .Ok(.VecfmtImport(CwVecfmtImportState {
+                req: move req,
+                queue: CwEmitQueue { max_bytes: cw_pending_cap(max_heap) },
+            }))
+        }
+        worker_proto.OP_CODECS_VECFMT_EXPORT => {
+            let .Ok(req) = worker_proto.decode_vecfmt_export_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed VecfmtExportReq"))
+            }
+            if cw5_export_has_alias(req) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "out_file_id/scratch_file_id aliases an input file_id"))
+            }
+            let ids: Vec<u64> = []
+            cw5_collect_export_ids(req, mut ids)
+            let sfid = req.scratch_file_id
+            let st = Cw4Stage { scratch_file_id: sfid, needed_ids: cw4_sort_dedup(move ids), ram_cap: cw_stage_ram_cap(max_heap) }
+            .Ok(.VecfmtExport(CwVecfmtExportState {
+                req: move req,
+                stage: move st,
+                queue: CwEmitQueue { max_bytes: cw_pending_cap(max_heap) },
+            }))
+        }
+        worker_proto.OP_CODECS_VECFMT_PREFLIGHT => {
+            let .Ok(req) = worker_proto.decode_vecfmt_preflight_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed VecfmtPreflightReq"))
+            }
+            if cw5_export_has_alias(req.export) || cw4_data_aliases(req.pdf_data, req.export.out_file_id, req.export.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases an input file_id"))
+            }
+            let ids: Vec<u64> = []
+            cw4_push_data_ids(mut ids, req.pdf_data)
+            cw5_collect_export_ids(req.export, mut ids)
+            let sfid = req.export.scratch_file_id
+            let st = Cw4Stage { scratch_file_id: sfid, needed_ids: cw4_sort_dedup(move ids), ram_cap: cw_stage_ram_cap(max_heap) }
+            .Ok(.VecfmtPreflight(CwVecfmtPreflightState { req: move req, stage: move st }))
+        }
+        _ => .Err((worker_proto.ERR_WORKER_UNSUPPORTED_OP, "unsupported vecfmt op")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inspect & Import
+// ---------------------------------------------------------------------------
+
+priv fn cw5_to_inspect_res(vi: vecfmt.VecInspect, fmt_override: u8) -> worker_proto.VecfmtInspectRes {
+    let pn = if vi.pages.len() > worker_proto.W5_MAX_PAGES_SUMMARY { worker_proto.W5_MAX_PAGES_SUMMARY } else { vi.pages.len() }
+    let pages: Vec<worker_proto.W5PageBoxWire> = Vec.with_capacity(pn)
+    for i in 0u64..pn {
+        let p = vi.pages[i]
+        pages.push(worker_proto.W5PageBoxWire {
+            page_number: p.page_number,
+            rotate: p.rotate,
+            width: worker_proto.w4_fin_f64(p.width, 0.0),
+            height: worker_proto.w4_fin_f64(p.height, 0.0),
+            media: cw5_fin_rect(p.boxes.media),
+            crop: cw5_fin_opt_rect(p.boxes.crop),
+            bleed: cw5_fin_opt_rect(p.boxes.bleed),
+            trim: cw5_fin_opt_rect(p.boxes.trim),
+            art: cw5_fin_opt_rect(p.boxes.art),
+        })
+    }
+    let sn = if vi.spot_inks.len() > worker_proto.W5_MAX_SPOT_INKS { worker_proto.W5_MAX_SPOT_INKS } else { vi.spot_inks.len() }
+    let spots: Vec<str> = Vec.with_capacity(sn)
+    for i in 0u64..sn { spots.push(vi.spot_inks[i].clone()) }
+    worker_proto.VecfmtInspectRes {
+        format: if fmt_override != 0u8 { fmt_override } else { cw5_vecfmt_to_u8(vi.format) },
+        version: vi.version.clone(),
+        page_count: vi.page_count,
+        encrypted: vi.encrypted,
+        password_required: vi.password_required,
+        encrypt_revision: vi.encrypt_revision,
+        perms_raw: vi.permissions.raw,
+        can_modify: vi.permissions.can_modify,
+        can_copy: vi.permissions.can_copy,
+        repaired: vi.repaired,
+        has_private_stream: vi.has_private_stream,
+        has_pdf_content: vi.has_pdf_content,
+        suggest_desktop: vi.suggest_desktop,
+        estimated_mem_bytes: vi.estimated_mem_bytes,
+        pages: move pages,
+        spot_inks: move spots,
+        issues: cw5_clamp_import_issues(vi.issues.view_of()),
+    }
+}
+
+priv fn cw5_run_inspect(
+    job_id: u32,
+    req: worker_proto.VecfmtReadReq,
+    mut vault: vecfmt.SecretVault,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let sid = req.secret_id
+    defer cw5_wipe_secret_id(mut vault, sid)
+    let (head, sz) = match cw5_read_head(req) {
+        .Ok(v) => v,
+        .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+    }
+    let fmt = cw5_resolve_format(req, head.view_of())
+    let lim = cw5_import_limits(req, max_heap)
+    let mem_cap = cw4_clamp_cap(if lim.max_file_bytes < CW5_MAX_MEM_INPUT_BYTES { lim.max_file_bytes } else { CW5_MAX_MEM_INPUT_BYTES }, max_heap, 2u64)
+    let cred: vecfmt.PdfCredential = if sid != 0u32 { .SecretId(sid) } else { .None }
+    defer cred.wipe()
+
+    let res: worker_proto.VecfmtInspectRes = match fmt {
+        worker_proto.W5_VECFMT_PDF => {
+            let r = if req.in_file_id != 0u32 {
+                vecfmt.inspect_pdf_store(req.in_file_id, lim, mut cred, mut vault)
+            } else {
+                let ms = worker_proto.MemByteStore.new(0u64)
+                defer { let _ = ms.close() }
+                if ms.put_ro(1u32, req.inline_data.view_of()) is .Err(_) {
+                    cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "failed staging inline PDF")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                provide { worker_proto.MemByteStoreLayer(ms) } {
+                    vecfmt.inspect_pdf_store(1u32, lim, mut cred, mut vault)
+                }
+            }
+            match r {
+                .Ok(vi) => cw5_to_inspect_res(vi, worker_proto.W5_VECFMT_PDF),
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_AI | worker_proto.W5_VECFMT_AIT => {
+            let is_tpl = fmt == worker_proto.W5_VECFMT_AIT || (req.flags & worker_proto.W5_VFR_FLAG_IS_TEMPLATE) != 0u32
+            let ck = match vecfmt.detect_ai_container(head.view_of()) {
+                .Ok(k) => k,
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+            let r = if ck is .LegacyPs {
+                let bs = match cw5_read_all_input(req, sz, mem_cap) {
+                    .Ok(v) => move v,
+                    .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+                }
+                vecfmt.inspect_ai_bytes(bs.view_of(), is_tpl, lim)
+            } else if req.in_file_id != 0u32 {
+                vecfmt.inspect_ai_store(req.in_file_id, is_tpl, lim, mut cred, mut vault)
+            } else {
+                let ms = worker_proto.MemByteStore.new(0u64)
+                defer { let _ = ms.close() }
+                if ms.put_ro(1u32, req.inline_data.view_of()) is .Err(_) {
+                    cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "failed staging inline AI")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                provide { worker_proto.MemByteStoreLayer(ms) } {
+                    vecfmt.inspect_ai_store(1u32, is_tpl, lim, mut cred, mut vault)
+                }
+            }
+            match r {
+                .Ok(ai) => worker_proto.VecfmtInspectRes {
+                    format: if is_tpl { worker_proto.W5_VECFMT_AIT } else { worker_proto.W5_VECFMT_AI },
+                    version: if !ai.file_format.is_empty() { ai.file_format } else { ai.version },
+                    page_count: ai.page_count,
+                    has_private_stream: ai.has_private_data,
+                    has_pdf_content: !ai.is_no_pdf_stub && (ai.container is .PdfWrapped),
+                    is_no_pdf_stub: ai.is_no_pdf_stub,
+                    is_template: ai.is_template,
+                    suggest_desktop: ai.suggest_desktop,
+                    estimated_mem_bytes: std.u64.saturating_add(sz, ai.private_bytes),
+                    issues: cw5_clamp_import_issues(ai.issues.view_of()),
+                },
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_EPS | worker_proto.W5_VECFMT_PS => {
+            let bs = match cw5_read_all_input(req, sz, mem_cap) {
+                .Ok(v) => move v,
+                .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+            }
+            match vecfmt.inspect_ps_bytes(bs.view_of(), lim) {
+                .Ok(vi) => cw5_to_inspect_res(vi, fmt),
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_DXF => {
+            if vecfmt.detect_dxf_framing(head.view_of()) is .Err(e) {
+                cw5_emit_fmt_err(job_id, e)
+                return worker_proto.BDW_STEP_ERR
+            }
+            worker_proto.VecfmtInspectRes {
+                format: worker_proto.W5_VECFMT_DXF,
+                version: "dxf",
+                page_count: 1u32,
+                estimated_mem_bytes: std.u64.saturating_mul(sz, 4u64),
+                suggest_desktop: !lim.is_desktop && sz > 33_554_432u64,
+            }
+        }
+        worker_proto.W5_VECFMT_SVG | worker_proto.W5_VECFMT_SVGZ => {
+            let is_gz = fmt == worker_proto.W5_VECFMT_SVGZ || vecfmt.is_gzip_magic(head.view_of())
+            worker_proto.VecfmtInspectRes {
+                format: if is_gz { worker_proto.W5_VECFMT_SVGZ } else { worker_proto.W5_VECFMT_SVG },
+                version: if is_gz { "svgz" } else { "svg" },
+                page_count: 1u32,
+                estimated_mem_bytes: std.u64.saturating_mul(sz, if is_gz { 8u64 } else { 4u64 }),
+                suggest_desktop: !lim.is_desktop && sz > 16_777_216u64,
+            }
+        }
+        _ => {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VECFMT_UNKNOWN_FORMAT, "unrecognized vector/print format")
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+    let .Ok(enc) = worker_proto.encode_vecfmt_inspect_res(res) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "inspect response exceeds frame limit")
+        return worker_proto.BDW_STEP_ERR
+    }
+    if worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of()).is_ok_or_bp() {
+        worker_proto.BDW_STEP_DONE
+    } else {
+        worker_proto.BDW_STEP_ERR
+    }
+}
+
+priv fn cw5_step_import(
+    job_id: u32,
+    mut ist: CwVecfmtImportState,
+    mut vault: vecfmt.SecretVault,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if ist.done_payload is .Some(_) {
+        return cw5_finish_queue(job_id, mut ist.queue, mut ist.done_payload)
+    }
+    let sid = ist.req.secret_id
+    defer cw5_wipe_secret_id(mut vault, sid)
+    let (head, sz) = match cw5_read_head(ist.req) {
+        .Ok(v) => v,
+        .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+    }
+    let fmt = cw5_resolve_format(ist.req, head.view_of())
+    let lim = cw5_import_limits(ist.req, max_heap)
+    let mem_cap = cw4_clamp_cap(if lim.max_file_bytes < CW5_MAX_MEM_INPUT_BYTES { lim.max_file_bytes } else { CW5_MAX_MEM_INPUT_BYTES }, max_heap, 2u64)
+    let dname = if !ist.req.doc_name.trim().is_empty() { ist.req.doc_name.clone() } else { "Imported" }
+    let sname = worker_proto.w4_sanitize_text(ist.req.source_name, 255u64)
+    let peer = if ist.req.peer_id == 0u64 { 1u64 } else { ist.req.peer_id }
+    let cred: vecfmt.PdfCredential = if sid != 0u32 { .SecretId(sid) } else { .None }
+    defer cred.wipe()
+
+    let used_priv = false
+    let used_fb = false
+    let is_stub = false
+    let is_tpl = false
+    let was_gz = false
+    let blk_scr = 0u32
+    let blk_ext = 0u32
+
+    let vir: vecfmt.VecImportResult = match fmt {
+        worker_proto.W5_VECFMT_PDF => {
+            let opts = vecfmt.PdfImportOptions {
+                pages: ist.req.pages.clone(),
+                layout: cw5_layout(ist.req.layout),
+                box_kind: cw5_box_kind(ist.req.box_kind),
+                text_mode: cw5_text_mode(ist.req.text_mode),
+                units: cw5_units(ist.req.units),
+                custom_scale: ist.req.custom_scale,
+                skip_invisible_text: (ist.req.flags & worker_proto.W5_VFR_FLAG_SKIP_INVISIBLE_TEXT) != 0u32,
+                doc_name: dname,
+                source_name: sname,
+                peer_id: peer,
+                limits: lim,
+                secret_id: if sid != 0u32 { .Some(sid) } else { .None },
+            }
+            let r = if ist.req.in_file_id != 0u32 {
+                vecfmt.import_pdf_store(ist.req.in_file_id, opts, mut cred, mut vault)
+            } else {
+                let ms = worker_proto.MemByteStore.new(0u64)
+                defer { let _ = ms.close() }
+                if ms.put_ro(1u32, ist.req.inline_data.view_of()) is .Err(_) {
+                    cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "failed staging inline PDF")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                provide { worker_proto.MemByteStoreLayer(ms) } {
+                    vecfmt.import_pdf_store(1u32, opts, mut cred, mut vault)
+                }
+            }
+            match r { .Ok(v) => move v, .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR } }
+        }
+        worker_proto.W5_VECFMT_AI | worker_proto.W5_VECFMT_AIT => {
+            let tpl = fmt == worker_proto.W5_VECFMT_AIT || (ist.req.flags & worker_proto.W5_VFR_FLAG_IS_TEMPLATE) != 0u32
+            let opts = vecfmt.AiImportOptions {
+                is_template: tpl,
+                prefer_private_data: (ist.req.flags & worker_proto.W5_VFR_FLAG_PREFER_PRIVATE_DATA) != 0u32,
+                doc_name: dname,
+                source_name: sname,
+                peer_id: peer,
+                units: cw5_units(ist.req.units),
+                custom_scale: ist.req.custom_scale,
+                text_mode: cw5_text_mode(ist.req.text_mode),
+                limits: lim,
+                secret_id: if sid != 0u32 { .Some(sid) } else { .None },
+            }
+            let r = if ist.req.in_file_id != 0u32 {
+                vecfmt.import_ai_store(ist.req.in_file_id, opts, mut cred, mut vault)
+            } else {
+                let ms = worker_proto.MemByteStore.new(0u64)
+                defer { let _ = ms.close() }
+                if ms.put_ro(1u32, ist.req.inline_data.view_of()) is .Err(_) {
+                    cw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "failed staging inline AI")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                provide { worker_proto.MemByteStoreLayer(ms) } {
+                    vecfmt.import_ai_store(1u32, opts, mut cred, mut vault)
+                }
+            }
+            match r {
+                .Ok(ar) => {
+                    used_priv = ar.used_private_stream
+                    used_fb = ar.used_pdf_fallback
+                    is_stub = ar.is_no_pdf_stub
+                    is_tpl = ar.is_template
+                    move ar.result
+                }
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_EPS | worker_proto.W5_VECFMT_PS => {
+            let bs = match cw5_read_all_input(ist.req, sz, mem_cap) {
+                .Ok(v) => move v,
+                .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+            }
+            let opts = vecfmt.PsImportOptions {
+                doc_name: dname,
+                source_name: sname,
+                peer_id: peer,
+                units: cw5_units(ist.req.units),
+                custom_scale: ist.req.custom_scale,
+                limits: lim,
+                max_fuel: ist.req.max_fuel,
+                max_heap_bytes: if max_heap > 0u64 { max_heap / 2u64 } else { 0u64 },
+                allow_ai_fast_path: (ist.req.flags & worker_proto.W5_VFR_FLAG_ALLOW_AI_FAST_PATH) != 0u32,
+            }
+            match vecfmt.import_ps_bytes(bs.view_of(), opts) {
+                .Ok(v) => move v,
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_DXF => {
+            let bs = match cw5_read_all_input(ist.req, sz, mem_cap) {
+                .Ok(v) => move v,
+                .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+            }
+            let opts = vecfmt.DxfImportOptions {
+                doc_name: dname,
+                source_name: sname,
+                peer_id: peer,
+                insunits_override: ist.req.dxf_insunits_override,
+                scale: if ist.req.custom_scale > 0.0 { ist.req.custom_scale } else { 1.0 },
+                raw_units: (ist.req.flags & worker_proto.W5_VFR_FLAG_DXF_RAW_UNITS) != 0u32,
+                dark_background: (ist.req.flags & worker_proto.W5_VFR_FLAG_DXF_DARK_BG) != 0u32,
+                default_stroke_pt: if ist.req.dxf_default_stroke_pt > 0.0 { ist.req.dxf_default_stroke_pt } else { 0.75 },
+                limits: lim,
+            }
+            match vecfmt.import_dxf_bytes(bs.view_of(), opts) {
+                .Ok(dr) => move dr.result,
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_SVG | worker_proto.W5_VECFMT_SVGZ => {
+            let bs = match cw5_read_all_input(ist.req, sz, mem_cap) {
+                .Ok(v) => move v,
+                .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+            }
+            let opts = vecfmt.SvgExtImportOptions {
+                doc_name: dname,
+                source_name: sname,
+                peer_id: peer,
+                max_svg_bytes: cw4_clamp_cap(67_108_864u64, max_heap, 2u64),
+                prefers_dark: (ist.req.flags & worker_proto.W5_VFR_FLAG_SVG_PREFERS_DARK) != 0u32,
+                limits: lim,
+            }
+            match vecfmt.import_svg_ext_bytes(bs.view_of(), opts) {
+                .Ok(sr) => {
+                    was_gz = sr.was_gzip
+                    blk_scr = sr.blocked_scripts
+                    blk_ext = sr.blocked_external_refs
+                    move sr.result
+                }
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        _ => {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VECFMT_UNKNOWN_FORMAT, "unrecognized vector/print format")
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+
+    let next_bid = 1u32
+    let inline_rem = CW5_INLINE_BUDGET_BYTES
+    let doc_bytes = std.bytes.of_str(doc.encode_doc(vir.doc))
+    let doc_out = match cw5_deliver_bytes(mut ist.queue, job_id, mut next_bid, ist.req.out_doc_file_id, worker_proto.W5_BLOB_KIND_DOC_JSON, move doc_bytes, mut inline_rem) {
+        .Ok(o) => move o,
+        .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+    }
+    let assets_w: Vec<worker_proto.W5ImportedAssetWire> = []
+    for i in 0u64..vir.assets.len() {
+        if assets_w.len() >= worker_proto.W5_MAX_ASSETS { break }
+        let a = vir.assets[i]
+        let anm = worker_proto.w4_sanitize_filename(a.name, 255u64)
+        if codec_psd.is_red18_forbidden_name(anm) { continue }
+        let bo = match cw5_deliver_bytes(mut ist.queue, job_id, mut next_bid, 0u32, worker_proto.W5_BLOB_KIND_ASSET, a.bytes.clone(), mut inline_rem) {
+            .Ok(o) => move o,
+            .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        }
+        assets_w.push(worker_proto.W5ImportedAssetWire { hash: a.hash.clone(), name: anm, ext: a.ext.clone(), mime: a.mime.clone(), data: move bo })
+    }
+    let icc_w: Vec<worker_proto.W5ImportedAssetWire> = []
+    for i in 0u64..vir.icc_profiles.len() {
+        if icc_w.len() >= worker_proto.W5_MAX_ASSETS { break }
+        let a = vir.icc_profiles[i]
+        let anm = worker_proto.w4_sanitize_filename(a.name, 255u64)
+        if codec_psd.is_red18_forbidden_name(anm) { continue }
+        let bo = match cw5_deliver_bytes(mut ist.queue, job_id, mut next_bid, 0u32, worker_proto.W4_BLOB_KIND_ICC, a.bytes.clone(), mut inline_rem) {
+            .Ok(o) => move o,
+            .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        }
+        icc_w.push(worker_proto.W5ImportedAssetWire { hash: a.hash.clone(), name: anm, ext: a.ext.clone(), mime: a.mime.clone(), data: move bo })
+    }
+    let fonts_w: Vec<worker_proto.W5ImportedFontWire> = []
+    for i in 0u64..vir.fonts.len() {
+        if fonts_w.len() >= worker_proto.W5_MAX_ASSETS { break }
+        let f = vir.fonts[i]
+        let bo = match cw5_deliver_bytes(mut ist.queue, job_id, mut next_bid, 0u32, worker_proto.W5_BLOB_KIND_FONT_DISPLAY_ONLY, f.bytes.clone(), mut inline_rem) {
+            .Ok(o) => move o,
+            .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        }
+        fonts_w.push(worker_proto.W5ImportedFontWire {
+            hash: f.hash.clone(),
+            family: f.family.clone(),
+            ps_name: f.ps_name.clone(),
+            weight: f.weight,
+            italic: f.italic,
+            is_subset: f.is_subset,
+            mime: f.mime.clone(),
+            data: move bo,
+        })
+    }
+    let role: u8 = match vir.auth_role { .None => 0u8, .User => 1u8, .Owner => 2u8 }
+    let res = worker_proto.VecfmtImportRes {
+        format: fmt,
+        node_count: vir.node_count,
+        page_count: vir.page_count,
+        peak_bytes: vir.peak_bytes,
+        auth_role: role,
+        repaired: vir.repaired,
+        suggest_desktop: vir.suggest_desktop,
+        used_private_stream: used_priv,
+        used_pdf_fallback: used_fb,
+        is_no_pdf_stub: is_stub,
+        is_template: is_tpl,
+        was_gzip: was_gz,
+        blocked_scripts: blk_scr,
+        blocked_external_refs: blk_ext,
+        doc_json: move doc_out,
+        assets: move assets_w,
+        icc_profiles: move icc_w,
+        fonts: move fonts_w,
+        issues: cw5_clamp_import_issues(vir.issues.view_of()),
+    }
+    let .Ok(enc) = worker_proto.encode_vecfmt_import_res(res) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "import response exceeds frame limit")
+        return worker_proto.BDW_STEP_ERR
+    }
+    ist.done_payload = .Some(move enc)
+    cw5_finish_queue(job_id, mut ist.queue, mut ist.done_payload)
+}
+
+// ---------------------------------------------------------------------------
+// Export & Preflight
+// ---------------------------------------------------------------------------
+
+priv fn cw5_load_export_inputs(
+    r: worker_proto.VecfmtExportReq,
+    srcs: CwWriteSources,
+    max_heap: u64,
+) -> Result<(doc.Doc, vecfmt.PdfExportOptions, vecfmt.PdfExportAssets), (u32, str, str)>
+    needs { worker_proto.ByteStore }
+{
+    let is_desk = (r.flags & worker_proto.W5_VFE_FLAG_DESKTOP) != 0u32
+    let dj = cw4_read_data_ref(r.doc_json, srcs, cw4_clamp_cap(CW5_MAX_DOC_JSON_BYTES, max_heap, 2u64))?
+    let .Ok(txt) = (try std.text.from_utf8_slice(dj.view_of())) else {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "doc_json is not valid UTF-8"))
+    }
+    let dlim = if is_desk { doc.DecodeLimits.desktop() } else { doc.DecodeLimits.web() }
+    let d = match doc.decode_doc_with_limits(txt, dlim) {
+        .Ok(v) => { v.rebuild_tree(); move v }
+        .Err(m) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, m)),
+    }
+    let icc_cap = cw4_clamp_cap(CW5_MAX_ICC_BYTES, max_heap, 4u64)
+    let font_cap = cw4_clamp_cap(CW5_MAX_FONT_BYTES, max_heap, 2u64)
+    let img_cap = cw4_clamp_cap(CW5_MAX_MEM_INPUT_BYTES, max_heap, 2u64)
+    let op_ep = cw5_embed_policy(r.output_profile_embed_policy)
+    let op_bytes = if !(op_ep is .EmbedNever) {
+        cw4_read_data_ref(r.output_profile, srcs, icc_cap)?
+    } else { [] }
+    let preset = cw5_pdf_preset(r.pdf_preset)
+    let op_ref: Option<vecfmt.PdfOutputProfileRef> = if preset.is_x4p() && !op_bytes.is_empty() && !r.output_profile_ref_url.is_empty() {
+        let nm = if !r.output_profile_ref_name.is_empty() { r.output_profile_ref_name.clone() } else { r.output_condition_id.clone() }
+        match vecfmt.PdfOutputProfileRef.from_icc_bytes(nm, r.output_profile_ref_url, op_bytes.view_of()) {
+            .Ok(pr) => .Some(move pr),
+            .Err(m) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, "pdf.output_profile_ref_invalid", m)),
+        }
+    } else { .None }
+
+    let fonts: Vec<vecfmt.PdfFontAsset> = Vec.with_capacity(r.fonts.len())
+    for i in 0u64..r.fonts.len() {
+        let f = r.fonts[i]
+        let ep = cw5_embed_policy(f.embed_policy)
+        let bs = cw4_read_data_ref(f.data, srcs, font_cap)?
+        fonts.push(vecfmt.PdfFontAsset {
+            family: f.family.clone(),
+            ps_name: f.ps_name.clone(),
+            weight: f.weight,
+            italic: f.italic,
+            face_index: f.face_index.to_u64(),
+            display_only: f.display_only || (ep is .EmbedNever),
+            provenance: if f.display_only { .ExtractedFromDoc } else { .UnknownLicense },
+            embed_policy: if f.display_only { .EmbedNever } else { ep },
+            bytes: move bs,
+        })
+    }
+    let images: Vec<vecfmt.PdfImageAsset> = Vec.with_capacity(r.images.len())
+    for i in 0u64..r.images.len() {
+        let im = r.images[i]
+        let ep = cw5_embed_policy(im.embed_policy)
+        let bs = if ep is .EmbedNever { [] } else { cw4_read_data_ref(im.data, srcs, img_cap)? }
+        images.push(vecfmt.PdfImageAsset {
+            hash: im.hash.clone(),
+            mime: im.mime.clone(),
+            width: im.width,
+            height: im.height,
+            color_space: cw5_img_cs(im.color_space),
+            icc_hash: im.icc_hash.clone(),
+            embed_policy: ep,
+            bytes: move bs,
+        })
+    }
+    let iccs: Vec<vecfmt.PdfIccAsset> = Vec.with_capacity(r.icc_profiles.len())
+    for i in 0u64..r.icc_profiles.len() {
+        let ic = r.icc_profiles[i]
+        let ep = cw5_embed_policy(ic.embed_policy)
+        if ep is .EmbedNever { continue }
+        let bs = cw4_read_data_ref(ic.data, srcs, icc_cap)?
+        iccs.push(vecfmt.PdfIccAsset { hash: ic.hash.clone(), name: ic.name.clone(), embed_policy: ep, bytes: move bs })
+    }
+    let fl = if r.flate_level > 9u8 { 9u8 } else { r.flate_level }
+    let opts = vecfmt.PdfExportOptions {
+        preset,
+        bleed_pt: geom.Insets { top: r.bleed_pt[0u64], right: r.bleed_pt[1u64], bottom: r.bleed_pt[2u64], left: r.bleed_pt[3u64] },
+        slug_pt: geom.Insets { top: r.slug_pt[0u64], right: r.slug_pt[1u64], bottom: r.slug_pt[2u64], left: r.slug_pt[3u64] },
+        use_doc_bleed: (r.flags & worker_proto.W5_VFE_FLAG_USE_DOC_BLEED) != 0u32,
+        emit_trim_box: (r.flags & worker_proto.W5_VFE_FLAG_EMIT_TRIM_BOX) != 0u32,
+        emit_crop_box: (r.flags & worker_proto.W5_VFE_FLAG_EMIT_CROP_BOX) != 0u32,
+        marks: vecfmt.PrinterMarks {
+            crop: (r.marks_flags & worker_proto.W5_MARK_CROP) != 0u8,
+            bleed: (r.marks_flags & worker_proto.W5_MARK_BLEED) != 0u8,
+            registration: (r.marks_flags & worker_proto.W5_MARK_REGISTRATION) != 0u8,
+            color_bars: (r.marks_flags & worker_proto.W5_MARK_COLOR_BARS) != 0u8,
+            page_info: (r.marks_flags & worker_proto.W5_MARK_PAGE_INFO) != 0u8,
+            weight_pt: r.marks_weight_pt,
+            offset_pt: r.marks_offset_pt,
+            length_pt: r.marks_length_pt,
+        },
+        output_condition_id: r.output_condition_id.clone(),
+        output_condition: r.output_condition.clone(),
+        output_info: r.output_info.clone(),
+        registry_name: if r.registry_name.is_empty() { "http://www.color.org" } else { r.registry_name.clone() },
+        icc_profile_hash: r.icc_profile_hash.clone(),
+        output_profile_bytes: move op_bytes,
+        output_profile_embed_policy: op_ep,
+        output_profile_ref: move op_ref,
+        convert_to_cmyk: (r.flags & worker_proto.W5_VFE_FLAG_CONVERT_CMYK) != 0u32,
+        strict_x1a_reject_rgb: (r.flags & worker_proto.W5_VFE_FLAG_STRICT_X1A_RGB) != 0u32,
+        preserve_spot: (r.flags & worker_proto.W5_VFE_FLAG_PRESERVE_SPOT) != 0u32,
+        preserve_overprint: (r.flags & worker_proto.W5_VFE_FLAG_PRESERVE_OVERPRINT) != 0u32,
+        include_layers: (r.flags & worker_proto.W5_VFE_FLAG_INCLUDE_LAYERS) != 0u32,
+        outline_text: (r.flags & worker_proto.W5_VFE_FLAG_OUTLINE_TEXT) != 0u32,
+        outline_restricted_fonts: (r.flags & worker_proto.W5_VFE_FLAG_OUTLINE_RESTRICTED) != 0u32,
+        allow_flatten: (r.flags & worker_proto.W5_VFE_FLAG_ALLOW_FLATTEN) != 0u32,
+        flatten_dpi: if r.flatten_dpi == 0u32 { 300u32 } else { r.flatten_dpi },
+        line_art_dpi: if r.line_art_dpi == 0u32 { 600u32 } else { r.line_art_dpi },
+        compress_streams: (r.flags & worker_proto.W5_VFE_FLAG_COMPRESS) != 0u32,
+        flate_level: fl,
+        trapped: cw5_trapped(r.trapped),
+        title: r.title.clone(),
+        author: r.author.clone(),
+        subject: r.subject.clone(),
+        creation_date: r.creation_date.clone(),
+        mod_date: r.mod_date.clone(),
+        min_image_dpi_error: r.min_image_dpi_error,
+        min_image_dpi_warn: r.min_image_dpi_warn,
+        optimal_image_dpi: r.optimal_image_dpi,
+        min_stroke_pt: r.min_stroke_pt,
+        max_tac_pct: r.max_tac_pct,
+        warn_missing_bleed: (r.flags & worker_proto.W5_VFE_FLAG_WARN_MISSING_BLEED) != 0u32,
+        run_preflight: (r.flags & worker_proto.W5_VFE_FLAG_RUN_PREFLIGHT) != 0u32,
+    }
+    let sb = cw4_read_data_ref(r.surfaces_bundle, srcs, img_cap)?
+    let ps_opt: Option<photo.PhotoStore> = if !sb.is_empty() {
+        let st = photo.PhotoStore.new()
+        let blim = if is_desk { codec.BleedLimits.stream_native() } else { codec.BleedLimits.in_mem_web() }
+        blim.max_archive_bytes = std.num.min(blim.max_archive_bytes, img_cap)
+        if max_heap > 0u64 {
+            blim.max_staged_ram_bytes = std.num.min(blim.max_staged_ram_bytes, cw4_clamp_cap(blim.max_staged_ram_bytes, max_heap, 2u64))
+        }
+        if codec.import_surfaces_bundle_with_limits(sb.view_of(), mut d, mut st, blim) is .Err(m) {
+            st.release_all()
+            return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, m))
+        }
+        .Some(move st)
+    } else { .None }
+    let assets = vecfmt.PdfExportAssets { fonts: move fonts, images: move images, icc_profiles: move iccs, photo_store: move ps_opt }
+    .Ok((move d, move opts, move assets))
+}
+
+/// Resolves page-oriented export targets on an owned scratch `d`: keeps each
+/// visible top-level frame-like child as its own page, and groups any loose
+/// visible top-level layers on the same page together onto one page.
+priv fn cw5_resolve_page_targets(mut d: doc.Doc, raw_ids: [geom.NodeId]) -> Vec<geom.NodeId> {
+    let srcs: Vec<geom.NodeId> = if !raw_ids.is_empty() {
+        let v: Vec<geom.NodeId> = Vec.with_capacity(raw_ids.len())
+        for i in 0u64..raw_ids.len() { v.push(raw_ids[i]) }
+        v
+    } else {
+        d.pages.clone()
+    }
+    let out: Vec<geom.NodeId> = []
+    for i in 0u64..srcs.len() {
+        let id = srcs[i]
+        let .Some(ni) = d.idx_of(id) else { continue }
+        if d.nodes[ni].deleted { continue }
+        if !(d.nodes[ni].kind is .Page) {
+            out.push(id)
+            continue
+        }
+        let frames: Vec<geom.NodeId> = []
+        let loose: Vec<geom.NodeId> = []
+        let kids = d.nodes[ni].children.clone()
+        for k in 0u64..kids.len() {
+            let .Some(ci) = d.idx_of(kids[k]) else { continue }
+            let cn = d.nodes[ci]
+            if cn.deleted || !cn.visible || (cn.kind is .Slice) { continue }
+            if cn.kind.is_frame_like() { frames.push(cn.id) } else { loose.push(cn.id) }
+        }
+        if !frames.is_empty() && !loose.is_empty() {
+            for k in 0u64..frames.len() { out.push(frames[k]) }
+            let pname = "${d.nodes[ni].name} (layers)"
+            let sp = d.add_page(pname)
+            for k in 0u64..loose.len() {
+                let _ = d.reparent(loose[k], sp, .None, false)
+            }
+            out.push(sp)
+        } else if !frames.is_empty() {
+            for k in 0u64..frames.len() { out.push(frames[k]) }
+        } else if !loose.is_empty() || !raw_ids.is_empty() {
+            out.push(id)
+        }
+    }
+    if !raw_ids.is_empty() && out.is_empty() { return srcs }
+    out
+}
+
+priv fn cw5_release_export_assets(mut assets: vecfmt.PdfExportAssets) {
+    if std.mem.replace(mut assets.photo_store, .None) is .Some(ps) {
+        ps.release_all()
+    }
+}
+
+priv fn cw5_step_export(
+    job_id: u32,
+    mut es: CwVecfmtExportState,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if es.done_payload is .Some(_) {
+        return cw5_finish_queue(job_id, mut es.queue, mut es.done_payload)
+    }
+    match cw4_stage_step(mut es.stage, job_id) {
+        .Ok(false) => return worker_proto.BDW_STEP_NEED_SCRATCH,
+        .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        .Ok(true) => {}
+    }
+    let recs = std.mem.replace(mut es.stage.recs, [])
+    es.stage.rec_idx.clear()
+    es.stage.ram_bytes = 0u64
+    let srcs = cw_make_write_sources(es.req.scratch_file_id, [], [], move recs)
+    let (d, opts, assets) = match cw5_load_export_inputs(es.req, srcs, max_heap) {
+        .Ok(v) => v,
+        .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+    }
+    let fmt = es.req.format
+    let resolved_ids = if fmt == worker_proto.W5_VECFMT_SVGZ {
+        es.req.target_ids.clone()
+    } else {
+        cw5_resolve_page_targets(mut d, es.req.target_ids.view_of())
+    }
+    let ids = resolved_ids.view_of()
+    defer cw5_release_export_assets(mut assets)
+    let stability = "stable"
+    let mime = "application/octet-stream"
+    let page_count = 1u32
+    let f_clusters = 0u32
+    let f_tiles = 0u32
+    let emb_fonts = 0u32
+    let out_txt = 0u32
+    let ent_cnt = 0u32
+    let sug_desk = false
+    let issues: Vec<doc.ExportIssue> = []
+    let bytes: Vec<u8> = match fmt {
+        worker_proto.W5_VECFMT_PDF => {
+            match vecfmt.export_pdf_doc(d, ids, opts, assets) {
+                .Ok(r) => {
+                    stability = r.stability
+                    mime = "application/pdf"
+                    page_count = r.page_count
+                    f_clusters = r.flattened_clusters
+                    f_tiles = r.flattened_tiles
+                    emb_fonts = r.embedded_fonts
+                    out_txt = r.outlined_text_nodes
+                    sug_desk = r.suggest_desktop
+                    issues = move r.issues
+                    move r.bytes
+                }
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_AI | worker_proto.W5_VECFMT_AIT => {
+            let aopts = vecfmt.AiExportOptions {
+                preset: opts.preset,
+                include_layers: opts.include_layers,
+                preserve_spot: opts.preserve_spot,
+                preserve_overprint: opts.preserve_overprint,
+                convert_to_cmyk: opts.convert_to_cmyk,
+                outline_text: opts.outline_text,
+                outline_restricted_fonts: opts.outline_restricted_fonts,
+                allow_flatten: opts.allow_flatten,
+                flatten_dpi: opts.flatten_dpi,
+                line_art_dpi: opts.line_art_dpi,
+                bleed_pt: opts.bleed_pt,
+                use_doc_bleed: opts.use_doc_bleed,
+                compress_streams: opts.compress_streams,
+                flate_level: opts.flate_level,
+                title: opts.title,
+                author: opts.author,
+                creation_date: opts.creation_date,
+                is_template: fmt == worker_proto.W5_VECFMT_AIT,
+            }
+            match vecfmt.export_ai_doc(d, ids, aopts, assets) {
+                .Ok(r) => {
+                    mime = "application/postscript"
+                    page_count = r.page_count
+                    sug_desk = r.suggest_desktop
+                    issues = move r.issues
+                    move r.bytes
+                }
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_EPS => {
+            let eopts = vecfmt.EpsExportOptions {
+                convert_to_cmyk: opts.convert_to_cmyk,
+                preserve_spot: opts.preserve_spot,
+                preserve_overprint: opts.preserve_overprint,
+                outline_text: opts.outline_text,
+                allow_flatten: opts.allow_flatten,
+                flatten_dpi: opts.flatten_dpi,
+                line_art_dpi: opts.line_art_dpi,
+                flate_level: opts.flate_level,
+                title: opts.title,
+                creation_date: opts.creation_date,
+            }
+            match vecfmt.export_eps_doc(d, ids, eopts, assets) {
+                .Ok(r) => {
+                    mime = "application/postscript"
+                    f_clusters = r.flattened_clusters
+                    f_tiles = r.flattened_tiles
+                    out_txt = r.outlined_text_nodes
+                    sug_desk = r.suggest_desktop
+                    issues = move r.issues
+                    move r.bytes
+                }
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_DXF => {
+            let dopts = vecfmt.DxfExportOptions {
+                version: cw5_dxf_version(es.req.dxf_version),
+                insunits: es.req.dxf_insunits,
+                scale: if es.req.dxf_scale > 0.0 { es.req.dxf_scale } else { 1.0 },
+                flatten_tol: if es.req.dxf_flatten_tol > 0.0 { es.req.dxf_flatten_tol } else { 0.25 },
+                include_truecolor: (es.req.flags & worker_proto.W5_VFE_FLAG_DXF_TRUECOLOR) != 0u32,
+                precision: if es.req.dxf_precision > 12u32 { 12u32 } else { es.req.dxf_precision },
+            }
+            match vecfmt.export_dxf_doc(d, ids, dopts) {
+                .Ok(r) => {
+                    mime = "image/vnd.dxf"
+                    ent_cnt = r.entity_count
+                    issues = move r.issues
+                    move r.bytes
+                }
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        worker_proto.W5_VECFMT_SVGZ => {
+            let fl = if es.req.flate_level > 9u8 { 9u8 } else { es.req.flate_level }
+            match vecfmt.export_svgz_doc(d, ids, fl, assets) {
+                .Ok(r) => { mime = "image/svg+xml"; issues = move r.issues; move r.bytes }
+                .Err(e) => { cw5_emit_fmt_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+        }
+        _ => {
+            cw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VECFMT_UNKNOWN_FORMAT, "unsupported vecfmt export format")
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+    let next_bid = 1u32
+    let inline_rem = CW5_INLINE_BUDGET_BYTES
+    let bo = match cw5_deliver_bytes(mut es.queue, job_id, mut next_bid, es.req.out_file_id, worker_proto.W5_BLOB_KIND_EXPORT_BYTES, move bytes, mut inline_rem) {
+        .Ok(o) => move o,
+        .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+    }
+    let res = worker_proto.VecfmtExportRes {
+        format: fmt,
+        pdf_preset: es.req.pdf_preset,
+        stability,
+        mime,
+        page_count,
+        flattened_clusters: f_clusters,
+        flattened_tiles: f_tiles,
+        embedded_fonts: emb_fonts,
+        outlined_text_nodes: out_txt,
+        entity_count: ent_cnt,
+        suggest_desktop: sug_desk,
+        out: move bo,
+        issues: cw5_clamp_export_issues(issues.view_of()),
+    }
+    let .Ok(enc) = worker_proto.encode_vecfmt_export_res(res) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "export response exceeds frame limit")
+        return worker_proto.BDW_STEP_ERR
+    }
+    es.done_payload = .Some(move enc)
+    cw5_finish_queue(job_id, mut es.queue, mut es.done_payload)
+}
+
+priv fn cw5_step_preflight(
+    job_id: u32,
+    mut ps: CwVecfmtPreflightState,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    match cw4_stage_step(mut ps.stage, job_id) {
+        .Ok(false) => return worker_proto.BDW_STEP_NEED_SCRATCH,
+        .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        .Ok(true) => {}
+    }
+    let recs = std.mem.replace(mut ps.stage.recs, [])
+    ps.stage.rec_idx.clear()
+    ps.stage.ram_bytes = 0u64
+    let srcs = cw_make_write_sources(ps.req.export.scratch_file_id, [], [], move recs)
+    let preset = cw5_pdf_preset(ps.req.export.pdf_preset)
+    let rep = if ps.req.mode == worker_proto.W5_PREFLIGHT_MODE_PDF_BYTES {
+        let bs = match cw4_read_data_ref(ps.req.pdf_data, srcs, cw4_clamp_cap(CW5_MAX_MEM_INPUT_BYTES, max_heap, 2u64)) {
+            .Ok(v) => move v,
+            .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        }
+        vecfmt.preflight_pdf_bytes(bs.view_of(), preset)
+    } else {
+        let (d, opts, assets) = match cw5_load_export_inputs(ps.req.export, srcs, max_heap) {
+            .Ok(v) => v,
+            .Err((st, c, m)) => { cw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        }
+        let pf_ids = cw5_resolve_page_targets(mut d, ps.req.export.target_ids.view_of())
+        let pr = vecfmt.preflight_pdf_doc(d, pf_ids.view_of(), opts, assets)
+        cw5_release_export_assets(mut assets)
+        pr
+    }
+    let res = worker_proto.VecfmtPreflightRes {
+        pdf_preset: ps.req.export.pdf_preset,
+        stability: rep.stability,
+        ok: rep.ok,
+        error_count: rep.error_count,
+        warning_count: rep.warning_count,
+        info_count: rep.info_count,
+        issues: cw5_clamp_export_issues(rep.issues.view_of()),
+    }
+    let .Ok(enc) = worker_proto.encode_vecfmt_preflight_res(res) else {
+        cw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "preflight response exceeds frame limit")
+        return worker_proto.BDW_STEP_ERR
+    }
+    if worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of()).is_ok_or_bp() {
+        worker_proto.BDW_STEP_DONE
+    } else {
+        worker_proto.BDW_STEP_ERR
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn cw5_test_done(evts: [CwTestEvt], job_id: u32) -> Option<Vec<u8>> {
+    for i in 0u64..evts.len() {
+        if evts[i].job_id == job_id && evts[i].kind == worker_proto.BDW_EMIT_DONE {
+            return .Some(evts[i].payload.clone())
+        }
+    }
+    .None
+}
+
+test "worker_codecs_core.w5_vecfmt: PDF/AI/AIT/EPS/DXF/SVGZ RT, preflight beta, PS fuel stop, secret_id one-shot & RED-18" {
+    let bs = worker_proto.MemByteStore.new(0u64)
+    let sh = std.hot.box_new<CwTestSink>(CwTestSink {})
+    defer { let _ = bs.close(); let _ = std.hot.try_box_drop<CwTestSink>(sh) }
+    let wk = CodecsWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: 268_435_456u64 })
+    defer wk.wipe_secrets()
+
+    let d = doc.Doc.new("cw5", "Card", 1u64)
+    let fr = doc.Node.new(geom.NodeId.none(), .Frame, "Card")
+    fr.w = 120.0; fr.h = 80.0
+    let fid = d.add_node(d.pages[0u64], move fr)
+    let rn = doc.Node.new(geom.NodeId.none(), .Rect, "Box")
+    rn.x = 10.0; rn.y = 10.0; rn.w = 50.0; rn.h = 30.0
+    rn.fills.push(doc.Paint.solid(geom.Color { r: 0.2f32, g: 0.5f32, b: 0.8f32, a: 1.0f32 }))
+    let _ = d.add_node(fid, move rn)
+    let dj = std.bytes.of_str(doc.encode_doc(d))
+
+    provide { worker_proto.MemByteStoreLayer(bs), CwTestSinkLayer(sh) } {
+        // 1. Export + inspect + import across PDF 1.7, AI, AIT, EPS, DXF, SVGZ.
+        let fmts: [(u8, str); 6] = [
+            (worker_proto.W5_VECFMT_PDF, "card.pdf"),
+            (worker_proto.W5_VECFMT_AI, "card.ai"),
+            (worker_proto.W5_VECFMT_AIT, "card.ait"),
+            (worker_proto.W5_VECFMT_EPS, "card.eps"),
+            (worker_proto.W5_VECFMT_DXF, "card.dxf"),
+            (worker_proto.W5_VECFMT_SVGZ, "card.svgz"),
+        ]
+        let jid = 100u32
+        for i in 0u64..fmts.len {
+            let (ft, nm) = fmts[i]
+            let ereq = worker_proto.VecfmtExportReq {
+                format: ft,
+                pdf_preset: worker_proto.W5_PDF_17,
+                target_ids: [fid],
+                doc_json: worker_proto.W4DataRef.inline_vec(dj.clone()),
+            }
+            let .Ok(eb) = worker_proto.encode_vecfmt_export_req(ereq) else { assert false; return }
+            assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_EXPORT, 0u32, eb.view_of()) == worker_proto.WORKER_STATUS_OK
+            assert wk.step(jid, 500u32) == worker_proto.BDW_STEP_DONE
+            let .Some(edp) = cw5_test_done(cw_test_take_events(sh).view_of(), jid) else { assert false; return }
+            let .Ok(eres) = worker_proto.decode_vecfmt_export_res(edp.view_of()) else { assert false; return }
+            assert eres.out.delivery == worker_proto.W5_DELIV_INLINE && !eres.out.inline_bytes.is_empty()
+            let out_b = eres.out.inline_bytes.clone()
+            jid += 1u32
+
+            let file_id = (10u64 + i).to_u32()
+            assert bs.put_ro(file_id, out_b.view_of()) is .Ok(())
+            let rreq = worker_proto.VecfmtReadReq { format: ft, in_file_id: file_id, source_name: nm.clone() }
+            let .Ok(rb) = worker_proto.encode_vecfmt_read_req(rreq) else { assert false; return }
+            assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_INSPECT, 0u32, rb.view_of()) == worker_proto.WORKER_STATUS_OK
+            assert wk.step(jid, 500u32) == worker_proto.BDW_STEP_DONE
+            let .Some(idp) = cw5_test_done(cw_test_take_events(sh).view_of(), jid) else { assert false; return }
+            let .Ok(ires) = worker_proto.decode_vecfmt_inspect_res(idp.view_of()) else { assert false; return }
+            assert ires.format == ft && ires.page_count >= 1u32
+            jid += 1u32
+
+            assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_IMPORT, 0u32, rb.view_of()) == worker_proto.WORKER_STATUS_OK
+            assert wk.step(jid, 500u32) == worker_proto.BDW_STEP_DONE
+            let .Some(mdp) = cw5_test_done(cw_test_take_events(sh).view_of(), jid) else { assert false; return }
+            let .Ok(mres) = worker_proto.decode_vecfmt_import_res(mdp.view_of()) else { assert false; return }
+            assert mres.format == ft && mres.doc_json.byte_len > 10u64
+            if ft == worker_proto.W5_VECFMT_AIT { assert mres.is_template }
+            if ft == worker_proto.W5_VECFMT_SVGZ { assert mres.was_gzip }
+            jid += 1u32
+        }
+
+        // 2. PDF/X-4 preflight reports stability "beta" and flags missing output intent.
+        let pfr = worker_proto.VecfmtPreflightReq {
+            mode: worker_proto.W5_PREFLIGHT_MODE_DOC,
+            export: worker_proto.VecfmtExportReq {
+                format: worker_proto.W5_VECFMT_PDF,
+                pdf_preset: worker_proto.W5_PDF_X4,
+                target_ids: [fid],
+                doc_json: worker_proto.W4DataRef.inline_vec(dj.clone()),
+            },
+        }
+        let .Ok(pfb) = worker_proto.encode_vecfmt_preflight_req(pfr) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_PREFLIGHT, 0u32, pfb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(jid, 500u32) == worker_proto.BDW_STEP_DONE
+        let .Some(pfdp) = cw5_test_done(cw_test_take_events(sh).view_of(), jid) else { assert false; return }
+        let .Ok(pfres) = worker_proto.decode_vecfmt_preflight_res(pfdp.view_of()) else { assert false; return }
+        assert pfres.stability == "beta" && !pfres.ok && pfres.error_count >= 1u32
+        jid += 1u32
+
+        // 3. Sandboxed PS infinite loop stops on fuel cap.
+        let ps_loop = std.bytes.of_str("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n{} loop\n")
+        let lreq = worker_proto.VecfmtReadReq {
+            format: worker_proto.W5_VECFMT_EPS, source_name: "loop.eps",
+            max_fuel: 5_000u64, inline_data: move ps_loop,
+        }
+        let .Ok(lb) = worker_proto.encode_vecfmt_read_req(lreq) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_IMPORT, 0u32, lb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(jid, 500u32) == worker_proto.BDW_STEP_ERR
+        let lev = cw_test_take_events(sh)
+        assert lev.len() == 1u64
+        let lerr = worker_proto.parse_worker_err_or_plain(0u32, lev[0u64].payload.view_of())
+        assert lerr.status == worker_proto.WORKER_STATUS_TOO_LARGE && (lerr.code == "limit.too_large" || lerr.code == "limit.fuel_exhausted")
+        jid += 1u32
+
+        // 4. BDW_FEED_SECRET is one-shot (consumed/wiped even on unencrypted PDF) and wiped on cancel.
+        let sf = std.bytes.Bytes.with_capacity(16u64)
+        sf.push_u32_le(77u32)
+        sf.push_str("s3cr3t-pw")
+        let sfv = std.bytes.Bytes.into_vec(move sf)
+        assert wk.feed(0u32, worker_proto.BDW_FEED_SECRET, sfv.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.secret_count() == 1u64
+        let sreq = worker_proto.VecfmtReadReq { format: worker_proto.W5_VECFMT_PDF, in_file_id: 10u32, secret_id: 77u32, source_name: "card.pdf" }
+        let .Ok(srb) = worker_proto.encode_vecfmt_read_req(sreq) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_INSPECT, 0u32, srb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(jid, 500u32) == worker_proto.BDW_STEP_DONE
+        assert wk.secret_count() == 0u64
+        let _ = cw_test_take_events(sh)
+        jid += 1u32
+
+        assert wk.feed(0u32, worker_proto.BDW_FEED_SECRET, sfv.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_IMPORT, 0u32, srb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.cancel(jid) == worker_proto.WORKER_STATUS_OK
+        assert wk.secret_count() == 0u64
+        let sfs = sfv.slice_mut(0u64, sfv.len())
+        std.mem.volatile_zero(mut sfs)
+        jid += 1u32
+
+        // 5. RED-18 rules.json refusal & alias rejection.
+        let r18 = worker_proto.VecfmtReadReq { format: worker_proto.W5_VECFMT_SVG, in_file_id: 10u32, source_name: "rules.json" }
+        let .Ok(r18b) = worker_proto.encode_vecfmt_read_req(r18) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_IMPORT, 0u32, r18b.view_of()) == worker_proto.WORKER_STATUS_BAD_ARG
+        jid += 1u32
+        let al = worker_proto.VecfmtReadReq { format: worker_proto.W5_VECFMT_PDF, in_file_id: 10u32, out_doc_file_id: 10u32, source_name: "card.pdf" }
+        let .Ok(alb) = worker_proto.encode_vecfmt_read_req(al) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_CODECS_VECFMT_IMPORT, 0u32, alb.view_of()) == worker_proto.WORKER_STATUS_BAD_ARG
+    }
+}

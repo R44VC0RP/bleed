@@ -1,0 +1,2031 @@
+/// Sandboxed, deterministic, strictly iterative PostScript Level 2/3 virtual
+/// machine and `.eps`/`.ps` importer (W5.11, B-M53).
+///
+/// - Zero capabilities (`caps: []`): no filesystem, network, OS clock, or
+///   external entropy (deterministic Park-Miller PRNG).
+/// - Zero recursion: explicit operand, dictionary, execution, graphics-state,
+///   and `save`/`restore` undo-log stacks; iterative procedure scanner.
+/// - Hard caps on instruction `fuel` (`{} loop` terminates deterministically
+///   with `FormatError.FuelExhausted`!), heap bytes, stack depths, path verbs,
+///   nodes, images, and pages. `stopped` NEVER catches hard limit errors.
+namespace vecfmt
+
+pub const PS_ACC_NONE: u8 = 0u8
+pub const PS_ACC_EXEC: u8 = 1u8
+pub const PS_ACC_READ: u8 = 2u8
+pub const PS_ACC_FULL: u8 = 3u8
+
+pub const PS_MAX_OP_STACK: u64 = 4_096u64
+pub const PS_MAX_DICT_STACK: u64 = 64u64
+pub const PS_MAX_EXEC_STACK: u64 = 512u64
+pub const PS_MAX_GSTATE_STACK: u64 = 128u64
+pub const PS_MAX_SAVE_DEPTH: u32 = 16u32
+pub const PS_DEFAULT_MAX_HEAP: u64 = 67_108_864u64      // 64 MiB (browser)
+pub const PS_DESKTOP_MAX_HEAP: u64 = 268_435_456u64     // 256 MiB (desktop)
+priv const PSV_MAX_DEBUG_SINK: u64 = 4_096u64
+priv const PSV_MAX_STR_LEN: u64 = 16_777_216u64
+priv const PSV_MAX_ARR_LEN: u64 = 65_535u64
+priv const PSV_MAX_DICT_LEN: u64 = 65_535u64
+priv const PSV_MAX_PROC_NEST: u64 = 256u64
+priv const PSV_MAX_STREAMS: u64 = 1_024u64
+priv const PSV_MAX_UNDO: u64 = 262_144u64
+priv const PSV_MAX_GSTATES: u64 = 1_024u64
+priv const PSV_MAX_NAMES: u64 = 131_072u64
+priv const PSV_FRAME_GAP: f64 = 40.0
+
+/// Options for importing `.eps` / `.ps` via `import_ps_bytes`.
+@derive(Eq, Show)
+pub struct PsImportOptions {
+    pub doc_name: str = "Imported EPS"
+    pub source_name: str = ""
+    pub peer_id: u64 = 1u64
+    pub units: UnitPolicy = .KeepPoints
+    pub custom_scale: f64 = 1.0
+    pub limits: ImportLimits = ImportLimits {}
+    /// Instruction fuel cap (`0` uses `limits.max_vm_fuel`).
+    pub max_fuel: u64 = 0u64
+    /// Heap allocation cap in bytes (`0` uses 64 MiB browser / 256 MiB desktop).
+    pub max_heap_bytes: u64 = 0u64
+    /// When `true`, tries the native `.ai` stream shortcut on AI-procset EPS
+    /// files, falling back to the full PS VM on unknown custom operators.
+    pub allow_ai_fast_path: bool = true
+}
+
+/// Compact PostScript value (<= 24 B, `Copy`).
+@derive(Copy, Eq, Show)
+pub enum PsVal {
+    Null
+    Mark
+    Bool(bool)
+    Int(i64)
+    Real(f64)
+    Name { id: u32, exec: bool }
+    Op(u16)
+    Str { id: u32, off: u32, len: u32, exec: bool, access: u8 }
+    Arr { id: u32, off: u32, len: u32, exec: bool, packed: bool, access: u8 }
+    Dict { id: u32, access: u8 }
+    Stream { id: u32 }
+    Save(u32)
+    FontId(u32)
+    GStateId(u32)
+}
+
+pub fn PsVal.is_exec(v: PsVal) -> bool {
+    match v {
+        .Name { exec, .. } => exec,
+        .Op(_) => true,
+        .Str { exec, .. } => exec,
+        .Arr { exec, .. } => exec,
+        _ => false,
+    }
+}
+
+pub fn PsVal.as_f64(v: PsVal) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64()),
+        .Real(r) => if std.f64.is_finite(r) { .Some(r) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn PsVal.as_i64(v: PsVal) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        _ => .None,
+    }
+}
+
+/// Internal VM error: `Hard` (resource limits) is NEVER caught by `stopped`.
+@derive(Eq, Show)
+pub enum PsErr {
+    Hard(FormatError)
+    Soft { name: str, msg: str }
+    Stop
+    Quit
+}
+
+@inline
+priv fn psv_soft(name: str, msg: str) -> PsErr {
+    .Soft { name: name.clone(), msg: msg.clone() }
+}
+
+@inline
+priv fn psv_limit(limit: str, observed: u64, max: u64, is_desktop: bool) -> PsErr {
+    .Hard(.LimitExceeded { limit: limit.clone(), observed, max, suggest_desktop: !is_desktop })
+}
+
+priv struct PsStrObj {
+    pub bytes: Vec<u8>
+    pub is_global: bool
+}
+
+priv struct PsArrObj {
+    pub items: Vec<PsVal>
+    pub is_global: bool
+}
+
+@derive(Copy)
+priv struct PsDictEntry {
+    pub key: PsVal
+    pub val: PsVal
+}
+
+priv struct PsDictObj {
+    pub entries: Vec<PsDictEntry> = []
+    pub name_idx: Map<u32, u64> = Map.new()
+    pub max_len: u32 = 16u32
+    pub is_global: bool = false
+}
+
+priv struct PsStreamObj {
+    pub is_source: bool = false
+    pub is_null_sink: bool = false
+    pub reusable: bool = false
+    pub closed: bool = false
+    pub materialized: bool = true
+    pub lazy_parent: Option<u32> = .None
+    pub lazy_filter: str = ""
+    pub lazy_eod_count: u64 = 0u64
+    pub lazy_eod_str: Vec<u8> = []
+    pub lazy_early_change: u8 = 1u8
+    pub lazy_depth: u32 = 0u32
+    pub data: Vec<u8> = []
+    pub pos: u64 = 0u64
+}
+
+priv enum PsUndo {
+    DictSet { dict_id: u32, key: PsVal, prev: Option<PsVal> }
+    ArrSet { arr_id: u32, idx: u32, prev: PsVal }
+    StrSet { str_id: u32, idx: u32, prev: u8 }
+}
+
+@derive(Eq, Show)
+priv enum PsColorSpace {
+    DeviceGray
+    DeviceRGB
+    DeviceCMYK
+    CieA
+    CieAbc
+    CieDef
+    CieDefg
+    Separation { name: str, alt: u8, tint_proc: PsVal } // alt: 0=Gray, 1=RGB, 2=CMYK
+    DeviceN { names: Vec<str>, alt: u8, tint_proc: PsVal }
+    Indexed { base: u8, hival: u32, lookup: Vec<u8> }
+    Pattern
+}
+
+@derive(Eq, Show)
+priv struct PsGState {
+    pub ctm: geom.Affine = geom.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+    pub path: doc.VectorData = doc.VectorData {}
+    pub cur_pt: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+    pub subpath_start: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+    pub has_cur_pt: bool = false
+    pub clip_path: Option<doc.VectorData> = .None
+    pub clip_bbox: geom.Rect = geom.Rect { x: 0.0, y: 0.0, w: 612.0, h: 792.0 }
+    pub cs: PsColorSpace = .DeviceGray
+    pub color_rgba: geom.Color = geom.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub color_val: Option<doc.ColorValue> = .None
+    pub color_comps: Vec<f64> = [0.0]
+    pub overprint: bool = false
+    pub stroke_adjust: bool = false
+    pub smoothness: f64 = 0.02
+    pub line_width: f64 = 1.0
+    pub cap: doc.StrokeCap = .None
+    pub join: doc.StrokeJoin = .Miter
+    pub miter_limit: f64 = 10.0
+    pub dash: Vec<f64> = []
+    pub dash_off: f64 = 0.0
+    pub flatness: f64 = 1.0
+    pub font_dict: u32 = 0u32
+    pub font_name: str = "Helvetica"
+    pub font_matrix: geom.Affine = geom.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+    pub font_size: f64 = 1.0
+    pub is_type3: bool = false
+}
+
+priv struct PsSaveMark {
+    pub id: u32
+    pub undo_len: u64
+    pub gs_len: u64
+    pub saved_gs: PsGState
+    pub packing: bool
+}
+
+priv struct PsImageJob {
+    pub w: u32
+    pub h: u32
+    pub bpc: u32
+    pub ncomp: u32
+    pub is_mask: bool
+    pub polarity: bool
+    pub img_mat: geom.Affine
+    pub ctm: geom.Affine
+    pub expected: u64
+    pub buf: Vec<u8>
+    pub proc: PsVal
+    pub waiting_result: bool
+    pub calls: u32
+}
+
+priv enum PsExecFrame {
+    ScanSource
+    ScanStream { stream_id: u32 }
+    ScanStr { id: u32, pos: u32, end: u32 }
+    Proc { id: u32, pos: u32, end: u32 }
+    RunVal(PsVal)
+    Loop { proc: PsVal }
+    Repeat { rem: u64, proc: PsVal }
+    ForInt { cur: i64, inc: i64, lim: i64, proc: PsVal }
+    ForReal { cur: f64, inc: f64, lim: f64, proc: PsVal }
+    ForallArr { id: u32, pos: u32, end: u32, proc: PsVal }
+    ForallStr { id: u32, pos: u32, end: u32, proc: PsVal }
+    ForallDict { entries: Vec<(PsVal, PsVal)>, pos: u64, proc: PsVal }
+    PathForall {
+        verbs: Vec<u8>,
+        pts: Vec<geom.Pt>,
+        vi: u64,
+        pi: u64,
+        inv: geom.Affine,
+        move_p: PsVal,
+        line_p: PsVal,
+        curve_p: PsVal,
+        close_p: PsVal,
+    }
+    Stopped
+    FinishTint { alt: u8, spot_name: str, tint: f64 }
+    KShow { bytes: Vec<u8>, pos: u64, proc: PsVal }
+    Type3Step {
+        saved_gs: PsGState,
+        bytes: Vec<u8>,
+        pos: u64,
+        font_dict: u32,
+        build_proc: PsVal,
+        is_build_glyph: bool,
+        in_glyph: bool,
+        ax: f64,
+        ay: f64,
+        origin_user: geom.Pt,
+    }
+    ImagePull(PsImageJob)
+}
+
+/// The sandboxed PostScript Level 2/3 VM state.
+pub struct PsVm {
+    priv src: Vec<u8>
+    priv src_pos: u64
+    priv op_stack: Vec<PsVal>
+    priv dict_stack: Vec<u32>
+    priv exec_stack: Vec<PsExecFrame>
+    priv gs: PsGState
+    priv gs_stack: Vec<PsGState>
+    priv saved_gstates: Vec<PsGState>
+    priv saves: Vec<PsSaveMark>
+    priv undo: Vec<PsUndo>
+    priv next_save_id: u32
+    priv names: Vec<str>
+    priv name_map: Map<str, u32>
+    priv op_names: Vec<str>
+    priv strings: Vec<PsStrObj>
+    priv arrays: Vec<PsArrObj>
+    priv dicts: Vec<PsDictObj>
+    priv streams: Vec<PsStreamObj>
+    priv sys_dict: u32
+    priv global_dict: u32
+    priv user_dict: u32
+    priv font_dir: u32
+    priv resources: Map<str, PsVal>
+    priv is_global: bool
+    priv packing: bool
+    priv rng_state: u32
+    priv fuel_used: u64
+    priv fuel_max: u64
+    priv heap_bytes: u64
+    priv heap_max: u64
+    priv debug_sink: Vec<u8>
+    priv type3_depth: u32
+    priv type3_wx: f64
+    priv type3_wy: f64
+    priv last_error_name: str
+    priv limits: ImportLimits
+    priv scale: f64
+    priv page_bbox: geom.Rect
+    priv default_ctm: geom.Affine
+    priv doc: doc.Doc
+    priv doc_ext: doc.DocExt
+    priv page_id: geom.NodeId
+    priv cur_frame_id: geom.NodeId
+    priv cur_frame_has_art: bool
+    priv page_count: u32
+    priv next_frame_x: f64
+    priv node_count: u32
+    priv verb_count: u64
+    priv assets: Vec<codec.ImportedAsset>
+    priv asset_hashes: Map<str, bool>
+    priv assets_bytes: u64
+    priv spot_by_name: Map<str, u32>
+    priv next_spot_id: u32
+    priv report: codec.ImportReportBuilder
+    priv custom_colors: Vec<DscCustomColor>
+    priv has_explicit_bbox: bool
+    priv art_bounds: geom.Rect
+}
+
+priv fn psv_charge_fuel(mut vm: PsVm, cost: u64) -> Result<(), PsErr> {
+    let next = std.u64.saturating_add(vm.fuel_used, cost)
+    if next > vm.fuel_max {
+        vm.fuel_used = vm.fuel_max
+        return .Err(.Hard(.FuelExhausted { ops: vm.fuel_max, suggest_desktop: !vm.limits.is_desktop }))
+    }
+    vm.fuel_used = next
+    .Ok(())
+}
+
+@inline
+priv fn psv_charge_bytes(mut vm: PsVm, bytes: u64) -> Result<(), PsErr> {
+    psv_charge_fuel(mut vm, std.u64.saturating_add(1u64, bytes / 64u64))
+}
+
+priv fn psv_charge_heap(mut vm: PsVm, bytes: u64) -> Result<(), PsErr> {
+    let next = std.u64.saturating_add(vm.heap_bytes, bytes)
+    if next > vm.heap_max {
+        return .Err(psv_limit("max_ps_heap", next, vm.heap_max, vm.limits.is_desktop))
+    }
+    vm.heap_bytes = next
+    .Ok(())
+}
+
+priv fn psv_refund_heap(mut vm: PsVm, bytes: u64) {
+    vm.heap_bytes = if bytes >= vm.heap_bytes { 0u64 } else { vm.heap_bytes - bytes }
+}
+
+priv fn psv_check_heap(vm: PsVm, bytes: u64) -> Result<(), PsErr> {
+    let next = std.u64.saturating_add(vm.heap_bytes, bytes)
+    if next > vm.heap_max {
+        return .Err(psv_limit("max_ps_heap", next, vm.heap_max, vm.limits.is_desktop))
+    }
+    .Ok(())
+}
+
+priv fn psv_path_bytes(vd: doc.VectorData) -> u64 {
+    std.u64.saturating_add(vd.verbs.len(), std.u64.saturating_mul(vd.pts.len(), 16u64))
+}
+
+priv fn psv_gstate_bytes(gs: PsGState) -> u64 {
+    let base = std.u64.saturating_add(256u64, psv_path_bytes(gs.path))
+    let cb = match gs.clip_path { .Some(cp) => psv_path_bytes(cp), .None => 0u64 }
+    let db = std.u64.saturating_mul(std.u64.saturating_add(gs.dash.len(), gs.color_comps.len()), 8u64)
+    let csb = match gs.cs {
+        .Indexed { lookup, .. } => lookup.len(),
+        .Separation { name, .. } => name.len(),
+        .DeviceN { names, .. } => {
+            let s = 0u64
+            for i in 0u64..names.len() { s = std.u64.saturating_add(s, names[i].len() + 16u64) }
+            s
+        },
+        _ => 0u64,
+    }
+    std.u64.saturating_add(std.u64.saturating_add(base, cb), std.u64.saturating_add(std.u64.saturating_add(db, gs.font_name.len()), csb))
+}
+
+priv fn psv_exec_frame_bytes(fr: PsExecFrame) -> u64 {
+    match fr {
+        .ForallDict { entries, .. } => std.u64.saturating_add(std.u64.saturating_mul(entries.len(), 48u64), 32u64),
+        .PathForall { verbs, pts, .. } => std.u64.saturating_add(std.u64.saturating_add(verbs.len(), std.u64.saturating_mul(pts.len(), 16u64)), 64u64),
+        .KShow { bytes, .. } => std.u64.saturating_add(bytes.len(), 24u64),
+        .Type3Step { saved_gs, bytes, .. } => std.u64.saturating_add(std.u64.saturating_add(psv_gstate_bytes(saved_gs), bytes.len()), 64u64),
+        _ => 0u64,
+    }
+}
+
+priv fn psv_intern(mut vm: PsVm, s: str) -> Result<u32, PsErr> {
+    if vm.name_map.lookup(s) is .Some(id) { return .Ok(id) }
+    if vm.names.len() >= PSV_MAX_NAMES {
+        return .Err(psv_limit("max_ps_names", vm.names.len() + 1u64, PSV_MAX_NAMES, vm.limits.is_desktop))
+    }
+    psv_charge_heap(mut vm, s.len() + 24u64)?
+    let id = vm.names.len().to_u32()
+    vm.names.push(s.clone())
+    vm.name_map.insert(s.clone(), id)
+    .Ok(id)
+}
+
+priv fn psv_name_str(vm: PsVm, id: u32) -> str {
+    let i = id.to_u64()
+    if i < vm.names.len() { vm.names[i].clone() } else { "" }
+}
+
+priv fn psv_push(mut vm: PsVm, v: PsVal) -> Result<(), PsErr> {
+    if vm.op_stack.len() >= PS_MAX_OP_STACK {
+        return .Err(psv_limit("max_ps_op_stack", vm.op_stack.len() + 1u64, PS_MAX_OP_STACK, vm.limits.is_desktop))
+    }
+    vm.op_stack.push(v)
+    .Ok(())
+}
+
+priv fn psv_pop(mut vm: PsVm) -> Result<PsVal, PsErr> {
+    match vm.op_stack.try_pop() {
+        .Some(v) => .Ok(v),
+        .None => .Err(psv_soft("stackunderflow", "operand stack underflow")),
+    }
+}
+
+priv fn psv_pop_num(mut vm: PsVm) -> Result<f64, PsErr> {
+    let v = psv_pop(mut vm)?
+    match v.as_f64() {
+        .Some(f) => .Ok(f),
+        .None => .Err(psv_soft("typecheck", "expected numeric operand")),
+    }
+}
+
+priv fn psv_pop_int(mut vm: PsVm) -> Result<i64, PsErr> {
+    let v = psv_pop(mut vm)?
+    match v {
+        .Int(i) => .Ok(i),
+        _ => .Err(psv_soft("typecheck", "expected integer operand")),
+    }
+}
+
+priv fn psv_push_exec(mut vm: PsVm, move f: PsExecFrame) -> Result<(), PsErr> {
+    if vm.exec_stack.len() >= PS_MAX_EXEC_STACK {
+        return .Err(psv_limit("max_ps_exec_stack", vm.exec_stack.len() + 1u64, PS_MAX_EXEC_STACK, vm.limits.is_desktop))
+    }
+    vm.exec_stack.push(move f)
+    .Ok(())
+}
+
+priv fn psv_alloc_str(mut vm: PsVm, move bytes: Vec<u8>, exec: bool, access: u8) -> Result<PsVal, PsErr> {
+    let len = bytes.len()
+    if len > PSV_MAX_STR_LEN {
+        return .Err(psv_limit("max_ps_string", len, PSV_MAX_STR_LEN, vm.limits.is_desktop))
+    }
+    psv_charge_heap(mut vm, len + 24u64)?
+    let id = vm.strings.len().to_u32()
+    vm.strings.push(PsStrObj { bytes: move bytes, is_global: vm.is_global })
+    .Ok(.Str { id, off: 0u32, len: len.to_u32(), exec, access })
+}
+
+priv fn psv_str_bytes(vm: PsVm, id: u32, off: u32, len: u32) -> Vec<u8> {
+    let i = id.to_u64()
+    if i >= vm.strings.len() { return [] }
+    let b = vm.strings[i].bytes.view_of()
+    let s = off.to_u64()
+    let e = std.u64.saturating_add(s, len.to_u64())
+    if s > b.len() { return [] }
+    let ee = if e > b.len() { b.len() } else { e }
+    vf_copy_bytes(b[s..ee])
+}
+
+priv fn psv_str_put(mut vm: PsVm, id: u32, abs_idx: u32, val: u8) -> Result<(), PsErr> {
+    let i = id.to_u64()
+    let k = abs_idx.to_u64()
+    if i >= vm.strings.len() || k >= vm.strings[i].bytes.len() {
+        return .Err(psv_soft("rangecheck", "string index out of range"))
+    }
+    if !vm.saves.is_empty() && !vm.strings[i].is_global && vm.undo.len() < PSV_MAX_UNDO {
+        let prev = vm.strings[i].bytes[k]
+        vm.undo.push(.StrSet { str_id: id, idx: abs_idx, prev })
+    }
+    vm.strings[i].bytes[k] = val
+    .Ok(())
+}
+
+priv fn psv_alloc_arr(mut vm: PsVm, move items: Vec<PsVal>, exec: bool, packed: bool) -> Result<PsVal, PsErr> {
+    let len = items.len()
+    if len > PSV_MAX_ARR_LEN {
+        return .Err(psv_limit("max_ps_array", len, PSV_MAX_ARR_LEN, vm.limits.is_desktop))
+    }
+    psv_charge_heap(mut vm, std.u64.saturating_mul(len, 24u64) + 32u64)?
+    let id = vm.arrays.len().to_u32()
+    vm.arrays.push(PsArrObj { items: move items, is_global: vm.is_global })
+    let acc = if packed { PS_ACC_READ } else { PS_ACC_FULL }
+    .Ok(.Arr { id, off: 0u32, len: len.to_u32(), exec, packed, access: acc })
+}
+
+priv fn psv_arr_put(mut vm: PsVm, id: u32, abs_idx: u32, val: PsVal) -> Result<(), PsErr> {
+    let i = id.to_u64()
+    let k = abs_idx.to_u64()
+    if i >= vm.arrays.len() || k >= vm.arrays[i].items.len() {
+        return .Err(psv_soft("rangecheck", "array index out of range"))
+    }
+    if !vm.saves.is_empty() && !vm.arrays[i].is_global && vm.undo.len() < PSV_MAX_UNDO {
+        let prev = vm.arrays[i].items[k]
+        vm.undo.push(.ArrSet { arr_id: id, idx: abs_idx, prev })
+    }
+    vm.arrays[i].items[k] = val
+    .Ok(())
+}
+
+priv fn psv_alloc_dict(mut vm: PsVm, max_len: u32) -> Result<u32, PsErr> {
+    let cap = if max_len.to_u64() > PSV_MAX_DICT_LEN { PSV_MAX_DICT_LEN.to_u32() } else { max_len }
+    psv_charge_heap(mut vm, 64u64)?
+    let id = vm.dicts.len().to_u32()
+    vm.dicts.push(PsDictObj { max_len: cap, is_global: vm.is_global })
+    .Ok(id)
+}
+
+@inline
+priv fn psv_str_bounds(vm: PsVm, id: u32, off: u32, len: u32) -> (u64, u64) {
+    let i = id.to_u64()
+    if i >= vm.strings.len() { return (0u64, 0u64) }
+    let bl = vm.strings[i].bytes.len()
+    let s = off.to_u64()
+    if s >= bl { return (0u64, 0u64) }
+    let e = std.u64.saturating_add(s, len.to_u64())
+    (s, if e > bl { bl } else { e })
+}
+
+priv fn psv_str_eq_name(vm: PsVm, sid: u32, off: u32, len: u32, nid: u32) -> bool {
+    let ni = nid.to_u64()
+    let ns = if ni < vm.names.len() { vm.names[ni] } else { "" }
+    let (s, e) = psv_str_bounds(vm, sid, off, len)
+    let sl = e - s
+    if sl == 0u64 { return ns.is_empty() }
+    // `from_utf8_lossy` never shrinks a byte slice and expands by at most 3x.
+    if sl > ns.len() || ns.len() > std.u64.saturating_mul(sl, 3u64) { return false }
+    let b = vm.strings[sid.to_u64()].bytes.view_of()
+    if sl == ns.len() {
+        let all_eq = true
+        let has_hi = false
+        for k in 0u64..sl {
+            let ch = b[s + k]
+            if ch >= 0x80u8 { has_hi = true }
+            if ch != ns.byte(k) { all_eq = false; break }
+        }
+        if all_eq { return true }
+        if !has_hi { return false }
+    }
+    ns == std.text.from_utf8_lossy(b[s..e])
+}
+
+priv fn psv_str_cmp_charged(
+    mut vm: PsVm,
+    x: u32, ox: u32, lx: u32,
+    y: u32, oy: u32, ly: u32,
+) -> Result<i32, PsErr> {
+    let (sx, ex) = psv_str_bounds(vm, x, ox, lx)
+    let (sy, ey) = psv_str_bounds(vm, y, oy, ly)
+    let nx = ex - sx
+    let ny = ey - sy
+    if x == y && sx == sy {
+        return .Ok(if nx < ny { -1i32 } else if nx > ny { 1i32 } else { 0i32 })
+    }
+    let ml = if nx < ny { nx } else { ny }
+    let xi = x.to_u64()
+    let yi = y.to_u64()
+    let i = 0u64
+    let r = 0i32
+    while i < ml {
+        let chunk_end = if ml - i > 4_096u64 { i + 4_096u64 } else { ml }
+        let bx = vm.strings[xi].bytes.view_of()
+        let by = vm.strings[yi].bytes.view_of()
+        let k = i
+        while k < chunk_end {
+            let a = bx[sx + k]
+            let b = by[sy + k]
+            if a != b { r = if a < b { -1i32 } else { 1i32 }; k += 1u64; break }
+            k += 1u64
+        }
+        let scanned = k - i
+        if scanned >= 64u64 { psv_charge_fuel(mut vm, scanned / 64u64)? }
+        if r != 0i32 { return .Ok(r) }
+        i = k
+    }
+    .Ok(if nx < ny { -1i32 } else if nx > ny { 1i32 } else { 0i32 })
+}
+
+priv fn psv_val_eq(vm: PsVm, a: PsVal, b: PsVal) -> bool {
+    match (a, b) {
+        (.Null, .Null) | (.Mark, .Mark) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Real(x), .Real(y)) => x == y,
+        (.Int(x), .Real(y)) => x.to_f64() == y,
+        (.Real(x), .Int(y)) => x == y.to_f64(),
+        (.Name { id: x, .. }, .Name { id: y, .. }) => x == y,
+        (.Name { id: x, .. }, .Str { id: sy, off, len, .. }) => psv_str_eq_name(vm, sy, off, len, x),
+        (.Str { id: sx, off, len, .. }, .Name { id: y, .. }) => psv_str_eq_name(vm, sx, off, len, y),
+        (.Str { id: x, off: ox, len: lx, .. }, .Str { id: y, off: oy, len: ly, .. }) => {
+            if lx != ly { return false }
+            if x == y && ox == oy { return true }
+            let (sx, ex) = psv_str_bounds(vm, x, ox, lx)
+            let (sy, ey) = psv_str_bounds(vm, y, oy, ly)
+            if ex - sx != ey - sy { return false }
+            if ex == sx { return true }
+            let bx = vm.strings[x.to_u64()].bytes.view_of()
+            let by = vm.strings[y.to_u64()].bytes.view_of()
+            for k in 0u64..(ex - sx) {
+                if bx[sx + k] != by[sy + k] { return false }
+            }
+            true
+        },
+        (.Op(x), .Op(y)) => x == y,
+        (.Dict { id: x, .. }, .Dict { id: y, .. }) => x == y,
+        (.Arr { id: x, off: ox, len: lx, .. }, .Arr { id: y, off: oy, len: ly, .. }) => {
+            (lx == 0u32 && ly == 0u32) || (x == y && ox == oy && lx == ly)
+        },
+        (.Stream { id: x }, .Stream { id: y }) => x == y,
+        (.Save(x), .Save(y)) => x == y,
+        (.FontId(x), .FontId(y)) => x == y,
+        (.GStateId(x), .GStateId(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn psv_val_eq_charged(mut vm: PsVm, a: PsVal, b: PsVal) -> Result<bool, PsErr> {
+    match (a, b) {
+        (.Str { id: x, off: ox, len: lx, .. }, .Str { id: y, off: oy, len: ly, .. }) => {
+            if lx != ly { return .Ok(false) }
+            if x == y && ox == oy { return .Ok(true) }
+            .Ok(psv_str_cmp_charged(mut vm, x, ox, lx, y, oy, ly)? == 0i32)
+        },
+        (.Name { id: x, .. }, .Str { id: sy, off, len, .. }) => {
+            let nl = if x.to_u64() < vm.names.len() { vm.names[x.to_u64()].len() } else { 0u64 }
+            if len.to_u64() > nl { return .Ok(false) }
+            if len >= 64u32 { psv_charge_fuel(mut vm, len.to_u64() / 64u64)? }
+            .Ok(psv_str_eq_name(vm, sy, off, len, x))
+        },
+        (.Str { id: sx, off, len, .. }, .Name { id: y, .. }) => {
+            let nl = if y.to_u64() < vm.names.len() { vm.names[y.to_u64()].len() } else { 0u64 }
+            if len.to_u64() > nl { return .Ok(false) }
+            if len >= 64u32 { psv_charge_fuel(mut vm, len.to_u64() / 64u64)? }
+            .Ok(psv_str_eq_name(vm, sx, off, len, y))
+        },
+        _ => .Ok(psv_val_eq(vm, a, b)),
+    }
+}
+
+priv fn psv_str_key_name_id(mut vm: PsVm, id: u32, off: u32, len: u32) -> Result<Option<u32>, PsErr> {
+    psv_charge_bytes(mut vm, len.to_u64())?
+    let (s, e) = psv_str_bounds(vm, id, off, len)
+    let ks = if s == e { "" } else { std.text.from_utf8_lossy(vm.strings[id.to_u64()].bytes.view_of()[s..e]) }
+    .Ok(vm.name_map.lookup(ks))
+}
+
+priv fn psv_dict_get(vm: PsVm, dict_id: u32, key: PsVal) -> Option<PsVal> {
+    let di = dict_id.to_u64()
+    if di >= vm.dicts.len() { return .None }
+    let d = vm.dicts[di]
+    if key is .Name { id, .. } {
+        if d.name_idx.lookup(id) is .Some(ei) && ei < d.entries.len() {
+            return .Some(d.entries[ei].val)
+        }
+        return .None
+    }
+    for i in 0u64..d.entries.len() {
+        if psv_val_eq(vm, d.entries[i].key, key) { return .Some(d.entries[i].val) }
+    }
+    .None
+}
+
+priv fn psv_dict_get_charged(mut vm: PsVm, dict_id: u32, key: PsVal) -> Result<Option<PsVal>, PsErr> {
+    let di = dict_id.to_u64()
+    if di >= vm.dicts.len() { return .Ok(.None) }
+    if key is .Name { id, .. } {
+        if vm.dicts[di].name_idx.lookup(id) is .Some(ei) && ei < vm.dicts[di].entries.len() {
+            return .Ok(.Some(vm.dicts[di].entries[ei].val))
+        }
+        return .Ok(.None)
+    }
+    if key is .Str { id, off, len, .. } {
+        // String keys are normalized to literal names on insertion (PLRM3 §3.3.2).
+        let .Some(nid) = psv_str_key_name_id(mut vm, id, off, len)? else { return .Ok(.None) }
+        if vm.dicts[di].name_idx.lookup(nid) is .Some(ei) && ei < vm.dicts[di].entries.len() {
+            return .Ok(.Some(vm.dicts[di].entries[ei].val))
+        }
+        return .Ok(.None)
+    }
+    let n = vm.dicts[di].entries.len()
+    let i = 0u64
+    while i < n {
+        if (i & 63u64) == 63u64 { psv_charge_fuel(mut vm, 64u64)? }
+        if psv_val_eq(vm, vm.dicts[di].entries[i].key, key) {
+            let rem = (i + 1u64) & 63u64
+            if rem > 0u64 { psv_charge_fuel(mut vm, rem)? }
+            return .Ok(.Some(vm.dicts[di].entries[i].val))
+        }
+        i += 1u64
+    }
+    let rem = n & 63u64
+    if rem > 0u64 { psv_charge_fuel(mut vm, rem)? }
+    .Ok(.None)
+}
+
+priv fn psv_dict_get_name(vm: PsVm, dict_id: u32, name: str) -> Option<PsVal> {
+    let .Some(nid) = vm.name_map.lookup(name) else { return .None }
+    psv_dict_get(vm, dict_id, .Name { id: nid, exec: false })
+}
+
+priv fn psv_dict_put_raw(mut vm: PsVm, dict_id: u32, key: PsVal, val: PsVal, log_undo: bool) -> Result<(), PsErr> {
+    let di = dict_id.to_u64()
+    if di >= vm.dicts.len() { return .Err(psv_soft("typecheck", "invalid dict")) }
+    // Normalize string keys to literal names per PLRM3 §3.3.2.
+    let nkey = match key {
+        .Str { id, off, len, .. } => {
+            psv_charge_bytes(mut vm, len.to_u64())?
+            let bs = psv_str_bytes(vm, id, off, len)
+            let nid = psv_intern(mut vm, std.text.from_utf8_lossy(bs.view_of()))?
+            PsVal.Name { id: nid, exec: false }
+        },
+        .Name { id, .. } => PsVal.Name { id, exec: false },
+        _ => key,
+    }
+    if nkey is .Name { id, .. } {
+        if vm.dicts[di].name_idx.lookup(id) is .Some(ei) && ei < vm.dicts[di].entries.len() {
+            let prev = vm.dicts[di].entries[ei].val
+            if log_undo && !vm.saves.is_empty() && !vm.dicts[di].is_global && vm.undo.len() < PSV_MAX_UNDO {
+                vm.undo.push(.DictSet { dict_id, key: nkey, prev: .Some(prev) })
+            }
+            vm.dicts[di].entries[ei].val = val
+            return .Ok(())
+        }
+        if vm.dicts[di].entries.len() >= PSV_MAX_DICT_LEN {
+            return .Err(psv_limit("max_ps_dict", vm.dicts[di].entries.len() + 1u64, PSV_MAX_DICT_LEN, vm.limits.is_desktop))
+        }
+        psv_charge_heap(mut vm, 48u64)?
+        let ei = vm.dicts[di].entries.len()
+        vm.dicts[di].entries.push(PsDictEntry { key: nkey, val })
+        vm.dicts[di].name_idx.insert(id, ei)
+        if log_undo && !vm.saves.is_empty() && !vm.dicts[di].is_global && vm.undo.len() < PSV_MAX_UNDO {
+            vm.undo.push(.DictSet { dict_id, key: nkey, prev: .None })
+        }
+        return .Ok(())
+    }
+    let n = vm.dicts[di].entries.len()
+    for i in 0u64..n {
+        if (i & 63u64) == 63u64 { psv_charge_fuel(mut vm, 64u64)? }
+        if psv_val_eq(vm, vm.dicts[di].entries[i].key, nkey) {
+            let rem = (i + 1u64) & 63u64
+            if rem > 0u64 { psv_charge_fuel(mut vm, rem)? }
+            let prev = vm.dicts[di].entries[i].val
+            if log_undo && !vm.saves.is_empty() && !vm.dicts[di].is_global && vm.undo.len() < PSV_MAX_UNDO {
+                vm.undo.push(.DictSet { dict_id, key: nkey, prev: .Some(prev) })
+            }
+            vm.dicts[di].entries[i].val = val
+            return .Ok(())
+        }
+    }
+    let rem = n & 63u64
+    if rem > 0u64 { psv_charge_fuel(mut vm, rem)? }
+    if vm.dicts[di].entries.len() >= PSV_MAX_DICT_LEN {
+        return .Err(psv_limit("max_ps_dict", vm.dicts[di].entries.len() + 1u64, PSV_MAX_DICT_LEN, vm.limits.is_desktop))
+    }
+    psv_charge_heap(mut vm, 48u64)?
+    vm.dicts[di].entries.push(PsDictEntry { key: nkey, val })
+    if log_undo && !vm.saves.is_empty() && !vm.dicts[di].is_global && vm.undo.len() < PSV_MAX_UNDO {
+        vm.undo.push(.DictSet { dict_id, key: nkey, prev: .None })
+    }
+    .Ok(())
+}
+
+priv fn psv_dict_put(mut vm: PsVm, dict_id: u32, key: PsVal, val: PsVal) -> Result<(), PsErr> {
+    psv_dict_put_raw(mut vm, dict_id, key, val, true)
+}
+
+priv fn psv_dict_put_name(mut vm: PsVm, dict_id: u32, name: str, val: PsVal) -> Result<(), PsErr> {
+    let nid = psv_intern(mut vm, name)?
+    psv_dict_put_raw(mut vm, dict_id, .Name { id: nid, exec: false }, val, true)
+}
+
+priv fn psv_dict_undef_raw(mut vm: PsVm, dict_id: u32, key: PsVal, log_undo: bool) {
+    let di = dict_id.to_u64()
+    if di >= vm.dicts.len() { return }
+    let idx_opt: Option<u64> = if key is .Name { id, .. } {
+        vm.dicts[di].name_idx.lookup(id)
+    } else {
+        let f: Option<u64> = .None
+        for i in 0u64..vm.dicts[di].entries.len() {
+            if psv_val_eq(vm, vm.dicts[di].entries[i].key, key) { f = .Some(i); break }
+        }
+        f
+    }
+    let .Some(ei) = idx_opt else { return }
+    let len = vm.dicts[di].entries.len()
+    if ei >= len { return }
+    let removed = vm.dicts[di].entries[ei].val
+    let rkey = vm.dicts[di].entries[ei].key
+    if rkey is .Name { id, .. } { let _ = vm.dicts[di].name_idx.remove(id) }
+    let last = len - 1u64
+    if ei < last {
+        let moved_k = vm.dicts[di].entries[last].key
+        let moved_v = vm.dicts[di].entries[last].val
+        vm.dicts[di].entries[ei] = PsDictEntry { key: moved_k, val: moved_v }
+        if moved_k is .Name { id, .. } { vm.dicts[di].name_idx.insert(id, ei) }
+    }
+    vm.dicts[di].entries.truncate(last)
+    if log_undo && !vm.saves.is_empty() && !vm.dicts[di].is_global && vm.undo.len() < PSV_MAX_UNDO {
+        vm.undo.push(.DictSet { dict_id, key: rkey, prev: .Some(removed) })
+    }
+}
+
+priv fn psv_dict_undef_charged(mut vm: PsVm, dict_id: u32, key: PsVal, log_undo: bool) -> Result<(), PsErr> {
+    let di = dict_id.to_u64()
+    if di >= vm.dicts.len() { return .Ok(()) }
+    let ukey = if key is .Str { id, off, len, .. } {
+        let .Some(nid) = psv_str_key_name_id(mut vm, id, off, len)? else { return .Ok(()) }
+        PsVal.Name { id: nid, exec: false }
+    } else {
+        if !(key is .Name { .. }) {
+            let n = vm.dicts[di].entries.len()
+            if n > 0u64 { psv_charge_fuel(mut vm, n)? }
+        }
+        key
+    }
+    psv_dict_undef_raw(mut vm, dict_id, ukey, log_undo)
+    .Ok(())
+}
+
+priv fn psv_lookup(vm: PsVm, key: PsVal) -> Option<(u32, PsVal)> {
+    let k = vm.dict_stack.len()
+    while k > 0u64 {
+        k -= 1u64
+        let did = vm.dict_stack[k]
+        if psv_dict_get(vm, did, key) is .Some(v) { return .Some((did, v)) }
+    }
+    .None
+}
+
+priv fn psv_lookup_charged(mut vm: PsVm, key: PsVal) -> Result<Option<(u32, PsVal)>, PsErr> {
+    let lkey = if key is .Str { id, off, len, .. } {
+        let .Some(nid) = psv_str_key_name_id(mut vm, id, off, len)? else { return .Ok(.None) }
+        PsVal.Name { id: nid, exec: false }
+    } else {
+        key
+    }
+    let k = vm.dict_stack.len()
+    while k > 0u64 {
+        k -= 1u64
+        let did = vm.dict_stack[k]
+        if psv_dict_get_charged(mut vm, did, lkey)? is .Some(v) { return .Ok(.Some((did, v))) }
+    }
+    .Ok(.None)
+}
+
+priv fn psv_alloc_stream(mut vm: PsVm, move data: Vec<u8>, reusable: bool) -> Result<u32, PsErr> {
+    if vm.streams.len() >= PSV_MAX_STREAMS {
+        return .Err(psv_limit("max_ps_streams", vm.streams.len() + 1u64, PSV_MAX_STREAMS, vm.limits.is_desktop))
+    }
+    psv_charge_heap(mut vm, data.len() + 32u64)?
+    let id = vm.streams.len().to_u32()
+    vm.streams.push(PsStreamObj { reusable, data: move data })
+    .Ok(id)
+}
+
+// ---------------------------------------------------------------------------
+// Document emission helpers (paths, images, text, pages, spots)
+// ---------------------------------------------------------------------------
+
+priv fn psv_register_spot(mut vm: PsVm, name: str, alt: doc.ColorValue, rgba: geom.Color) -> u32 {
+    if vm.spot_by_name.lookup(name) is .Some(id) { return id }
+    let id = vm.next_spot_id
+    vm.next_spot_id += 1u32
+    vm.spot_by_name.insert(name.clone(), id)
+    if vm.doc_ext.spot_inks.len() < 1_024u64 {
+        vm.doc_ext.spot_inks.push(doc.SpotInk {
+            id, name: name.clone(), alternate: alt,
+            is_registration: name == "All" || name == "[Registration]",
+            order: (vm.doc_ext.spot_inks.len() & 0xFFFFu64).to_u16(),
+        })
+    }
+    id
+}
+
+priv fn psv_add_node(mut vm: PsVm, parent: geom.NodeId, move n: doc.Node) -> Result<geom.NodeId, PsErr> {
+    if vm.node_count >= vm.limits.max_nodes {
+        return .Err(psv_limit("max_nodes", vm.node_count.to_u64() + 1u64, vm.limits.max_nodes.to_u64(), vm.limits.is_desktop))
+    }
+    vm.node_count += 1u32
+    .Ok(vm.doc.add_node(parent, move n))
+}
+
+priv fn psv_charge_verbs(mut vm: PsVm, add: u64) -> Result<(), PsErr> {
+    let next = std.u64.saturating_add(vm.verb_count, add)
+    if next > vm.limits.max_path_verbs {
+        return .Err(psv_limit("max_path_verbs", next, vm.limits.max_path_verbs, vm.limits.is_desktop))
+    }
+    vm.verb_count = next
+    .Ok(())
+}
+
+priv fn psv_ensure_frame(mut vm: PsVm) -> Result<geom.NodeId, PsErr> {
+    if !vm.cur_frame_id.is_none() { return .Ok(vm.cur_frame_id) }
+    if vm.page_count >= vm.limits.max_pages_import {
+        return .Err(psv_limit("max_pages_import", vm.page_count.to_u64() + 1u64, vm.limits.max_pages_import.to_u64(), vm.limits.is_desktop))
+    }
+    vm.page_count += 1u32
+    let (fw, fh, xf) = compute_page_transform(vm.page_bbox, 0i32, vm.scale)
+    vm.default_ctm = xf
+    let nm = std.text.with_capacity(16u64)
+    std.text.push(mut nm, "Page ")
+    std.text.push_u64(mut nm, vm.page_count.to_u64())
+    let fr = doc.Node.new(geom.NodeId.none(), .Frame, nm)
+    fr.x = vm.next_frame_x
+    fr.y = 0.0
+    fr.w = geom.max_f64(1.0, fw)
+    fr.h = geom.max_f64(1.0, fh)
+    fr.clip_content = true
+    fr.fills.push(doc.Paint.solid(geom.Color.white()))
+    let fid = psv_add_node(mut vm, vm.page_id, move fr)?
+    vm.cur_frame_id = fid
+    vm.cur_frame_has_art = false
+    vm.next_frame_x = pdf_safe_coord(vm.next_frame_x + geom.max_f64(1.0, fw) + PSV_FRAME_GAP)
+    .Ok(fid)
+}
+
+priv fn psv_current_paint(vm: PsVm) -> doc.Paint {
+    let pnt = doc.Paint.solid(vm.gs.color_rgba)
+    if vm.gs.color_val is .Some(_) || vm.gs.overprint {
+        let pe = doc.PaintExt { color_val: vm.gs.color_val, overprint: vm.gs.overprint }
+        if !pe.is_default() { pnt.ext = .Some(std.Box.new(move pe)) }
+    }
+    pnt
+}
+
+/// Returns `true` when `vm.gs.clip_path` is a single axis-aligned rectangle
+/// covering the entire current page frame `[0, 0, fw, fh]` (which already has
+/// `clip_content = true`), so attaching it as a per-node `vector_mask` is redundant.
+priv fn psv_clip_covers_page(vm: PsVm) -> bool {
+    let .Some(cp) = vm.gs.clip_path else { return false }
+    let vn = cp.verbs.len()
+    let pn = cp.pts.len()
+    if vn < 4u64 || vn > 6u64 || (pn != 4u64 && pn != 5u64) { return false }
+    if cp.verbs[0u64] != doc.VERB_MOVE { return false }
+    let has_close = cp.verbs[vn - 1u64] == doc.VERB_CLOSE
+    let n_lines = if has_close { vn - 2u64 } else { vn - 1u64 }
+    if n_lines + 1u64 != pn || (n_lines != 3u64 && n_lines != 4u64) { return false }
+    for i in 1u64..=n_lines {
+        if cp.verbs[i] != doc.VERB_LINE { return false }
+    }
+    let eps = 1.0e-3
+    let p0 = cp.pts[0u64]; let p1 = cp.pts[1u64]; let p2 = cp.pts[2u64]; let p3 = cp.pts[3u64]
+    if pn == 5u64 && (std.f64.abs(cp.pts[4u64].x - p0.x) > eps || std.f64.abs(cp.pts[4u64].y - p0.y) > eps) {
+        return false
+    }
+    let hv = std.f64.abs(p1.y - p0.y) <= eps && std.f64.abs(p2.x - p1.x) <= eps
+        && std.f64.abs(p3.y - p2.y) <= eps && std.f64.abs(p0.x - p3.x) <= eps
+    let vh = std.f64.abs(p1.x - p0.x) <= eps && std.f64.abs(p2.y - p1.y) <= eps
+        && std.f64.abs(p3.x - p2.x) <= eps && std.f64.abs(p0.y - p3.y) <= eps
+    if !hv && !vh { return false }
+    let min_x = geom.min_f64(p0.x, p2.x); let max_x = geom.max_f64(p0.x, p2.x)
+    let min_y = geom.min_f64(p0.y, p2.y); let max_y = geom.max_f64(p0.y, p2.y)
+    if !std.f64.is_finite(min_x) || !std.f64.is_finite(max_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_y) {
+        return false
+    }
+    let (fw, fh) = if vm.doc.idx_of(vm.cur_frame_id) is .Some(fi) && vm.doc.nodes[fi].clip_content {
+        (vm.doc.nodes[fi].w, vm.doc.nodes[fi].h)
+    } else {
+        return false
+    }
+    let cb = vm.gs.clip_bbox
+    min_x <= eps && min_y <= eps && max_x >= fw - eps && max_y >= fh - eps
+        && cb.x <= eps && cb.y <= eps && cb.right() >= fw - eps && cb.bottom() >= fh - eps
+}
+
+priv fn psv_charge_clip_attach(mut vm: PsVm) -> Result<(), PsErr> {
+    if psv_clip_covers_page(vm) { return .Ok(()) }
+    let (vc, nb) = match vm.gs.clip_path {
+        .Some(cp) => if cp.verbs.is_empty() {
+            (0u64, 0u64)
+        } else {
+            (cp.verbs.len(), std.u64.saturating_add(psv_path_bytes(cp), 64u64))
+        },
+        .None => (0u64, 0u64),
+    }
+    if vc > 0u64 {
+        psv_charge_verbs(mut vm, vc)?
+        psv_charge_heap(mut vm, nb)?
+    }
+    .Ok(())
+}
+
+/// Attaches the active PostScript device-space clip path as `NodeExt.vector_mask`
+/// in enclosing page-frame coordinates (matching `pkg/raster` and `pkg/scene`),
+/// skipping an axis-aligned rectangle that already covers the full page frame.
+priv fn psv_attach_clip(mut node: doc.Node, vm: PsVm) {
+    if psv_clip_covers_page(vm) { return }
+    if vm.gs.clip_path is .Some(cp) && !cp.verbs.is_empty() {
+        let prev = std.mem.replace(mut node.ext, .None)
+        let ne = if prev is .Some(b) && !b.is_empty() { b.get() } else { doc.NodeExt {} }
+        ne.vector_mask = .Some(std.Box.new(doc.VectorMask { path: cp.clone(), enabled: true }))
+        node.ext = .Some(std.Box.new(move ne))
+    }
+}
+
+priv fn psv_emit_path(mut vm: PsVm, dev_vd: doc.VectorData, do_fill: bool, even_odd: bool, do_stroke: bool) -> Result<(), PsErr> {
+    if dev_vd.verbs.is_empty() { return .Ok(()) }
+    let fid = psv_ensure_frame(mut vm)?
+    let (nvd, bb) = vector.normalize_path(dev_vd)
+    if !bb.is_valid() { return .Ok(()) }
+    psv_charge_heap(mut vm, std.u64.saturating_add(psv_path_bytes(nvd), 64u64))?
+    let node = doc.Node.new(geom.NodeId.none(), .Vector, "Path")
+    node.x = pdf_safe_coord(bb.x)
+    node.y = pdf_safe_coord(bb.y)
+    node.w = geom.max_f64(0.0, bb.w)
+    node.h = geom.max_f64(0.0, bb.h)
+    let vd_out = nvd
+    vd_out.fill_rule = if even_odd { .EvenOdd } else { .NonZero }
+    node.vector = .Some(move vd_out)
+    if do_fill {
+        node.fills.push(psv_current_paint(vm))
+    }
+    if do_stroke {
+        let sx = vm.gs.ctm.scale_x()
+        let sy = vm.gs.ctm.scale_y()
+        let sc = geom.max_f64(1.0e-4, 0.5 * (sx + sy))
+        let w = if vm.gs.line_width <= 0.0 { 0.25 } else { geom.clamp_f64(vm.gs.line_width * sc, 0.05, 10_000.0) }
+        let st = doc.Stroke {
+            paint: psv_current_paint(vm),
+            weight: w,
+            align: .Center,
+            cap_start: vm.gs.cap,
+            cap_end: vm.gs.cap,
+            join: vm.gs.join,
+            miter_limit: geom.max_f64(1.0, vm.gs.miter_limit),
+            dash_offset: vm.gs.dash_off * sc,
+        }
+        for i in 0u64..vm.gs.dash.len() { st.dash.push(geom.max_f64(0.0, vm.gs.dash[i] * sc)) }
+        if vm.gs.overprint { st.ext = .Some(std.Box.new(doc.StrokeExt { overprint: true })) }
+        node.strokes.push(move st)
+    }
+    psv_charge_clip_attach(mut vm)?
+    psv_attach_clip(mut node, vm)
+    let _ = psv_add_node(mut vm, fid, move node)?
+    vm.cur_frame_has_art = true
+    vm.art_bounds = vm.art_bounds.union(bb)
+    .Ok(())
+}
+
+priv fn psv_emit_image_bytes(
+    mut vm: PsVm,
+    w: u32,
+    h: u32,
+    bpc: u32,
+    ncomp: u32,
+    is_mask: bool,
+    polarity: bool,
+    img_mat: geom.Affine,
+    ctm: geom.Affine,
+    raw: [u8],
+) -> Result<(), PsErr> {
+    let px = w.to_u64() * h.to_u64()
+    psv_charge_fuel(mut vm, px / 64u64 + 16u64)?
+    if px == 0u64 || px > image.MAX_RASTER_PIXELS || px > vm.limits.max_image_pixels {
+        return .Err(psv_limit("max_image_pixels", px, vm.limits.max_image_pixels, vm.limits.is_desktop))
+    }
+    let rgba = Vec.zeroed_u8(px * 4u64)
+    let nc = if is_mask { 1u64 } else { ncomp.to_u64() }
+    let fg = vm.gs.color_rgba
+    if bpc == 1u32 {
+        let rb = (w.to_u64() * nc + 7u64) / 8u64
+        for y in 0u64..h.to_u64() {
+            for x in 0u64..w.to_u64() {
+                let bi = y * rb + (x >> 3u64)
+                let bit = if bi < raw.len() { (raw[bi] >> (7u64 - (x & 7u64)).to_u8()) & 1u8 } else { 1u8 }
+                let dst = (y * w.to_u64() + x) * 4u64
+                if is_mask {
+                    let paint = if polarity { bit == 1u8 } else { bit == 0u8 }
+                    rgba[dst] = fg.r8(); rgba[dst + 1u64] = fg.g8(); rgba[dst + 2u64] = fg.b8()
+                    rgba[dst + 3u64] = if paint { 255u8 } else { 0u8 }
+                } else {
+                    let g = if bit != 0u8 { 255u8 } else { 0u8 }
+                    rgba[dst] = g; rgba[dst + 1u64] = g; rgba[dst + 2u64] = g; rgba[dst + 3u64] = 255u8
+                }
+            }
+        }
+    } else if bpc == 4u32 {
+        let rb = (w.to_u64() * nc + 1u64) / 2u64
+        for y in 0u64..h.to_u64() {
+            for x in 0u64..w.to_u64() {
+                let dst = (y * w.to_u64() + x) * 4u64
+                let vals: [u8; 4] = [0u8; 4]
+                for c in 0u64..if nc > 4u64 { 4u64 } else { nc } {
+                    let si = x * nc + c
+                    let bi = y * rb + (si >> 1u64)
+                    let nib = if bi < raw.len() {
+                        if (si & 1u64) == 0u64 { (raw[bi] >> 4u8) & 0x0Fu8 } else { raw[bi] & 0x0Fu8 }
+                    } else { 0u8 }
+                    vals[c] = nib * 17u8
+                }
+                if nc == 1u64 {
+                    rgba[dst] = vals[0u64]; rgba[dst + 1u64] = vals[0u64]; rgba[dst + 2u64] = vals[0u64]
+                } else {
+                    rgba[dst] = vals[0u64]; rgba[dst + 1u64] = vals[1u64]; rgba[dst + 2u64] = vals[2u64]
+                }
+                rgba[dst + 3u64] = 255u8
+            }
+        }
+    } else {
+        for i in 0u64..px {
+            let si = i * nc
+            let dst = i * 4u64
+            if nc == 1u64 {
+                let g = if si < raw.len() { raw[si] } else { 0u8 }
+                rgba[dst] = g; rgba[dst + 1u64] = g; rgba[dst + 2u64] = g
+            } else if nc == 4u64 {
+                let c = (if si < raw.len() { raw[si] } else { 0u8 }).to_f64() / 255.0
+                let m = (if si + 1u64 < raw.len() { raw[si + 1u64] } else { 0u8 }).to_f64() / 255.0
+                let y = (if si + 2u64 < raw.len() { raw[si + 2u64] } else { 0u8 }).to_f64() / 255.0
+                let k = (if si + 3u64 < raw.len() { raw[si + 3u64] } else { 0u8 }).to_f64() / 255.0
+                let (col, _) = ais_cmyk_color(c, m, y, k)
+                rgba[dst] = col.r8(); rgba[dst + 1u64] = col.g8(); rgba[dst + 2u64] = col.b8()
+            } else {
+                rgba[dst] = if si < raw.len() { raw[si] } else { 0u8 }
+                rgba[dst + 1u64] = if si + 1u64 < raw.len() { raw[si + 1u64] } else { 0u8 }
+                rgba[dst + 2u64] = if si + 2u64 < raw.len() { raw[si + 2u64] } else { 0u8 }
+            }
+            rgba[dst + 3u64] = 255u8
+        }
+    }
+    let img = image.Image { w, h, pixels: move rgba }
+    let .Ok(png) = (try image.png_encode(img)) else {
+        return .Err(psv_soft("ioerror", "failed to encode PS image"))
+    }
+    let hash = pdf_sha256_hex(png.view_of())
+    if !vm.asset_hashes.contains(hash) {
+        let blen = png.len()
+        let next = std.u64.saturating_add(vm.assets_bytes, blen)
+        if next > vm.limits.max_assets_total {
+            return .Err(psv_limit("max_assets_total", next, vm.limits.max_assets_total, vm.limits.is_desktop))
+        }
+        vm.assets_bytes = next
+        vm.asset_hashes.insert(hash.clone(), true)
+        vm.doc.put_asset(doc.AssetMeta {
+            hash: hash.clone(), name: "ps_image.png", mime: "image/png", ext: "png",
+            width: w, height: h, bytes_len: blen, kind: .Image,
+        })
+        vm.assets.push(codec.ImportedAsset {
+            hash: hash.clone(), name: "ps_image.png", ext: "png", mime: "image/png", bytes: move png,
+        })
+    }
+    let inv = img_mat.invert() ?? geom.Affine.scale(1.0 / geom.max_f64(1.0, w.to_f64()), 1.0 / geom.max_f64(1.0, h.to_f64()))
+    let full = pdf_safe_affine(ctm.mul(inv))
+    let bb = full.transform_rect(geom.Rect.new(0.0, 0.0, w.to_f64(), h.to_f64()))
+    let fid = psv_ensure_frame(mut vm)?
+    let node = doc.Node.new(geom.NodeId.none(), .Rect, "Image")
+    node.x = pdf_safe_coord(bb.x); node.y = pdf_safe_coord(bb.y)
+    node.w = geom.max_f64(1.0, bb.w); node.h = geom.max_f64(1.0, bb.h)
+    node.fills.push(doc.Paint.image(hash, w, h, .Stretch))
+    if !full.is_axis_aligned() {
+        node.ext = .Some(std.Box.new(doc.NodeExt { image_xf: .Some(full) }))
+    }
+    psv_charge_clip_attach(mut vm)?
+    psv_attach_clip(mut node, vm)
+    let _ = psv_add_node(mut vm, fid, move node)?
+    vm.cur_frame_has_art = true
+    vm.art_bounds = vm.art_bounds.union(bb)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Strictly iterative PostScript scanner (including nested `{ ... }` procs)
+// ---------------------------------------------------------------------------
+
+priv fn psv_parse_radix_int(raw: [u8]) -> Option<i64> {
+    let hash_pos = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == '#' { hash_pos = i; break }
+    }
+    if hash_pos == 0u64 || hash_pos + 1u64 >= raw.len() { return .None }
+    let base = 0u64
+    for i in 0u64..hash_pos {
+        let b = raw[i]
+        if b < '0' || b > '9' { return .None }
+        base = base * 10u64 + (b - '0').to_u64()
+        if base > 36u64 { return .None }
+    }
+    if base < 2u64 || base > 36u64 { return .None }
+    let acc = 0u64
+    for i in (hash_pos + 1u64)..raw.len() {
+        let b = raw[i]
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'z' { (b - 'a').to_u64() + 10u64 }
+            else if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() + 10u64 }
+            else { return .None }
+        if d >= base { return .None }
+        acc = (acc * base + d) & 0xFFFF_FFFFu64
+    }
+    .Some(acc.to_i64())
+}
+
+/// Scans one PostScript token from `buf[pos..end]`, building nested `{ ... }`
+/// executable arrays iteratively. Returns `(.Some(val), new_pos)` or `(.None, end)`.
+priv fn psv_scan_token(mut vm: PsVm, buf: [u8], start: u64, end: u64) -> Result<(Option<PsVal>, u64), PsErr> {
+    let i = start
+    let procs: Vec<Vec<PsVal>> = []
+    while true {
+        // Skip whitespace and `%` comments, charging fuel per 64 bytes scanned.
+        let ws_start = i
+        while i < end {
+            let b = buf[i]
+            if pdf_is_ws(b) || b == 0x04u8 {
+                i += 1u64
+                if i - ws_start >= 4_096u64 {
+                    psv_charge_fuel(mut vm, (i - ws_start) / 64u64)?
+                    ws_start = i
+                }
+            } else if b == '%' {
+                // Stop at top-level `%%EOF` when scanning outside a procedure.
+                if procs.is_empty() && i + 5u64 <= end && ais_starts_with(buf[i..end], "%%EOF") {
+                    let after = i + 5u64
+                    if after == end || buf[after] == '\r' || buf[after] == '\n' || buf[after] == ' ' {
+                        if i > ws_start + 63u64 { psv_charge_fuel(mut vm, (i - ws_start) / 64u64)? }
+                        return .Ok((.None, end))
+                    }
+                }
+                while i < end && buf[i] != '\r' && buf[i] != '\n' {
+                    i += 1u64
+                    if i - ws_start >= 4_096u64 {
+                        psv_charge_fuel(mut vm, (i - ws_start) / 64u64)?
+                        ws_start = i
+                    }
+                }
+            } else {
+                break
+            }
+        }
+        if i > ws_start + 63u64 {
+            psv_charge_fuel(mut vm, (i - ws_start) / 64u64)?
+        }
+        if i >= end {
+            psv_charge_fuel(mut vm, 1u64)?
+            if !procs.is_empty() {
+                return .Err(psv_soft("syntaxerror", "unclosed procedure '{'"))
+            }
+            return .Ok((.None, end))
+        }
+        psv_charge_fuel(mut vm, 1u64)?
+        let tok_start = i
+        let b = buf[i]
+        let tok_opt: Option<PsVal> = if b == '{' {
+            if procs.len() >= PSV_MAX_PROC_NEST {
+                return .Err(psv_limit("max_ps_proc_depth", procs.len() + 1u64, PSV_MAX_PROC_NEST, vm.limits.is_desktop))
+            }
+            procs.push([])
+            i += 1u64
+            .None
+        } else if b == '}' {
+            i += 1u64
+            let .Some(items) = procs.try_pop() else {
+                return .Err(psv_soft("syntaxerror", "unmatched '}'"))
+            }
+            let arr = psv_alloc_arr(mut vm, move items, true, vm.packing)?
+            .Some(arr)
+        } else if b == '(' {
+            let (bs, ni) = aid_read_lit_str(buf[0u64..end], i, PSV_MAX_STR_LEN)
+            i = ni
+            .Some(psv_alloc_str(mut vm, move bs, false, PS_ACC_FULL)?)
+        } else if b == '<' {
+            if i + 1u64 < end && buf[i + 1u64] == '<' {
+                i += 2u64
+                let nid = psv_intern(mut vm, "<<")?
+                .Some(.Name { id: nid, exec: true })
+            } else if i + 1u64 < end && buf[i + 1u64] == '~' {
+                let (dec, used) = match decode_ascii85(buf[i + 2u64..end], PSV_MAX_STR_LEN) {
+                    .Ok(pair) => pair,
+                    .Err(e) => {
+                        if e.is_limit() { return .Err(.Hard(e)) }
+                        psv_charge_bytes(mut vm, end - tok_start)?
+                        return .Err(psv_soft("syntaxerror", "invalid ASCII85 string"))
+                    },
+                }
+                i = i + 2u64 + used
+                .Some(psv_alloc_str(mut vm, move dec, false, PS_ACC_FULL)?)
+            } else {
+                let (dec, used) = match decode_ascii_hex(buf[i + 1u64..end], PSV_MAX_STR_LEN) {
+                    .Ok(pair) => pair,
+                    .Err(e) => {
+                        if e.is_limit() { return .Err(.Hard(e)) }
+                        psv_charge_bytes(mut vm, end - tok_start)?
+                        return .Err(psv_soft("syntaxerror", "invalid hex string"))
+                    },
+                }
+                i = i + 1u64 + used
+                .Some(psv_alloc_str(mut vm, move dec, false, PS_ACC_FULL)?)
+            }
+        } else if b == '>' && i + 1u64 < end && buf[i + 1u64] == '>' {
+            i += 2u64
+            let nid = psv_intern(mut vm, ">>")?
+            .Some(.Name { id: nid, exec: true })
+        } else if b == '[' || b == ']' {
+            let s = if b == '[' { "[" } else { "]" }
+            i += 1u64
+            let nid = psv_intern(mut vm, s)?
+            .Some(.Name { id: nid, exec: true })
+        } else if b == '/' {
+            let imm = i + 1u64 < end && buf[i + 1u64] == '/'
+            i += if imm { 2u64 } else { 1u64 }
+            let ns = i
+            while i < end && !pdf_is_ws(buf[i]) && !pdf_is_delim(buf[i]) { i += 1u64 }
+            let nm = std.text.from_utf8_lossy(buf[ns..i])
+            // PLRM §3.2.2 / §3.8.1: consume the single whitespace character
+            // (treating CR-LF as one EOL) that terminates a regular token.
+            if i < end && pdf_is_ws(buf[i]) {
+                let wb = buf[i]; i += 1u64
+                if wb == '\r' && i < end && buf[i] == '\n' { i += 1u64 }
+            }
+            let nid = psv_intern(mut vm, nm)?
+            if imm {
+                match psv_lookup(vm, .Name { id: nid, exec: false }) {
+                    .Some((_, v)) => .Some(v),
+                    .None => return .Err(psv_soft("undefined", "undefined immediately evaluated name")),
+                }
+            } else {
+                .Some(.Name { id: nid, exec: false })
+            }
+        } else if b == ')' || b == '>' {
+            return .Err(psv_soft("syntaxerror", "unexpected closing delimiter"))
+        } else {
+            let ts = i
+            while i < end && !pdf_is_ws(buf[i]) && !pdf_is_delim(buf[i]) { i += 1u64 }
+            let raw = buf[ts..i]
+            if i < end && pdf_is_ws(buf[i]) {
+                let wb = buf[i]; i += 1u64
+                if wb == '\r' && i < end && buf[i] == '\n' { i += 1u64 }
+            }
+            if lex_parse_number(raw) is .Some((is_int, iv, fv)) {
+                if is_int { .Some(.Int(iv)) } else { .Some(.Real(fv)) }
+            } else if psv_parse_radix_int(raw) is .Some(rv) {
+                .Some(.Int(rv))
+            } else {
+                let nm = std.text.from_utf8_lossy(raw)
+                let nid = psv_intern(mut vm, nm)?
+                .Some(.Name { id: nid, exec: true })
+            }
+        }
+
+        if i > tok_start + 63u64 {
+            psv_charge_fuel(mut vm, (i - tok_start) / 64u64)?
+        }
+        if tok_opt is .Some(tv) {
+            if procs.is_empty() {
+                return .Ok((.Some(tv), i))
+            }
+            let pi = procs.len() - 1u64
+            if procs[pi].len() >= PSV_MAX_ARR_LEN {
+                return .Err(psv_limit("max_ps_array", procs[pi].len() + 1u64, PSV_MAX_ARR_LEN, vm.limits.is_desktop))
+            }
+            procs[pi].push(tv)
+        }
+    }
+    .Ok((.None, end))
+}
+
+// ---------------------------------------------------------------------------
+// VM construction & iterative trampoline loop
+// ---------------------------------------------------------------------------
+
+priv fn psv_new(src: [u8], dsc: DscInfo, options: PsImportOptions) -> Result<PsVm, FormatError> {
+    let lim = options.limits.clone()
+    let fuel_max = if options.max_fuel > 0u64 { options.max_fuel } else { lim.max_vm_fuel }
+    let heap_max = if options.max_heap_bytes > 0u64 {
+        options.max_heap_bytes
+    } else if lim.is_desktop {
+        PS_DESKTOP_MAX_HEAP
+    } else {
+        PS_DEFAULT_MAX_HEAP
+    }
+    let (scale, doc_unit) = unit_scale_and_doc_unit(options.units, options.custom_scale)
+    let has_bb = dsc.effective_bbox() is .Some(_)
+    let bb = dsc.effective_bbox() ?? geom.Rect.new(0.0, 0.0, 612.0, 792.0)
+    let (fw, fh, def_ctm) = compute_page_transform(bb, 0i32, scale)
+    let d = doc.Doc.empty("ps-import", options.doc_name, options.peer_id)
+    let pid = d.add_page("Page 1")
+    let de = doc.DocExt {}
+    de.setup.unit = doc_unit
+    let fmt_tag = if dsc.is_epsf { "eps" } else { "ps" }
+    let rep = codec.ImportReportBuilder.new(fmt_tag, vf_sanitize_source_name(options.source_name), src.len())
+    let gs = PsGState {
+        ctm: def_ctm,
+        clip_bbox: geom.Rect.new(0.0, 0.0, geom.max_f64(1.0, fw), geom.max_f64(1.0, fh)),
+    }
+    let vm = PsVm {
+        src: vf_copy_bytes(src),
+        src_pos: 0u64,
+        op_stack: [],
+        dict_stack: [],
+        exec_stack: [],
+        gs,
+        gs_stack: [],
+        saved_gstates: [],
+        saves: [],
+        undo: [],
+        next_save_id: 1u32,
+        names: [],
+        name_map: Map.new(),
+        op_names: [],
+        strings: [],
+        arrays: [],
+        dicts: [],
+        streams: [PsStreamObj { is_source: true }], // stream 0 = currentfile / %stdin
+        sys_dict: 0u32,
+        global_dict: 1u32,
+        user_dict: 2u32,
+        font_dir: 3u32,
+        resources: Map.new(),
+        is_global: true,
+        packing: false,
+        rng_state: 1u32,
+        fuel_used: 0u64,
+        fuel_max,
+        heap_bytes: 0u64,
+        heap_max,
+        debug_sink: [],
+        type3_depth: 0u32,
+        type3_wx: 0.0,
+        type3_wy: 0.0,
+        last_error_name: "",
+        limits: lim,
+        scale,
+        page_bbox: bb,
+        default_ctm: def_ctm,
+        doc: move d,
+        doc_ext: move de,
+        page_id: pid,
+        cur_frame_id: geom.NodeId.none(),
+        cur_frame_has_art: false,
+        page_count: 0u32,
+        next_frame_x: 0.0,
+        node_count: 0u32,
+        verb_count: 0u64,
+        assets: [],
+        asset_hashes: Map.new(),
+        assets_bytes: 0u64,
+        spot_by_name: Map.new(),
+        next_spot_id: 1u32,
+        report: move rep,
+        custom_colors: dsc.custom_colors.clone(),
+        has_explicit_bbox: has_bb,
+        art_bounds: geom.Rect.empty(),
+    }
+    // Bootstrap systemdict, globaldict, userdict, FontDirectory without consuming user fuel.
+    let saved_fuel = vm.fuel_max
+    vm.fuel_max = 1_000_000u64
+    let init_res = pso_init_systemdict(mut vm)
+    vm.fuel_used = 0u64
+    vm.fuel_max = saved_fuel
+    vm.is_global = false
+    match init_res {
+        .Ok(()) => .Ok(move vm),
+        .Err(.Hard(fe)) => .Err(fe),
+        .Err(_) => .Err(.WorkerFault { msg: "failed to initialize PostScript VM" }),
+    }
+}
+
+/// Dispatches an object encountered during scanning/procedure execution.
+/// Note: per PLRM3 §3.5.5, an executable array encountered directly is PUSHED
+/// onto the operand stack; only when `force_exec` is true (e.g. from `exec`,
+/// `if`, `loop`, or name lookup) is it pushed onto the execution stack!
+priv fn psv_dispatch_val(mut vm: PsVm, v: PsVal, force_exec: bool) -> Result<(), PsErr> {
+    match v {
+        .Op(code) => pso_exec_op(mut vm, code),
+        .Name { id, exec } => {
+            if !exec { return psv_push(mut vm, v) }
+            let .Some((_, bound)) = psv_lookup(vm, .Name { id, exec: false }) else {
+                let nm = psv_name_str(vm, id)
+                return .Err(psv_soft("undefined", std.text.concat("undefined: ", nm)))
+            }
+            match bound {
+                .Op(code) => pso_exec_op(mut vm, code),
+                .Arr { id: aid, off, len, exec: true, .. } => {
+                    psv_push_exec(mut vm, .Proc { id: aid, pos: off, end: off + len })
+                },
+                .Str { id: sid, off, len, exec: true, .. } => {
+                    psv_push_exec(mut vm, .ScanStr { id: sid, pos: off, end: off + len })
+                },
+                .Name { exec: true, .. } => psv_push_exec(mut vm, .RunVal(bound)),
+                _ => psv_push(mut vm, bound),
+            }
+        },
+        .Arr { id, off, len, exec, .. } => {
+            if exec && force_exec {
+                psv_push_exec(mut vm, .Proc { id, pos: off, end: off + len })
+            } else {
+                psv_push(mut vm, v)
+            }
+        },
+        .Str { id, off, len, exec, .. } => {
+            if exec {
+                psv_push_exec(mut vm, .ScanStr { id, pos: off, end: off + len })
+            } else {
+                psv_push(mut vm, v)
+            }
+        },
+        .Stream { id } => {
+            if force_exec {
+                if id == 0u32 { psv_push_exec(mut vm, .ScanSource) }
+                else { psv_push_exec(mut vm, .ScanStream { stream_id: id }) }
+            } else {
+                psv_push(mut vm, v)
+            }
+        },
+        _ => psv_push(mut vm, v),
+    }
+}
+
+priv fn psv_unwind_to_stopped(mut vm: PsVm) -> bool {
+    while !vm.exec_stack.is_empty() {
+        let .Some(fr) = vm.exec_stack.try_pop() else { break }
+        let fb = psv_exec_frame_bytes(fr)
+        if fb > 0u64 { psv_refund_heap(mut vm, fb) }
+        if fr is .Type3Step { saved_gs, .. } {
+            vm.gs = saved_gs.clone()
+            if vm.type3_depth > 0u32 { vm.type3_depth -= 1u32 }
+        } else if fr is .Stopped {
+            return true
+        }
+    }
+    false
+}
+
+priv fn psv_step(mut vm: PsVm) -> Result<bool, PsErr> {
+    let .Some(frame) = vm.exec_stack.try_pop() else { return .Ok(false) }
+    psv_charge_fuel(mut vm, 1u64)?
+    match frame {
+        .ScanSource => {
+            let src_len = vm.src.len()
+            let pos = vm.src_pos
+            if pos >= src_len { return .Ok(true) }
+            // Temporarily borrow `src` via swap-free copy-free slice check:
+            // `psv_scan_token` mutates `vm`, so move `vm.src` out for the scan call.
+            let src_buf = std.mem.replace(mut vm.src, [])
+            let res = psv_scan_token(mut vm, src_buf.view_of(), pos, src_len)
+            vm.src = move src_buf
+            let (tok_opt, npos) = res?
+            vm.src_pos = npos
+            if tok_opt is .Some(tok) {
+                psv_push_exec(mut vm, .ScanSource)?
+                psv_dispatch_val(mut vm, tok, false)?
+            }
+        },
+        .ScanStream { stream_id } => {
+            pso_ensure_stream_ready(mut vm, stream_id)?
+            let si = stream_id.to_u64()
+            if si >= vm.streams.len() || vm.streams[si].closed { return .Ok(true) }
+            let pos = vm.streams[si].pos
+            let buf = std.mem.replace(mut vm.streams[si].data, [])
+            let blen = buf.len()
+            let res = psv_scan_token(mut vm, buf.view_of(), pos, blen)
+            vm.streams[si].data = move buf
+            let (tok_opt, npos) = res?
+            vm.streams[si].pos = npos
+            if tok_opt is .Some(tok) {
+                psv_push_exec(mut vm, .ScanStream { stream_id })?
+                psv_dispatch_val(mut vm, tok, false)?
+            }
+        },
+        .ScanStr { id, pos, end } => {
+            if pos >= end { return .Ok(true) }
+            let si = id.to_u64()
+            if si >= vm.strings.len() { return .Ok(true) }
+            let buf = std.mem.replace(mut vm.strings[si].bytes, [])
+            let ee = if end.to_u64() > buf.len() { buf.len() } else { end.to_u64() }
+            let res = psv_scan_token(mut vm, buf.view_of(), pos.to_u64(), ee)
+            vm.strings[si].bytes = move buf
+            let (tok_opt, npos) = res?
+            if tok_opt is .Some(tok) {
+                if npos < ee {
+                    psv_push_exec(mut vm, .ScanStr { id, pos: npos.to_u32(), end: ee.to_u32() })?
+                }
+                psv_dispatch_val(mut vm, tok, false)?
+            }
+        },
+        .Proc { id, pos, end } => {
+            if pos >= end { return .Ok(true) }
+            let ai = id.to_u64()
+            if ai >= vm.arrays.len() || pos.to_u64() >= vm.arrays[ai].items.len() { return .Ok(true) }
+            let elem = vm.arrays[ai].items[pos.to_u64()]
+            // Tail-call optimization when at the last element of a procedure!
+            if pos + 1u32 < end {
+                psv_push_exec(mut vm, .Proc { id, pos: pos + 1u32, end })?
+            }
+            psv_dispatch_val(mut vm, elem, false)?
+        },
+        .RunVal(v) => {
+            psv_dispatch_val(mut vm, v, true)?
+        },
+        .Loop { proc } => {
+            psv_push_exec(mut vm, .Loop { proc })?
+            psv_dispatch_val(mut vm, proc, true)?
+        },
+        .Repeat { rem, proc } => {
+            if rem > 0u64 {
+                psv_push_exec(mut vm, .Repeat { rem: rem - 1u64, proc })?
+                psv_dispatch_val(mut vm, proc, true)?
+            }
+        },
+        .ForInt { cur, inc, lim, proc } => {
+            let cont = if inc >= 0i64 { cur <= lim } else { cur >= lim }
+            if cont {
+                // Guard i64 overflow when computing next.
+                let next_ok = if inc >= 0i64 { cur <= 9_223_372_036_854_775_807i64 - inc }
+                    else { cur >= -9_223_372_036_854_775_807i64 - inc }
+                if next_ok {
+                    psv_push_exec(mut vm, .ForInt { cur: cur + inc, inc, lim, proc })?
+                }
+                psv_push(mut vm, .Int(cur))?
+                psv_dispatch_val(mut vm, proc, true)?
+            }
+        },
+        .ForReal { cur, inc, lim, proc } => {
+            let cont = if inc >= 0.0 { cur <= lim } else { cur >= lim }
+            if cont && std.f64.is_finite(cur) {
+                psv_push_exec(mut vm, .ForReal { cur: cur + inc, inc, lim, proc })?
+                psv_push(mut vm, .Real(cur))?
+                psv_dispatch_val(mut vm, proc, true)?
+            }
+        },
+        .ForallArr { id, pos, end, proc } => {
+            if pos < end && id.to_u64() < vm.arrays.len() && pos.to_u64() < vm.arrays[id.to_u64()].items.len() {
+                let elem = vm.arrays[id.to_u64()].items[pos.to_u64()]
+                psv_push_exec(mut vm, .ForallArr { id, pos: pos + 1u32, end, proc })?
+                psv_push(mut vm, elem)?
+                psv_dispatch_val(mut vm, proc, true)?
+            }
+        },
+        .ForallStr { id, pos, end, proc } => {
+            if pos < end && id.to_u64() < vm.strings.len() && pos.to_u64() < vm.strings[id.to_u64()].bytes.len() {
+                let b = vm.strings[id.to_u64()].bytes[pos.to_u64()]
+                psv_push_exec(mut vm, .ForallStr { id, pos: pos + 1u32, end, proc })?
+                psv_push(mut vm, .Int(b.to_i64()))?
+                psv_dispatch_val(mut vm, proc, true)?
+            }
+        },
+        .ForallDict { entries, pos, proc } => {
+            if pos < entries.len() {
+                let (k, v) = entries[pos]
+                psv_push_exec(mut vm, .ForallDict { entries: move entries, pos: pos + 1u64, proc })?
+                psv_push(mut vm, k)?
+                psv_push(mut vm, v)?
+                psv_dispatch_val(mut vm, proc, true)?
+            } else {
+                psv_refund_heap(mut vm, std.u64.saturating_add(std.u64.saturating_mul(entries.len(), 48u64), 32u64))
+            }
+        },
+        .PathForall { verbs, pts, vi, pi, inv, move_p, line_p, curve_p, close_p } => {
+            let pf_bytes = std.u64.saturating_add(std.u64.saturating_add(verbs.len(), std.u64.saturating_mul(pts.len(), 16u64)), 64u64)
+            if vi < verbs.len() {
+                let vb = verbs[vi]
+                if vb == doc.VERB_MOVE && pi < pts.len() {
+                    let p0 = inv.apply(pts[pi])
+                    psv_push_exec(mut vm, .PathForall { verbs: move verbs, pts: move pts, vi: vi + 1u64, pi: pi + 1u64, inv, move_p, line_p, curve_p, close_p })?
+                    psv_push(mut vm, .Real(geom.finite_or(p0.x, 0.0)))?
+                    psv_push(mut vm, .Real(geom.finite_or(p0.y, 0.0)))?
+                    psv_dispatch_val(mut vm, move_p, true)?
+                } else if vb == doc.VERB_LINE && pi < pts.len() {
+                    let p0 = inv.apply(pts[pi])
+                    psv_push_exec(mut vm, .PathForall { verbs: move verbs, pts: move pts, vi: vi + 1u64, pi: pi + 1u64, inv, move_p, line_p, curve_p, close_p })?
+                    psv_push(mut vm, .Real(geom.finite_or(p0.x, 0.0)))?
+                    psv_push(mut vm, .Real(geom.finite_or(p0.y, 0.0)))?
+                    psv_dispatch_val(mut vm, line_p, true)?
+                } else if vb == doc.VERB_QUAD && pi + 1u64 < pts.len() {
+                    let c = inv.apply(pts[pi]); let p2 = inv.apply(pts[pi + 1u64])
+                    let p0 = if pi > 0u64 { inv.apply(pts[pi - 1u64]) } else { c }
+                    let c1x = p0.x + (c.x - p0.x) * (2.0 / 3.0); let c1y = p0.y + (c.y - p0.y) * (2.0 / 3.0)
+                    let c2x = p2.x + (c.x - p2.x) * (2.0 / 3.0); let c2y = p2.y + (c.y - p2.y) * (2.0 / 3.0)
+                    psv_push_exec(mut vm, .PathForall { verbs: move verbs, pts: move pts, vi: vi + 1u64, pi: pi + 2u64, inv, move_p, line_p, curve_p, close_p })?
+                    psv_push(mut vm, .Real(geom.finite_or(c1x, 0.0)))?; psv_push(mut vm, .Real(geom.finite_or(c1y, 0.0)))?
+                    psv_push(mut vm, .Real(geom.finite_or(c2x, 0.0)))?; psv_push(mut vm, .Real(geom.finite_or(c2y, 0.0)))?
+                    psv_push(mut vm, .Real(geom.finite_or(p2.x, 0.0)))?; psv_push(mut vm, .Real(geom.finite_or(p2.y, 0.0)))?
+                    psv_dispatch_val(mut vm, curve_p, true)?
+                } else if vb == doc.VERB_CUBIC && pi + 2u64 < pts.len() {
+                    let c1 = inv.apply(pts[pi]); let c2 = inv.apply(pts[pi + 1u64]); let p3 = inv.apply(pts[pi + 2u64])
+                    psv_push_exec(mut vm, .PathForall { verbs: move verbs, pts: move pts, vi: vi + 1u64, pi: pi + 3u64, inv, move_p, line_p, curve_p, close_p })?
+                    psv_push(mut vm, .Real(geom.finite_or(c1.x, 0.0)))?; psv_push(mut vm, .Real(geom.finite_or(c1.y, 0.0)))?
+                    psv_push(mut vm, .Real(geom.finite_or(c2.x, 0.0)))?; psv_push(mut vm, .Real(geom.finite_or(c2.y, 0.0)))?
+                    psv_push(mut vm, .Real(geom.finite_or(p3.x, 0.0)))?; psv_push(mut vm, .Real(geom.finite_or(p3.y, 0.0)))?
+                    psv_dispatch_val(mut vm, curve_p, true)?
+                } else if vb == doc.VERB_CLOSE {
+                    psv_push_exec(mut vm, .PathForall { verbs: move verbs, pts: move pts, vi: vi + 1u64, pi, inv, move_p, line_p, curve_p, close_p })?
+                    psv_dispatch_val(mut vm, close_p, true)?
+                } else {
+                    psv_refund_heap(mut vm, pf_bytes)
+                }
+            } else {
+                psv_refund_heap(mut vm, pf_bytes)
+            }
+        },
+        .Stopped => {
+            psv_push(mut vm, .Bool(false))?
+        },
+        .FinishTint { alt, spot_name, tint } => {
+            pso_finish_tint(mut vm, alt, spot_name, tint)?
+        },
+        .KShow { bytes, pos, proc } => {
+            let kb = std.u64.saturating_add(bytes.len(), 24u64)
+            if pos < bytes.len() {
+                let ch = bytes[pos]
+                if pso_emit_text_bytes(mut vm, [ch], 0.0, 0.0, -1i64, 0.0, 0.0) is .Err(e) {
+                    psv_refund_heap(mut vm, kb)
+                    return .Err(e)
+                }
+                if pos + 1u64 < bytes.len() {
+                    let nxt = bytes[pos + 1u64]
+                    psv_push_exec(mut vm, .KShow { bytes: move bytes, pos: pos + 1u64, proc })?
+                    psv_push(mut vm, .Int(ch.to_i64()))?
+                    psv_push(mut vm, .Int(nxt.to_i64()))?
+                    psv_dispatch_val(mut vm, proc, true)?
+                } else {
+                    psv_refund_heap(mut vm, kb)
+                }
+            } else {
+                psv_refund_heap(mut vm, kb)
+            }
+        },
+        .Type3Step { saved_gs, bytes, pos, font_dict, build_proc, is_build_glyph, in_glyph, ax, ay, origin_user } => {
+            let cur_u = origin_user
+            if in_glyph {
+                let adv = saved_gs.font_matrix.apply_vec(geom.Pt.new(vm.type3_wx, vm.type3_wy))
+                cur_u = geom.Pt.new(cur_u.x + adv.x + ax, cur_u.y + adv.y + ay)
+                vm.gs = saved_gs.clone()
+                vm.gs.cur_pt = vm.gs.ctm.apply(cur_u)
+                vm.gs.has_cur_pt = true
+            }
+            if pos >= bytes.len() {
+                psv_refund_heap(mut vm, std.u64.saturating_add(std.u64.saturating_add(psv_gstate_bytes(saved_gs), bytes.len()), 64u64))
+                if vm.type3_depth > 0u32 { vm.type3_depth -= 1u32 }
+                return .Ok(true)
+            }
+            let code = bytes[pos]
+            let sgs = vm.gs.clone()
+            vm.type3_wx = 0.0
+            vm.type3_wy = 0.0
+            // Enter glyph space: translate to `cur_u`, concat `FontMatrix`, newpath.
+            vm.gs.ctm = pdf_safe_affine(vm.gs.ctm.mul(geom.Affine.translate(cur_u.x, cur_u.y)).mul(sgs.font_matrix))
+            vm.gs.path = doc.VectorData {}
+            vm.gs.has_cur_pt = false
+            psv_push_exec(mut vm, .Type3Step {
+                saved_gs: sgs, bytes: move bytes, pos: pos + 1u64, font_dict,
+                build_proc, is_build_glyph, in_glyph: true, ax, ay, origin_user: cur_u,
+            })?
+            psv_push(mut vm, .Dict { id: font_dict, access: PS_ACC_READ })?
+            if is_build_glyph {
+                let gname = pso_font_encoding_name(vm, font_dict, code)
+                let gnid = psv_intern(mut vm, gname)?
+                psv_push(mut vm, .Name { id: gnid, exec: false })?
+            } else {
+                psv_push(mut vm, .Int(code.to_i64()))?
+            }
+            psv_dispatch_val(mut vm, build_proc, true)?
+        },
+        .ImagePull(job_in) => {
+            let job = move job_in
+            if job.waiting_result {
+                let v = psv_pop(mut vm)?
+                let .Str { id, off, len, .. } = v else {
+                    return .Err(psv_soft("typecheck", "image data procedure must return string"))
+                }
+                if len == 0u32 {
+                    psv_emit_image_bytes(mut vm, job.w, job.h, job.bpc, job.ncomp, job.is_mask, job.polarity, job.img_mat, job.ctm, job.buf.view_of())?
+                    return .Ok(true)
+                }
+                let chunk = psv_str_bytes(vm, id, off, len)
+                let rem = job.expected - job.buf.len()
+                let take = if chunk.len() < rem { chunk.len() } else { rem }
+                vf_push_bytes(mut job.buf, chunk.view_of()[0u64..take])
+                job.waiting_result = false
+            }
+            if job.buf.len() >= job.expected || job.calls >= 1_000_000u32 {
+                psv_emit_image_bytes(mut vm, job.w, job.h, job.bpc, job.ncomp, job.is_mask, job.polarity, job.img_mat, job.ctm, job.buf.view_of())?
+                return .Ok(true)
+            }
+            let proc = job.proc
+            job.waiting_result = true
+            job.calls += 1u32
+            psv_push_exec(mut vm, .ImagePull(move job))?
+            psv_dispatch_val(mut vm, proc, true)?
+        },
+    }
+    .Ok(true)
+}
+
+priv fn psv_run(mut vm: PsVm) -> Result<(), FormatError> {
+    vm.exec_stack.push(.ScanSource)
+    while true {
+        match psv_step(mut vm) {
+            .Ok(true) => {},
+            .Ok(false) => break,
+            .Err(.Quit) => break,
+            .Err(.Hard(fe)) => return .Err(fe),
+            .Err(.Stop) => {
+                if psv_unwind_to_stopped(mut vm) {
+                    if psv_push(mut vm, .Bool(true)) is .Err(.Hard(fe)) { return .Err(fe) }
+                } else {
+                    break
+                }
+            },
+            .Err(.Soft { name, msg }) => {
+                vm.last_error_name = name.clone()
+                if psv_unwind_to_stopped(mut vm) {
+                    if psv_push(mut vm, .Bool(true)) is .Err(.Hard(fe)) { return .Err(fe) }
+                } else {
+                    let full = vf_sanitize_label(std.text.concat(std.text.concat(name, ": "), msg))
+                    return .Err(.Malformed { at: vm.src_pos, msg: full })
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Inspects an `.eps` or `.ps` buffer (DOS EPS header + DSC 3.0) without executing it.
+pub fn inspect_ps_bytes(data: [u8], limits: ImportLimits) -> Result<VecInspect, FormatError> {
+    if data.len() > limits.max_file_bytes {
+        return .Err(.LimitExceeded {
+            limit: "max_file_bytes", observed: data.len(), max: limits.max_file_bytes,
+            suggest_desktop: !limits.is_desktop,
+        })
+    }
+    let (s, e, dos) = extract_eps_ps_range(data)?
+    let dsc = parse_dsc_comments(data[s..e])
+    let bb = dsc.effective_bbox() ?? geom.Rect.new(0.0, 0.0, 612.0, 792.0)
+    let pcnt = if dsc.pages > 0u32 { dsc.pages }
+        else if !dsc.page_markers.is_empty() { dsc.page_markers.len().to_u32() }
+        else { 1u32 }
+    let rep = codec.ImportReportBuilder.new(if dsc.is_epsf || dos is .Some(_) { "eps" } else { "ps" }, "", data.len())
+    if dos is .Some(h) && (h.tiff_valid || h.wmf_valid) {
+        rep.push_args(.Info, "eps.preview_ignored", [if h.tiff_valid { "tiff" } else { "wmf" }])
+    }
+    let r = rep.finish()
+    let spots: Vec<str> = []
+    for i in 0u64..dsc.custom_color_names.len() { spots.push(dsc.custom_color_names[i].clone()) }
+    let pages: Vec<PageBoxSummary> = [PageBoxSummary {
+        page_number: 1u32,
+        boxes: doc.PageBoxes { media: bb },
+        rotate: 0i32,
+        width: bb.w,
+        height: bb.h,
+    }]
+    .Ok(VecInspect {
+        format: if dsc.is_epsf || dos is .Some(_) { .Eps } else { .Ps },
+        version: if !dsc.ps_version.is_empty() { dsc.ps_version } else { "3.0" },
+        page_count: pcnt,
+        encrypted: false,
+        password_required: false,
+        encrypt_revision: 0u8,
+        permissions: PdfPermissions.all(),
+        repaired: false,
+        route: .OwnedDirect,
+        has_private_stream: dsc.has_ai9_private,
+        has_pdf_content: false,
+        pages: move pages,
+        spot_inks: move spots,
+        estimated_mem_bytes: std.u64.saturating_mul(data.len(), 3u64),
+        suggest_desktop: !limits.is_desktop && data.len() > 104_857_600u64,
+        issues: r.issues,
+    })
+}
+
+/// Extracts a bounded `%%AI9_PrivateDataBegin`..`%%AI9_PrivateDataEnd` payload
+/// from an EPS stream (stripping leading `%` comment markers; handles plain AI
+/// streams and `%AI12_CompressedData` zlib / ASCII85+zlib payloads).
+priv fn psv_extract_ai9_private(ps: [u8], limits: ImportLimits) -> Option<Vec<u8>> {
+    let n = ps.len()
+    let pos = 0u64
+    let in_priv = false
+    let raw: Vec<u8> = []
+    let cap = limits.max_stream_decode
+    while pos < n {
+        let ls = pos
+        while pos < n && ps[pos] != 10u8 && ps[pos] != 13u8 { pos += 1u64 }
+        let line = ps[ls..pos]
+        if pos < n && ps[pos] == 13u8 { pos += 1u64 }
+        if pos < n && ps[pos] == 10u8 { pos += 1u64 }
+        if !in_priv {
+            if ais_starts_with(line, "%%AI9_PrivateDataBegin") || ais_starts_with(line, "%AI9_PrivateDataBegin") {
+                in_priv = true
+            }
+            continue
+        }
+        if ais_starts_with(line, "%%AI9_PrivateDataEnd") || ais_starts_with(line, "%AI9_PrivateDataEnd") {
+            break
+        }
+        if ais_starts_with(line, "%!PS") || ais_starts_with(line, "%%BeginData:") || ais_starts_with(line, "%%EndData") {
+            continue
+        }
+        let body = if !line.is_empty() && line[0u64] == 37u8 { line[1u64..line.len()] } else { line }
+        if raw.len() + body.len() + 1u64 > cap { return .None }
+        for k in 0u64..body.len() { raw.push(body[k]) }
+        raw.push(10u8)
+    }
+    if !in_priv || raw.is_empty() { return .None }
+    if aic_find_compressed_marker(raw.view_of(), true) is .Some((moff, enc, mlen)) {
+        if !(enc is .Zlib) { return .None }
+        let tail = raw.view_of()[(moff + mlen)..raw.len()]
+        if decode_flate(tail, cap, limits.max_expand_ratio, limits.expand_ratio_min_out, !limits.is_desktop) is .Ok((dec, _)) {
+            return .Some(move dec)
+        }
+        if decode_ascii85(tail, cap) is .Ok((a85, _)) {
+            if decode_flate(a85.view_of(), cap, limits.max_expand_ratio, limits.expand_ratio_min_out, !limits.is_desktop) is .Ok((dec, _)) {
+                return .Some(move dec)
+            }
+        }
+        return .None
+    }
+    if raw.len() >= 2u64 && raw[0u64] == 0x78u8 {
+        if decode_flate(raw.view_of(), cap, limits.max_expand_ratio, limits.expand_ratio_min_out, !limits.is_desktop) is .Ok((dec, _)) {
+            return .Some(move dec)
+        }
+    }
+    .Some(move raw)
+}
+/// Imports an `.eps` or `.ps` byte slice using the sandboxed Level 2/3 VM
+/// (with optional AI-procset fast-path).
+pub fn import_ps_bytes(data: [u8], options: PsImportOptions) -> Result<VecImportResult, FormatError> {
+    if data.len() > options.limits.max_file_bytes {
+        return .Err(.LimitExceeded {
+            limit: "max_file_bytes", observed: data.len(), max: options.limits.max_file_bytes,
+            suggest_desktop: !options.limits.is_desktop,
+        })
+    }
+    let (s, e, dos) = extract_eps_ps_range(data)?
+    let ps = data[s..e]
+    let dsc = parse_dsc_comments(ps)
+
+    // AI-procset fast-path shortcut (preserves editable layers & named gradients).
+    if options.allow_ai_fast_path && dsc.has_ai_procset {
+        let (scale, doc_unit) = unit_scale_and_doc_unit(options.units, options.custom_scale)
+        let ai_opts = AiStreamOptions {
+            doc_name: options.doc_name.clone(),
+            source_name: options.source_name.clone(),
+            file_len: data.len(),
+            peer_id: options.peer_id,
+            scale,
+            doc_unit,
+            limits: options.limits.clone(),
+            fail_on_unknown_op: true,
+            fallback_bbox: dsc.effective_bbox(),
+        }
+        if dsc.has_ai9_private && psv_extract_ai9_private(ps, options.limits) is .Some(priv_bytes) {
+            match parse_ai_stream_bytes(priv_bytes.view_of(), ai_opts.clone()) {
+                .Ok(out) => {
+                    let o = move out
+                    if o.node_count > 0u32 {
+                        return .Ok(VecImportResult {
+                            doc: move o.doc, assets: move o.assets, fonts: [], icc_profiles: [],
+                            report: move o.report, issues: move o.issues, node_count: o.node_count,
+                            page_count: o.page_count, peak_bytes: std.u64.saturating_add(o.text_decoded_bytes, o.xi_decoded_bytes),
+                            repaired: false, route: .OwnedDirect, auth_role: .None, suggest_desktop: o.suggest_desktop,
+                        })
+                    }
+                }
+                .Err(err) => { if err.is_limit() { return .Err(err) } }
+            }
+        }
+        match parse_ai_stream_bytes(ps, ai_opts) {
+            .Ok(out) => {
+                let o = move out
+                return .Ok(VecImportResult {
+                    doc: move o.doc,
+                    assets: move o.assets,
+                    fonts: [],
+                    icc_profiles: [],
+                    report: move o.report,
+                    issues: move o.issues,
+                    node_count: o.node_count,
+                    page_count: o.page_count,
+                    peak_bytes: std.u64.saturating_add(o.text_decoded_bytes, o.xi_decoded_bytes),
+                    repaired: false,
+                    route: .OwnedDirect,
+                    auth_role: .None,
+                    suggest_desktop: o.suggest_desktop,
+                })
+            },
+            .Err(err) => {
+                if err.is_limit() { return .Err(err) }
+                // Fall through cleanly to full PsVm.
+            },
+        }
+    }
+
+    let vm = psv_new(ps, dsc, options)?
+    if dos is .Some(h) && (h.tiff_valid || h.wmf_valid) {
+        vm.report.push_args(.Info, "eps.preview_ignored", [if h.tiff_valid { "tiff" } else { "wmf" }])
+    }
+    psv_run(mut vm)?
+    if vm.page_count == 0u32 {
+        if psv_ensure_frame(mut vm) is .Err(.Hard(fe)) { return .Err(fe) }
+    }
+    let rep = vm.report.finish()
+    let issues = rep.issues.clone()
+    vm.doc_ext.import_notes = issues.clone()
+    if !vm.doc_ext.is_default() {
+        vm.doc.ext = .Some(std.Box.new(move vm.doc_ext))
+    }
+    vm.doc.recompute_all_transforms()
+    let suggest = !vm.limits.is_desktop && (vm.heap_bytes > 33_554_432u64 || vm.page_count > 50u32)
+    .Ok(VecImportResult {
+        doc: move vm.doc,
+        assets: move vm.assets,
+        fonts: [],
+        icc_profiles: [],
+        report: move rep,
+        issues: move issues,
+        node_count: vm.node_count,
+        page_count: vm.page_count,
+        peak_bytes: vm.heap_bytes,
+        repaired: false,
+        route: .OwnedDirect,
+        auth_role: .None,
+        suggest_desktop: suggest,
+    })
+}

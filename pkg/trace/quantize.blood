@@ -1,0 +1,759 @@
+/// Stage 2: local, deterministic, zero-capability OKLab quantization and
+/// thresholding (no `pkg/kmeans`, no `.Scheduler`, zero recursion).
+///
+/// Label `0` is always `LABEL_TRANSPARENT`; `palette[k]` and `palette_lab[k]`
+/// describe label `k` for `1 <= k < palette.len()`.
+namespace trace
+
+/// Output of Stage 2 quantization.
+pub struct Quantized {
+    pub w: u32
+    pub h: u32
+    pub labels: Vec<u32>
+    pub palette: Vec<geom.Color>
+    pub palette_lab: Vec<Lab3>
+    /// Optional binary foreground mask (`1` = ink, `0` = background) for skeletonization.
+    pub fg_mask: Vec<u8>
+}
+
+/// Runs Stage 2 quantization according to `opts.mode` and `opts.palette`.
+pub fn quantize_image(
+    pre: Preprocessed,
+    opts: TraceOpts,
+    limits: TraceLimits,
+    mut fuel: Fuel,
+) -> Result<Quantized, Error> {
+    let px = pre.w.to_u64() * pre.h.to_u64()
+    let need_fg = (opts.mode is .LineArt) || opts.strokes
+    if pre.opaque_count == 0u64 {
+        let fg: Vec<u8> = if need_fg { Vec.filled(px, 0u8) } else { Vec.new() }
+        return .Ok(Quantized {
+            w: pre.w,
+            h: pre.h,
+            labels: Vec.filled(px, 0u32),
+            palette: [geom.Color.clear()],
+            palette_lab: [Lab3.zero()],
+            fg_mask: move fg,
+        })
+    }
+
+    match opts.mode {
+        .BlackWhite => qt_binary(pre, opts, false, need_fg, mut fuel),
+        .Silhouette => qt_binary(pre, opts, true, need_fg, mut fuel),
+        .LineArt => qt_binary(pre, opts, false, true, mut fuel),
+        .Grayscale => qt_grayscale(pre, opts, need_fg, mut fuel),
+        .Color => {
+            match opts.palette {
+                .Custom => qt_color_custom(pre, opts, need_fg, mut fuel),
+                .FullTone => qt_color_fulltone(pre, opts, limits, need_fg, mut fuel),
+                .Auto | .Limited => qt_color_kmeans(pre, opts, need_fg, mut fuel),
+            }
+        },
+    }
+}
+
+priv fn qt_build_fg_mask(pre: Preprocessed, threshold: u8, mut fuel: Fuel) -> Result<Vec<u8>, Error> {
+    let px = pre.w.to_u64() * pre.h.to_u64()
+    fuel.charge(px)?;
+    let thr = threshold.to_f64()
+    let fg: Vec<u8> = Vec.filled(px, 0u8)
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        let off = i * 4u64
+        let lum = pp_luma_over_white(pre.rgba[off], pre.rgba[off + 1u64], pre.rgba[off + 2u64], pre.rgba[off + 3u64])
+        if lum < thr {
+            fg[i] = 1u8
+        }
+    }
+    .Ok(fg)
+}
+
+priv fn qt_binary(
+    pre: Preprocessed,
+    opts: TraceOpts,
+    is_silhouette: bool,
+    need_fg: bool,
+    mut fuel: Fuel,
+) -> Result<Quantized, Error> {
+    let px = pre.w.to_u64() * pre.h.to_u64()
+    fuel.charge(px)?;
+    let labels: Vec<u32> = Vec.filled(px, 0u32)
+    let fg: Vec<u8> = if need_fg { Vec.filled(px, 0u8) } else { Vec.new() }
+    let thr = opts.threshold.to_f64()
+    let has_transparency = pre.opaque_count < px
+    let white_cut = 255.0 * (1.0 - geom.clamp_f64(opts.ignore_tol.to_f64(), 0.0, 0.5))
+
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        let off = i * 4u64
+        let lum = pp_luma_over_white(pre.rgba[off], pre.rgba[off + 1u64], pre.rgba[off + 2u64], pre.rgba[off + 3u64])
+        let is_dark = if is_silhouette && has_transparency {
+            // Transparent cutout: treat every opaque pixel as silhouette, except
+            // near-white pixels when `ignore_white` is enabled.
+            if opts.ignore_white { lum < white_cut || lum < thr } else { true }
+        } else {
+            lum < thr
+        }
+        if is_dark {
+            labels[i] = 1u32
+            if need_fg { fg[i] = 1u8 }
+        } else {
+            labels[i] = 2u32
+        }
+    }
+
+    let palette: Vec<geom.Color> = [geom.Color.clear(), geom.Color.black(), geom.Color.white()]
+    let palette_lab: Vec<Lab3> = [
+        Lab3.zero(),
+        Lab3 { l: 0.0f32, a: 0.0f32, b: 0.0f32 },
+        Lab3 { l: 1.0f32, a: 0.0f32, b: 0.0f32 },
+    ]
+    .Ok(Quantized {
+        w: pre.w,
+        h: pre.h,
+        labels: move labels,
+        palette: move palette,
+        palette_lab: move palette_lab,
+        fg_mask: move fg,
+    })
+}
+
+/// 1D deterministic k-means in OKLab `L` for `TraceMode.Grayscale`.
+priv fn qt_grayscale(
+    pre: Preprocessed,
+    opts: TraceOpts,
+    need_fg: bool,
+    mut fuel: Fuel,
+) -> Result<Quantized, Error> {
+    let px = pre.w.to_u64() * pre.h.to_u64()
+    fuel.charge(px)?;
+    let lut = tr_srgb_lut()
+    let l_vals: Vec<f32> = Vec.filled(px, 0.0f32)
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        let off = i * 4u64
+        let lab = tr_rgb_u8_to_lab3(pre.rgba[off], pre.rgba[off + 1u64], pre.rgba[off + 2u64], lut.view_of())
+        l_vals[i] = lab.l
+    }
+
+    // Stratified sample of opaque L values.
+    let target_s = std.num.min(pre.opaque_count, MAX_KMEANS_SAMPLES)
+    let samples: Vec<f64> = Vec.with_capacity(target_s)
+    let stride = if pre.opaque_count > target_s { pre.opaque_count / target_s } else { 1u64 }
+    let seen: u64 = 0u64
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        if (seen % stride) == 0u64 && samples.len() < target_s {
+            samples.push(l_vals[i].to_f64())
+        }
+        seen += 1u64
+    }
+    samples.sort_by({ a, b =>
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+
+    let k_req = std.num.min(opts.grays.to_u64(), samples.len())
+    let centers: Vec<f64> = Vec.with_capacity(k_req)
+    if k_req == 1u64 {
+        centers.push(samples[0u64])
+    } else {
+        let n = samples.len()
+        for ci in 0u64..k_req {
+            let pos = (ci * (n - 1u64)) / (k_req - 1u64)
+            centers.push(samples[pos])
+        }
+    }
+
+    // Up to 10 Lloyd iterations on sorted 1D samples.
+    let ns = samples.len()
+    let kc = centers.len()
+    let sums: Vec<f64> = Vec.filled(kc, 0.0)
+    let cnts: Vec<u64> = Vec.filled(kc, 0u64)
+    for _ in 0u32..MAX_KMEANS_ITERS {
+        fuel.charge(ns)?;
+        for ci in 0u64..kc {
+            sums[ci] = 0.0
+            cnts[ci] = 0u64
+        }
+        let cur_c: u64 = 0u64
+        for si in 0u64..ns {
+            let v = samples[si]
+            while cur_c + 1u64 < kc
+                && std.f64.abs(v - centers[cur_c + 1u64]) < std.f64.abs(v - centers[cur_c]) {
+                cur_c += 1u64
+            }
+            sums[cur_c] += v
+            cnts[cur_c] += 1u64
+        }
+        let max_shift = 0.0
+        for ci in 0u64..kc {
+            if cnts[ci] > 0u64 {
+                let nc = sums[ci] / cnts[ci].to_f64()
+                let sh = std.f64.abs(nc - centers[ci])
+                if sh > max_shift { max_shift = sh }
+                centers[ci] = nc
+            }
+        }
+        if max_shift < 1.0e-5 { break }
+    }
+
+    // Deduplicate near-identical centers (sorted ascending).
+    let uniq: Vec<f64> = Vec.with_capacity(kc)
+    for ci in 0u64..kc {
+        let c = geom.clamp_f64(centers[ci], 0.0, 1.0)
+        if uniq.is_empty() || std.f64.abs(c - uniq[uniq.len() - 1u64]) > 1.0e-4 {
+            uniq.push(c)
+        }
+    }
+
+    let palette: Vec<geom.Color> = Vec.with_capacity(uniq.len() + 1u64)
+    let palette_lab: Vec<Lab3> = Vec.with_capacity(uniq.len() + 1u64)
+    palette.push(geom.Color.clear())
+    palette_lab.push(Lab3.zero())
+    for ci in 0u64..uniq.len() {
+        let lab = Lab3 { l: uniq[ci].to_f32(), a: 0.0f32, b: 0.0f32 }
+        palette.push(lab.to_color())
+        palette_lab.push(lab)
+    }
+
+    // Binary search nearest sorted center for every opaque pixel.
+    let .Some(acost) = doc.checked_mul_u64(px, 8u64) else {
+        return .Err(tr_err(.FuelExhausted, "grayscale assign fuel overflow"))
+    }
+    fuel.charge(acost)?;
+    let labels: Vec<u32> = Vec.filled(px, 0u32)
+    let nu = uniq.len()
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        let v = l_vals[i].to_f64()
+        let lo: u64 = 0u64
+        let hi: u64 = nu - 1u64
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if uniq[mid] < v { lo = mid + 1u64 } else { hi = mid }
+        }
+        let best = lo
+        if best > 0u64 && std.f64.abs(v - uniq[best - 1u64]) <= std.f64.abs(v - uniq[best]) {
+            best -= 1u64
+        }
+        labels[i] = (best + 1u64).to_u32()
+    }
+
+    let fg = if need_fg { qt_build_fg_mask(pre, opts.threshold, mut fuel)? } else { Vec.new() }
+    .Ok(Quantized {
+        w: pre.w,
+        h: pre.h,
+        labels: move labels,
+        palette: move palette,
+        palette_lab: move palette_lab,
+        fg_mask: move fg,
+    })
+}
+
+priv fn qt_color_custom(
+    pre: Preprocessed,
+    opts: TraceOpts,
+    need_fg: bool,
+    mut fuel: Fuel,
+) -> Result<Quantized, Error> {
+    let k = opts.custom_palette.len()
+    let palette: Vec<geom.Color> = Vec.with_capacity(k + 1u64)
+    let palette_lab: Vec<Lab3> = Vec.with_capacity(k + 1u64)
+    palette.push(geom.Color.clear())
+    palette_lab.push(Lab3.zero())
+    for i in 0u64..k {
+        let c = opts.custom_palette[i]
+        let cl = geom.Color.new(
+            geom.clamp_f32(c.r, 0.0f32, 1.0f32),
+            geom.clamp_f32(c.g, 0.0f32, 1.0f32),
+            geom.clamp_f32(c.b, 0.0f32, 1.0f32),
+            1.0f32,
+        )
+        palette_lab.push(Lab3.from_color(cl))
+        palette.push(cl)
+    }
+    let labels = qt_assign_nearest(pre, palette_lab.view_of(), mut fuel)?
+    let fg = if need_fg { qt_build_fg_mask(pre, opts.threshold, mut fuel)? } else { Vec.new() }
+    .Ok(Quantized {
+        w: pre.w,
+        h: pre.h,
+        labels: move labels,
+        palette: move palette,
+        palette_lab: move palette_lab,
+        fg_mask: move fg,
+    })
+}
+
+priv fn qt_assign_nearest(pre: Preprocessed, palette_lab: [Lab3], mut fuel: Fuel) -> Result<Vec<u32>, Error> {
+    let px = pre.w.to_u64() * pre.h.to_u64()
+    let k = palette_lab.len() - 1u64
+    let .Some(cost) = doc.checked_mul_u64(px, if k == 0u64 { 1u64 } else { k }) else {
+        return .Err(tr_err(.FuelExhausted, "assign fuel overflow"))
+    }
+    fuel.charge(cost)?;
+    let lut = tr_srgb_lut()
+    let labels: Vec<u32> = Vec.filled(px, 0u32)
+    // 1-entry cache for flat runs (common in logos/illustrations).
+    let have_last = false
+    let last_rgb: u32 = 0u32
+    let last_lbl: u32 = 1u32
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        let off = i * 4u64
+        let r = pre.rgba[off]
+        let g = pre.rgba[off + 1u64]
+        let b = pre.rgba[off + 2u64]
+        let key = (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+        if have_last && key == last_rgb {
+            labels[i] = last_lbl
+            continue
+        }
+        let lab = tr_rgb_u8_to_lab3(r, g, b, lut.view_of())
+        let best_i: u64 = 1u64
+        let best_d = lab.dist_sq(palette_lab[1u64])
+        for ci in 2u64..palette_lab.len() {
+            let d = lab.dist_sq(palette_lab[ci])
+            if d < best_d {
+                best_d = d
+                best_i = ci
+            }
+        }
+        let lbl = best_i.to_u32()
+        labels[i] = lbl
+        have_last = true
+        last_rgb = key
+        last_lbl = lbl
+    }
+    .Ok(labels)
+}
+
+@derive(Copy, Eq, Show)
+priv struct McBox {
+    start: u64
+    end: u64
+    axis: u8
+    span: f64
+}
+
+priv fn qt_make_box(samples: [Lab3], order: [u64], start: u64, end: u64) -> McBox {
+    let first = samples[order[start]]
+    let min_l = first.l; let max_l = first.l
+    let min_a = first.a; let max_a = first.a
+    let min_b = first.b; let max_b = first.b
+    for i in (start + 1u64)..end {
+        let s = samples[order[i]]
+        if s.l < min_l { min_l = s.l }
+        if s.l > max_l { max_l = s.l }
+        if s.a < min_a { min_a = s.a }
+        if s.a > max_a { max_a = s.a }
+        if s.b < min_b { min_b = s.b }
+        if s.b > max_b { max_b = s.b }
+    }
+    let sl = (max_l - min_l).to_f64()
+    let sa = (max_a - min_a).to_f64()
+    let sb = (max_b - min_b).to_f64()
+    if sl >= sa && sl >= sb {
+        McBox { start, end, axis: 0u8, span: sl }
+    } else if sa >= sb {
+        McBox { start, end, axis: 1u8, span: sa }
+    } else {
+        McBox { start, end, axis: 2u8, span: sb }
+    }
+}
+
+@inline
+priv fn qt_axis_val(s: Lab3, axis: u8) -> f32 {
+    match axis {
+        0u8 => s.l,
+        1u8 => s.a,
+        _ => s.b,
+    }
+}
+
+/// Iterative median-cut + deterministic k-means++ fill + <= 10 Lloyd iterations in OKLab.
+priv fn qt_color_kmeans(
+    pre: Preprocessed,
+    opts: TraceOpts,
+    need_fg: bool,
+    mut fuel: Fuel,
+) -> Result<Quantized, Error> {
+    let px = pre.w.to_u64() * pre.h.to_u64()
+    let k_req = opts.colors.to_u64()
+    fuel.charge(px)?;
+
+    // Fast exact path: if the image has <= k_req distinct opaque RGB colors,
+    // preserve them verbatim with zero quantization drift.
+    let exact_map: Map<u32, u32> = Map.new()
+    let exact_rgb: Vec<u32> = Vec.with_capacity(k_req)
+    let exact_ok = true
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        let off = i * 4u64
+        let key = (pre.rgba[off].to_u32() << 16u32)
+            | (pre.rgba[off + 1u64].to_u32() << 8u32)
+            | pre.rgba[off + 2u64].to_u32()
+        if !exact_map.contains(key) {
+            if exact_rgb.len() >= k_req {
+                exact_ok = false
+                break
+            }
+            let lbl = (exact_rgb.len() + 1u64).to_u32()
+            exact_map.insert(key, lbl)
+            exact_rgb.push(key)
+        }
+    }
+    let lut = tr_srgb_lut()
+    if exact_ok {
+        let palette: Vec<geom.Color> = Vec.with_capacity(exact_rgb.len() + 1u64)
+        let palette_lab: Vec<Lab3> = Vec.with_capacity(exact_rgb.len() + 1u64)
+        palette.push(geom.Color.clear())
+        palette_lab.push(Lab3.zero())
+        for i in 0u64..exact_rgb.len() {
+            let key = exact_rgb[i]
+            let r = ((key >> 16u32) & 0xffu32).to_u8()
+            let g = ((key >> 8u32) & 0xffu32).to_u8()
+            let b = (key & 0xffu32).to_u8()
+            palette.push(geom.Color.from_u8(r, g, b, 255u8))
+            palette_lab.push(tr_rgb_u8_to_lab3(r, g, b, lut.view_of()))
+        }
+        let labels: Vec<u32> = Vec.filled(px, 0u32)
+        for i in 0u64..px {
+            if pre.opaque[i] == 0u8 { continue }
+            let off = i * 4u64
+            let key = (pre.rgba[off].to_u32() << 16u32)
+                | (pre.rgba[off + 1u64].to_u32() << 8u32)
+                | pre.rgba[off + 2u64].to_u32()
+            labels[i] = exact_map.lookup(key) ?? 1u32
+        }
+        let fg = if need_fg { qt_build_fg_mask(pre, opts.threshold, mut fuel)? } else { Vec.new() }
+        return .Ok(Quantized {
+            w: pre.w,
+            h: pre.h,
+            labels: move labels,
+            palette: move palette,
+            palette_lab: move palette_lab,
+            fg_mask: move fg,
+        })
+    }
+
+    // Stratified deterministic sampling of up to MAX_KMEANS_SAMPLES opaque pixels.
+    let rng = geom.Pcg32.new(opts.seed.to_u64() ^ 0x9e37_79b9u64, 17u64)
+    let target_s = std.num.min(pre.opaque_count, MAX_KMEANS_SAMPLES)
+    let samples: Vec<Lab3> = Vec.with_capacity(target_s)
+    let stride = if pre.opaque_count > target_s { pre.opaque_count / target_s } else { 1u64 }
+    let jitter = if stride > 1u64 { rng.next_u32().to_u64() % stride } else { 0u64 }
+    let seen: u64 = 0u64
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        if stride == 1u64 || ((seen % stride) == jitter && samples.len() < target_s) {
+            let off = i * 4u64
+            samples.push(tr_rgb_u8_to_lab3(pre.rgba[off], pre.rgba[off + 1u64], pre.rgba[off + 2u64], lut.view_of()))
+        }
+        seen += 1u64
+        if stride > 1u64 && (seen % stride) == 0u64 {
+            jitter = rng.next_u32().to_u64() % stride
+        }
+    }
+    let ns = samples.len()
+    let k = std.num.min(k_req, ns)
+
+    // Iterative median-cut initialization on `order[0..ns]`.
+    let order: Vec<u64> = Vec.with_capacity(ns)
+    for i in 0u64..ns { order.push(i) }
+    let boxes: Vec<McBox> = Vec.with_capacity(k)
+    boxes.push(qt_make_box(samples.view_of(), order.view_of(), 0u64, ns))
+
+    while boxes.len() < k {
+        let best_bi: Option<u64> = .None
+        let best_score = 0.0
+        for bi in 0u64..boxes.len() {
+            let bx = boxes[bi]
+            let cnt = bx.end - bx.start
+            if cnt < 2u64 || bx.span <= 1.0e-6 { continue }
+            let score = bx.span * std.f64.sqrt(cnt.to_f64())
+            if score > best_score {
+                best_score = score
+                best_bi = .Some(bi)
+            }
+        }
+        let .Some(bi) = best_bi else { break }
+        let bx = boxes[bi]
+        let cnt = bx.end - bx.start
+        fuel.charge(cnt)?;
+        // Sort the sub-slice of `order` along `bx.axis` (deterministic tie-break on index).
+        let sub: Vec<u64> = Vec.with_capacity(cnt)
+        for i in bx.start..bx.end { sub.push(order[i]) }
+        let ax = bx.axis
+        sub.sort_by({ a, b =>
+            let va = qt_axis_val(samples[a], ax)
+            let vb = qt_axis_val(samples[b], ax)
+            if va < vb { std.Ordering.Less }
+            else if va > vb { std.Ordering.Greater }
+            else if a < b { std.Ordering.Less }
+            else if a > b { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        for i in 0u64..cnt { order[bx.start + i] = sub[i] }
+        let mid = bx.start + cnt / 2u64
+        let left = qt_make_box(samples.view_of(), order.view_of(), bx.start, mid)
+        let right = qt_make_box(samples.view_of(), order.view_of(), mid, bx.end)
+        boxes[bi] = left
+        boxes.push(right)
+    }
+
+    let centers: Vec<Lab3> = Vec.with_capacity(k)
+    for bi in 0u64..boxes.len() {
+        let bx = boxes[bi]
+        let sl = 0.0; let sa = 0.0; let sb = 0.0
+        for i in bx.start..bx.end {
+            let s = samples[order[i]]
+            sl += s.l.to_f64()
+            sa += s.a.to_f64()
+            sb += s.b.to_f64()
+        }
+        let inv = 1.0 / (bx.end - bx.start).to_f64()
+        centers.push(Lab3 { l: (sl * inv).to_f32(), a: (sa * inv).to_f32(), b: (sb * inv).to_f32() })
+    }
+
+    // If median-cut stopped early, supplement with deterministic k-means++ picks.
+    while centers.len() < k {
+        fuel.charge(ns)?;
+        let total_d = 0.0
+        let d2s: Vec<f64> = Vec.with_capacity(ns)
+        for si in 0u64..ns {
+            let s = samples[si]
+            let bd = s.dist_sq(centers[0u64])
+            for ci in 1u64..centers.len() {
+                let d = s.dist_sq(centers[ci])
+                if d < bd { bd = d }
+            }
+            d2s.push(bd)
+            total_d += bd
+        }
+        if total_d <= 1.0e-10 { break }
+        let pick_t = rng.next_f64() * total_d
+        let acc = 0.0
+        let chosen: u64 = ns - 1u64
+        for si in 0u64..ns {
+            acc += d2s[si]
+            if acc >= pick_t {
+                chosen = si
+                break
+            }
+        }
+        centers.push(samples[chosen])
+    }
+
+    // Up to 10 deterministic Lloyd k-means iterations on the stratified samples.
+    let kc = centers.len()
+    let sum_l: Vec<f64> = Vec.filled(kc, 0.0)
+    let sum_a: Vec<f64> = Vec.filled(kc, 0.0)
+    let sum_b: Vec<f64> = Vec.filled(kc, 0.0)
+    let cnts: Vec<u64> = Vec.filled(kc, 0u64)
+    for _ in 0u32..MAX_KMEANS_ITERS {
+        let .Some(icost) = doc.checked_mul_u64(ns, kc) else {
+            return .Err(tr_err(.FuelExhausted, "k-means fuel overflow"))
+        }
+        fuel.charge(icost)?;
+        for ci in 0u64..kc {
+            sum_l[ci] = 0.0; sum_a[ci] = 0.0; sum_b[ci] = 0.0; cnts[ci] = 0u64
+        }
+        let far_idx: u64 = 0u64
+        let far_d = -1.0
+        for si in 0u64..ns {
+            let s = samples[si]
+            let best_c: u64 = 0u64
+            let best_d = s.dist_sq(centers[0u64])
+            for ci in 1u64..kc {
+                let d = s.dist_sq(centers[ci])
+                if d < best_d {
+                    best_d = d
+                    best_c = ci
+                }
+            }
+            sum_l[best_c] += s.l.to_f64()
+            sum_a[best_c] += s.a.to_f64()
+            sum_b[best_c] += s.b.to_f64()
+            cnts[best_c] += 1u64
+            if best_d > far_d {
+                far_d = best_d
+                far_idx = si
+            }
+        }
+        let max_shift_sq = 0.0
+        let reseeded = false
+        for ci in 0u64..kc {
+            if cnts[ci] > 0u64 {
+                let inv = 1.0 / cnts[ci].to_f64()
+                let nc = Lab3 {
+                    l: (sum_l[ci] * inv).to_f32(),
+                    a: (sum_a[ci] * inv).to_f32(),
+                    b: (sum_b[ci] * inv).to_f32(),
+                }
+                let sh = nc.dist_sq(centers[ci])
+                if sh > max_shift_sq { max_shift_sq = sh }
+                centers[ci] = nc
+            } else if !reseeded && far_d > 1.0e-8 {
+                centers[ci] = samples[far_idx]
+                reseeded = true
+                max_shift_sq = 1.0
+            }
+        }
+        if max_shift_sq < 1.0e-8 { break }
+    }
+
+    let palette: Vec<geom.Color> = Vec.with_capacity(kc + 1u64)
+    let palette_lab: Vec<Lab3> = Vec.with_capacity(kc + 1u64)
+    palette.push(geom.Color.clear())
+    palette_lab.push(Lab3.zero())
+    for ci in 0u64..kc {
+        palette.push(centers[ci].to_color())
+        palette_lab.push(centers[ci])
+    }
+
+    let labels = qt_assign_nearest(pre, palette_lab.view_of(), mut fuel)?
+    let fg = if need_fg { qt_build_fg_mask(pre, opts.threshold, mut fuel)? } else { Vec.new() }
+    .Ok(Quantized {
+        w: pre.w,
+        h: pre.h,
+        labels: move labels,
+        palette: move palette,
+        palette_lab: move palette_lab,
+        fg_mask: move fg,
+    })
+}
+
+/// Iterative 4-connected OKLab color-distance flood-fill clustering for
+/// `PaletteMode.FullTone` (zero recursion, explicit queue `Vec`).
+priv fn qt_color_fulltone(
+    pre: Preprocessed,
+    opts: TraceOpts,
+    limits: TraceLimits,
+    need_fg: bool,
+    mut fuel: Fuel,
+) -> Result<Quantized, Error> {
+    let wu = pre.w.to_u64()
+    let hu = pre.h.to_u64()
+    let px = wu * hu
+    let .Some(cost) = doc.checked_mul_u64(px, 5u64) else {
+        return .Err(tr_err(.FuelExhausted, "fulltone fuel overflow"))
+    }
+    fuel.charge(cost)?;
+
+    let lut = tr_srgb_lut()
+    let labs: Vec<Lab3> = Vec.filled(px, Lab3.zero())
+    for i in 0u64..px {
+        if pre.opaque[i] == 0u8 { continue }
+        let off = i * 4u64
+        labs[i] = tr_rgb_u8_to_lab3(pre.rgba[off], pre.rgba[off + 1u64], pre.rgba[off + 2u64], lut.view_of())
+    }
+
+    let cap_u64 = std.num.min(MAX_FULLTONE_CLUSTERS.to_u64(), limits.max_zones)
+    let max_clusters = if cap_u64 == 0u64 { 1u64 } else { cap_u64 }
+    let eps = geom.clamp_f64(opts.fulltone_delta_e.to_f64(), 0.001, 1.0)
+    let eps_sq = eps * eps
+
+    let labels: Vec<u32> = Vec.filled(px, 0u32)
+    let palette: Vec<geom.Color> = [geom.Color.clear()]
+    let palette_lab: Vec<Lab3> = [Lab3.zero()]
+    let queue: Vec<u64> = Vec.new()
+
+    for seed_i in 0u64..px {
+        if pre.opaque[seed_i] == 0u8 || labels[seed_i] != 0u32 { continue }
+        if palette_lab.len() - 1u64 >= max_clusters {
+            // Attach to closest already-labeled 4-neighbor (or nearest of first 64 clusters).
+            let sx = seed_i % wu
+            let sy = seed_i / wu
+            let sl = labs[seed_i]
+            let best_lbl: u32 = 0u32
+            let best_d = 1.0e30
+            if sx > 0u64 && labels[seed_i - 1u64] != 0u32 {
+                let nl = labels[seed_i - 1u64]
+                let d = sl.dist_sq(palette_lab[nl.to_u64()])
+                if d < best_d { best_d = d; best_lbl = nl }
+            }
+            if sy > 0u64 && labels[seed_i - wu] != 0u32 {
+                let nl = labels[seed_i - wu]
+                let d = sl.dist_sq(palette_lab[nl.to_u64()])
+                if d < best_d { best_d = d; best_lbl = nl }
+            }
+            if sx + 1u64 < wu && labels[seed_i + 1u64] != 0u32 {
+                let nl = labels[seed_i + 1u64]
+                let d = sl.dist_sq(palette_lab[nl.to_u64()])
+                if d < best_d { best_d = d; best_lbl = nl }
+            }
+            if sy + 1u64 < hu && labels[seed_i + wu] != 0u32 {
+                let nl = labels[seed_i + wu]
+                let d = sl.dist_sq(palette_lab[nl.to_u64()])
+                if d < best_d { best_d = d; best_lbl = nl }
+            }
+            if best_lbl == 0u32 {
+                let scan = std.num.min(palette_lab.len(), 65u64)
+                for ci in 1u64..scan {
+                    let d = sl.dist_sq(palette_lab[ci])
+                    if d < best_d { best_d = d; best_lbl = ci.to_u32() }
+                }
+            }
+            labels[seed_i] = if best_lbl == 0u32 { 1u32 } else { best_lbl }
+            continue
+        }
+
+        let cid = palette_lab.len().to_u32()
+        let seed_lab = labs[seed_i]
+        let sum_l = seed_lab.l.to_f64()
+        let sum_a = seed_lab.a.to_f64()
+        let sum_b = seed_lab.b.to_f64()
+        let cnt: u64 = 1u64
+        labels[seed_i] = cid
+        queue.clear()
+        queue.push(seed_i)
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1u64
+            let cx = cur % wu
+            let cy = cur / wu
+            let inv = 1.0 / cnt.to_f64()
+            let mean = Lab3 { l: (sum_l * inv).to_f32(), a: (sum_a * inv).to_f32(), b: (sum_b * inv).to_f32() }
+            for dir in 0u8..4u8 {
+                let ok = match dir {
+                    0u8 => cx + 1u64 < wu,
+                    1u8 => cy + 1u64 < hu,
+                    2u8 => cx > 0u64,
+                    _ => cy > 0u64,
+                }
+                if !ok { continue }
+                let ni = match dir {
+                    0u8 => cur + 1u64,
+                    1u8 => cur + wu,
+                    2u8 => cur - 1u64,
+                    _ => cur - wu,
+                }
+                if pre.opaque[ni] == 0u8 || labels[ni] != 0u32 { continue }
+                let nl = labs[ni]
+                if nl.dist_sq(mean) <= eps_sq && nl.dist_sq(seed_lab) <= eps_sq * 2.25 {
+                    labels[ni] = cid
+                    sum_l += nl.l.to_f64()
+                    sum_a += nl.a.to_f64()
+                    sum_b += nl.b.to_f64()
+                    cnt += 1u64
+                    queue.push(ni)
+                }
+            }
+        }
+        let inv = 1.0 / cnt.to_f64()
+        let final_lab = Lab3 { l: (sum_l * inv).to_f32(), a: (sum_a * inv).to_f32(), b: (sum_b * inv).to_f32() }
+        palette.push(final_lab.to_color())
+        palette_lab.push(final_lab)
+    }
+
+    let fg = if need_fg { qt_build_fg_mask(pre, opts.threshold, mut fuel)? } else { Vec.new() }
+    .Ok(Quantized {
+        w: pre.w,
+        h: pre.h,
+        labels: move labels,
+        palette: move palette,
+        palette_lab: move palette_lab,
+        fg_mask: move fg,
+    })
+}

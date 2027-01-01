@@ -1,0 +1,356 @@
+/// Clean-room, bounded, streaming `O(n)` PDF cross-reference and stream-length
+/// repair over `worker_proto.PagedReader` (ISO 32000-1 Annex F linearization
+/// check + corrupt/missing `startxref`/`xref`/`trailer` recovery).
+///
+/// Strictly iterative and bounded by `ImportLimits.max_repair_scan_bytes` and
+/// `ImportLimits.max_objects`.
+namespace vecfmt
+
+priv const REPAIR_CHUNK_BYTES: u64 = 65_536u64
+priv const REPAIR_OVERLAP_BYTES: u64 = 64u64
+priv const REPAIR_TRAILER_WINDOW: u64 = 16_384u64
+priv const REPAIR_CATALOG_WINDOW: u64 = 4_096u64
+priv const REPAIR_MAX_CATALOG_PROBES: u64 = 4_096u64
+
+/// Output of a full forward xref repair scan.
+pub struct RepairResult {
+    pub xref: Map<u32, XrefEntry>
+    pub offsets: Vec<u64>
+    pub root_ref: Option<PdfRef>
+    pub info_ref: Option<PdfRef>
+    pub encrypt_ref: Option<PdfRef>
+    pub encrypt_direct: Option<PdfObj>
+    pub file_id0: Vec<u8>
+    pub size: u32
+}
+
+@inline
+priv fn rep_is_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+/// Checks whether `buf[pos..]` starts with `(\d{1,10}) [ \t]+ (\d{1,5}) [ \t]+ obj`
+/// followed by whitespace, delimiter, or EOF. Returns `.Some((num, gen, after))`.
+priv fn rep_match_obj_header(buf: [u8], pos: u64) -> Option<(u32, u16, u64)> {
+    let n = buf.len()
+    if pos >= n || !rep_is_digit(buf[pos]) { return .None }
+    let i = pos
+    let num = 0u64
+    let nd = 0u64
+    while i < n && rep_is_digit(buf[i]) {
+        if nd >= 10u64 { return .None }
+        num = num * 10u64 + (buf[i] - 0x30u8).to_u64()
+        nd += 1u64
+        i += 1u64
+    }
+    if num == 0u64 || num > 0xFFFF_FFFFu64 { return .None }
+    let ws1 = 0u64
+    while i < n && (buf[i] == 0x20u8 || buf[i] == 0x09u8) {
+        ws1 += 1u64
+        i += 1u64
+        if ws1 > 16u64 { return .None }
+    }
+    if ws1 == 0u64 || i >= n || !rep_is_digit(buf[i]) { return .None }
+    let gen = 0u64
+    let gd = 0u64
+    while i < n && rep_is_digit(buf[i]) {
+        if gd >= 5u64 { return .None }
+        gen = gen * 10u64 + (buf[i] - 0x30u8).to_u64()
+        gd += 1u64
+        i += 1u64
+    }
+    if gen > 65535u64 { return .None }
+    let ws2 = 0u64
+    while i < n && (buf[i] == 0x20u8 || buf[i] == 0x09u8) {
+        ws2 += 1u64
+        i += 1u64
+        if ws2 > 16u64 { return .None }
+    }
+    if ws2 == 0u64 || i + 3u64 > n { return .None }
+    if buf[i] != 0x6Fu8 || buf[i + 1u64] != 0x62u8 || buf[i + 2u64] != 0x6Au8 {
+        return .None
+    }
+    let after = i + 3u64
+    if after < n && pdf_is_regular(buf[after]) { return .None }
+    .Some((num.to_u32(), gen.to_u16(), after))
+}
+
+@inline
+priv fn rep_match_lit(buf: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > buf.len() { return false }
+    for i in 0u64..lit.len() {
+        if buf[pos + i] != lit[i] { return false }
+    }
+    true
+}
+
+/// Checks if the first indirect object after `header_off` is a valid Annex F
+/// linearization parameter dictionary (`/Linearized >= 1` and `/L == file_len`).
+pub fn check_linearized(
+    mut reader: worker_proto.PagedReader,
+    header_off: u64,
+    file_len: u64,
+) -> bool needs { worker_proto.ByteStore } {
+    if header_off >= file_len { return false }
+    let avail = file_len - header_off
+    let take = if avail < 1024u64 { avail } else { 1024u64 }
+    let .Ok(buf) = reader.read_vec_at(header_off, take, 1024u64) else { return false }
+    let bv = buf.view_of()
+    let i = 0u64
+    while i < bv.len() {
+        let at_bol = i == 0u64 || bv[i - 1u64] == 0x0Au8 || bv[i - 1u64] == 0x0Du8
+        if at_bol {
+            if rep_match_obj_header(bv, i) is .Some((_, _, after)) {
+                let .Ok((obj, _)) = parse_pdf_obj_from_slice(bv, after, header_off, 8u32, 128u64, 1024u64) else {
+                    return false
+                }
+                if obj.get_num(obj.root, "Linearized") is .Some(lv) && lv >= 1.0 {
+                    if obj.get_int(obj.root, "L") is .Some(len_i) && len_i > 0i64 {
+                        return len_i.to_u64() == file_len
+                    }
+                }
+                return false
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Scans forward from `data_off` up to `max_end` for `endstream`, returning the
+/// payload byte length (excluding a single preceding `\r\n`, `\n`, or `\r`).
+pub fn repair_find_endstream(
+    mut reader: worker_proto.PagedReader,
+    data_off: u64,
+    max_end: u64,
+) -> Result<u64, FormatError> needs { worker_proto.ByteStore } {
+    let limit = if max_end > reader.file_len { reader.file_len } else { max_end }
+    if data_off >= limit { return .Ok(0u64) }
+    let needle: [u8] = "endstream"
+    let pos = data_off
+    while pos < limit {
+        let rem = limit - pos
+        let take = if rem < REPAIR_CHUNK_BYTES { rem } else { REPAIR_CHUNK_BYTES }
+        let buf = match reader.read_vec_at(pos, take, REPAIR_CHUNK_BYTES) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(.Io { at: pos, kind: e }),
+        }
+        let bv = buf.view_of()
+        let blen = bv.len()
+        if blen >= 9u64 {
+            let scan_end = blen - 9u64
+            let i = 0u64
+            while i <= scan_end {
+                if bv[i] == 0x65u8 && rep_match_lit(bv, i, needle) {
+                    let after = i + 9u64
+                    let ok_after = after >= blen || !pdf_is_regular(bv[after])
+                    if ok_after {
+                        let abs_end = pos + i
+                        let len = abs_end - data_off
+                        // Strip one preceding EOL marker if present.
+                        if len >= 2u64 {
+                            let tail: [u8; 2] = [0u8; 2]
+                            if reader.read_exact_at(abs_end - 2u64, mut tail) is .Ok(()) {
+                                if tail[0u64] == 0x0Du8 && tail[1u64] == 0x0Au8 {
+                                    return .Ok(len - 2u64)
+                                }
+                                if tail[1u64] == 0x0Au8 || tail[1u64] == 0x0Du8 {
+                                    return .Ok(len - 1u64)
+                                }
+                            }
+                        } else if len == 1u64 {
+                            if reader.read_u8(abs_end - 1u64) is .Ok(tb) {
+                                if tb == 0x0Au8 || tb == 0x0Du8 { return .Ok(0u64) }
+                            }
+                        }
+                        return .Ok(len)
+                    }
+                }
+                i += 1u64
+            }
+        }
+        if pos + blen >= limit { break }
+        let step = if blen > 16u64 { blen - 16u64 } else { blen }
+        pos += step
+    }
+    .Err(.Malformed { at: data_off, msg: "missing endstream marker" })
+}
+
+/// Applies `/Root`, `/Info`, `/Encrypt`, `/ID`, `/Size` from a parsed trailer or
+/// `/Type /XRef` dict onto `res` (later/higher-offset entries override earlier).
+priv fn rep_apply_trailer(obj: PdfObj, idx: u32, mut res: RepairResult) {
+    if obj.get_ref(idx, "Root") is .Some(r) { res.root_ref = .Some(r) }
+    if obj.get_ref(idx, "Info") is .Some(r) { res.info_ref = .Some(r) }
+    if obj.get_ref(idx, "Encrypt") is .Some(r) {
+        res.encrypt_ref = .Some(r)
+        res.encrypt_direct = .None
+    } else if obj.get(idx, "Encrypt") is .Some(ei) && obj.is_dict(ei) {
+        res.encrypt_ref = .None
+        res.encrypt_direct = .Some(obj.extract(ei))
+    }
+    if obj.get(idx, "ID") is .Some(idi) {
+        if obj.array_at(idi, 0u64) is .Some(e0) {
+            if obj.bytes(e0) is .Some(b) { res.file_id0 = move b }
+        }
+    }
+    if obj.get_int(idx, "Size") is .Some(sz) && sz > 0i64 && sz <= 0xFFFF_FFFFi64 {
+        let su = sz.to_u32()
+        if su > res.size { res.size = su }
+    }
+}
+
+/// Rebuilds the cross-reference map and trailer metadata in a single forward
+/// pass over `reader`, preserving incremental updates (highest offset wins).
+pub fn repair_xref(
+    mut reader: worker_proto.PagedReader,
+    header_off: u64,
+    limits: ImportLimits,
+) -> Result<RepairResult, FormatError> needs { worker_proto.ByteStore } {
+    let file_len = reader.file_len
+    if file_len > limits.max_repair_scan_bytes {
+        return .Err(.LimitExceeded {
+            limit: "max_repair_scan_bytes",
+            observed: file_len,
+            max: limits.max_repair_scan_bytes,
+            suggest_desktop: !limits.is_desktop,
+        })
+    }
+    let res = RepairResult {
+        xref: Map.new(),
+        offsets: [],
+        root_ref: .None,
+        info_ref: .None,
+        encrypt_ref: .None,
+        encrypt_direct: .None,
+        file_id0: [],
+        size: 0u32,
+    }
+    let found_nums: Vec<(u32, u16, u64)> = []
+    let trailer_offs: Vec<u64> = []
+    let trailer_lit: [u8] = "trailer"
+
+    let pos = header_off
+    let prev_byte: u8 = 0x0Au8
+    while pos < file_len {
+        let rem = file_len - pos
+        let take = if rem < REPAIR_CHUNK_BYTES { rem } else { REPAIR_CHUNK_BYTES }
+        let buf = match reader.read_vec_at(pos, take, REPAIR_CHUNK_BYTES) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(.Io { at: pos, kind: e }),
+        }
+        let bv = buf.view_of()
+        let blen = bv.len()
+        let is_last = pos + blen >= file_len
+        let scan_lim = if is_last || blen <= REPAIR_OVERLAP_BYTES {
+            blen
+        } else {
+            blen - REPAIR_OVERLAP_BYTES
+        }
+        let i = 0u64
+        while i < scan_lim {
+            let pb = if i == 0u64 { prev_byte } else { bv[i - 1u64] }
+            let at_boundary = pb == 0x0Au8 || pb == 0x0Du8 || pb == 0x20u8 || pb == 0x09u8 || pb == 0x00u8
+            let b = bv[i]
+            if at_boundary && rep_is_digit(b) {
+                if rep_match_obj_header(bv, i) is .Some((num, gen, _)) {
+                    let abs_off = pos + i
+                    let is_new = !res.xref.contains(num)
+                    if is_new && res.xref.len() >= limits.max_objects.to_u64() {
+                        return .Err(.LimitExceeded {
+                            limit: "max_objects",
+                            observed: res.xref.len() + 1u64,
+                            max: limits.max_objects.to_u64(),
+                            suggest_desktop: !limits.is_desktop,
+                        })
+                    }
+                    // Highest offset wins (incremental updates).
+                    res.xref.insert(num, .Uncompressed { offset: abs_off, gen })
+                    res.offsets.push(abs_off)
+                    if found_nums.len() < REPAIR_MAX_CATALOG_PROBES {
+                        found_nums.push((num, gen, abs_off))
+                    }
+                    if num >= res.size && num < 0xFFFF_FFFFu32 {
+                        res.size = num + 1u32
+                    }
+                }
+            } else if at_boundary && b == 0x74u8 && rep_match_lit(bv, i, trailer_lit) {
+                let after = i + 7u64
+                if after < blen && !pdf_is_regular(bv[after]) && trailer_offs.len() < 256u64 {
+                    trailer_offs.push(pos + after)
+                }
+            }
+            i += 1u64
+        }
+        if is_last || scan_lim == 0u64 { break }
+        prev_byte = bv[scan_lim - 1u64]
+        pos += scan_lim
+    }
+
+    if res.xref.is_empty() {
+        return .Err(.Malformed { at: header_off, msg: "no PDF objects found during repair" })
+    }
+
+    // Parse discovered `trailer << ... >>` dictionaries in ascending offset order.
+    for ti in 0u64..trailer_offs.len() {
+        let toff = trailer_offs[ti]
+        if toff >= file_len { continue }
+        let avail = file_len - toff
+        let take = if avail < REPAIR_TRAILER_WINDOW { avail } else { REPAIR_TRAILER_WINDOW }
+        if reader.read_vec_at(toff, take, REPAIR_TRAILER_WINDOW) is .Ok(tb) {
+            if parse_pdf_obj_from_slice(tb.view_of(), 0u64, toff, 16u32, 2048u64, 8192u64) is .Ok((tobj, _)) {
+                rep_apply_trailer(tobj, tobj.root, mut res)
+            }
+        }
+    }
+
+    // Also inspect objects for `/Type /XRef` (if trailer missing) and `/Type /Catalog` (if /Root missing).
+    if res.root_ref is .None {
+        let last_cat: Option<PdfRef> = .None
+        for fi in 0u64..found_nums.len() {
+            let (num, gen, off) = found_nums[fi]
+            if off >= file_len { continue }
+            let avail = file_len - off
+            let take = if avail < REPAIR_CATALOG_WINDOW { avail } else { REPAIR_CATALOG_WINDOW }
+            let .Ok(ob) = reader.read_vec_at(off, take, REPAIR_CATALOG_WINDOW) else { continue }
+            let .Some((_, _, after)) = rep_match_obj_header(ob.view_of(), 0u64) else { continue }
+            if parse_pdf_obj_from_slice(ob.view_of(), after, off, 16u32, 1024u64, 4096u64) is .Ok((obj, _)) {
+                if obj.get_name(obj.root, "Type") is .Some(ty) {
+                    if ty == "XRef" {
+                        rep_apply_trailer(obj, obj.root, mut res)
+                    } else if ty == "Catalog" {
+                        last_cat = .Some(PdfRef { num, gen })
+                    }
+                }
+            }
+        }
+        if res.root_ref is .None {
+            res.root_ref = last_cat
+        }
+    }
+
+    if res.root_ref is .None {
+        return .Err(.Malformed { at: header_off, msg: "unable to locate PDF /Catalog during repair" })
+    }
+    .Ok(move res)
+}
+
+test "vecfmt.pdf_repair recovers missing xref, incremental update, and endstream" {
+    let raw: [u8] = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 0 /Kids [] >>\nendobj\n3 0 obj\n<< /Length 99999 >>\nstream\nhello world\r\nendstream\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [] >>\nendobj\n"
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    assert ms.put_ro(1u32, raw) is .Ok(())
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let .Ok(pr) = worker_proto.PagedReader.open(1u32) else { assert false; return }
+        let .Ok(rep) = repair_xref(mut pr, 0u64, ImportLimits.browser()) else { assert false; return }
+        assert rep.root_ref is .Some(PdfRef { num: 1u32, gen: 0u16 })
+        assert rep.xref.len() == 3u64
+        // Object 2 must point to the later incremental-update offset.
+        let .Some(.Uncompressed { offset: o2, .. }) = rep.xref.lookup(2u32) else { assert false; return }
+        assert o2 > 120u64
+        // repair_find_endstream strips the trailing CRLF.
+        let .Some(.Uncompressed { offset: o3, .. }) = rep.xref.lookup(3u32) else { assert false; return }
+        let s_start = o3 + 35u64 // "3 0 obj\n<< /Length 99999 >>\nstream\n"
+        let .Ok(slen) = repair_find_endstream(mut pr, s_start, o2) else { assert false; return }
+        assert slen == 11u64
+    }
+}

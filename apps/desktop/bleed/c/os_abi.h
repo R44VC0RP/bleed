@@ -49,6 +49,15 @@ uint32_t bd_os_menu_next(void);
 // Returns 1 if confirmed, 0 if canceled, -1 if unavailable/unsupported (caller
 // should fall back to an in-app confirmation dialog or cancel).
 int32_t bd_os_confirm_handoff(const uint8_t *name, size_t n);
+// Host-owned native secure password field overlaid at top-left window points (x, y, w, h).
+// Pass req_id == 0 (or ui_host == 0) to clear and remove the field.
+// flags: bit 0 = reveal (plain text), bit 1 = disabled, bit 2 = dark appearance.
+// Returns bitmask: bit 0 = supported, bit 1 = has_input, bit 2 = submitted, bit 3 = cancelled.
+// Typed characters never leave the host; call bd_os_secret_take to move UTF-8 bytes out once.
+uint32_t bd_os_secret_sync(uint64_t ui_host, uint32_t req_id, float x, float y, float w, float h, uint32_t flags);
+// Copies the UTF-8 password for req_id into out (up to cap bytes) and clears the native field.
+// Returns byte count (>= 0), -1 if unavailable/mismatch, or -2 if longer than cap (still cleared).
+int32_t bd_os_secret_take(uint32_t req_id, uint8_t *out, size_t cap);
 #ifdef _WIN32
 uint32_t bd_os_replace(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n);
 uint32_t bd_os_make_private(uint64_t source);

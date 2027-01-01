@@ -1,0 +1,768 @@
+/// Clean-room PDF 1.7/2.0 stream filter pipeline (ISO 32000-1 §7.4):
+/// - `FlateDecode` (`Fl`) via `pkg/codec_io` (zlib, with single raw-DEFLATE retry)
+/// - `LZWDecode` (`LZW`) via `pkg/codec_io` (`EarlyChange` 0 or 1)
+/// - TIFF predictor 2 (1/2/4/8/16 bpc, 1..32 colors) and PNG predictors 10..15
+/// - `ASCIIHexDecode` (`AHx`), `ASCII85Decode` (`A85`), `RunLengthDecode` (`RL`)
+/// - `CCITTFaxDecode` (`CCF`) via `pdf_ccitt.blood`
+/// - `Crypt` (`/Identity` passthrough; named `/CF` handled in `pdf_container`)
+/// - `DCTDecode` (`DCT`) and `JPXDecode` passthrough for image streams; clean
+///   `UnsupportedFeature` for non-image streams and `JBIG2Decode`
+///
+/// Enforces `max_filter_chain` (8), `max_stream_decode`, cumulative
+/// `max_total_decode`, and expansion-ratio bomb guards.
+namespace vecfmt
+
+pub const PDF_MAX_FILTER_CHAIN: u32 = 8u32
+pub const PDF_MAX_PREDICTOR_COLORS: u32 = 32u32 // B-m26 (DeviceN up to 32)
+
+/// Parsed `/DecodeParms` for one PDF stream filter.
+@derive(Eq, Show)
+pub struct FilterParams {
+    pub predictor: u32 = 1u32
+    pub colors: u32 = 1u32
+    pub bits_per_component: u32 = 8u32
+    pub columns: u32 = 1u32
+    pub early_change: u8 = 1u8
+    pub ccitt: CcittParams = CcittParams {}
+    pub crypt_name: str = ""
+    /// `/ColorTransform` for `DCTDecode` (`-1` = unset).
+    pub color_transform: i32 = -1i32
+}
+
+/// One stage in a PDF stream's `/Filter` chain.
+@derive(Eq, Show)
+pub struct FilterSpec {
+    pub name: str
+    pub params: FilterParams = FilterParams {}
+}
+
+/// Result of decoding a stream for an image XObject (allowing `DCTDecode` and
+/// `JPXDecode` as final passthrough stages).
+@derive(Eq, Show)
+pub enum DecodedStream {
+    Bytes(Vec<u8>)
+    PassthroughDct { bytes: Vec<u8>, color_transform: i32 }
+    PassthroughJpx { bytes: Vec<u8> }
+}
+
+/// Parses a single `/DecodeParms` dictionary (or `null` -> defaults).
+pub fn parse_filter_params(obj: PdfObj, idx: u32) -> FilterParams {
+    let fp = FilterParams {}
+    if !obj.is_dict(idx) { return fp }
+    if obj.get_int(idx, "Predictor") is .Some(v) && v >= 1i64 && v <= 100i64 {
+        fp.predictor = v.to_u32()
+    }
+    if obj.get_int(idx, "Colors") is .Some(v) && v >= 1i64 && v <= 1024i64 {
+        fp.colors = v.to_u32()
+    }
+    if obj.get_int(idx, "BitsPerComponent") is .Some(v) && v >= 1i64 && v <= 32i64 {
+        fp.bits_per_component = v.to_u32()
+    }
+    if obj.get_int(idx, "Columns") is .Some(v) && v >= 1i64 && v <= 1_000_000i64 {
+        fp.columns = v.to_u32()
+        fp.ccitt.columns = v.to_u32()
+    }
+    if obj.get_int(idx, "EarlyChange") is .Some(v) {
+        fp.early_change = if v == 0i64 { 0u8 } else { 1u8 }
+    }
+    if obj.get_int(idx, "K") is .Some(v) {
+        fp.ccitt.k = if v < -1_000_000i64 { -1i32 } else if v > 1_000_000i64 { 1i32 } else { v.to_i32() }
+    }
+    if obj.get_bool(idx, "EndOfLine") is .Some(b) { fp.ccitt.end_of_line = b }
+    if obj.get_bool(idx, "EncodedByteAlign") is .Some(b) { fp.ccitt.encoded_byte_align = b }
+    if obj.get_int(idx, "Rows") is .Some(v) && v >= 0i64 && v <= 1_000_000i64 {
+        fp.ccitt.rows = v.to_u32()
+    }
+    if obj.get_bool(idx, "EndOfBlock") is .Some(b) { fp.ccitt.end_of_block = b }
+    if obj.get_bool(idx, "BlackIs1") is .Some(b) { fp.ccitt.black_is_1 = b }
+    if obj.get_int(idx, "DamagedRowsBeforeError") is .Some(v) && v >= 0i64 && v <= 65_536i64 {
+        fp.ccitt.damaged_rows_before_error = v.to_u32()
+    }
+    if obj.get_name(idx, "Name") is .Some(nm) { fp.crypt_name = move nm }
+    if obj.get_int(idx, "ColorTransform") is .Some(ct) && (ct == 0i64 || ct == 1i64) {
+        fp.color_transform = ct.to_i32()
+    }
+    fp
+}
+
+/// Normalizes inline-image abbreviated filter names to canonical PDF names.
+pub fn canonical_filter_name(name: str) -> str {
+    if name == "Fl" { return "FlateDecode" }
+    if name == "LZW" { return "LZWDecode" }
+    if name == "AHx" { return "ASCIIHexDecode" }
+    if name == "A85" { return "ASCII85Decode" }
+    if name == "RL" { return "RunLengthDecode" }
+    if name == "CCF" { return "CCITTFaxDecode" }
+    if name == "DCT" { return "DCTDecode" }
+    name.clone()
+}
+
+/// `ASCIIHexDecode` (ISO 32000-1 §7.4.2). Returns `(decoded, bytes_consumed)`.
+pub fn decode_ascii_hex(src: [u8], max_out: u64) -> Result<(Vec<u8>, u64), FormatError> {
+    let out: Vec<u8> = []
+    let has_hi = false
+    let hi = 0u8
+    let i = 0u64
+    let n = src.len()
+    while i < n {
+        let b = src[i]
+        i += 1u64
+        if b == 0x3Eu8 { break } // '>' EOD
+        if pdf_is_ws(b) { continue }
+        let .Some(d) = pdf_hex_val(b) else {
+            return .Err(.Malformed { at: i - 1u64, msg: "invalid byte in ASCIIHexDecode" })
+        }
+        if has_hi {
+            if out.len() >= max_out {
+                return .Err(.LimitExceeded { limit: "max_stream_decode", observed: out.len() + 1u64, max: max_out, suggest_desktop: true })
+            }
+            out.push((hi << 4u8) | d)
+            has_hi = false
+        } else {
+            hi = d
+            has_hi = true
+        }
+    }
+    if has_hi {
+        if out.len() >= max_out {
+            return .Err(.LimitExceeded { limit: "max_stream_decode", observed: out.len() + 1u64, max: max_out, suggest_desktop: true })
+        }
+        out.push(hi << 4u8)
+    }
+    .Ok((move out, i))
+}
+
+/// `ASCII85Decode` (ISO 32000-1 §7.4.3). Returns `(decoded, bytes_consumed)`.
+pub fn decode_ascii85(src: [u8], max_out: u64) -> Result<(Vec<u8>, u64), FormatError> {
+    let out: Vec<u8> = []
+    let tuple: [u64; 5] = [0u64; 5]
+    let count = 0u64
+    let i = 0u64
+    let n = src.len()
+    while i < n {
+        let b = src[i]
+        if pdf_is_ws(b) { i += 1u64; continue }
+        if b == 0x7Eu8 { // '~'
+            i += 1u64
+            while i < n && pdf_is_ws(src[i]) { i += 1u64 }
+            if i < n && src[i] == 0x3Eu8 {
+                i += 1u64
+                break
+            }
+            return .Err(.Malformed { at: i, msg: "invalid '~' in ASCII85Decode (expected '~>')" })
+        }
+        if b == 0x7Au8 { // 'z' -> 4 zero bytes
+            if count != 0u64 {
+                return .Err(.Malformed { at: i, msg: "'z' inside ASCII85 5-tuple" })
+            }
+            if out.len() > max_out || 4u64 > max_out - out.len() {
+                return .Err(.LimitExceeded { limit: "max_stream_decode", observed: out.len() + 4u64, max: max_out, suggest_desktop: true })
+            }
+            out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+            i += 1u64
+            continue
+        }
+        if b < 0x21u8 || b > 0x75u8 {
+            return .Err(.Malformed { at: i, msg: "invalid byte in ASCII85Decode" })
+        }
+        tuple[count] = (b - 0x21u8).to_u64()
+        count += 1u64
+        i += 1u64
+        if count == 5u64 {
+            let acc = (((tuple[0u64] * 85u64 + tuple[1u64]) * 85u64 + tuple[2u64]) * 85u64 + tuple[3u64]) * 85u64 + tuple[4u64]
+            if acc > 0xFFFF_FFFFu64 {
+                return .Err(.Malformed { at: i, msg: "ASCII85 5-tuple overflow" })
+            }
+            if out.len() > max_out || 4u64 > max_out - out.len() {
+                return .Err(.LimitExceeded { limit: "max_stream_decode", observed: out.len() + 4u64, max: max_out, suggest_desktop: true })
+            }
+            out.push(((acc >> 24u32) & 0xFFu64).to_u8())
+            out.push(((acc >> 16u32) & 0xFFu64).to_u8())
+            out.push(((acc >> 8u32) & 0xFFu64).to_u8())
+            out.push((acc & 0xFFu64).to_u8())
+            count = 0u64
+        }
+    }
+    if count == 1u64 {
+        return .Err(.Malformed { at: i, msg: "truncated 1-byte ASCII85 tail" })
+    }
+    if count >= 2u64 {
+        for k in count..5u64 { tuple[k] = 84u64 } // pad with 'u'
+        let acc = (((tuple[0u64] * 85u64 + tuple[1u64]) * 85u64 + tuple[2u64]) * 85u64 + tuple[3u64]) * 85u64 + tuple[4u64]
+        if acc > 0xFFFF_FFFFu64 {
+            return .Err(.Malformed { at: i, msg: "ASCII85 final tuple overflow" })
+        }
+        let emit = count - 1u64
+        if out.len() > max_out || emit > max_out - out.len() {
+            return .Err(.LimitExceeded { limit: "max_stream_decode", observed: out.len() + emit, max: max_out, suggest_desktop: true })
+        }
+        if emit >= 1u64 { out.push(((acc >> 24u32) & 0xFFu64).to_u8()) }
+        if emit >= 2u64 { out.push(((acc >> 16u32) & 0xFFu64).to_u8()) }
+        if emit >= 3u64 { out.push(((acc >> 8u32) & 0xFFu64).to_u8()) }
+    }
+    .Ok((move out, i))
+}
+
+/// `RunLengthDecode` (ISO 32000-1 §7.4.5; byte `128` is EOD, unlike TIFF
+/// PackBits where `128` is a no-op). Returns `(decoded, bytes_consumed)`.
+pub fn decode_run_length(src: [u8], max_out: u64) -> Result<(Vec<u8>, u64), FormatError> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    let n = src.len()
+    while i < n {
+        let b = src[i]
+        i += 1u64
+        if b == 128u8 { break } // EOD
+        if b < 128u8 {
+            let cnt = b.to_u64() + 1u64
+            if i + cnt > n {
+                return .Err(.Malformed { at: i - 1u64, msg: "truncated RunLengthDecode literal run" })
+            }
+            if cnt > max_out - out.len() {
+                return .Err(.LimitExceeded { limit: "max_stream_decode", observed: out.len() + cnt, max: max_out, suggest_desktop: true })
+            }
+            for k in 0u64..cnt { out.push(src[i + k]) }
+            i += cnt
+        } else {
+            if i >= n {
+                return .Err(.Malformed { at: i - 1u64, msg: "truncated RunLengthDecode repeat run" })
+            }
+            let cnt = 257u64 - b.to_u64()
+            let val = src[i]
+            i += 1u64
+            if cnt > max_out - out.len() {
+                return .Err(.LimitExceeded { limit: "max_stream_decode", observed: out.len() + cnt, max: max_out, suggest_desktop: true })
+            }
+            for _ in 0u64..cnt { out.push(val) }
+        }
+    }
+    .Ok((move out, i))
+}
+
+priv fn map_zlib_err(e: codec_io.ZlibError, max_out: u64, suggest_desktop: bool) -> FormatError {
+    match e {
+        .OutputTooLarge => .LimitExceeded { limit: "max_stream_decode", observed: max_out + 1u64, max: max_out, suggest_desktop },
+        .RatioExceeded => .LimitExceeded { limit: "max_expand_ratio", observed: 1u64, max: 0u64, suggest_desktop: false },
+        .BlockLimit => .LimitExceeded { limit: "max_deflate_blocks", observed: 1u64, max: 0u64, suggest_desktop },
+        _ => .Malformed { at: 0u64, msg: e.message() },
+    }
+}
+
+priv fn map_lzw_err(e: codec_io.LzwError, max_out: u64, suggest_desktop: bool) -> FormatError {
+    match e {
+        .OutputTooLarge => .LimitExceeded { limit: "max_stream_decode", observed: max_out + 1u64, max: max_out, suggest_desktop },
+        .RatioExceeded => .LimitExceeded { limit: "max_expand_ratio", observed: 1u64, max: 0u64, suggest_desktop: false },
+        .CodeLimit => .LimitExceeded { limit: "max_lzw_codes", observed: 1u64, max: 0u64, suggest_desktop },
+        _ => .Malformed { at: 0u64, msg: e.message() },
+    }
+}
+
+/// `FlateDecode` via `pkg/codec_io` (retries raw DEFLATE once on `.BadHeader`).
+/// Returns `(decoded, bytes_consumed)`.
+pub fn decode_flate(
+    src: [u8],
+    max_out: u64,
+    max_ratio: u32,
+    ratio_min_out: u64,
+    suggest_desktop: bool,
+) -> Result<(Vec<u8>, u64), FormatError> {
+    if src.is_empty() { return .Ok(([], 0u64)) }
+    // Skip optional leading whitespace only if stream starts with CR/LF (broken writers).
+    let opts = codec_io.ZlibDecodeOptions {
+        format: .Zlib,
+        max_out,
+        max_blocks: 4_000_000u64,
+        max_ratio,
+        ratio_min_out,
+    }
+    match codec_io.zlib_inflate_bounded(src, opts) {
+        .Ok((buf, used)) => .Ok((move buf, used)),
+        .Err(.BadHeader) => {
+            let raw_opts = codec_io.ZlibDecodeOptions {
+                format: .Raw,
+                max_out,
+                max_blocks: 4_000_000u64,
+                max_ratio,
+                ratio_min_out,
+            }
+            match codec_io.zlib_inflate_bounded(src, raw_opts) {
+                .Ok((buf, used)) => .Ok((move buf, used)),
+                .Err(e) => .Err(map_zlib_err(e, max_out, suggest_desktop)),
+            }
+        }
+        .Err(.Truncated) => {
+            // Some PDF writers emit a sync-flushed zlib stream ending on a
+            // byte-aligned empty stored block (00 00 FF FF) without the final
+            // BFINAL=1 block or Adler-32 trailer. Append an empty BFINAL=1
+            // fixed-Huffman block (03 00) and inflate as raw DEFLATE under the
+            // same bounds.
+            let slen = src.len()
+            let valid_hdr = slen >= 6u64
+                && (src[0u64] & 0x0Fu8) == 8u8
+                && (src[1u64] & 0x20u8) == 0u8
+                && (((src[0u64].to_u16() << 8u16) | src[1u64].to_u16()) % 31u16) == 0u16
+            let has_sync = slen >= 6u64
+                && src[slen - 4u64] == 0x00u8 && src[slen - 3u64] == 0x00u8
+                && src[slen - 2u64] == 0xFFu8 && src[slen - 1u64] == 0xFFu8
+            if valid_hdr && has_sync {
+                let patched: Vec<u8> = Vec.with_capacity(slen)
+                vf_push_bytes(mut patched, src[2u64..slen])
+                patched.push(0x03u8)
+                patched.push(0x00u8)
+                let raw_opts = codec_io.ZlibDecodeOptions {
+                    format: .Raw,
+                    max_out,
+                    max_blocks: 4_000_000u64,
+                    max_ratio,
+                    ratio_min_out,
+                }
+                match codec_io.zlib_inflate_bounded(patched.view_of(), raw_opts) {
+                    .Ok((buf, _)) => return .Ok((move buf, slen)),
+                    .Err(re) => return .Err(map_zlib_err(re, max_out, suggest_desktop)),
+                }
+            }
+            .Err(map_zlib_err(.Truncated, max_out, suggest_desktop))
+        }
+        .Err(e) => .Err(map_zlib_err(e, max_out, suggest_desktop)),
+    }
+}
+
+/// `LZWDecode` via `pkg/codec_io`. Returns `(decoded, bytes_consumed)`.
+pub fn decode_lzw(
+    src: [u8],
+    early_change: u8,
+    max_out: u64,
+    max_ratio: u32,
+    ratio_min_out: u64,
+    suggest_desktop: bool,
+) -> Result<(Vec<u8>, u64), FormatError> {
+    if src.is_empty() { return .Ok(([], 0u64)) }
+    let ec = if early_change == 0u8 { 0u8 } else { 1u8 }
+    let opts = codec_io.LzwDecodeOptions {
+        early_change: ec,
+        reverse_input_bytes: false,
+        max_out,
+        max_codes: 67_108_864u64,
+        max_ratio,
+        ratio_min_out,
+    }
+    let dec = codec_io.LzwDecoder.with_options(opts)
+    let out: Vec<u8> = []
+    let pos = 0u64
+    let n = src.len()
+    let guard = 0u64
+    while !dec.is_finished() && (pos < n || dec.has_pending_output()) {
+        if guard > 1_000_000u64 {
+            return .Err(.Malformed { at: pos, msg: "LZW decoder made no progress" })
+        }
+        guard += 1u64
+        let step_cap = 262_144u64
+        let chunk = src[pos..n]
+        match dec.push_bounded(chunk, step_cap, mut out) {
+            .Ok((used, wrote)) => {
+                pos += used
+                if used == 0u64 && wrote == 0u64 { break }
+            }
+            .Err(e) => return .Err(map_lzw_err(e, max_out, suggest_desktop)),
+        }
+    }
+    .Ok((move out, pos))
+}
+
+@inline
+priv fn paeth_predict(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Applies TIFF (2) or PNG (10..15) reverse predictor (ISO 32000-1 Table 10).
+pub fn apply_predictor(data: [u8], params: FilterParams, max_out: u64) -> Result<Vec<u8>, FormatError> {
+    let pred = params.predictor
+    if pred == 1u32 {
+        return .Ok(vf_copy_bytes(data))
+    }
+    let colors = params.colors
+    let bpc = params.bits_per_component
+    let cols = params.columns
+    if colors == 0u32 || colors > PDF_MAX_PREDICTOR_COLORS {
+        return .Err(.LimitExceeded {
+            limit: "predictor_colors",
+            observed: colors.to_u64(),
+            max: PDF_MAX_PREDICTOR_COLORS.to_u64(),
+            suggest_desktop: false,
+        })
+    }
+    if !(bpc == 1u32 || bpc == 2u32 || bpc == 4u32 || bpc == 8u32 || bpc == 16u32) {
+        return .Err(.Malformed { at: 0u64, msg: "invalid predictor BitsPerComponent" })
+    }
+    if cols == 0u32 {
+        return .Err(.Malformed { at: 0u64, msg: "invalid predictor Columns" })
+    }
+    let bits_per_pixel = colors.to_u64() * bpc.to_u64()
+    let .Some(row_bits) = codec_io.checked_mul_u64(cols.to_u64(), bits_per_pixel) else {
+        return .Err(.LimitExceeded { limit: "predictor_row_bytes", observed: 0u64, max: max_out, suggest_desktop: false })
+    }
+    let row_bytes = (row_bits + 7u64) / 8u64
+    if row_bytes == 0u64 || row_bytes > max_out {
+        return .Err(.LimitExceeded { limit: "predictor_row_bytes", observed: row_bytes, max: max_out, suggest_desktop: true })
+    }
+
+    if pred == 2u32 {
+        // TIFF Predictor 2: horizontal differencing.
+        if data.is_empty() { return .Ok([]) }
+        if data.len() > max_out {
+            return .Err(.LimitExceeded { limit: "max_stream_decode", observed: data.len(), max: max_out, suggest_desktop: true })
+        }
+        let out = vf_copy_bytes(data)
+        let rows = out.len() / row_bytes
+        for r in 0u64..rows {
+            let off = r * row_bytes
+            if bpc == 8u32 {
+                let row = out.slice_mut(off, off + row_bytes)
+                let _ = codec_io.unpredict_u8_row(mut row, colors.to_u64())
+            } else if bpc == 16u32 {
+                let row = out.slice_mut(off, off + row_bytes)
+                let _ = codec_io.unpredict_u16_row(mut row, colors.to_u64(), .Big)
+            } else {
+                // Sub-byte (1, 2, or 4 bpc) MSB-first wrapping add across `colors` samples.
+                let mask = (1u32 << bpc) - 1u32
+                let spb = 8u32 / bpc
+                let total_samples = cols.to_u64() * colors.to_u64()
+                let prev: [u32; 32] = [0u32; 32]
+                let cu = colors.to_u64()
+                for s in 0u64..total_samples {
+                    let bi = off + s / spb.to_u64()
+                    let lane = (s % spb.to_u64()).to_u32()
+                    let shift = (spb - 1u32 - lane) * bpc
+                    let cur = (out[bi].to_u32() >> shift) & mask
+                    let ch = s % cu
+                    let val = if s < cu { cur } else { (cur + prev[ch]) & mask }
+                    prev[ch] = val
+                    let clear = ~(mask << shift)
+                    out[bi] = ((out[bi].to_u32() & clear) | (val << shift)).to_u8()
+                }
+            }
+        }
+        return .Ok(move out)
+    }
+
+    if pred >= 10u32 && pred <= 15u32 {
+        // PNG predictors: each row is preceded by a 1-byte filter tag (0..4).
+        if data.is_empty() { return .Ok([]) }
+        let bpp = (bits_per_pixel + 7u64) / 8u64
+        let stride = row_bytes + 1u64
+        let full_rows = data.len() / stride
+        let rem = data.len() % stride
+        let total_rows = if rem > 1u64 { full_rows + 1u64 } else { full_rows }
+        let out_cap = std.u64.saturating_mul(total_rows, row_bytes)
+        if out_cap > max_out {
+            return .Err(.LimitExceeded { limit: "max_stream_decode", observed: out_cap, max: max_out, suggest_desktop: true })
+        }
+        let out: Vec<u8> = Vec.with_capacity(out_cap)
+        let prev = Vec.zeroed_u8(row_bytes)
+        let cur = Vec.zeroed_u8(row_bytes)
+        let pos = 0u64
+        while pos < data.len() {
+            let tag = data[pos]
+            pos += 1u64
+            let avail = data.len() - pos
+            let take = if avail < row_bytes { avail } else { row_bytes }
+            if take == 0u64 { break }
+            if tag > 4u8 {
+                return .Err(.Malformed { at: pos - 1u64, msg: "invalid PNG predictor row filter tag" })
+            }
+            for i in 0u64..take {
+                let raw = data[pos + i]
+                let a: u8 = if i >= bpp { cur[i - bpp] } else { 0u8 }
+                let b: u8 = prev[i]
+                let c: u8 = if i >= bpp { prev[i - bpp] } else { 0u8 }
+                let v: u8 = if tag == 0u8 {
+                    raw
+                } else if tag == 1u8 {
+                    raw.wrapping_add(a)
+                } else if tag == 2u8 {
+                    raw.wrapping_add(b)
+                } else if tag == 3u8 {
+                    let avg = ((a.to_u32() + b.to_u32()) >> 1u32).to_u8()
+                    raw.wrapping_add(avg)
+                } else {
+                    raw.wrapping_add(paeth_predict(a, b, c))
+                }
+                cur[i] = v
+                out.push(v)
+            }
+            for i in 0u64..take { prev[i] = cur[i] }
+            pos += take
+        }
+        return .Ok(move out)
+    }
+
+    .Err(.UnsupportedFeature { what: "PDF predictor" })
+}
+
+/// Decodes a chain of PDF stream filters, charging every stage against
+/// `limits.max_stream_decode`, cumulative `total_decoded <= limits.max_total_decode`,
+/// and `limits.max_expand_ratio`.
+pub fn decode_filter_chain(
+    raw: [u8],
+    filters: [FilterSpec],
+    limits: ImportLimits,
+    mut total_decoded: u64,
+    allow_image_passthrough: bool,
+) -> Result<DecodedStream, FormatError> {
+    if filters.len() > limits.max_filter_chain.to_u64() {
+        return .Err(.LimitExceeded {
+            limit: "max_filter_chain",
+            observed: filters.len(),
+            max: limits.max_filter_chain.to_u64(),
+            suggest_desktop: false,
+        })
+    }
+    let suggest = !limits.is_desktop
+    if raw.len() > limits.max_stream_decode {
+        return .Err(.LimitExceeded {
+            limit: "max_stream_decode",
+            observed: raw.len(),
+            max: limits.max_stream_decode,
+            suggest_desktop: suggest,
+        })
+    }
+    if filters.is_empty() {
+        let next_tot = std.u64.saturating_add(total_decoded, raw.len())
+        if next_tot > limits.max_total_decode {
+            return .Err(.LimitExceeded {
+                limit: "max_total_decode",
+                observed: next_tot,
+                max: limits.max_total_decode,
+                suggest_desktop: suggest,
+            })
+        }
+        total_decoded = next_tot
+        return .Ok(.Bytes(vf_copy_bytes(raw)))
+    }
+
+    let cur = vf_copy_bytes(raw)
+    let flen = filters.len()
+    for i in 0u64..flen {
+        let fname = canonical_filter_name(filters[i].name)
+        let fp = filters[i].params.clone()
+        let is_last = i + 1u64 == flen
+        let rem_total = if total_decoded >= limits.max_total_decode { 0u64 } else { limits.max_total_decode - total_decoded }
+        let stage_cap = if limits.max_stream_decode < rem_total { limits.max_stream_decode } else { rem_total }
+
+        if fname == "FlateDecode" {
+            let (dec, _) = decode_flate(cur.view_of(), stage_cap, limits.max_expand_ratio, limits.expand_ratio_min_out, suggest)?
+            let pred = apply_predictor(dec.view_of(), fp, stage_cap)?
+            cur = move pred
+        } else if fname == "LZWDecode" {
+            let (dec, _) = decode_lzw(cur.view_of(), fp.early_change, stage_cap, limits.max_expand_ratio, limits.expand_ratio_min_out, suggest)?
+            let pred = apply_predictor(dec.view_of(), fp, stage_cap)?
+            cur = move pred
+        } else if fname == "ASCIIHexDecode" {
+            let (dec, _) = decode_ascii_hex(cur.view_of(), stage_cap)?
+            cur = move dec
+        } else if fname == "ASCII85Decode" {
+            let (dec, _) = decode_ascii85(cur.view_of(), stage_cap)?
+            cur = move dec
+        } else if fname == "RunLengthDecode" {
+            let (dec, _) = decode_run_length(cur.view_of(), stage_cap)?
+            cur = move dec
+        } else if fname == "CCITTFaxDecode" {
+            let dec = ccitt_decode(cur.view_of(), fp.ccitt, stage_cap)?
+            cur = move dec
+        } else if fname == "Crypt" {
+            if !fp.crypt_name.is_empty() && fp.crypt_name != "Identity" {
+                return .Err(.UnsupportedFeature { what: "nested Crypt filter" })
+            }
+        } else if fname == "DCTDecode" {
+            if allow_image_passthrough && is_last {
+                let next_tot = std.u64.saturating_add(total_decoded, cur.len())
+                if next_tot > limits.max_total_decode {
+                    return .Err(.LimitExceeded { limit: "max_total_decode", observed: next_tot, max: limits.max_total_decode, suggest_desktop: suggest })
+                }
+                total_decoded = next_tot
+                return .Ok(.PassthroughDct { bytes: move cur, color_transform: fp.color_transform })
+            }
+            return .Err(.UnsupportedFeature { what: "DCTDecode" })
+        } else if fname == "JPXDecode" {
+            if allow_image_passthrough && is_last {
+                let next_tot = std.u64.saturating_add(total_decoded, cur.len())
+                if next_tot > limits.max_total_decode {
+                    return .Err(.LimitExceeded { limit: "max_total_decode", observed: next_tot, max: limits.max_total_decode, suggest_desktop: suggest })
+                }
+                total_decoded = next_tot
+                return .Ok(.PassthroughJpx { bytes: move cur })
+            }
+            return .Err(.UnsupportedFeature { what: "JPXDecode" })
+        } else if fname == "JBIG2Decode" {
+            return .Err(.UnsupportedFeature { what: "JBIG2Decode" })
+        } else {
+            return .Err(.UnsupportedFeature { what: move fname })
+        }
+
+        if limits.max_expand_ratio > 0u32 && codec_io.exceeds_inflate_ratio(raw.len(), cur.len(), limits.max_expand_ratio, limits.expand_ratio_min_out) {
+            return .Err(.LimitExceeded {
+                limit: "max_expand_ratio",
+                observed: cur.len(),
+                max: std.u64.saturating_mul(raw.len(), limits.max_expand_ratio.to_u64()),
+                suggest_desktop: false,
+            })
+        }
+        let next_tot = std.u64.saturating_add(total_decoded, cur.len())
+        if next_tot > limits.max_total_decode {
+            return .Err(.LimitExceeded {
+                limit: "max_total_decode",
+                observed: next_tot,
+                max: limits.max_total_decode,
+                suggest_desktop: suggest,
+            })
+        }
+        total_decoded = next_tot
+    }
+    .Ok(.Bytes(move cur))
+}
+
+/// Scans a JPEG stream starting at `src[0]` for its `FF D9` EOI marker so
+/// inline `DCTDecode` images find the exact `EI` boundary.
+pub fn scan_jpeg_end(src: [u8]) -> Option<u64> {
+    let n = src.len()
+    if n < 4u64 || src[0u64] != 0xFFu8 || src[1u64] != 0xD8u8 { return .None }
+    let i = 2u64
+    while i + 1u64 < n {
+        if src[i] != 0xFFu8 { i += 1u64; continue }
+        while i < n && src[i] == 0xFFu8 { i += 1u64 }
+        if i >= n { return .None }
+        let m = src[i]
+        i += 1u64
+        if m == 0xD9u8 { return .Some(i) } // EOI
+        if m == 0x00u8 || (m >= 0xD0u8 && m <= 0xD8u8) || m == 0x01u8 {
+            continue
+        }
+        if m == 0xDAu8 {
+            // SOS: skip header, then scan entropy-coded data for unstuffed FF D9.
+            if i + 2u64 > n { return .None }
+            let slen = (src[i].to_u64() << 8u32) | src[i + 1u64].to_u64()
+            if slen < 2u64 || i + slen > n { return .None }
+            i += slen
+            while i + 1u64 < n {
+                if src[i] == 0xFFu8 {
+                    let next = src[i + 1u64]
+                    if next == 0x00u8 {
+                        i += 2u64
+                    } else if next >= 0xD0u8 && next <= 0xD7u8 {
+                        i += 2u64
+                    } else if next == 0xFFu8 {
+                        i += 1u64
+                    } else if next == 0xD9u8 {
+                        return .Some(i + 2u64)
+                    } else {
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if i + 2u64 > n { return .None }
+        let slen = (src[i].to_u64() << 8u32) | src[i + 1u64].to_u64()
+        if slen < 2u64 || i + slen > n { return .None }
+        i += slen
+    }
+    .None
+}
+
+test "vecfmt.pdf_filters Flate, LZW, AHex, A85, RLE, TIFF/PNG predictors, and passthrough" {
+    let lim = ImportLimits.browser()
+    let tot = 0u64
+
+    // ASCIIHex with whitespace and odd trailing nibble.
+    let .Ok((ah, ah_used)) = decode_ascii_hex("48 69 2>trailing", 64u64) else { assert false; return }
+    assert ah.len() == 3u64 && ah[0u64] == 0x48u8 && ah[1u64] == 0x69u8 && ah[2u64] == 0x20u8
+    assert ah_used == 8u64
+
+    // ASCII85: "87cURDZ~>" -> "Hello", plus 'z' -> 4 zeros.
+    let .Ok((a85, _)) = decode_ascii85("z 87cURDZ~>", 64u64) else { assert false; return }
+    assert a85.len() == 9u64 && a85[0u64] == 0u8 && a85[3u64] == 0u8
+    assert std.text.from_utf8_lossy(a85.view_of()[4u64..9u64]) == "Hello"
+    assert decode_ascii85("8z~>", 64u64) is .Err(.Malformed { .. })
+    assert decode_ascii85("8~>", 64u64) is .Err(.Malformed { .. })
+
+    // RunLengthDecode: literal "AB", repeat 'X' x 4, EOD 128, ignored tail.
+    let rle_in: [u8; 7] = [1u8, 0x41u8, 0x42u8, 253u8, 0x58u8, 128u8, 0xFFu8]
+    let .Ok((rle, rle_used)) = decode_run_length(rle_in, 64u64) else { assert false; return }
+    assert std.text.from_utf8_lossy(rle.view_of()) == "ABXXXX" && rle_used == 6u64
+
+    // FlateDecode via codec_io.ZlibStreamEncoder (both zlib and raw).
+    let plain: [u8] = "PDF FlateDecode round-trip test payload 1234567890!"
+    let zenc = codec_io.ZlibStreamEncoder.new()
+    let zbuf: Vec<u8> = []
+    assert zenc.push(plain, mut zbuf) is .Ok(_)
+    assert zenc.finish(mut zbuf) is .Ok(_)
+    let fs_fl: [FilterSpec; 1] = [FilterSpec { name: "Fl" }]
+    let .Ok(.Bytes(fl_out)) = decode_filter_chain(zbuf.view_of(), fs_fl, lim, mut tot, false) else {
+        assert false; return
+    }
+    assert std.crypto.ct_eq(fl_out.view_of(), plain)
+
+    // LZWDecode (EarlyChange 1 and 0).
+    let .Ok(lzw1) = codec_io.lzw_encode(plain, 1u8) else { assert false; return }
+    let .Ok((lzw1_out, _)) = decode_lzw(lzw1.view_of(), 1u8, 1024u64, 0u32, 0u64, false) else { assert false; return }
+    assert std.crypto.ct_eq(lzw1_out.view_of(), plain)
+    let .Ok(lzw0) = codec_io.lzw_encode(plain, 0u8) else { assert false; return }
+    let .Ok((lzw0_out, _)) = decode_lzw(lzw0.view_of(), 0u8, 1024u64, 0u32, 0u64, false) else { assert false; return }
+    assert std.crypto.ct_eq(lzw0_out.view_of(), plain)
+
+    // PNG predictor 12 (Up) & 11 (Sub) & 14 (Paeth).
+    let png_in: [u8; 8] = [1u8, 10u8, 5u8, 2u8, 2u8, 1u8, 1u8, 1u8]
+    let fp_png = FilterParams { predictor: 12u32, colors: 1u32, bits_per_component: 8u32, columns: 3u32 }
+    let .Ok(png_out) = apply_predictor(png_in, fp_png, 64u64) else { assert false; return }
+    assert png_out.len() == 6u64
+    assert png_out[0u64] == 10u8 && png_out[1u64] == 15u8 && png_out[2u64] == 17u8
+    assert png_out[3u64] == 11u8 && png_out[4u64] == 16u8 && png_out[5u64] == 18u8
+
+    // TIFF predictor 2 (8-bit, 16-bit BE, and 4-bit).
+    let t16: [u8; 4] = [0x01u8, 0x00u8, 0x00u8, 0x05u8]
+    let fp_t16 = FilterParams { predictor: 2u32, colors: 1u32, bits_per_component: 16u32, columns: 2u32 }
+    let .Ok(t16_out) = apply_predictor(t16, fp_t16, 64u64) else { assert false; return }
+    assert t16_out[2u64] == 0x01u8 && t16_out[3u64] == 0x05u8
+    let t4: [u8; 1] = [0x32u8] // samples 3, +2 -> 3, 5
+    let fp_t4 = FilterParams { predictor: 2u32, colors: 1u32, bits_per_component: 4u32, columns: 2u32 }
+    let .Ok(t4_out) = apply_predictor(t4, fp_t4, 64u64) else { assert false; return }
+    assert t4_out[0u64] == 0x35u8
+
+    // 32-color predictor allowed (B-m26), 33 rejected.
+    let fp32 = FilterParams { predictor: 2u32, colors: 32u32, bits_per_component: 8u32, columns: 1u32 }
+    let z32 = Vec.zeroed_u8(32u64)
+    assert apply_predictor(z32.view_of(), fp32, 128u64) is .Ok(_)
+    let fp33 = FilterParams { predictor: 2u32, colors: 33u32, bits_per_component: 8u32, columns: 1u32 }
+    assert apply_predictor(z32.view_of(), fp33, 128u64) is .Err(.LimitExceeded { .. })
+
+    // DCT/JPX passthrough for images; JBIG2 clean unsupported error.
+    let jpg: [u8; 4] = [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]
+    let fs_dct: [FilterSpec; 1] = [FilterSpec { name: "DCTDecode" }]
+    assert decode_filter_chain(jpg, fs_dct, lim, mut tot, true) is .Ok(.PassthroughDct { .. })
+    assert decode_filter_chain(jpg, fs_dct, lim, mut tot, false) is .Err(.UnsupportedFeature { .. })
+    let fs_jpx: [FilterSpec; 1] = [FilterSpec { name: "JPXDecode" }]
+    assert decode_filter_chain(jpg, fs_jpx, lim, mut tot, true) is .Ok(.PassthroughJpx { .. })
+    let fs_jb2: [FilterSpec; 1] = [FilterSpec { name: "JBIG2Decode" }]
+    assert decode_filter_chain(jpg, fs_jb2, lim, mut tot, true) is .Err(.UnsupportedFeature { .. })
+    assert scan_jpeg_end(jpg) is .Some(4u64)
+
+    // Filter chain cap (> 8) and inflate-ratio bomb guard.
+    let many: Vec<FilterSpec> = []
+    for _ in 0u32..9u32 { many.push(FilterSpec { name: "AHx" }) }
+    assert decode_filter_chain("41>", many.view_of(), lim, mut tot, false) is .Err(.LimitExceeded { .. })
+    let zeros = Vec.zeroed_u8(8192u64)
+    let zb_enc = codec_io.ZlibStreamEncoder.new()
+    let zb: Vec<u8> = []
+    assert zb_enc.push(zeros.view_of(), mut zb) is .Ok(_)
+    assert zb_enc.finish(mut zb) is .Ok(_)
+    assert decode_flate(zb.view_of(), 65536u64, 10u32, 1024u64, false) is .Err(.LimitExceeded { .. })
+}

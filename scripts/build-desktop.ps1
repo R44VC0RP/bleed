@@ -140,7 +140,7 @@ Copy-Item -LiteralPath $cDir -Destination (Join-Path $bleedDst 'c') -Recurse
 Copy-Item -LiteralPath $DawnDir -Destination (Join-Path $bleedDst 'third_party\dawn') -Recurse
 
 $archTar = Join-Path $StageDir '.blood-pkgs.tar'
-& git -C $BloodSrc archive --output $archTar $BloodCommit pkg/abi pkg/brotli pkg/verify pkg/gpu pkg/svg pkg/ui
+& git -C $BloodSrc archive --output $archTar $BloodCommit pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui
 if ($LASTEXITCODE -ne 0) { throw "build-desktop: git archive failed" }
 & (Join-Path $env:WINDIR 'System32\tar.exe') -xf $archTar -C $StageDir
 if ($LASTEXITCODE) { throw "build-desktop: cannot unpack UI packages" }

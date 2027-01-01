@@ -1,0 +1,2125 @@
+/// Curve-preserving parallel-curve offset and stroke expansion (Levien-style
+/// positive-area decomposition with iterative DCEL `wn != 0` cleanup).
+///
+/// Strictly iterative (zero recursion) and bounded by explicit segment and
+/// work-step budgets. Splits cubics at extrema, inflections, cusps, and
+/// curvature-cusp roots (`1 - d * kappa = 0`), fits compact cubic Beziers via
+/// Tiller-Hanson, G1 midpoint-matching, and exact analytic Hermite candidates,
+/// and normalizes orientation so CW and CCW inputs produce identical results.
+namespace vector
+
+/// Default maximum offset/outline segments emitted before halting subdivision.
+pub const MAX_OFFSET_SEGS: u64 = 8192u64
+/// Default maximum iterative work steps for offset and stroke expansion.
+pub const MAX_OFFSET_WORK: u64 = 65536u64
+
+priv const OF_MAX_DEPTH: u8 = 10u8
+priv const OF_MAX_STACK: u64 = 1024u64
+priv const OF_CURV_SAMPLES: u64 = 16u64
+priv const OF_CURV_BISECT: u32 = 24u32
+priv const OF_MAX_TURN: f64 = 1.5907963267948966 // PI/2 + 0.02
+priv const OF_MAX_FOLD_TURN: f64 = 0.38
+priv const OF_EPS: f64 = 1.0e-12
+
+/// How `offset_path_ex` handles open contours.
+@derive(Copy, Eq, Show)
+pub enum OpenOffsetMode {
+    /// Expands each open contour into a closed filled outline of half-width `|delta|`.
+    Closed
+    /// Shifts each open contour along its right-hand normal `(dy, -dx) * delta`.
+    Parallel
+}
+
+/// Errors returned by `offset_path_checked` and `expand_stroke_checked`.
+@derive(Copy, Eq, Show)
+pub enum OffsetError {
+    NonFinite
+    BudgetExceeded
+}
+
+/// Options controlling `offset_path_ex` and `offset_path_checked`.
+@derive(Copy, Eq, Show)
+pub struct OffsetOptions {
+    pub join: doc.StrokeJoin = .Miter
+    pub cap: doc.StrokeCap = .None
+    pub open_mode: OpenOffsetMode = .Closed
+    pub miter_limit: f64 = 4.0
+    pub tol: f64 = 0.1
+    pub max_segs: u64 = MAX_OFFSET_SEGS
+    pub max_work: u64 = MAX_OFFSET_WORK
+}
+
+/// Options controlling `expand_stroke_ex` and `expand_stroke_checked`.
+@derive(Copy, Eq, Show)
+pub struct StrokeExpandOptions {
+    pub weight: f64 = 1.0
+    pub align: doc.StrokeAlign = .Center
+    pub cap_start: doc.StrokeCap = .None
+    pub cap_end: doc.StrokeCap = .None
+    pub join: doc.StrokeJoin = .Miter
+    pub miter_limit: f64 = 4.0
+    pub tol: f64 = 0.1
+    pub max_segs: u64 = MAX_OFFSET_SEGS
+    pub max_work: u64 = MAX_OFFSET_WORK
+}
+
+/// Package-private exact cubic/line contour extracted from `doc.VectorData`.
+@derive(Eq, Show)
+priv struct OfContour {
+    segs: Vec<CubicSeg>
+    start: geom.Pt
+    closed: bool
+}
+
+/// Explicit-stack task for iterative parallel-curve fitting (non-Copy: `CubicSeg` is 104 B).
+@derive(Eq, Show)
+priv struct OfFitTask {
+    seg: CubicSeg
+    depth: u8
+}
+
+/// Explicit-stack task for iterative folded-piece turn splitting.
+@derive(Eq, Show)
+priv struct OfSplitTask {
+    seg: CubicSeg
+    depth: u8
+}
+
+/// Mutable segment/work budget shared across one offset or expand call.
+@derive(Copy, Eq, Show)
+priv struct OfBudget {
+    segs_left: u64
+    work_left: u64
+    exceeded: bool = false
+}
+
+priv fn of_budget_new(max_segs: u64, max_work: u64) -> OfBudget {
+    let ms = if max_segs == 0u64 { 1u64 } else if max_segs > 65536u64 { 65536u64 } else { max_segs }
+    let mw = if max_work == 0u64 { 1u64 } else if max_work > MAX_DCEL_WORK { MAX_DCEL_WORK } else { max_work }
+    OfBudget { segs_left: ms, work_left: mw, exceeded: false }
+}
+
+priv fn of_charge_work(mut bg: OfBudget, cost: u64) -> bool {
+    if bg.work_left < cost {
+        bg.work_left = 0u64
+        bg.exceeded = true
+        return false
+    }
+    bg.work_left -= cost
+    true
+}
+
+priv fn of_charge_seg(mut bg: OfBudget) -> bool {
+    if bg.segs_left == 0u64 {
+        bg.exceeded = true
+        return false
+    }
+    bg.segs_left -= 1u64
+    true
+}
+
+priv fn of_norm_ml(ml: f64) -> f64 {
+    if std.f64.is_finite(ml) && ml >= 1.0 { geom.min_f64(ml, 1.0e4) } else { 4.0 }
+}
+
+priv fn of_norm_tol(tol: f64, ref_d: f64) -> f64 {
+    let fallback = geom.clamp_f64(std.f64.abs(ref_d) * 0.02, 0.02, 0.25)
+    let raw = if std.f64.is_finite(tol) && tol > 0.0 { tol } else { fallback }
+    geom.clamp_f64(raw, 1.0e-4, 1.0e3)
+}
+
+priv fn of_pt_ok(p: geom.Pt) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+        && std.f64.abs(p.x) <= MAX_COORD && std.f64.abs(p.y) <= MAX_COORD
+}
+
+/// Returns true if any coordinate referenced by `v.verbs` is NaN, Inf, or out of range.
+priv fn of_has_nonfinite(v: doc.VectorData) -> bool {
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE || vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            if !of_pt_ok(v.pts[pi]) { return true }
+            pi += 1u64
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            if !of_pt_ok(v.pts[pi]) || !of_pt_ok(v.pts[pi + 1u64]) { return true }
+            pi += 2u64
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            if !of_pt_ok(v.pts[pi]) || !of_pt_ok(v.pts[pi + 1u64]) || !of_pt_ok(v.pts[pi + 2u64]) {
+                return true
+            }
+            pi += 3u64
+        }
+    }
+    false
+}
+
+priv fn of_finish_contour(
+    mut out: Vec<OfContour>,
+    mut segs: Vec<CubicSeg>,
+    start: geom.Pt,
+    cur: geom.Pt,
+    closed: bool,
+) {
+    if closed {
+        if cur.dist_sq(start) > 1.0e-18 {
+            segs.push(CubicSeg.line(cur, start))
+        } else if !segs.is_empty() {
+            let li = segs.len() - 1u64
+            let last = segs[li]
+            segs[li] = last.with_snapped_endpoints(last.p0, start)
+        }
+    }
+    let taken = std.mem.take(mut segs)
+    out.push(OfContour { segs: move taken, start, closed })
+}
+
+/// Extracts exact `CubicSeg` contours from `v`, elevating quadratics, dropping
+/// degenerate zero-length segments (while keeping 1-point contours), and starting
+/// an implicit subpath at `start` for drawing verbs immediately following `CLOSE`.
+priv fn of_extract_contours(v: doc.VectorData) -> Vec<OfContour> {
+    let out: Vec<OfContour> = []
+    if v.verbs.is_empty() { return out }
+    let segs: Vec<CubicSeg> = []
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    let start = geom.Pt.zero()
+    let cur = geom.Pt.zero()
+    let has_sub = false
+    let has_prev = false
+
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if has_sub {
+                of_finish_contour(mut out, mut segs, start, cur, v.closed)
+                has_sub = false
+            }
+            if !of_pt_ok(p) { continue }
+            start = p
+            cur = p
+            has_sub = true
+            has_prev = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !of_pt_ok(p) { continue }
+            if !has_sub {
+                if has_prev {
+                    cur = start
+                    has_sub = true
+                } else {
+                    start = p; cur = p; has_sub = true; has_prev = true
+                    continue
+                }
+            }
+            if p.dist_sq(cur) > 1.0e-24 {
+                segs.push(CubicSeg.line(cur, p))
+                cur = p
+            }
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if !of_pt_ok(c) || !of_pt_ok(p) { continue }
+            if !has_sub {
+                if has_prev {
+                    cur = start
+                    has_sub = true
+                } else {
+                    start = p; cur = p; has_sub = true; has_prev = true
+                    continue
+                }
+            }
+            let s = CubicSeg.from_quad(cur, c, p)
+            if s.poly_len() > OF_EPS {
+                segs.push(s)
+                cur = p
+            }
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if !of_pt_ok(c1) || !of_pt_ok(c2) || !of_pt_ok(p) { continue }
+            if !has_sub {
+                if has_prev {
+                    cur = start
+                    has_sub = true
+                } else {
+                    start = p; cur = p; has_sub = true; has_prev = true
+                    continue
+                }
+            }
+            let s = CubicSeg.cubic(cur, c1, c2, p)
+            if s.poly_len() > OF_EPS {
+                segs.push(s)
+                cur = p
+            }
+        } else if vb == doc.VERB_CLOSE {
+            if has_sub {
+                of_finish_contour(mut out, mut segs, start, cur, true)
+                cur = start
+                has_sub = false
+            }
+        }
+    }
+    if has_sub {
+        of_finish_contour(mut out, mut segs, start, cur, v.closed)
+    }
+    out
+}
+
+/// Appends a single `CubicSeg` sequence to `b` as one contour.
+priv fn of_append_segs_to_pb(mut b: PathBuilder, segs: [CubicSeg], closed: bool) {
+    if segs.is_empty() { return }
+    let p0 = segs[0u64].p0
+    b.move_to(p0.x, p0.y)
+    let n = segs.len()
+    for i in 0u64..n {
+        let s = segs[i]
+        if s.is_line {
+            if closed && i + 1u64 == n && s.p3.dist_sq(p0) <= 1.0e-18 {
+                continue
+            }
+            if s.p3.dist_sq(b.cur) > 1.0e-24 {
+                b.line_to(s.p3.x, s.p3.y)
+            }
+        } else {
+            b.cubic_to(s.p1.x, s.p1.y, s.p2.x, s.p2.y, s.p3.x, s.p3.y)
+        }
+    }
+    if closed { b.close() }
+}
+
+/// Appends all contours of `src` into `b` without welding adjacent open endpoints.
+priv fn of_append_path_raw(mut b: PathBuilder, src: doc.VectorData) {
+    let pi: u64 = 0u64
+    let npts = src.pts.len()
+    for vi in 0u64..src.verbs.len() {
+        let vb = src.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = src.pts[pi]; pi += 1u64
+            b.move_to(p.x, p.y)
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = src.pts[pi]; pi += 1u64
+            b.line_to(p.x, p.y)
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = src.pts[pi]; let p = src.pts[pi + 1u64]; pi += 2u64
+            b.quad_to(c.x, c.y, p.x, p.y)
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = src.pts[pi]; let c2 = src.pts[pi + 1u64]; let p = src.pts[pi + 2u64]; pi += 3u64
+            b.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y)
+        } else if vb == doc.VERB_CLOSE {
+            b.close()
+        }
+    }
+}
+
+/// Appends a closed loop of `CubicSeg`s oriented strictly with positive signed area (`> 0`).
+priv fn of_push_pos_loop(mut b: PathBuilder, segs: [CubicSeg]) {
+    if segs.is_empty() { return }
+    let clean: Vec<CubicSeg> = Vec.with_capacity(segs.len() + 1u64)
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        if !s.is_finite() { return }
+        if s.poly_len() <= 1.0e-12 { continue }
+        if !clean.is_empty() {
+            let prev_end = clean[clean.len() - 1u64].p3
+            if prev_end.dist_sq(s.p0) > 1.0e-18 {
+                clean.push(CubicSeg.line(prev_end, s.p0))
+            }
+        }
+        clean.push(s)
+    }
+    if clean.is_empty() { return }
+    let first_p = clean[0u64].p0
+    let last_p = clean[clean.len() - 1u64].p3
+    if last_p.dist_sq(first_p) > 1.0e-18 {
+        clean.push(CubicSeg.line(last_p, first_p))
+    }
+    let area = bz_loop_signed_area(clean.view_of())
+    if !std.f64.is_finite(area) || std.f64.abs(area) <= 1.0e-12 { return }
+    if area > 0.0 {
+        of_append_segs_to_pb(mut b, clean.view_of(), true)
+    } else {
+        let rev: Vec<CubicSeg> = Vec.with_capacity(clean.len())
+        let i = clean.len()
+        while i > 0u64 {
+            i -= 1u64
+            rev.push(clean[i].reverse())
+        }
+        of_append_segs_to_pb(mut b, rev.view_of(), true)
+    }
+}
+
+/// Appends exact circular-arc cubic segments centered at `center` of radius `r`,
+/// starting at `a0` (rad) and sweeping by `sweep` (rad).
+priv fn of_arc_segs(
+    center: geom.Pt,
+    r: f64,
+    a0: f64,
+    sweep: f64,
+    pin_start: Option<geom.Pt>,
+    pin_end: Option<geom.Pt>,
+    mut out: Vec<CubicSeg>,
+) {
+    if !std.f64.is_finite(r) || r <= 1.0e-12 || !std.f64.is_finite(sweep) || std.f64.abs(sweep) <= 1.0e-9 {
+        return
+    }
+    let max_ang = if r > 250.0 { geom.PI * 0.25 } else { geom.PI * 0.5 + 1.0e-4 }
+    let raw_n = std.f64.ceil(std.f64.abs(sweep) / max_ang).to_u64()
+    let n = if raw_n < 1u64 { 1u64 } else if raw_n > 16u64 { 16u64 } else { raw_n }
+    let dt = sweep / n.to_f64()
+    let alpha = (4.0 / 3.0) * std.f64.tan(dt * 0.25)
+    let (s0, c0) = std.f64.sin_cos(a0)
+    let prev = match pin_start {
+        .Some(ps) => ps,
+        .None => geom.Pt.new(center.x + r * c0, center.y + r * s0),
+    }
+    for i in 0u64..n {
+        let a1 = a0 + dt * (i + 1u64).to_f64()
+        let (s1, c1) = std.f64.sin_cos(a1)
+        let cp1 = geom.Pt.new(center.x + r * (c0 - alpha * s0), center.y + r * (s0 + alpha * c0))
+        let cp2 = geom.Pt.new(center.x + r * (c1 + alpha * s1), center.y + r * (s1 - alpha * c1))
+        let end_p = if i + 1u64 == n {
+            match pin_end {
+                .Some(pe) => pe,
+                .None => geom.Pt.new(center.x + r * c1, center.y + r * s1),
+            }
+        } else {
+            geom.Pt.new(center.x + r * c1, center.y + r * s1)
+        }
+        out.push(CubicSeg.cubic(prev, cp1, cp2, end_p))
+        prev = end_p
+        s0 = s1
+        c0 = c1
+    }
+}
+
+/// Computes cumulative arc lengths `cum[0..=n]` and total length of `segs`.
+priv fn of_contour_cum_lens(segs: [CubicSeg], tol: f64) -> (Vec<f64>, f64) {
+    let n = segs.len()
+    let cum: Vec<f64> = Vec.with_capacity(n + 1u64)
+    cum.push(0.0)
+    let total = 0.0
+    let atol = geom.max_f64(1.0e-5, tol * 0.1)
+    for i in 0u64..n {
+        let l = segs[i].arc_length(atol)
+        if std.f64.is_finite(l) && l > 0.0 { total += l }
+        cum.push(total)
+    }
+    (cum, total)
+}
+
+/// Extracts the exact cubic sub-segments covering arc-length interval `[s0_in, s1_in]`.
+priv fn of_slice_segs_arc(segs: [CubicSeg], cum: [f64], s0_in: f64, s1_in: f64, tol: f64) -> Vec<CubicSeg> {
+    let out: Vec<CubicSeg> = []
+    let n = segs.len()
+    if n == 0u64 || cum.len() < n + 1u64 { return out }
+    let total = cum[n]
+    let s0 = geom.clamp_f64(s0_in, 0.0, total)
+    let s1 = geom.clamp_f64(s1_in, s0, total)
+    if s1 - s0 <= 1.0e-9 { return out }
+    let atol = geom.max_f64(1.0e-5, tol * 0.1)
+    for i in 0u64..n {
+        let a = cum[i]
+        let b = cum[i + 1u64]
+        if b <= s0 + 1.0e-12 { continue }
+        if a >= s1 - 1.0e-12 { break }
+        let slen = b - a
+        if slen <= 1.0e-12 { continue }
+        let t0 = if s0 <= a + 1.0e-12 { 0.0 } else { segs[i].t_at_arc_length(s0 - a, atol) }
+        let t1 = if s1 >= b - 1.0e-12 { 1.0 } else { segs[i].t_at_arc_length(s1 - a, atol) }
+        if t1 > t0 + 1.0e-12 {
+            let sub = segs[i].subseg(t0, t1)
+            if sub.poly_len() > 1.0e-12 { out.push(sub) }
+        }
+    }
+    out
+}
+
+/// Evaluates `(pt, unit_tangent, speed, signed_kappa)` on `s` at `t in [0, 1]`.
+/// `kappa > 0` bends toward `N_left = (-T.y, T.x)`.
+priv fn of_curvature_at(s: CubicSeg, t_in: f64) -> (geom.Pt, geom.Pt, f64, f64) {
+    let t = geom.clamp_f64(t_in, 0.0, 1.0)
+    if s.is_line {
+        let d = s.p3.sub(s.p0)
+        let sp = std.f64.hypot(d.x, d.y)
+        let u = if sp > 0.0 { geom.Pt.new(d.x / sp, d.y / sp) } else { geom.Pt.new(1.0, 0.0) }
+        return (s.p0.lerp(s.p3, t), u, sp, 0.0)
+    }
+    let span = geom.max_f64(s.hull_span(), 1.0e-30)
+    let thr = span * 1.0e-11
+    if t <= 1.0e-12 {
+        let u = s.tangent_start()
+        let d1 = s.deriv(0.0)
+        let sp = std.f64.hypot(d1.x, d1.y)
+        let dc = s.departure_curvature()
+        let k = if dc.cusp_class == 0i8 {
+            dc.kappa
+        } else if dc.cusp_class > 0i8 {
+            1.0e12
+        } else {
+            -1.0e12
+        }
+        return (s.p0, u, sp, k)
+    }
+    if t >= 1.0 - 1.0e-12 {
+        let u = s.tangent_end()
+        let d1 = s.deriv(1.0)
+        let sp = std.f64.hypot(d1.x, d1.y)
+        let dc = s.reverse().departure_curvature()
+        let k = if dc.cusp_class == 0i8 {
+            -dc.kappa
+        } else if dc.cusp_class > 0i8 {
+            -1.0e12
+        } else {
+            1.0e12
+        }
+        return (s.p3, u, sp, k)
+    }
+    let pt = s.eval(t)
+    let d1 = s.deriv(t)
+    let sp = std.f64.hypot(d1.x, d1.y)
+    if sp > thr && std.f64.is_finite(sp) {
+        let d2 = s.deriv2(t)
+        let cr = bz_det2(d1.x, d1.y, d2.x, d2.y)
+        let sp3 = sp * sp * sp
+        let k = if sp3 > 0.0 && std.f64.is_finite(sp3) { cr / sp3 } else { 0.0 }
+        let kf = if std.f64.is_finite(k) { geom.clamp_f64(k, -1.0e12, 1.0e12) } else { 0.0 }
+        return (pt, geom.Pt.new(d1.x / sp, d1.y / sp), sp, kf)
+    }
+    let u = s.subseg(t, 1.0).tangent_start()
+    let uf = if u.len_sq() > 0.25 { u } else { s.subseg(0.0, t).tangent_end() }
+    (pt, uf, 0.0, 0.0)
+}
+
+/// Evaluates `g(t) = |C'(t)|^3 - d_left * (C'(t) x C''(t))`, whose zeros satisfy `1 - d_left * kappa = 0`.
+priv fn of_curv_cusp_fn(s: CubicSeg, d_left: f64, t: f64) -> f64 {
+    let d1 = s.deriv(t)
+    let d2 = s.deriv2(t)
+    let sp = std.f64.hypot(d1.x, d1.y)
+    let cr = bz_det2(d1.x, d1.y, d2.x, d2.y)
+    let val = sp * sp * sp - d_left * cr
+    if std.f64.is_finite(val) { val } else { 0.0 }
+}
+
+priv fn of_bisect_curv_cusp(s: CubicSeg, d_left: f64, a_in: f64, b_in: f64, fa_in: f64) -> f64 {
+    let lo = a_in
+    let hi = b_in
+    let flo = fa_in
+    for _ in 0u32..OF_CURV_BISECT {
+        let mid = 0.5 * (lo + hi)
+        let fm = of_curv_cusp_fn(s, d_left, mid)
+        if fm == 0.0 { return mid }
+        if (flo < 0.0 && fm < 0.0) || (flo > 0.0 && fm > 0.0) {
+            lo = mid
+            flo = fm
+        } else {
+            hi = mid
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Appends interior roots of `1 - d_left * kappa(t) = 0` on `s` into `ts`.
+priv fn of_push_curv_cusps(s: CubicSeg, d_left: f64, mut ts: Vec<f64>) {
+    if s.is_line || !std.f64.is_finite(d_left) || std.f64.abs(d_left) <= OF_EPS { return }
+    let n = OF_CURV_SAMPLES
+    let vals: Vec<f64> = Vec.with_capacity(n + 1u64)
+    for i in 0u64..(n + 1u64) {
+        let t = i.to_f64() / n.to_f64()
+        vals.push(of_curv_cusp_fn(s, d_left, t))
+    }
+    for i in 0u64..n {
+        let t0 = i.to_f64() / n.to_f64()
+        let t1 = (i + 1u64).to_f64() / n.to_f64()
+        let f0 = vals[i]
+        let f1 = vals[i + 1u64]
+        if (f0 < 0.0 && f1 > 0.0) || (f0 > 0.0 && f1 < 0.0) {
+            let r = of_bisect_curv_cusp(s, d_left, t0, t1, f0)
+            if r > 1.0e-6 && r < 1.0 - 1.0e-6 { ts.push(r) }
+        } else if i > 0u64 && std.f64.abs(f0) < std.f64.abs(vals[i - 1u64]) && std.f64.abs(f0) < std.f64.abs(f1) {
+            // Probe sub-interval around a local minimum in case of a narrow double crossing.
+            let tl = t0 - 0.5 / n.to_f64()
+            let tr = t0 + 0.5 / n.to_f64()
+            let fl = of_curv_cusp_fn(s, d_left, tl)
+            let fr = of_curv_cusp_fn(s, d_left, tr)
+            if (fl < 0.0 && f0 > 0.0) || (fl > 0.0 && f0 < 0.0) {
+                ts.push(of_bisect_curv_cusp(s, d_left, tl, t0, fl))
+                if (vals[i - 1u64] < 0.0 && fl > 0.0) || (vals[i - 1u64] > 0.0 && fl < 0.0) {
+                    ts.push(of_bisect_curv_cusp(s, d_left, t0 - 1.0 / n.to_f64(), tl, vals[i - 1u64]))
+                }
+            }
+            if (f0 < 0.0 && fr > 0.0) || (f0 > 0.0 && fr < 0.0) {
+                ts.push(of_bisect_curv_cusp(s, d_left, t0, tr, f0))
+                if (fr < 0.0 && f1 > 0.0) || (fr > 0.0 && f1 < 0.0) {
+                    ts.push(of_bisect_curv_cusp(s, d_left, tr, t1, fr))
+                }
+            }
+        }
+    }
+}
+
+/// Also finds near-cusp speed minima where `|C'(t)|` drops sharply (tight hairpin cubics).
+priv fn of_push_speed_minima(s: CubicSeg, mut ts: Vec<f64>) {
+    if s.is_line { return }
+    let n: u64 = 12u64
+    let sp: Vec<f64> = Vec.with_capacity(n + 1u64)
+    for i in 0u64..(n + 1u64) {
+        let d = s.deriv(i.to_f64() / n.to_f64())
+        sp.push(d.len_sq())
+    }
+    for i in 1u64..n {
+        if sp[i] < sp[i - 1u64] && sp[i] < sp[i + 1u64] {
+            // Golden-section refinement of |C'(t)|^2 minimum.
+            let a = (i - 1u64).to_f64() / n.to_f64()
+            let b = (i + 1u64).to_f64() / n.to_f64()
+            let phi = 0.6180339887498949
+            let c = b - phi * (b - a)
+            let d = a + phi * (b - a)
+            let fc = s.deriv(c).len_sq()
+            let fd = s.deriv(d).len_sq()
+            for _ in 0u32..16u32 {
+                if fc < fd {
+                    b = d; d = c; fd = fc
+                    c = b - phi * (b - a)
+                    fc = s.deriv(c).len_sq()
+                } else {
+                    a = c; c = d; fc = fd
+                    d = a + phi * (b - a)
+                    fd = s.deriv(d).len_sq()
+                }
+            }
+            let tm = 0.5 * (a + b)
+            if tm > 1.0e-5 && tm < 1.0 - 1.0e-5 {
+                let sm = std.f64.sqrt(s.deriv(tm).len_sq())
+                let s_end = geom.max_f64(std.f64.sqrt(sp[0u64]), std.f64.sqrt(sp[n]))
+                if sm < s_end * 0.25 { ts.push(tm) }
+            }
+        }
+    }
+}
+
+/// Intersects two 2D lines `a0 + s * da` and `b0 + u * db`, returning `(s, u, pt)`.
+priv fn of_line_intersect(a0: geom.Pt, da: geom.Pt, b0: geom.Pt, db: geom.Pt) -> Option<(f64, f64, geom.Pt)> {
+    let det = bz_det2(da.x, da.y, db.x, db.y)
+    let scale = std.f64.hypot(da.x, da.y) * std.f64.hypot(db.x, db.y)
+    if !std.f64.is_finite(det) || scale <= 0.0 || std.f64.abs(det) <= scale * 1.0e-9 {
+        return .None
+    }
+    let rx = b0.x - a0.x
+    let ry = b0.y - a0.y
+    let s = bz_det2(rx, ry, db.x, db.y) / det
+    let u = bz_det2(rx, ry, da.x, da.y) / det
+    if !std.f64.is_finite(s) || !std.f64.is_finite(u) { return .None }
+    let p = geom.Pt.new(a0.x + da.x * s, a0.y + da.y * s)
+    if !of_pt_ok(p) { return .None }
+    .Some((s, u, p))
+}
+
+priv fn of_turn_angle(t0: geom.Pt, t1: geom.Pt) -> f64 {
+    let cr = bz_det2(t0.x, t0.y, t1.x, t1.y)
+    let dt = t0.dot(t1)
+    std.f64.abs(std.f64.atan2(cr, dt))
+}
+
+/// Measures approximation error of candidate cubic `cand` against the true offset
+/// `s(t) + d_left * N_left(t)` at 5 interior samples.
+priv fn of_offset_err(
+    s: CubicSeg,
+    cand: CubicSeg,
+    d_left: f64,
+    folded: bool,
+    samples: [geom.Pt; 5],
+    tol: f64,
+) -> f64 {
+    if !cand.is_finite() { return std.f64.INFINITY }
+    let ts: [f64; 5] = [0.125, 0.25, 0.5, 0.75, 0.875]
+    let max_param = 0.0
+    for i in 0u64..5u64 {
+        let q = cand.eval(ts[i])
+        let d = std.f64.hypot(q.x - samples[i].x, q.y - samples[i].y)
+        if !std.f64.is_finite(d) { return std.f64.INFINITY }
+        if d > max_param { max_param = d }
+    }
+    if max_param <= tol || folded { return max_param }
+
+    // For regular (non-folded) offsets, allow reparameterization freedom along the curve
+    // by measuring true signed normal distance to `s`, plus a midpoint reverse check.
+    let abs_d = std.f64.abs(d_left)
+    let max_geom = 0.0
+    for i in 0u64..5u64 {
+        let q = cand.eval(ts[i])
+        let (tc, d2) = s.closest_point(q)
+        let e = if tc <= 1.0e-6 || tc >= 1.0 - 1.0e-6 {
+            std.f64.hypot(q.x - samples[i].x, q.y - samples[i].y)
+        } else {
+            let (cp, ut, _, _) = of_curvature_at(s, tc)
+            let nl = ut.perp()
+            let side = q.sub(cp).dot(nl)
+            if (d_left > 0.0 && side < 0.0) || (d_left < 0.0 && side > 0.0) {
+                std.f64.hypot(q.x - samples[i].x, q.y - samples[i].y)
+            } else {
+                std.f64.abs(std.f64.sqrt(geom.max_f64(0.0, d2)) - abs_d)
+            }
+        }
+        if e > max_geom { max_geom = e }
+        if max_geom > max_param { return max_param }
+    }
+    let (_, mid_d2) = cand.closest_point(samples[2u64])
+    let mid_e = std.f64.sqrt(geom.max_f64(0.0, mid_d2))
+    if mid_e > max_geom { max_geom = mid_e }
+    geom.min_f64(max_param, max_geom)
+}
+
+/// Fits a single candidate cubic to `s(t) + d_left * N_left(t)` using the best of
+/// Tiller-Hanson, G1 midpoint-matching (exact on circular arcs), and analytic Hermite.
+priv fn of_best_offset_cubic(
+    s: CubicSeg,
+    d_left: f64,
+    folded: bool,
+    tol: f64,
+) -> (CubicSeg, f64, bool) {
+    let (p0, t0, sp0, k0) = of_curvature_at(s, 0.0)
+    let (p3, t1, sp1, k1) = of_curvature_at(s, 1.0)
+    let n0 = t0.perp()
+    let n1 = t1.perp()
+    let q0 = p0.add(n0.scale(d_left))
+    let q3 = p3.add(n1.scale(d_left))
+    let ts: [f64; 5] = [0.125, 0.25, 0.5, 0.75, 0.875]
+    let samples: [geom.Pt; 5] = [q0, q0, q0, q0, q0]
+    let max_from_q0 = q3.dist(q0)
+    for i in 0u64..5u64 {
+        let (pi, ti, _, _) = of_curvature_at(s, ts[i])
+        let qi = pi.add(ti.perp().scale(d_left))
+        samples[i] = qi
+        let dq = qi.dist(q0)
+        if dq > max_from_q0 { max_from_q0 = dq }
+    }
+    // Exact collapse to a point (e.g. circle of radius R offset inward by R).
+    if max_from_q0 <= geom.min_f64(tol * 0.25, 1.0e-6) {
+        return (CubicSeg.line(q0, q3), 0.0, true)
+    }
+
+    let sgn = if folded { -1.0 } else { 1.0 }
+    let u0 = t0.scale(sgn)
+    let u1 = t1.scale(sgn)
+    let chord = q3.dist(q0)
+    let turn = of_turn_angle(t0, t1)
+    let max_h = 2.0 * geom.max_f64(chord, s.poly_len() + std.f64.abs(d_left) * turn) + 1.0e-6
+
+    // Candidate 1: exact analytic Hermite cubic.
+    let f0 = sgn * (1.0 - d_left * k0) * sp0 / 3.0
+    let f1 = sgn * (1.0 - d_left * k1) * sp1 / 3.0
+    let h0 = if std.f64.is_finite(f0) { geom.clamp_f64(f0, 0.0, max_h) } else { chord / 3.0 }
+    let h1 = if std.f64.is_finite(f1) { geom.clamp_f64(f1, 0.0, max_h) } else { chord / 3.0 }
+    let best = CubicSeg.cubic(q0, q0.add(u0.scale(h0)), q3.sub(u1.scale(h1)), q3)
+    let best_err = of_offset_err(s, best, d_left, folded, samples, tol)
+    if best_err <= tol * 0.25 {
+        return (best, best_err, false)
+    }
+
+    // Candidate 2: G1 midpoint-matching cubic (solves B(0.5) = P_mid; exact KAPPA on arcs).
+    let det = -bz_det2(u0.x, u0.y, u1.x, u1.y)
+    if std.f64.is_finite(det) && std.f64.abs(det) > 1.0e-3 {
+        let mid_c = q0.mid(q3)
+        let rhs = samples[2u64].sub(mid_c).scale(8.0 / 3.0)
+        let a = bz_det2(rhs.x, rhs.y, -u1.x, -u1.y) / det
+        let b = bz_det2(u0.x, u0.y, rhs.x, rhs.y) / det
+        if std.f64.is_finite(a) && std.f64.is_finite(b) && a >= 0.0 && b >= 0.0 && a <= max_h && b <= max_h {
+            let cand = CubicSeg.cubic(q0, q0.add(u0.scale(a)), q3.sub(u1.scale(b)), q3)
+            let e = of_offset_err(s, cand, d_left, folded, samples, tol)
+            if e < best_err {
+                best = cand
+                best_err = e
+                if best_err <= tol * 0.25 { return (best, best_err, false) }
+            }
+        }
+    }
+
+    // Candidate 3: Tiller-Hanson control-polygon offset (regular pieces only).
+    if !folded {
+        let e0 = s.p1.sub(s.p0)
+        let e1 = s.p2.sub(s.p1)
+        let e2 = s.p3.sub(s.p2)
+        let l0 = std.f64.hypot(e0.x, e0.y)
+        let l1 = std.f64.hypot(e1.x, e1.y)
+        let l2 = std.f64.hypot(e2.x, e2.y)
+        let thr = geom.max_f64(s.hull_span(), 1.0e-12) * 1.0e-6
+        if l0 > thr && l1 > thr && l2 > thr {
+            let d0 = e0.scale(1.0 / l0)
+            let d1 = e1.scale(1.0 / l1)
+            let d2 = e2.scale(1.0 / l2)
+            let m0 = s.p1.add(d1.perp().scale(d_left))
+            let hit1 = of_line_intersect(q0, d0, m0, d1)
+            let hit2 = of_line_intersect(m0, d1, q3, d2)
+            if hit1 is .Some((s1, _, q1)) && hit2 is .Some((_, u2, q2)) {
+                let back2 = -u2
+                if s1 >= 0.0 && s1 <= max_h && back2 >= 0.0 && back2 <= max_h {
+                    let cand = CubicSeg.cubic(q0, q1, q2, q3)
+                    let e = of_offset_err(s, cand, d_left, false, samples, tol)
+                    if e < best_err {
+                        best = cand
+                        best_err = e
+                    }
+                }
+            }
+        }
+    }
+
+    (best, best_err, false)
+}
+
+/// Iteratively fits parallel cubic segments to a single monotone, cusp-free piece `seg`
+/// (already classified as `folded` or regular) shifted by `d_left` along `N_left`.
+priv fn of_fit_parallel_piece(
+    seg: CubicSeg,
+    d_left: f64,
+    folded: bool,
+    tol: f64,
+    mut bg: OfBudget,
+    mut out: Vec<CubicSeg>,
+) {
+    if !seg.is_finite() || seg.poly_len() <= OF_EPS { return }
+    if std.f64.abs(d_left) <= OF_EPS {
+        if of_charge_seg(mut bg) { out.push(seg) }
+        return
+    }
+    if seg.is_line {
+        let t = seg.tangent_start()
+        if t.len_sq() < 0.25 { return }
+        let off = t.perp().scale(d_left)
+        let q0 = seg.p0.add(off)
+        let q3 = seg.p3.add(off)
+        if of_pt_ok(q0) && of_pt_ok(q3) && of_charge_seg(mut bg) {
+            out.push(CubicSeg.line(q0, q3))
+        }
+        return
+    }
+
+    let stack: Vec<OfFitTask> = [OfFitTask { seg, depth: 0u8 }]
+    while stack.try_pop() is .Some(task) {
+        if !of_charge_work(mut bg, 1u64) { break }
+        let s = task.seg
+        if s.poly_len() <= OF_EPS { continue }
+        let t0 = s.tangent_start()
+        let t1 = s.tangent_end()
+        if t0.len_sq() < 0.25 || t1.len_sq() < 0.25 { continue }
+        let turn = of_turn_angle(t0, t1)
+        let flat_thr = geom.min_f64(tol * 0.05, 1.0e-5)
+        if turn <= 1.0e-6 && s.is_strictly_flat(flat_thr) {
+            let q0 = s.p0.add(t0.perp().scale(d_left))
+            let q3 = s.p3.add(t1.perp().scale(d_left))
+            if q0.dist_sq(q3) > 1.0e-24 && of_charge_seg(mut bg) {
+                out.push(CubicSeg.line(q0, q3))
+            }
+            continue
+        }
+        if turn > OF_MAX_TURN && task.depth < OF_MAX_DEPTH && stack.len() + 2u64 <= OF_MAX_STACK {
+            let (l, r) = s.split(0.5)
+            stack.push(OfFitTask { seg: r, depth: task.depth + 1u8 })
+            stack.push(OfFitTask { seg: l, depth: task.depth + 1u8 })
+            continue
+        }
+        let (cand, err, collapsed) = of_best_offset_cubic(s, d_left, folded, tol)
+        if collapsed { continue }
+        if err <= tol || task.depth >= OF_MAX_DEPTH || bg.segs_left <= 1u64 || stack.len() + 2u64 > OF_MAX_STACK {
+            if cand.is_finite() && cand.poly_len() > OF_EPS {
+                if of_charge_seg(mut bg) { out.push(cand) }
+            }
+        } else {
+            let (l, r) = s.split(0.5)
+            stack.push(OfFitTask { seg: r, depth: task.depth + 1u8 })
+            stack.push(OfFitTask { seg: l, depth: task.depth + 1u8 })
+        }
+    }
+}
+
+/// Splits `seg` at canonical extrema/inflections/cusps, tight speed minima, and
+/// curvature-cusp roots for `d1` and `d2` (both signed along `N_left`).
+priv fn of_split_for_offsets(seg: CubicSeg, d1: f64, d2: f64) -> Vec<CubicSeg> {
+    let out: Vec<CubicSeg> = []
+    if !seg.is_finite() || seg.poly_len() <= OF_EPS { return out }
+    if seg.is_line {
+        out.push(seg)
+        return out
+    }
+    let canon = seg.canonical_ts()
+    let raw: Vec<f64> = Vec.with_capacity(canon.len() + 8u64)
+    for i in 0u64..canon.len() { raw.push(canon[i]) }
+    of_push_speed_minima(seg, mut raw)
+    if std.f64.abs(d1) > OF_EPS { of_push_curv_cusps(seg, d1, mut raw) }
+    if std.f64.abs(d2) > OF_EPS && std.f64.abs(d2 - d1) > OF_EPS {
+        of_push_curv_cusps(seg, d2, mut raw)
+    }
+    let ts = bz_sort_dedup_ts(move raw, 1.0e-6)
+    let prev = 0.0
+    for i in 0u64..ts.len() {
+        let t = ts[i]
+        if t <= prev + 1.0e-6 || t >= 1.0 - 1.0e-6 { continue }
+        let sub = seg.subseg(prev, t)
+        if sub.poly_len() > OF_EPS { out.push(sub) }
+        prev = t
+    }
+    if 1.0 - prev > 1.0e-6 {
+        let sub = seg.subseg(prev, 1.0)
+        if sub.poly_len() > OF_EPS { out.push(sub) }
+    }
+    if out.is_empty() { out.push(seg) }
+    out
+}
+
+/// Computes a curve-preserving parallel offset of a single `CubicSeg` shifted by
+/// `d_left` along its left normal `(-dy, dx)` (negative shifts along `(dy, -dx)`).
+pub fn offset_cubic_seg(seg: CubicSeg, d_left: f64, tol: f64, max_segs: u64) -> Vec<CubicSeg> {
+    let out: Vec<CubicSeg> = []
+    if !seg.is_finite() || !std.f64.is_finite(d_left) || seg.poly_len() <= OF_EPS {
+        return out
+    }
+    if std.f64.abs(d_left) <= OF_EPS {
+        out.push(seg)
+        return out
+    }
+    let t = of_norm_tol(tol, d_left)
+    let ms = if max_segs == 0u64 { 128u64 } else { max_segs }
+    let bg = of_budget_new(ms, std.u64.saturating_mul(ms, 8u64))
+    let pieces = of_split_for_offsets(seg, d_left, 0.0)
+    for i in 0u64..pieces.len() {
+        let p = pieces[i]
+        let (_, _, _, km) = of_curvature_at(p, 0.5)
+        let folded = 1.0 - d_left * km < -1.0e-9
+        of_fit_parallel_piece(p, d_left, folded, t, mut bg, mut out)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Positive-area ribbon, join, and cap emission (Levien-style, B-M35)
+// ---------------------------------------------------------------------------
+
+/// Emits a folded (possibly bowtie) single-sided loop `[base fwd, off rev]` as
+/// strictly positive-area contours, using the end-normal intersection `E` when
+/// inside `[0, w]` and falling back to a tiny 1-piece DCEL `NonZero` split.
+priv fn of_emit_folded_half(
+    mut b: PathBuilder,
+    base: CubicSeg,
+    off_segs: [CubicSeg],
+    n0: geom.Pt,
+    n1: geom.Pt,
+    w: f64,
+) {
+    let p0 = base.p0
+    let p3 = base.p3
+    let q0 = if !off_segs.is_empty() { off_segs[0u64].p0 } else { p0.add(n0.scale(w)) }
+    let q3 = if !off_segs.is_empty() { off_segs[off_segs.len() - 1u64].p3 } else { p3.add(n1.scale(w)) }
+
+    if of_line_intersect(p0, n0, p3, n1) is .Some((sa, sb, e)) {
+        let pad = geom.max_f64(1.0e-6, w * 1.0e-5)
+        if sa >= -pad && sa <= w + pad && sb >= -pad && sb <= w + pad {
+            let l1: Vec<CubicSeg> = [base, CubicSeg.line(p3, e), CubicSeg.line(e, p0)]
+            of_push_pos_loop(mut b, l1.view_of())
+            if !off_segs.is_empty() && (w - sa > 1.0e-6 || w - sb > 1.0e-6) {
+                let l2: Vec<CubicSeg> = Vec.with_capacity(off_segs.len() + 2u64)
+                l2.push(CubicSeg.line(e, q0))
+                for i in 0u64..off_segs.len() { l2.push(off_segs[i]) }
+                l2.push(CubicSeg.line(q3, e))
+                of_push_pos_loop(mut b, l2.view_of())
+            }
+            return
+        }
+    }
+
+    // Fallback: build the small loop and normalize with `NonZero` so every lobe has `area > 0`.
+    let tmp = PathBuilder.with_fill_rule(.NonZero)
+    let raw: Vec<CubicSeg> = Vec.with_capacity(off_segs.len() + 3u64)
+    raw.push(base)
+    if p3.dist_sq(q3) > 1.0e-18 { raw.push(CubicSeg.line(p3, q3)) }
+    let k = off_segs.len()
+    while k > 0u64 {
+        k -= 1u64
+        raw.push(off_segs[k].reverse())
+    }
+    if q0.dist_sq(p0) > 1.0e-18 { raw.push(CubicSeg.line(q0, p0)) }
+    of_append_segs_to_pb(mut tmp, raw.view_of(), true)
+    let tv = tmp.build()
+    if normalize_nonzero(tv, .NonZero, 0.0) is .Ok(norm) {
+        of_append_path_raw(mut b, norm)
+    } else {
+        of_push_pos_loop(mut b, raw.view_of())
+    }
+}
+
+/// Emits strictly positive-area closed loop(s) for one split, cusp-free piece `s`
+/// with left width `w_l >= 0` (along `N_left`) and right width `w_r >= 0` (along `N_right`).
+priv fn of_emit_ribbon_atom(
+    mut b: PathBuilder,
+    s: CubicSeg,
+    w_l: f64,
+    w_r: f64,
+    tol: f64,
+    mut bg: OfBudget,
+) {
+    if s.poly_len() <= OF_EPS || (w_l <= OF_EPS && w_r <= OF_EPS) { return }
+    let t0 = s.tangent_start()
+    let t1 = s.tangent_end()
+    if t0.len_sq() < 0.25 || t1.len_sq() < 0.25 { return }
+    let nl0 = t0.perp()
+    let nl1 = t1.perp()
+    let (_, _, _, km) = of_curvature_at(s, 0.5)
+    let folded_l = w_l > OF_EPS && (1.0 - w_l * km < -1.0e-7)
+    let folded_r = w_r > OF_EPS && (1.0 + w_r * km < -1.0e-7)
+
+    let r_segs: Vec<CubicSeg> = []
+    if w_r <= OF_EPS {
+        r_segs.push(s)
+    } else {
+        of_fit_parallel_piece(s, -w_r, folded_r, tol, mut bg, mut r_segs)
+    }
+    let l_segs: Vec<CubicSeg> = []
+    if w_l <= OF_EPS {
+        l_segs.push(s)
+    } else {
+        of_fit_parallel_piece(s, w_l, folded_l, tol, mut bg, mut l_segs)
+    }
+
+    let r0 = if !r_segs.is_empty() { r_segs[0u64].p0 } else { s.p0.sub(nl0.scale(w_r)) }
+    let r1 = if !r_segs.is_empty() { r_segs[r_segs.len() - 1u64].p3 } else { s.p3.sub(nl1.scale(w_r)) }
+    let l0 = if !l_segs.is_empty() { l_segs[0u64].p0 } else { s.p0.add(nl0.scale(w_l)) }
+    let l1 = if !l_segs.is_empty() { l_segs[l_segs.len() - 1u64].p3 } else { s.p3.add(nl1.scale(w_l)) }
+
+    if !folded_l && !folded_r {
+        let lp: Vec<CubicSeg> = Vec.with_capacity(r_segs.len() + l_segs.len() + 2u64)
+        for i in 0u64..r_segs.len() { lp.push(r_segs[i]) }
+        if r1.dist_sq(l1) > 1.0e-18 { lp.push(CubicSeg.line(r1, l1)) }
+        let k = l_segs.len()
+        while k > 0u64 {
+            k -= 1u64
+            lp.push(l_segs[k].reverse())
+        }
+        if l0.dist_sq(r0) > 1.0e-18 { lp.push(CubicSeg.line(l0, r0)) }
+        of_push_pos_loop(mut b, lp.view_of())
+        return
+    }
+
+    if folded_l {
+        if w_r > OF_EPS {
+            let outer: Vec<CubicSeg> = Vec.with_capacity(r_segs.len() + 3u64)
+            for i in 0u64..r_segs.len() { outer.push(r_segs[i]) }
+            outer.push(CubicSeg.line(r1, s.p3))
+            outer.push(s.reverse())
+            outer.push(CubicSeg.line(s.p0, r0))
+            of_push_pos_loop(mut b, outer.view_of())
+        }
+        of_emit_folded_half(mut b, s, l_segs.view_of(), nl0, nl1, w_l)
+    } else {
+        if w_l > OF_EPS {
+            let outer: Vec<CubicSeg> = Vec.with_capacity(l_segs.len() + 3u64)
+            outer.push(s)
+            outer.push(CubicSeg.line(s.p3, l1))
+            let k = l_segs.len()
+            while k > 0u64 {
+                k -= 1u64
+                outer.push(l_segs[k].reverse())
+            }
+            outer.push(CubicSeg.line(l0, s.p0))
+            of_push_pos_loop(mut b, outer.view_of())
+        }
+        of_emit_folded_half(mut b, s, r_segs.view_of(), nl0.scale(-1.0), nl1.scale(-1.0), w_r)
+    }
+}
+
+/// Emits a strictly positive-area outer join wedge at vertex `p` between incoming
+/// unit tangent `t0` (widths `w_l0, w_r0`) and outgoing unit tangent `t1` (widths `w_l1, w_r1`).
+priv fn of_emit_join_piece(
+    mut b: PathBuilder,
+    p: geom.Pt,
+    t0: geom.Pt,
+    t1: geom.Pt,
+    w_l0: f64,
+    w_r0: f64,
+    w_l1: f64,
+    w_r1: f64,
+    join: doc.StrokeJoin,
+    ml: f64,
+) {
+    if t0.len_sq() < 0.25 || t1.len_sq() < 0.25 { return }
+    let cr = bz_det2(t0.x, t0.y, t1.x, t1.y)
+    let dt = t0.dot(t1)
+    // Collinear continuation or exact 180-degree reversal/cusp.
+    if std.f64.abs(cr) <= 1.0e-6 {
+        if dt < 0.0 && join is .Round {
+            let wl = geom.max_f64(w_l0, w_r1)
+            let wr = geom.max_f64(w_r0, w_l1)
+            of_emit_cap_piece(mut b, p, t0, wl, wr, .Round)
+        }
+        return
+    }
+    let turn_left = cr > 0.0
+    let (u0, u1, r0, r1) = if turn_left {
+        (geom.Pt.new(t0.y, -t0.x), geom.Pt.new(t1.y, -t1.x), w_r0, w_r1)
+    } else {
+        (geom.Pt.new(-t0.y, t0.x), geom.Pt.new(-t1.y, t1.x), w_l0, w_l1)
+    }
+    let r_max = geom.max_f64(r0, r1)
+    if r_max <= 1.0e-9 { return }
+    let q0 = p.add(u0.scale(r0))
+    let q1 = p.add(u1.scale(r1))
+    let sweep = std.f64.atan2(cr, dt)
+    if std.f64.abs(sweep) <= 1.0e-5 && q0.dist_sq(q1) <= 1.0e-18 { return }
+
+    let segs: Vec<CubicSeg> = []
+    segs.push(CubicSeg.line(p, q0))
+    if join is .Round && std.f64.abs(r0 - r1) <= geom.max_f64(1.0e-6, r_max * 1.0e-4) {
+        let a0 = std.f64.atan2(u0.y, u0.x)
+        of_arc_segs(p, r0, a0, sweep, .Some(q0), .Some(q1), mut segs)
+    } else if join is .Round {
+        // Variable-width step at a round corner: smooth radial spiral-arc approximation.
+        let steps: u64 = if std.f64.abs(sweep) > 1.5 { 4u64 } else { 2u64 }
+        let a0 = std.f64.atan2(u0.y, u0.x)
+        let prev = q0
+        for i in 1u64..(steps + 1u64) {
+            let f = i.to_f64() / steps.to_f64()
+            let ang = a0 + sweep * f
+            let ri = geom.lerp_f64(r0, r1, f)
+            let (sn, cs) = std.f64.sin_cos(ang)
+            let nxt = if i == steps { q1 } else { geom.Pt.new(p.x + cs * ri, p.y + sn * ri) }
+            segs.push(CubicSeg.line(prev, nxt))
+            prev = nxt
+        }
+    } else if join is .Miter {
+        let used_miter = false
+        if of_line_intersect(q0, t0, q1, t1) is .Some((s0, s1, apex)) {
+            if s0 >= -1.0e-9 && s1 <= 1.0e-9 && apex.dist(p) <= ml * r_max + 1.0e-9 {
+                segs.push(CubicSeg.line(q0, apex))
+                segs.push(CubicSeg.line(apex, q1))
+                used_miter = true
+            }
+        }
+        if !used_miter {
+            segs.push(CubicSeg.line(q0, q1))
+        }
+    } else {
+        segs.push(CubicSeg.line(q0, q1))
+    }
+    segs.push(CubicSeg.line(q1, p))
+    of_push_pos_loop(mut b, segs.view_of())
+}
+
+/// Emits a strictly positive-area end cap at `p` pointing outward along unit `dir`.
+/// `w_left` is along `dir.perp()` and `w_right` is along `-dir.perp()`.
+priv fn of_emit_cap_piece(
+    mut b: PathBuilder,
+    p: geom.Pt,
+    dir: geom.Pt,
+    w_left: f64,
+    w_right: f64,
+    cap: doc.StrokeCap,
+) {
+    if dir.len_sq() < 0.25 { return }
+    let total = w_left + w_right
+    if !std.f64.is_finite(total) || total <= 1.0e-9 { return }
+    let hw = total * 0.5
+    let nl = dir.perp()
+    let center = p.add(nl.scale((w_left - w_right) * 0.5))
+    let pr = center.sub(nl.scale(hw))
+    let pl = center.add(nl.scale(hw))
+    match cap {
+        .None => {},
+        .Square => {
+            let ext = dir.scale(hw)
+            let segs: Vec<CubicSeg> = [
+                CubicSeg.line(pr, pr.add(ext)),
+                CubicSeg.line(pr.add(ext), pl.add(ext)),
+                CubicSeg.line(pl.add(ext), pl),
+                CubicSeg.line(pl, pr),
+            ]
+            of_push_pos_loop(mut b, segs.view_of())
+        },
+        .Round => {
+            let segs: Vec<CubicSeg> = []
+            let a0 = std.f64.atan2(-nl.y, -nl.x)
+            of_arc_segs(center, hw, a0, geom.PI, .Some(pr), .Some(pl), mut segs)
+            segs.push(CubicSeg.line(pl, pr))
+            of_push_pos_loop(mut b, segs.view_of())
+        },
+        .Circle => {
+            let r = total * 1.5
+            let segs: Vec<CubicSeg> = []
+            let p0 = geom.Pt.new(center.x + r, center.y)
+            of_arc_segs(center, r, 0.0, geom.TAU, .Some(p0), .Some(p0), mut segs)
+            of_push_pos_loop(mut b, segs.view_of())
+        },
+        .Triangle => {
+            let len = total * 3.0
+            let half_w = total * 2.0
+            let a = center.sub(nl.scale(half_w))
+            let tip = center.add(dir.scale(len))
+            let c = center.add(nl.scale(half_w))
+            let segs: Vec<CubicSeg> = [CubicSeg.line(a, tip), CubicSeg.line(tip, c), CubicSeg.line(c, a)]
+            of_push_pos_loop(mut b, segs.view_of())
+        },
+        .Diamond => {
+            let r = total * 1.75
+            let a = center.sub(nl.scale(r))
+            let tip = center.add(dir.scale(r))
+            let c = center.add(nl.scale(r))
+            let back = center.sub(dir.scale(r))
+            let segs: Vec<CubicSeg> = [
+                CubicSeg.line(a, tip), CubicSeg.line(tip, c),
+                CubicSeg.line(c, back), CubicSeg.line(back, a),
+            ]
+            of_push_pos_loop(mut b, segs.view_of())
+        },
+        .Arrow => {
+            let wing_len = total * 3.0
+            let inv_s2 = 0.7071067811865476
+            let d1 = dir.scale(-inv_s2).add(nl.scale(inv_s2))
+            let n1 = dir.scale(inv_s2).add(nl.scale(inv_s2))
+            let d2 = dir.scale(-inv_s2).sub(nl.scale(inv_s2))
+            let n2 = dir.scale(inv_s2).sub(nl.scale(inv_s2))
+            let q0 = center.add(d2.scale(wing_len)).sub(n2.scale(hw))
+            let q1 = center.add(d2.scale(wing_len)).add(n2.scale(hw))
+            let q2 = center.add(dir.scale(hw * 1.4142135623730951))
+            let q3 = center.add(d1.scale(wing_len)).add(n1.scale(hw))
+            let q4 = center.add(d1.scale(wing_len)).sub(n1.scale(hw))
+            let q5 = center.sub(dir.scale(hw * 1.4142135623730951))
+            let segs: Vec<CubicSeg> = [
+                CubicSeg.line(q0, q1), CubicSeg.line(q1, q2), CubicSeg.line(q2, q3),
+                CubicSeg.line(q3, q4), CubicSeg.line(q4, q5), CubicSeg.line(q5, q0),
+            ]
+            of_push_pos_loop(mut b, segs.view_of())
+        },
+    }
+}
+
+/// Emits a zero-length (1-point) contour dot for `Round`, `Circle`, or `Square` caps.
+priv fn of_emit_dot(mut b: PathBuilder, p: geom.Pt, weight: f64, cap: doc.StrokeCap) {
+    let hw = weight * 0.5
+    if cap is .Round || cap is .Circle {
+        let r = if cap is .Circle { weight * 1.5 } else { hw }
+        let segs: Vec<CubicSeg> = []
+        let p0 = geom.Pt.new(p.x + r, p.y)
+        of_arc_segs(p, r, 0.0, geom.TAU, .Some(p0), .Some(p0), mut segs)
+        of_push_pos_loop(mut b, segs.view_of())
+    } else if cap is .Square {
+        let q0 = geom.Pt.new(p.x - hw, p.y - hw)
+        let q1 = geom.Pt.new(p.x + hw, p.y - hw)
+        let q2 = geom.Pt.new(p.x + hw, p.y + hw)
+        let q3 = geom.Pt.new(p.x - hw, p.y + hw)
+        let segs: Vec<CubicSeg> = [
+            CubicSeg.line(q0, q1), CubicSeg.line(q1, q2),
+            CubicSeg.line(q2, q3), CubicSeg.line(q3, q0),
+        ]
+        of_push_pos_loop(mut b, segs.view_of())
+    }
+}
+
+/// Splits a contour's segments into atomic regular/folded pieces and emits all
+/// positive-area ribbon pieces, joins (including internal cusps), and optional
+/// caps into `band_b`. Also appends the exact split spine into `spine_out` when requested.
+priv fn of_emit_contour_band(
+    mut band_b: PathBuilder,
+    mut spine_out: Vec<CubicSeg>,
+    record_spine: bool,
+    c: OfContour,
+    w_l: f64,
+    w_r: f64,
+    cap_start: doc.StrokeCap,
+    cap_end: doc.StrokeCap,
+    join: doc.StrokeJoin,
+    ml: f64,
+    tol: f64,
+    mut bg: OfBudget,
+) {
+    if c.segs.is_empty() {
+        if !c.closed {
+            of_emit_dot(mut band_b, c.start, w_l + w_r, cap_start)
+        }
+        return
+    }
+    let atoms: Vec<CubicSeg> = []
+    for i in 0u64..c.segs.len() {
+        if !of_charge_work(mut bg, 1u64) { break }
+        let parts = of_split_for_offsets(c.segs[i], w_l, -w_r)
+        for j in 0u64..parts.len() {
+            let stack: Vec<OfSplitTask> = [OfSplitTask { seg: parts[j], depth: 0u8 }]
+            while stack.try_pop() is .Some(task) {
+                if !of_charge_work(mut bg, 1u64) { break }
+                let s = task.seg
+                let t0 = s.tangent_start()
+                let t1 = s.tangent_end()
+                let turn = of_turn_angle(t0, t1)
+                let (_, _, _, km) = of_curvature_at(s, 0.5)
+                let is_fold = (w_l > OF_EPS && 1.0 - w_l * km < -1.0e-7)
+                    || (w_r > OF_EPS && 1.0 + w_r * km < -1.0e-7)
+                let lim = if is_fold { OF_MAX_FOLD_TURN } else { OF_MAX_TURN }
+                if !s.is_line && turn > lim && task.depth < 6u8 && stack.len() + 2u64 <= OF_MAX_STACK {
+                    let (l, r) = s.split(0.5)
+                    stack.push(OfSplitTask { seg: r, depth: task.depth + 1u8 })
+                    stack.push(OfSplitTask { seg: l, depth: task.depth + 1u8 })
+                } else {
+                    atoms.push(s)
+                }
+            }
+        }
+    }
+    let na = atoms.len()
+    if na == 0u64 { return }
+    if record_spine {
+        for i in 0u64..na { spine_out.push(atoms[i]) }
+    }
+    for i in 0u64..na {
+        of_emit_ribbon_atom(mut band_b, atoms[i], w_l, w_r, tol, mut bg)
+        if bg.exceeded { return }
+    }
+    let jc = if c.closed { na } else { na - 1u64 }
+    for i in 0u64..jc {
+        let j = if i + 1u64 < na { i + 1u64 } else { 0u64 }
+        let t0 = atoms[i].tangent_end()
+        let t1 = atoms[j].tangent_start()
+        of_emit_join_piece(mut band_b, atoms[i].p3, t0, t1, w_l, w_r, w_l, w_r, join, ml)
+    }
+    if !c.closed {
+        let ts = atoms[0u64].tangent_start().scale(-1.0)
+        let te = atoms[na - 1u64].tangent_end()
+        // At start, outward dir is -T, so its left is the curve's right (w_r).
+        of_emit_cap_piece(mut band_b, atoms[0u64].p0, ts, w_r, w_l, cap_start)
+        of_emit_cap_piece(mut band_b, atoms[na - 1u64].p3, te, w_l, w_r, cap_end)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DCEL cleanup & collinear-line merge
+// ---------------------------------------------------------------------------
+
+priv fn of_dcel_params(bb: geom.Rect, ref_w: f64, max_work: u64) -> (DcelOptions, f64, f64) {
+    let span = if bb.is_valid() {
+        let pos_mag = geom.max_f64(
+            geom.max_f64(std.f64.abs(bb.x), std.f64.abs(bb.y)),
+            geom.max_f64(std.f64.abs(bb.right()), std.f64.abs(bb.bottom())),
+        )
+        geom.max_f64(1.0e-6, geom.max_f64(geom.max_f64(bb.w, bb.h), pos_mag * 1.0e-3))
+    } else {
+        1.0
+    }
+    let lo_eps = span * 1.0e-9
+    let hi_eps = geom.max_f64(lo_eps, 1.0e-4)
+    let snap_eps = dc_pow2_near(geom.clamp_f64(span * 1.0e-7, lo_eps, hi_eps))
+    let base_thick = geom.min_f64(0.001, geom.max_f64(snap_eps * 8.0, span * 1.0e-6))
+    let rw = std.f64.abs(ref_w)
+    let sliver_thick = if std.f64.is_finite(rw) && rw > 0.0 {
+        geom.min_f64(base_thick, geom.max_f64(snap_eps * 2.0, rw * 0.01))
+    } else {
+        base_thick
+    }
+    let sliver_area = geom.max_f64(sliver_thick * sliver_thick, 1.0e-12)
+    let dwork = if max_work == 0u64 {
+        MAX_DCEL_WORK
+    } else {
+        let scaled = std.u64.saturating_mul(max_work, 16u64)
+        if scaled > MAX_DCEL_WORK { MAX_DCEL_WORK } else { scaled }
+    }
+    let opts = DcelOptions {
+        snap_eps,
+        gap_len: 0.0,
+        close_open: true,
+        budget: DcelBudget { max_work: dwork },
+    }
+    (opts, sliver_area, sliver_thick)
+}
+
+/// Merges adjacent strictly collinear `LINE` segments in each contour while leaving
+/// all curved segments untouched.
+priv fn of_merge_collinear_lines(v: doc.VectorData) -> doc.VectorData {
+    if v.verbs.is_empty() { return v.clone() }
+    let contours = of_extract_contours(v)
+    let b = PathBuilder.with_fill_rule(v.fill_rule)
+    for ci in 0u64..contours.len() {
+        let c = contours[ci]
+        if c.segs.is_empty() { continue }
+        let merged: Vec<CubicSeg> = Vec.with_capacity(c.segs.len())
+        for i in 0u64..c.segs.len() {
+            let s = c.segs[i]
+            if s.is_line && !merged.is_empty() {
+                let li = merged.len() - 1u64
+                let prev = merged[li]
+                if prev.is_line && of_lines_collinear_fwd(prev.p0, prev.p3, s.p3) {
+                    merged[li] = CubicSeg.line(prev.p0, s.p3)
+                    continue
+                }
+            }
+            merged.push(s)
+        }
+        // Also merge across the closing seam for closed contours.
+        if c.closed && merged.len() >= 2u64 {
+            let li = merged.len() - 1u64
+            let last = merged[li]
+            let first = merged[0u64]
+            if last.is_line && first.is_line && of_lines_collinear_fwd(last.p0, last.p3, first.p3) {
+                merged[0u64] = CubicSeg.line(last.p0, first.p3)
+                merged.truncate(li)
+            }
+        }
+        of_append_segs_to_pb(mut b, merged.view_of(), c.closed)
+    }
+    let out = b.build()
+    out.bool_op = v.bool_op
+    out
+}
+
+priv fn of_lines_collinear_fwd(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> bool {
+    let u = b.sub(a)
+    let w = c.sub(b)
+    let lu = std.f64.hypot(u.x, u.y)
+    let lw = std.f64.hypot(w.x, w.y)
+    if lu <= 1.0e-12 || lw <= 1.0e-12 { return true }
+    if u.dot(w) <= 0.0 { return false }
+    let cr = std.f64.abs(bz_det2(u.x, u.y, w.x, w.y))
+    let total = std.f64.hypot(c.x - a.x, c.y - a.y)
+    if total <= 1.0e-12 { return false }
+    cr / total <= 1.0e-6 && cr <= lu * lw * 1.0e-6
+}
+
+/// Resolves a collection of positive-area contours via DCEL keeping `wn != 0`.
+priv fn of_dcel_union_nonzero(raw: doc.VectorData, ref_w: f64, max_work: u64) -> Result<doc.VectorData, DcelError> {
+    if raw.verbs.is_empty() { return .Ok(doc.VectorData { fill_rule: .NonZero }) }
+    let bb = path_bounds(raw)
+    if !bb.is_valid() { return .Ok(doc.VectorData { fill_rule: .NonZero }) }
+    let (opts, sa, st) = of_dcel_params(bb, ref_w, max_work)
+    let srcs: Vec<doc.VectorData> = [raw.clone()]
+    let arr = build_arrangement_ex(srcs.view_of(), opts)?
+    let keep: Vec<u32> = []
+    for fi in 1u64..arr.faces.len() {
+        if arr.faces[fi].winding_of(0u32) != 0i32 {
+            keep.push(fi.to_u32())
+        }
+    }
+    let ext = arr.extract_faces_ex(keep.view_of(), sa, st)
+    .Ok(of_merge_collinear_lines(ext))
+}
+
+/// Combines normalized `base` (`src 0`) and positive-area `band` (`src 1`):
+/// `mode`: `0` = `base ∪ band`, `1` = `base \ band`, `2` = `base ∩ band`, `3` = `band \ base`.
+priv fn of_dcel_combine_two(
+    base: doc.VectorData,
+    band: doc.VectorData,
+    mode: u8,
+    ref_w: f64,
+    max_work: u64,
+) -> Result<doc.VectorData, DcelError> {
+    if base.verbs.is_empty() {
+        if mode == 0u8 || mode == 3u8 { return of_dcel_union_nonzero(band, ref_w, max_work) }
+        return .Ok(doc.VectorData { fill_rule: .NonZero })
+    }
+    if band.verbs.is_empty() {
+        if mode == 0u8 || mode == 1u8 { return .Ok(base.clone()) }
+        return .Ok(doc.VectorData { fill_rule: .NonZero })
+    }
+    let bb = path_bounds(base).union(path_bounds(band))
+    let (opts, sa, st) = of_dcel_params(bb, ref_w, max_work)
+    let srcs: Vec<doc.VectorData> = [base.clone(), band.clone()]
+    let arr = build_arrangement_ex(srcs.view_of(), opts)?
+    let keep: Vec<u32> = []
+    for fi in 1u64..arr.faces.len() {
+        let in_s = arr.faces[fi].winding_of(0u32) != 0i32
+        let in_b = arr.faces[fi].winding_of(1u32) != 0i32
+        let ok = match mode {
+            0u8 => in_s || in_b,
+            1u8 => in_s && !in_b,
+            2u8 => in_s && in_b,
+            _ => in_b && !in_s,
+        }
+        if ok { keep.push(fi.to_u32()) }
+    }
+    let ext = arr.extract_faces_ex(keep.view_of(), sa, st)
+    .Ok(of_merge_collinear_lines(ext))
+}
+
+/// Normalizes closed contours respecting `fill_rule` so outer rings have `area > 0`
+/// and holes have `area < 0` (CW and CCW inputs become identical).
+priv fn of_normalize_closed(closed_vd: doc.VectorData, fill_rule: doc.FillRule, max_work: u64) -> Result<doc.VectorData, DcelError> {
+    if closed_vd.verbs.is_empty() { return .Ok(doc.VectorData { fill_rule: .NonZero }) }
+    let bb = path_bounds(closed_vd)
+    if !bb.is_valid() { return .Ok(doc.VectorData { fill_rule: .NonZero }) }
+    let (opts, sa, st) = of_dcel_params(bb, 0.0, max_work)
+    let inp = closed_vd.clone()
+    inp.fill_rule = fill_rule
+    let srcs: Vec<doc.VectorData> = [move inp]
+    let arr = build_arrangement_ex(srcs.view_of(), opts)?
+    let keep: Vec<u32> = []
+    for fi in 1u64..arr.faces.len() {
+        let wn = arr.faces[fi].winding_of(0u32)
+        let ok = match fill_rule {
+            .NonZero => wn != 0i32,
+            .EvenOdd => (wn % 2i32) != 0i32,
+        }
+        if ok { keep.push(fi.to_u32()) }
+    }
+    .Ok(arr.extract_faces_ex(keep.view_of(), sa, st))
+}
+
+priv fn of_map_dcel_err(e: DcelError) -> OffsetError {
+    match e {
+        .NonFinite => .NonFinite,
+        _ => .BudgetExceeded,
+    }
+}
+
+/// Emits a curve-preserving open parallel offset along the right-hand normal `(dy, -dx) * delta`.
+priv fn of_emit_open_parallel(
+    mut out_b: PathBuilder,
+    c: OfContour,
+    delta: f64,
+    join: doc.StrokeJoin,
+    ml: f64,
+    tol: f64,
+    mut bg: OfBudget,
+) {
+    if c.segs.is_empty() { return }
+    let d_left = -delta
+    let abs_d = std.f64.abs(delta)
+    let chain: Vec<CubicSeg> = []
+    let prev_t = geom.Pt.zero()
+    let prev_p = geom.Pt.zero()
+    let has_prev = false
+
+    for i in 0u64..c.segs.len() {
+        let parts = of_split_for_offsets(c.segs[i], d_left, 0.0)
+        for j in 0u64..parts.len() {
+            let s = parts[j]
+            let t0 = s.tangent_start()
+            let t1 = s.tangent_end()
+            let (_, _, _, km) = of_curvature_at(s, 0.5)
+            let folded = 1.0 - d_left * km < -1.0e-7
+            let fitted: Vec<CubicSeg> = []
+            of_fit_parallel_piece(s, d_left, folded, tol, mut bg, mut fitted)
+            if fitted.is_empty() { continue }
+            if has_prev && !chain.is_empty() {
+                let q0 = chain[chain.len() - 1u64].p3
+                let q1 = fitted[0u64].p0
+                if q0.dist_sq(q1) > 1.0e-18 {
+                    let cr = bz_det2(prev_t.x, prev_t.y, t0.x, t0.y)
+                    let is_outer = (delta > 0.0 && cr > 1.0e-6) || (delta < 0.0 && cr < -1.0e-6)
+                    if is_outer && join is .Round {
+                        let u0 = q0.sub(prev_p)
+                        let a0 = std.f64.atan2(u0.y, u0.x)
+                        let sweep = std.f64.atan2(cr, prev_t.dot(t0))
+                        of_arc_segs(prev_p, abs_d, a0, sweep, .Some(q0), .Some(q1), mut chain)
+                    } else if is_outer && join is .Miter {
+                        let used = false
+                        if of_line_intersect(q0, prev_t, q1, t0) is .Some((s0, s1, apex)) {
+                            if s0 >= -1.0e-9 && s1 <= 1.0e-9 && apex.dist(prev_p) <= ml * abs_d + 1.0e-9 {
+                                chain.push(CubicSeg.line(q0, apex))
+                                chain.push(CubicSeg.line(apex, q1))
+                                used = true
+                            }
+                        }
+                        if !used { chain.push(CubicSeg.line(q0, q1)) }
+                    } else if !is_outer && chain[chain.len() - 1u64].is_line && fitted[0u64].is_line {
+                        // Trim simple inner line-line corner when the intersection lies on both segments.
+                        let li = chain.len() - 1u64
+                        let ls = chain[li]
+                        let fs = fitted[0u64]
+                        let trimmed = false
+                        if of_line_intersect(ls.p0, ls.p3.sub(ls.p0), fs.p0, fs.p3.sub(fs.p0)) is .Some((sa, sb, ip)) {
+                            if sa >= 0.0 && sa <= 1.0 && sb >= 0.0 && sb <= 1.0 {
+                                chain[li] = CubicSeg.line(ls.p0, ip)
+                                fitted[0u64] = CubicSeg.line(ip, fs.p3)
+                                trimmed = true
+                            }
+                        }
+                        if !trimmed { chain.push(CubicSeg.line(q0, q1)) }
+                    } else {
+                        chain.push(CubicSeg.line(q0, q1))
+                    }
+                }
+            }
+            for k in 0u64..fitted.len() { chain.push(fitted[k]) }
+            prev_t = t1
+            prev_p = s.p3
+            has_prev = true
+            if bg.exceeded { break }
+        }
+        if bg.exceeded { break }
+    }
+    of_append_segs_to_pb(mut out_b, chain.view_of(), false)
+}
+
+// ---------------------------------------------------------------------------
+// Public offset & stroke expansion API
+// ---------------------------------------------------------------------------
+
+/// Curve-preserving path offset returning an explicit `OffsetError` on non-finite
+/// input or budget exhaustion. Closed contours are normalized (CW and CCW treated
+/// identically; holes respected for both `NonZero` and `EvenOdd`), expanded for
+/// `delta > 0` (`S ∪ band_out`), or shrunk for `delta < 0` (`S \ band_in`) with
+/// DCEL self-intersection and fold-back removal.
+pub fn offset_path_checked(
+    v: doc.VectorData,
+    delta: f64,
+    options: OffsetOptions,
+) -> Result<doc.VectorData, OffsetError> {
+    if !std.f64.is_finite(delta) || std.f64.abs(delta) > MAX_COORD * 0.5 || of_has_nonfinite(v) {
+        return .Err(.NonFinite)
+    }
+    if v.verbs.is_empty() { return .Ok(doc.VectorData { fill_rule: .NonZero }) }
+    if std.f64.abs(delta) <= 1.0e-9 { return .Ok(v.clone()) }
+
+    let abs_d = std.f64.abs(delta)
+    let ml = of_norm_ml(options.miter_limit)
+    let tol = of_norm_tol(options.tol, abs_d)
+    let bg = of_budget_new(options.max_segs, options.max_work)
+
+    let contours = of_extract_contours(v)
+    let closed_in = PathBuilder.with_fill_rule(v.fill_rule)
+    let open_list: Vec<OfContour> = []
+    for i in 0u64..contours.len() {
+        let c = contours[i]
+        if c.closed && !c.segs.is_empty() {
+            of_append_segs_to_pb(mut closed_in, c.segs.view_of(), true)
+        } else if !c.closed {
+            open_list.push(c.clone())
+        }
+    }
+
+    let closed_res = doc.VectorData { fill_rule: .NonZero }
+    if !closed_in.is_empty() {
+        let norm_r = of_normalize_closed(closed_in.build(), v.fill_rule, options.max_work)
+        let norm_s = match move norm_r {
+            .Ok(ns) => ns,
+            .Err(e) => if e is .Empty { doc.VectorData { fill_rule: .NonZero } } else { return .Err(of_map_dcel_err(e)) },
+        }
+        if !norm_s.verbs.is_empty() {
+            let sbb = path_bounds(norm_s)
+            // Fast exit when shrinking consumes the entire bounding box.
+            if !(delta < 0.0 && 2.0 * abs_d >= geom.min_f64(sbb.w, sbb.h) - 1.0e-9) {
+                let s_contours = of_extract_contours(norm_s)
+                let band_b = PathBuilder.with_fill_rule(.NonZero)
+                let spine_b = PathBuilder.with_fill_rule(.NonZero)
+                let (w_l, w_r) = if delta > 0.0 { (0.0f64, abs_d) } else { (abs_d, 0.0f64) }
+                for i in 0u64..s_contours.len() {
+                    let sp: Vec<CubicSeg> = []
+                    of_emit_contour_band(
+                        mut band_b, mut sp, true, s_contours[i],
+                        w_l, w_r, .None, .None, options.join, ml, tol, mut bg,
+                    )
+                    if bg.exceeded { return .Err(.BudgetExceeded) }
+                    of_append_segs_to_pb(mut spine_b, sp.view_of(), true)
+                }
+                let mode = if delta > 0.0 { 0u8 } else { 1u8 }
+                let comb_r = of_dcel_combine_two(spine_b.build(), band_b.build(), mode, abs_d, options.max_work)
+                closed_res = match move comb_r {
+                    .Ok(r) => r.clone(),
+                    .Err(e) => if e is .Empty { doc.VectorData { fill_rule: .NonZero } } else { return .Err(of_map_dcel_err(e)) },
+                }
+            }
+        }
+    }
+
+    if open_list.is_empty() {
+        closed_res.bool_op = v.bool_op
+        return .Ok(closed_res)
+    }
+
+    if options.open_mode is .Closed {
+        if delta < 0.0 {
+            closed_res.bool_op = v.bool_op
+            return .Ok(closed_res)
+        }
+        let open_band = PathBuilder.with_fill_rule(.NonZero)
+        let dummy: Vec<CubicSeg> = []
+        for i in 0u64..open_list.len() {
+            of_emit_contour_band(
+                mut open_band, mut dummy, false, open_list[i],
+                abs_d, abs_d, options.cap, options.cap, options.join, ml, tol, mut bg,
+            )
+            if bg.exceeded { return .Err(.BudgetExceeded) }
+        }
+        let merge_r = of_dcel_combine_two(closed_res, open_band.build(), 0u8, abs_d, options.max_work)
+        let merged = match move merge_r {
+            .Ok(r) => r.clone(),
+            .Err(e) => if e is .Empty { doc.VectorData { fill_rule: .NonZero } } else { return .Err(of_map_dcel_err(e)) },
+        }
+        merged.bool_op = v.bool_op
+        return .Ok(move merged)
+    }
+
+    // OpenOffsetMode.Parallel
+    let out_b = PathBuilder.with_fill_rule(.NonZero)
+    if !closed_res.verbs.is_empty() {
+        of_append_path_raw(mut out_b, closed_res)
+    }
+    for i in 0u64..open_list.len() {
+        of_emit_open_parallel(mut out_b, open_list[i], delta, options.join, ml, tol, mut bg)
+        if bg.exceeded { return .Err(.BudgetExceeded) }
+    }
+    let out = of_merge_collinear_lines(out_b.build())
+    out.bool_op = v.bool_op
+    .Ok(out)
+}
+
+/// Curve-preserving path offset with bounded polygon fallback when the DCEL budget
+/// is exceeded, and empty/unchanged return on non-finite input.
+pub fn offset_path_ex(v: doc.VectorData, delta: f64, options: OffsetOptions) -> doc.VectorData {
+    if !std.f64.is_finite(delta) || std.f64.abs(delta) <= 1.0e-9 { return v.clone() }
+    let res = offset_path_checked(v, delta, options)
+    match move res {
+        .Ok(r) => r.clone(),
+        .Err(e) => if e is .NonFinite { doc.VectorData { fill_rule: .NonZero } } else { of_offset_poly_fallback(v, delta, options) },
+    }
+}
+
+/// Bounded flattened fallback used only when `offset_path_checked` hits its budget.
+priv fn of_offset_poly_fallback(v: doc.VectorData, delta: f64, opts: OffsetOptions) -> doc.VectorData {
+    let tol = geom.clamp_f64(of_norm_tol(opts.tol, delta), 0.1, 2.0)
+    let ml = of_norm_ml(opts.miter_limit)
+    let polys = flatten(v, tol)
+    let closed_rings: Vec<Vec<geom.Pt>> = []
+    let open_polys: Vec<Vec<geom.Pt>> = []
+    for i in 0u64..polys.len() {
+        if polys[i].closed && polys[i].pts.len() >= 3u64 {
+            let r = clean_closed_ring(polys[i].pts.view_of(), 1.0e-12)
+            if r.len() >= 3u64 && std.f64.abs(ring_signed_area(r.view_of())) > 1.0e-9 {
+                closed_rings.push(move r)
+            }
+        } else if polys[i].pts.len() >= 2u64 {
+            let op = clean_open_poly(polys[i].pts.view_of(), 1.0e-12)
+            if op.len() >= 2u64 { open_polys.push(move op) }
+        }
+    }
+    let b = PathBuilder.with_fill_rule(.NonZero)
+    if !closed_rings.is_empty() {
+        let cls = classify_rings(closed_rings.view_of(), v.fill_rule)
+        for i in 0u64..cls.len() {
+            let c = cls[i]
+            if c.role == 0u8 { continue }
+            let want_pos = c.role == 1u8
+            let oriented = orient_ring(closed_rings[c.orig_idx].view_of(), want_pos)
+            let shrinking = (want_pos && delta < 0.0) || (!want_pos && delta > 0.0)
+            if shrinking {
+                let rbb = ring_bbox(oriented.view_of())
+                if 2.0 * std.f64.abs(delta) >= geom.min_f64(rbb.w, rbb.h) - 1.0e-9 { continue }
+            }
+            let off = offset_closed_ring_pts(oriented.view_of(), delta, opts.join, ml, tol)
+            if off.len() >= 3u64 {
+                let oa = ring_signed_area(off.view_of())
+                let sign_ok = (want_pos && oa > 1.0e-6) || (!want_pos && oa < -1.0e-6)
+                if sign_ok && (!shrinking || std.f64.abs(oa) < std.f64.abs(c.area)) {
+                    let simp = simplify_collinear_ring(off.view_of(), 1.0e-6)
+                    pb_push_closed_ring(mut b, simp.view_of())
+                }
+            }
+        }
+    }
+    for i in 0u64..open_polys.len() {
+        let off = offset_open_poly_pts(open_polys[i].view_of(), delta, opts.join, ml, tol)
+        if off.len() >= 2u64 {
+            b.move_to(off[0u64].x, off[0u64].y)
+            for j in 1u64..off.len() { b.line_to(off[j].x, off[j].y) }
+        }
+    }
+    b.build()
+}
+
+/// Curve-preserving stroke expansion returning an explicit `OffsetError` on
+/// non-finite input or budget exhaustion. Emits strictly positive-area cubic
+/// ribbon, join, and cap pieces and resolves overlaps via DCEL `wn != 0`.
+pub fn expand_stroke_checked(
+    v: doc.VectorData,
+    options: StrokeExpandOptions,
+) -> Result<doc.VectorData, OffsetError> {
+    if !std.f64.is_finite(options.weight) || options.weight > MAX_COORD * 0.5 || of_has_nonfinite(v) {
+        return .Err(.NonFinite)
+    }
+    if options.weight <= 1.0e-9 || v.verbs.is_empty() {
+        return .Ok(doc.VectorData { fill_rule: .NonZero })
+    }
+    let w = options.weight
+    let hw = w * 0.5
+    let ml = of_norm_ml(options.miter_limit)
+    let tol = of_norm_tol(options.tol, hw)
+    let bg = of_budget_new(options.max_segs, options.max_work)
+    let contours = of_extract_contours(v)
+
+    if options.align is .Center {
+        let band_b = PathBuilder.with_fill_rule(.NonZero)
+        let dummy: Vec<CubicSeg> = []
+        for i in 0u64..contours.len() {
+            of_emit_contour_band(
+                mut band_b, mut dummy, false, contours[i],
+                hw, hw, options.cap_start, options.cap_end, options.join, ml, tol, mut bg,
+            )
+            if bg.exceeded { return .Err(.BudgetExceeded) }
+        }
+        let u_res = of_dcel_union_nonzero(band_b.build(), hw, options.max_work)
+        return match move u_res {
+            .Ok(r) => .Ok(r.clone()),
+            .Err(e) => if e is .Empty { .Ok(doc.VectorData { fill_rule: .NonZero }) } else { .Err(of_map_dcel_err(e)) },
+        }
+    }
+
+    // Inside / Outside alignment: normalize closed contours so outer rings are CW
+    // (area > 0) and holes are CCW (area < 0), then clip band to S (Inside) or ~S (Outside).
+    let closed_in = PathBuilder.with_fill_rule(v.fill_rule)
+    let open_list: Vec<OfContour> = []
+    for i in 0u64..contours.len() {
+        let c = contours[i]
+        if c.closed && !c.segs.is_empty() {
+            of_append_segs_to_pb(mut closed_in, c.segs.view_of(), true)
+        } else if !c.closed {
+            open_list.push(c.clone())
+        }
+    }
+
+    let closed_res = doc.VectorData { fill_rule: .NonZero }
+    if !closed_in.is_empty() {
+        let norm_r = of_normalize_closed(closed_in.build(), v.fill_rule, options.max_work)
+        let norm_s = match move norm_r {
+            .Ok(ns) => ns,
+            .Err(e) => if e is .Empty { doc.VectorData { fill_rule: .NonZero } } else { return .Err(of_map_dcel_err(e)) },
+        }
+        if !norm_s.verbs.is_empty() {
+            let s_contours = of_extract_contours(norm_s)
+            let band_b = PathBuilder.with_fill_rule(.NonZero)
+            let spine_b = PathBuilder.with_fill_rule(.NonZero)
+            let is_in = options.align is .Inside
+            let (w_l, w_r) = if is_in { (w, 0.0f64) } else { (0.0f64, w) }
+            for i in 0u64..s_contours.len() {
+                let sp: Vec<CubicSeg> = []
+                of_emit_contour_band(
+                    mut band_b, mut sp, true, s_contours[i],
+                    w_l, w_r, .None, .None, options.join, ml, tol, mut bg,
+                )
+                if bg.exceeded { return .Err(.BudgetExceeded) }
+                of_append_segs_to_pb(mut spine_b, sp.view_of(), true)
+            }
+            let mode = if is_in { 2u8 } else { 3u8 }
+            let comb_r = of_dcel_combine_two(spine_b.build(), band_b.build(), mode, w, options.max_work)
+            closed_res = match move comb_r {
+                .Ok(r) => r.clone(),
+                .Err(e) => if e is .Empty { doc.VectorData { fill_rule: .NonZero } } else { return .Err(of_map_dcel_err(e)) },
+            }
+        }
+    }
+
+    if open_list.is_empty() { return .Ok(closed_res) }
+
+    let open_b = PathBuilder.with_fill_rule(.NonZero)
+    let dummy: Vec<CubicSeg> = []
+    for i in 0u64..open_list.len() {
+        of_emit_contour_band(
+            mut open_b, mut dummy, false, open_list[i],
+            hw, hw, options.cap_start, options.cap_end, options.join, ml, tol, mut bg,
+        )
+        if bg.exceeded { return .Err(.BudgetExceeded) }
+    }
+    let fin_r = of_dcel_combine_two(closed_res, open_b.build(), 0u8, hw, options.max_work)
+    match move fin_r {
+        .Ok(r) => .Ok(r.clone()),
+        .Err(e) => if e is .Empty { .Ok(doc.VectorData { fill_rule: .NonZero }) } else { .Err(of_map_dcel_err(e)) },
+    }
+}
+
+/// Curve-preserving stroke expansion with bounded fallback on budget exhaustion.
+pub fn expand_stroke_ex(v: doc.VectorData, options: StrokeExpandOptions) -> doc.VectorData {
+    if !std.f64.is_finite(options.weight) || options.weight <= 1.0e-9 || v.verbs.is_empty() {
+        return doc.VectorData { fill_rule: .NonZero }
+    }
+    let res = expand_stroke_checked(v, options)
+    match move res {
+        .Ok(r) => r.clone(),
+        .Err(e) => if e is .NonFinite { doc.VectorData { fill_rule: .NonZero } } else { of_expand_poly_fallback(v, options) },
+    }
+}
+
+/// Bounded flattened fallback used only when `expand_stroke_checked` hits its budget.
+priv fn of_expand_poly_fallback(v: doc.VectorData, opts: StrokeExpandOptions) -> doc.VectorData {
+    let b = PathBuilder.with_fill_rule(.NonZero)
+    let w = opts.weight
+    let hw = w * 0.5
+    let tol = geom.clamp_f64(of_norm_tol(opts.tol, hw), 0.1, 2.0)
+    let ml = of_norm_ml(opts.miter_limit)
+    let polys = flatten(v, tol)
+    for i in 0u64..polys.len() {
+        if polys[i].closed && polys[i].pts.len() >= 3u64 {
+            let r = clean_closed_ring(polys[i].pts.view_of(), 1.0e-12)
+            if r.len() < 3u64 { continue }
+            let cw = orient_ring(r.view_of(), true)
+            let (d_out, d_in) = match opts.align {
+                .Center => (hw, hw),
+                .Inside => (0.0f64, w),
+                .Outside => (w, 0.0f64),
+            }
+            let outer = if d_out <= 1.0e-12 { cw.clone() } else { offset_closed_ring_pts(cw.view_of(), d_out, opts.join, ml, tol) }
+            if outer.len() >= 3u64 && ring_signed_area(outer.view_of()) > 1.0e-6 {
+                pb_push_closed_ring(mut b, outer.view_of())
+            }
+            let rbb = ring_bbox(cw.view_of())
+            if d_in <= 1.0e-12 {
+                let hole = orient_ring(cw.view_of(), false)
+                pb_push_closed_ring(mut b, hole.view_of())
+            } else if 2.0 * d_in < geom.min_f64(rbb.w, rbb.h) - 1.0e-9 {
+                let inner = offset_closed_ring_pts(cw.view_of(), -d_in, opts.join, ml, tol)
+                if inner.len() >= 3u64 && ring_signed_area(inner.view_of()) > 1.0e-6 {
+                    let hole = orient_ring(inner.view_of(), false)
+                    pb_push_closed_ring(mut b, hole.view_of())
+                }
+            }
+        } else {
+            let op = clean_open_poly(polys[i].pts.view_of(), 1.0e-12)
+            if op.len() < 2u64 { continue }
+            let right = offset_open_poly_pts(op.view_of(), hw, opts.join, ml, tol)
+            let rev = op.clone()
+            rev.reverse()
+            let left_back = offset_open_poly_pts(rev.view_of(), hw, opts.join, ml, tol)
+            let outline: Vec<geom.Pt> = Vec.with_capacity(right.len() + left_back.len() + 16u64)
+            for k in 0u64..right.len() { outline.push(right[k]) }
+            let n = op.len()
+            ex_append_cap(mut outline, op[n - 1u64], op[n - 1u64].sub(op[n - 2u64]).norm(), hw, opts.cap_end, tol)
+            for k in 0u64..left_back.len() { outline.push(left_back[k]) }
+            ex_append_cap(mut outline, op[0u64], op[0u64].sub(op[1u64]).norm(), hw, opts.cap_start, tol)
+            if outline.len() >= 3u64 && std.f64.abs(ring_signed_area(outline.view_of())) > 1.0e-6 {
+                let cw = orient_ring(outline.view_of(), true)
+                pb_push_closed_ring(mut b, cw.view_of())
+            }
+        }
+    }
+    b.build()
+}
+
+/// Expands a full `doc.Stroke` (including `StrokeExt` variable-width profile,
+/// exact or corner-aligned dashes, distinct start/end caps, and scalable
+/// arrowheads with shaft trimming) into a clean `FillRule.NonZero` `VectorData`.
+pub fn expand_doc_stroke(v: doc.VectorData, st: doc.Stroke, tol: f64) -> doc.VectorData {
+    if !std.f64.is_finite(st.weight) || st.weight <= 1.0e-9 || v.verbs.is_empty() {
+        return doc.VectorData { fill_rule: .NonZero }
+    }
+    let dash_align = DashAlign.Exact
+    let a_start = doc.ArrowSpec {}
+    let a_end = doc.ArrowSpec {}
+    let a_linked = false
+    let wp_opt: Option<doc.WidthProfile> = .None
+    if st.ext is .Some(eb) && !eb.is_empty() {
+        let ex = eb.view()
+        if ex.dash_align_corners { dash_align = .Corners }
+        a_start = ex.arrow_start
+        a_end = ex.arrow_end
+        a_linked = ex.arrow_linked
+        if ex.width_profile is .Some(wp) {
+            wp_opt = .Some(wp.clone())
+        }
+    }
+    let (rs, re) = resolve_arrow_pair(a_start, a_end, a_linked)
+    let has_as = arrowhead_is_valid(rs.kind)
+    let has_ae = arrowhead_is_valid(re.kind)
+    let arrows = if has_as || has_ae {
+        build_path_arrowheads(v, st.weight, rs, re, false)
+    } else {
+        doc.VectorData { fill_rule: .NonZero }
+    }
+    let spine = if has_as || has_ae {
+        trim_path_for_arrowheads(v, st.weight, rs, re, false)
+    } else {
+        v.clone()
+    }
+    let cs = if has_as { doc.StrokeCap.None } else { st.cap_start }
+    let ce = if has_ae { doc.StrokeCap.None } else { st.cap_end }
+    let t = of_norm_tol(tol, st.weight * 0.5)
+    let pat = st_normalize_dash(st.dash.view_of())
+    let is_dashed = !pat.is_empty()
+    let work_spine = if is_dashed && !spine.verbs.is_empty() {
+        dash_path_aligned(spine, pat.view_of(), st.dash_offset, dash_align, t)
+    } else {
+        spine
+    }
+    let opts = StrokeExpandOptions {
+        weight: st.weight,
+        align: if is_dashed { .Center } else { st.align },
+        cap_start: if is_dashed { st_internal_dash_cap(cs) } else { cs },
+        cap_end: if is_dashed { st_internal_dash_cap(ce) } else { ce },
+        join: st.join,
+        miter_limit: st.miter_limit,
+        tol: t,
+    }
+    let shaft = if work_spine.verbs.is_empty() {
+        doc.VectorData { fill_rule: .NonZero }
+    } else if wp_opt is .Some(wp) && !width_profile_is_uniform(wp) {
+        expand_variable_stroke_profile(work_spine, wp, opts)
+    } else {
+        expand_stroke_ex(work_spine, opts)
+    }
+    if arrows.verbs.is_empty() { return shaft }
+    if shaft.verbs.is_empty() { return arrows }
+    let res = of_dcel_combine_two(shaft, arrows, 0u8, st.weight * 0.5, MAX_OFFSET_WORK)
+    match move res {
+        .Ok(r) => r.clone(),
+        .Err(_) => {
+            let b = PathBuilder.with_fill_rule(.NonZero)
+            of_append_path_raw(mut b, shaft)
+            of_append_path_raw(mut b, arrows)
+            b.build()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "vector.offset: CW vs CCW parity, curve-preserving circle, holes, and over-shrink" {
+    let cw_sq = parse_svg_d("M0 0H100V100H0Z")
+    let ccw_sq = reverse_path(cw_sq)
+    let opts = OffsetOptions { join: .Miter, miter_limit: 4.0, tol: 0.05 }
+
+    let out_cw = offset_path_ex(cw_sq, 10.0, opts)
+    let out_ccw = offset_path_ex(ccw_sq, 10.0, opts)
+    assert geom.approx_eq(path_signed_area(out_cw), 14400.0, 0.1)
+    assert geom.approx_eq(path_signed_area(out_ccw), 14400.0, 0.1)
+    assert geom.approx_eq(path_bounds(out_cw).x, -10.0, 1.0e-4)
+    assert geom.approx_eq(path_bounds(out_ccw).x, -10.0, 1.0e-4)
+
+    let in_cw = offset_path_ex(cw_sq, -15.0, opts)
+    let in_ccw = offset_path_ex(ccw_sq, -15.0, opts)
+    assert geom.approx_eq(path_signed_area(in_cw), 4900.0, 0.1)
+    assert geom.approx_eq(path_signed_area(in_ccw), 4900.0, 0.1)
+
+    // Curve-preserving circle offset (CW and CCW): compact cubics, NOT flattened lines.
+    let c_cw = prim_circle(50.0, 50.0, 40.0)
+    let c_ccw = reverse_path(c_cw)
+    let co_cw = offset_path_ex(c_cw, 10.0, OffsetOptions { join: .Round, tol: 0.05 })
+    let co_ccw = offset_path_ex(c_ccw, 10.0, OffsetOptions { join: .Round, tol: 0.05 })
+    assert bo_count_verb(co_cw, doc.VERB_CUBIC) >= 4u64
+    assert bo_count_verb(co_cw, doc.VERB_CUBIC) <= 16u64
+    assert bo_count_verb(co_cw, doc.VERB_LINE) == 0u64
+    assert geom.approx_eq(path_signed_area(co_cw), geom.PI * 2500.0, 10.0)
+    assert geom.approx_eq(path_signed_area(co_ccw), geom.PI * 2500.0, 10.0)
+
+    let ci = offset_path_ex(c_cw, -10.0, OffsetOptions { join: .Round, tol: 0.05 })
+    assert bo_count_verb(ci, doc.VERB_CUBIC) >= 4u64 && bo_count_verb(ci, doc.VERB_LINE) == 0u64
+    assert geom.approx_eq(path_signed_area(ci), geom.PI * 900.0, 6.0)
+    assert offset_path_ex(c_cw, -45.0, opts).verbs.is_empty()
+
+    // Compound path with hole (EvenOdd CW+CW): outset shrinks hole, larger outset closes hole.
+    let donut = parse_svg_d("M0 0H100V100H0ZM40 40H60V60H40Z")
+    donut.fill_rule = .EvenOdd
+    let d_out5 = offset_path_ex(donut, 5.0, opts)
+    assert geom.approx_eq(path_signed_area(d_out5), 110.0 * 110.0 - 10.0 * 10.0, 0.5)
+    assert !point_in_path(d_out5, geom.Pt.new(50.0, 50.0), 0.1)
+    let d_out15 = offset_path_ex(donut, 15.0, opts)
+    assert geom.approx_eq(path_signed_area(d_out15), 130.0 * 130.0, 0.5)
+    assert point_in_path(d_out15, geom.Pt.new(50.0, 50.0), 0.1)
+    let d_in5 = offset_path_ex(donut, -5.0, opts)
+    assert geom.approx_eq(path_signed_area(d_in5), 90.0 * 90.0 - 30.0 * 30.0, 0.5)
+}
+
+test "vector.offset: B-M35 fold-back, concave L, dumbbell split, cusp, joins, caps, and guards" {
+    // Small circle r=5 stroked with weight 20 (hw=10 > r): must fill solid disk r=15 (no false hole!).
+    let tiny = prim_circle(0.0, 0.0, 5.0)
+    let ex_tiny = expand_stroke_ex(tiny, StrokeExpandOptions { weight: 20.0, join: .Round, tol: 0.05 })
+    assert point_in_path(ex_tiny, geom.Pt.new(0.0, 0.0), 0.1)
+    assert geom.approx_eq(path_signed_area(ex_tiny), geom.PI * 225.0, 4.0)
+    assert bo_count_verb(ex_tiny, doc.VERB_CUBIC) >= 4u64
+    // Same for reversed (CCW) small circle.
+    let ex_tiny_rev = expand_stroke_ex(reverse_path(tiny), StrokeExpandOptions { weight: 20.0, join: .Round, tol: 0.05 })
+    assert geom.approx_eq(path_signed_area(ex_tiny_rev), geom.PI * 225.0, 4.0)
+
+    // Concave L-shape outset and inset (removes inner swallowtail cleanly).
+    let lshape = parse_svg_d("M0 0H40V60H100V100H0Z")
+    // Area = 40*100 + 60*40 = 6400. Outset +10: [-10,110]^2 minus [50,110]x[-10,50] = 14400 - 3600 = 10800.
+    let l_out = offset_path_ex(lshape, 10.0, OffsetOptions { join: .Miter, miter_limit: 4.0, tol: 0.05 })
+    assert geom.approx_eq(path_signed_area(l_out), 10800.0, 0.5)
+    assert !point_in_path(l_out, geom.Pt.new(55.0, 45.0), 0.1)
+    assert point_in_path(l_out, geom.Pt.new(45.0, 55.0), 0.1)
+    // Inset -10: [10,90]^2 minus [30,90]x[10,70] = 6400 - 3600 = 2800.
+    let l_in = offset_path_ex(lshape, -10.0, OffsetOptions { join: .Miter, miter_limit: 4.0, tol: 0.05 })
+    assert geom.approx_eq(path_signed_area(l_in), 2800.0, 0.5)
+
+    // Dumbbell with 6px neck inset by -5 splits cleanly into two 30x30 squares (area 1800).
+    let db = parse_svg_d("M0 0H40V17H60V0H100V40H60V23H40V40H0Z")
+    let db_in = offset_path_ex(db, -5.0, OffsetOptions { join: .Miter, miter_limit: 4.0, tol: 0.05 })
+    assert geom.approx_eq(path_signed_area(db_in), 1800.0, 0.5)
+    assert !point_in_path(db_in, geom.Pt.new(50.0, 20.0), 0.1)
+    assert point_in_path(db_in, geom.Pt.new(20.0, 20.0), 0.1)
+    assert point_in_path(db_in, geom.Pt.new(80.0, 20.0), 0.1)
+
+    // Exact semicubical cusp cubic (B'(0.5) = (0, 0)) + 1D collinear fold-back + tight U-turn.
+    let cusp = parse_svg_d("M50 -50 C -16.666667 50 -16.666667 -50 50 50")
+    let ex_cusp = expand_stroke_ex(cusp, StrokeExpandOptions {
+        weight: 16.0, cap_start: .Round, cap_end: .Round, join: .Round, tol: 0.1,
+    })
+    assert ex_cusp.closed && path_signed_area(ex_cusp) > 500.0
+    assert bo_count_verb(ex_cusp, doc.VERB_CUBIC) >= 4u64
+    assert point_in_path(ex_cusp, geom.Pt.new(0.0, 0.0), 0.2)
+
+    let fold1d = parse_svg_d("M0 0 C 100 0 0 0 100 0")
+    let ex_fold = expand_stroke_ex(fold1d, StrokeExpandOptions { weight: 8.0, cap_start: .None, cap_end: .None, join: .Round, tol: 0.1 })
+    assert ex_fold.closed && path_signed_area(ex_fold) > 700.0
+
+    // Open parallel vs closed capsule offset + join/cap variants.
+    let ln = parse_svg_d("M0 0L100 0")
+    let par = offset_path_ex(ln, 10.0, OffsetOptions { open_mode: .Parallel })
+    assert !par.closed && geom.approx_eq(path_bounds(par).y, -10.0, 1.0e-4)
+    let cap_o = offset_path_ex(ln, 10.0, OffsetOptions { open_mode: .Closed, cap: .Round, join: .Round })
+    assert cap_o.closed && geom.approx_eq(path_signed_area(cap_o), 2000.0 + geom.PI * 100.0, 2.0)
+
+    // Round/Bevel/Miter + miter-limit fallback on a sharp corner.
+    let sq = parse_svg_d("M0 0H100V100H0Z")
+    let o_bev = offset_path_ex(sq, 10.0, OffsetOptions { join: .Bevel })
+    let o_rnd = offset_path_ex(sq, 10.0, OffsetOptions { join: .Round, tol: 0.05 })
+    assert geom.approx_eq(path_signed_area(o_bev), 14200.0, 0.5)
+    assert geom.approx_eq(path_signed_area(o_rnd), 14000.0 + geom.PI * 100.0, 2.0)
+
+    // Miter limit cutoff on an acute V-turn + tight open U-turn cubic (hw > r_curv).
+    let sharp_v = parse_svg_d("M0 0 L100 15 L0 30")
+    let v_hi = expand_stroke_ex(sharp_v, StrokeExpandOptions { weight: 10.0, join: .Miter, miter_limit: 20.0, tol: 0.1 })
+    let v_lo = expand_stroke_ex(sharp_v, StrokeExpandOptions { weight: 10.0, join: .Miter, miter_limit: 1.5, tol: 0.1 })
+    assert path_bounds(v_hi).right() > path_bounds(v_lo).right() + 15.0
+
+    let uturn = parse_svg_d("M0 0 C 0 80 20 80 20 0")
+    let ex_u = expand_stroke_ex(uturn, StrokeExpandOptions { weight: 30.0, cap_start: .None, cap_end: .None, join: .Round, tol: 0.1 })
+    assert ex_u.closed && path_signed_area(ex_u) > 1500.0
+    assert point_in_path(ex_u, geom.Pt.new(10.0, 50.0), 0.2)
+
+    // Inside/Outside expand on CCW circle preserves cubics and matches CW.
+    let c_ccw = reverse_path(prim_circle(50.0, 50.0, 40.0))
+    let ci_ex = expand_stroke_ex(c_ccw, StrokeExpandOptions { weight: 10.0, align: .Inside, join: .Round, tol: 0.05 })
+    assert bo_count_verb(ci_ex, doc.VERB_CUBIC) >= 8u64 && bo_count_verb(ci_ex, doc.VERB_LINE) == 0u64
+    assert geom.approx_eq(path_signed_area(ci_ex), geom.PI * (1600.0 - 900.0), 10.0)
+
+    // expand_doc_stroke with corner-aligned dashes + arrowheads.
+    let st_full = doc.Stroke {
+        weight: 4.0,
+        dash: [10.0, 10.0],
+        ext: .Some(std.Box.new(doc.StrokeExt {
+            dash_align_corners: true,
+            arrow_start: doc.ArrowSpec { kind: ARROW_CIRCLE, scale_pct: 100.0f32, align: .TipAtEnd },
+            arrow_end: doc.ArrowSpec { kind: ARROW_STEALTH, scale_pct: 100.0f32, align: .TipAtEnd },
+        })),
+    }
+    let ex_full = expand_doc_stroke(parse_svg_d("M0 0L200 0"), st_full, 0.1)
+    assert ex_full.closed && path_signed_area(ex_full) > 200.0
+    assert path_bounds(ex_full).x >= -0.2 && path_bounds(ex_full).right() <= 200.2
+
+    // Non-finite and strict budget rejection.
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0001u64)
+    assert offset_path_checked(sq, nan, OffsetOptions {}) is .Err(.NonFinite)
+    let bad = doc.VectorData { verbs: [doc.VERB_MOVE, doc.VERB_LINE], pts: [geom.Pt.new(0.0, 0.0), geom.Pt.new(nan, 1.0)] }
+    assert expand_stroke_checked(bad, StrokeExpandOptions { weight: 4.0 }) is .Err(.NonFinite)
+    assert expand_stroke_checked(prim_circle(0.0, 0.0, 50.0), StrokeExpandOptions { weight: 4.0, max_segs: 2u64, max_work: 2u64 }) is .Err(.BudgetExceeded)
+}

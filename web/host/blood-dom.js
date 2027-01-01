@@ -62,16 +62,23 @@ function modBits(ev) {
   return (ev?.shiftKey ? 1 : 0) | (ev?.ctrlKey ? 2 : 0) | (ev?.altKey ? 4 : 0) | (ev?.metaKey ? 8 : 0);
 }
 
+function isSecretEl(el) {
+  return !!(el && (el.id === "bd-pdf-secret" || el.type === "password" || el.dataset?.secret || el.getAttribute?.("data-secret")));
+}
+
 function eventPayload(kind, ev, el) {
   const t = ev?.target;
   if (kind === 2 || kind === 4) {
+    if (isSecretEl(t)) return "";
     if (t && t.type === "checkbox") return t.checked ? "1" : "0";
     return t && typeof t.value === "string" ? t.value : "";
   }
   if (kind === 5 || kind === 8) {
+    if (isSecretEl(t)) return "";
     return `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}`;
   }
   if (kind === 3 && t && typeof FormData !== "undefined" && t.tagName === "FORM") {
+    if (t.querySelector?.('[data-secret], input[type="password"], #bd-pdf-secret')) return "";
     try { return new URLSearchParams(new FormData(t)).toString(); } catch { return ""; }
   }
   if (kind >= 9 && kind <= 15) {
@@ -147,7 +154,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
     const n = ev?.target;
     if (!n || n.tagName !== "INPUT" || ev.isComposing) return;
     if (n.type === "range" || n.type === "checkbox" || n.type === "radio" || n.type === "color" || n.type === "file" || n.type === "search") return;
-    if (n.id === "bd-quick-input" || n.getAttribute?.("role") === "combobox" || n.closest?.(".bd-search")) return;
+    if (isSecretEl(n) || n.id === "bd-quick-input" || n.getAttribute?.("role") === "combobox" || n.closest?.(".bd-search")) return;
     if (ev.key === "Escape") {
       const isRename = n.classList?.contains("bd-layer-rename") || n.classList?.contains("bd-file-name");
       const inOverlay = !isRename && Boolean(n.closest?.('[aria-modal="true"], .bd-popover'));
@@ -249,6 +256,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
     attached.add(kind);
     const capture = CAPTURE_EVENTS.has(kind);
     root.addEventListener(name, (ev) => {
+      if ((kind === 2 || kind === 4 || kind === 5 || kind === 8) && isSecretEl(ev?.target)) return;
       let cur = ev.target;
       while (cur && cur !== root.parentNode) {
         const id = cur.__bid;
@@ -1327,6 +1335,8 @@ export async function mountWasm(srcOrBytes, root, {
           addWinListener(type, (ev) => {
             if (closed) return;
             const tg = ev?.target;
+            // Never forward key events from a host-owned secret/password field into WASM.
+            if (isSecretEl(tg)) return;
             const editable = !!(tg && (tg.tagName === "INPUT" || tg.tagName === "TEXTAREA" || tg.tagName === "SELECT" || tg.isContentEditable));
             const hk = type === "keyup" ? HOST_WINDOW_KEYUP : HOST_WINDOW_KEY;
             notify(hk, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${editable ? 1 : 0}\t${ev?.isComposing ? 1 : 0}`, ev);

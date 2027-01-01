@@ -360,3 +360,299 @@ uint32_t bd_os_disk_free(const uint8_t *path, size_t n, uint64_t *free_out, uint
     if (total_out) *total_out = (uint64_t)total.QuadPart;
     return 1u;
 }
+
+// Host-owned native Win32 secure password field.
+// Uses an owned borderless WS_POPUP (not WS_CHILD) because pkg/ui's D3D12
+// backend presents with DXGI_SWAP_EFFECT_FLIP_DISCARD / DirectComposition,
+// which occludes GDI child windows placed directly on the swapchain HWND.
+// As an owned popup (never HWND_TOPMOST), it stays above the owner window and
+// below other applications when switching focus.
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER 0x1501
+#endif
+
+static const wchar_t *const BD_SEC_CLASS = L"BleedSecretPopup";
+static bool g_sec_class_reg = false;
+static HWND g_sec_owner = NULL;
+static HWND g_sec_popup = NULL;
+static HWND g_sec_edit = NULL;
+static WNDPROC g_sec_orig_edit_proc = NULL;
+static HFONT g_sec_font = NULL;
+static HBRUSH g_sec_bg_brush = NULL;
+static int g_sec_font_px = 0;
+static uint32_t g_sec_req = 0u;
+static bool g_sec_reveal = false;
+static bool g_sec_dark = true;
+static bool g_sec_submitted = false;
+static bool g_sec_cancelled = false;
+static RECT g_sec_last_rc = {0, 0, 0, 0};
+
+static float bd_sec_dpi_scale(HWND hwnd) {
+    typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
+    static GetDpiForWindowFn fn = NULL;
+    static bool looked_up = false;
+    if (!looked_up) {
+        looked_up = true;
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) fn = (GetDpiForWindowFn)(void *)GetProcAddress(u32, "GetDpiForWindow");
+    }
+    if (fn && hwnd) {
+        UINT dpi = fn(hwnd);
+        if (dpi >= 48u && dpi <= 960u) return (float)dpi / 96.0f;
+    }
+    HDC dc = GetDC(hwnd);
+    if (dc) {
+        int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(hwnd, dc);
+        if (dpi >= 48 && dpi <= 960) return (float)dpi / 96.0f;
+    }
+    return 1.0f;
+}
+
+static void bd_sec_wipe_edit(HWND edit) {
+    if (!edit || !IsWindow(edit)) return;
+    // Clear undo buffer and overwrite text before setting empty string.
+    SendMessageW(edit, EM_EMPTYUNDOBUFFER, 0, 0);
+    SetWindowTextW(edit, L"");
+    SendMessageW(edit, EM_EMPTYUNDOBUFFER, 0, 0);
+}
+
+static void bd_sec_destroy(void) {
+    if (g_sec_edit && IsWindow(g_sec_edit)) {
+        bd_sec_wipe_edit(g_sec_edit);
+        if (g_sec_orig_edit_proc) {
+            SetWindowLongPtrW(g_sec_edit, GWLP_WNDPROC, (LONG_PTR)g_sec_orig_edit_proc);
+        }
+    }
+    g_sec_orig_edit_proc = NULL;
+    g_sec_edit = NULL;
+    if (g_sec_popup && IsWindow(g_sec_popup)) {
+        DestroyWindow(g_sec_popup);
+    }
+    g_sec_popup = NULL;
+    if (g_sec_font) { DeleteObject(g_sec_font); g_sec_font = NULL; }
+    if (g_sec_bg_brush) { DeleteObject(g_sec_bg_brush); g_sec_bg_brush = NULL; }
+    g_sec_font_px = 0;
+    g_sec_owner = NULL;
+    g_sec_req = 0u;
+    g_sec_reveal = false;
+    g_sec_submitted = false;
+    g_sec_cancelled = false;
+    g_sec_last_rc.left = g_sec_last_rc.top = g_sec_last_rc.right = g_sec_last_rc.bottom = 0;
+}
+
+static LRESULT CALLBACK bd_sec_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) { g_sec_submitted = true; return 0; }
+        if (wp == VK_ESCAPE) { g_sec_cancelled = true; return 0; }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
+    } else if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE || wp == 1)) {
+        return 0; // Suppress default system beep for Enter/Escape/Ctrl+A.
+    } else if (msg == WM_COPY || msg == WM_CUT) {
+        if (!g_sec_reveal) return 0;
+    } else if (msg == WM_NCDESTROY) {
+        WNDPROC orig = g_sec_orig_edit_proc;
+        g_sec_orig_edit_proc = NULL;
+        if (orig) return CallWindowProcW(orig, hwnd, msg, wp, lp);
+    }
+    return g_sec_orig_edit_proc ? CallWindowProcW(g_sec_orig_edit_proc, hwnd, msg, wp, lp)
+                                : DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK bd_sec_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORSTATIC) {
+        HDC dc = (HDC)wp;
+        COLORREF bg = g_sec_dark ? RGB(36, 36, 41) : RGB(255, 255, 255);
+        COLORREF fg = g_sec_dark ? RGB(242, 242, 245) : RGB(26, 26, 31);
+        SetBkColor(dc, bg);
+        SetTextColor(dc, fg);
+        if (!g_sec_bg_brush) g_sec_bg_brush = CreateSolidBrush(bg);
+        return (LRESULT)g_sec_bg_brush;
+    }
+    if (msg == WM_ERASEBKGND) {
+        HDC dc = (HDC)wp;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        COLORREF bg = g_sec_dark ? RGB(36, 36, 41) : RGB(255, 255, 255);
+        if (!g_sec_bg_brush) g_sec_bg_brush = CreateSolidBrush(bg);
+        FillRect(dc, &rc, g_sec_bg_brush);
+        return 1;
+    }
+    if (msg == WM_SETFOCUS && g_sec_edit && IsWindow(g_sec_edit)) {
+        SetFocus(g_sec_edit);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void bd_sec_ensure_font(int px) {
+    if (px < 10) px = 10;
+    if (px > 64) px = 64;
+    if (g_sec_font && g_sec_font_px == px) return;
+    HFONT nf = CreateFontW(-px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (!nf) return;
+    if (g_sec_edit && IsWindow(g_sec_edit)) SendMessageW(g_sec_edit, WM_SETFONT, (WPARAM)nf, TRUE);
+    if (g_sec_font) DeleteObject(g_sec_font);
+    g_sec_font = nf;
+    g_sec_font_px = px;
+}
+
+static HWND bd_sec_find_owner(void) {
+    if (g_sec_owner && IsWindow(g_sec_owner)) return g_sec_owner;
+    HWND act = GetActiveWindow();
+    if (act && act != g_sec_popup) return GetAncestor(act, GA_ROOT);
+    HWND foc = GetFocus();
+    if (foc && foc != g_sec_popup && foc != g_sec_edit) return GetAncestor(foc, GA_ROOT);
+    return NULL;
+}
+
+uint32_t bd_os_secret_sync(uint64_t ui_host, uint32_t req_id, float x, float y, float w, float h, uint32_t flags) {
+    if (ui_host == 0u || req_id == 0u) {
+        bd_sec_destroy();
+        return 1u;
+    }
+    if (!(x == x) || !(y == y) || !(w == w) || !(h == h) || w < 8.0f || h < 8.0f) {
+        return 1u;
+    }
+    HWND owner = bd_sec_find_owner();
+    if (!owner || !IsWindow(owner)) return 0u;
+
+    bool reveal = (flags & 1u) != 0u;
+    bool disabled = (flags & 2u) != 0u;
+    bool dark = (flags & 4u) != 0u;
+
+    float sc = bd_sec_dpi_scale(owner);
+    float pad_x = 6.0f;
+    float fh = h - 4.0f;
+    if (fh > 22.0f) fh = 22.0f;
+    float fy = y + (h - fh) * 0.5f;
+    float fw = w - pad_x * 2.0f;
+    if (fw < 8.0f) fw = 8.0f;
+
+    POINT pt;
+    pt.x = (LONG)((x + pad_x) * sc + 0.5f);
+    pt.y = (LONG)(fy * sc + 0.5f);
+    ClientToScreen(owner, &pt);
+    int pw = (int)(fw * sc + 0.5f);
+    int ph = (int)(fh * sc + 0.5f);
+    if (pw < 8) pw = 8;
+    if (ph < 8) ph = 8;
+
+    if (g_sec_req != req_id || !g_sec_popup || !IsWindow(g_sec_popup) || !g_sec_edit || !IsWindow(g_sec_edit)) {
+        bd_sec_destroy();
+        HINSTANCE inst = GetModuleHandleW(NULL);
+        if (!g_sec_class_reg) {
+            WNDCLASSEXW wc;
+            ZeroMemory(&wc, sizeof(wc));
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = bd_sec_popup_proc;
+            wc.hInstance = inst;
+            wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM);
+            wc.lpszClassName = BD_SEC_CLASS;
+            if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0u;
+            g_sec_class_reg = true;
+        }
+        g_sec_dark = dark;
+        g_sec_reveal = reveal;
+        g_sec_owner = owner;
+        g_sec_popup = CreateWindowExW(
+            WS_EX_TOOLWINDOW, BD_SEC_CLASS, L"", WS_POPUP,
+            pt.x, pt.y, pw, ph, owner, NULL, inst, NULL
+        );
+        if (!g_sec_popup) { bd_sec_destroy(); return 0u; }
+        DWORD estyle = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | (reveal ? 0u : ES_PASSWORD);
+        g_sec_edit = CreateWindowExW(
+            0, L"EDIT", L"", estyle,
+            0, 0, pw, ph, g_sec_popup, NULL, inst, NULL
+        );
+        if (!g_sec_edit) { bd_sec_destroy(); return 0u; }
+        g_sec_orig_edit_proc = (WNDPROC)SetWindowLongPtrW(g_sec_edit, GWLP_WNDPROC, (LONG_PTR)bd_sec_edit_proc);
+        SendMessageW(g_sec_edit, EM_SETLIMITTEXT, 4096, 0);
+        SendMessageW(g_sec_edit, EM_SETPASSWORDCHAR, reveal ? 0 : (WPARAM)0x2022, 0);
+        SendMessageW(g_sec_edit, EM_SETCUEBANNER, FALSE, (LPARAM)L"Enter password");
+        bd_sec_ensure_font((int)(13.0f * sc + 0.5f));
+        EnableWindow(g_sec_edit, !disabled);
+        g_sec_req = req_id;
+        g_sec_last_rc.left = pt.x; g_sec_last_rc.top = pt.y;
+        g_sec_last_rc.right = pt.x + pw; g_sec_last_rc.bottom = pt.y + ph;
+        if (!IsIconic(owner) && IsWindowVisible(owner)) {
+            ShowWindow(g_sec_popup, SW_SHOWNOACTIVATE);
+            if (!disabled) SetFocus(g_sec_edit);
+        }
+    } else {
+        if (g_sec_dark != dark) {
+            g_sec_dark = dark;
+            if (g_sec_bg_brush) { DeleteObject(g_sec_bg_brush); g_sec_bg_brush = NULL; }
+            InvalidateRect(g_sec_popup, NULL, TRUE);
+            InvalidateRect(g_sec_edit, NULL, TRUE);
+        }
+        if (g_sec_reveal != reveal) {
+            g_sec_reveal = reveal;
+            SendMessageW(g_sec_edit, EM_SETPASSWORDCHAR, reveal ? 0 : (WPARAM)0x2022, 0);
+            InvalidateRect(g_sec_edit, NULL, TRUE);
+        }
+        bd_sec_ensure_font((int)(13.0f * sc + 0.5f));
+        EnableWindow(g_sec_edit, !disabled);
+        if (g_sec_last_rc.left != pt.x || g_sec_last_rc.top != pt.y ||
+            g_sec_last_rc.right != pt.x + pw || g_sec_last_rc.bottom != pt.y + ph) {
+            SetWindowPos(g_sec_popup, NULL, pt.x, pt.y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(g_sec_edit, NULL, 0, 0, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+            g_sec_last_rc.left = pt.x; g_sec_last_rc.top = pt.y;
+            g_sec_last_rc.right = pt.x + pw; g_sec_last_rc.bottom = pt.y + ph;
+        }
+        bool want_vis = !IsIconic(owner) && IsWindowVisible(owner);
+        if (want_vis && !IsWindowVisible(g_sec_popup)) ShowWindow(g_sec_popup, SW_SHOWNOACTIVATE);
+        else if (!want_vis && IsWindowVisible(g_sec_popup)) ShowWindow(g_sec_popup, SW_HIDE);
+    }
+
+    uint32_t out = 1u;
+    if (GetWindowTextLengthW(g_sec_edit) > 0) out |= 2u;
+    if (g_sec_submitted) { g_sec_submitted = false; out |= 4u; }
+    if (g_sec_cancelled) { g_sec_cancelled = false; out |= 8u; }
+    return out;
+}
+
+int32_t bd_os_secret_take(uint32_t req_id, uint8_t *out, size_t cap) {
+    if (req_id == 0u || g_sec_req != req_id || !g_sec_edit || !IsWindow(g_sec_edit)) return -1;
+    int wlen = GetWindowTextLengthW(g_sec_edit);
+    if (wlen <= 0) {
+        bd_sec_wipe_edit(g_sec_edit);
+        return 0;
+    }
+    if (!out || cap == 0u || wlen > 4096) {
+        bd_sec_wipe_edit(g_sec_edit);
+        return -2;
+    }
+    size_t wcap = (size_t)wlen + 1u;
+    wchar_t *wbuf = (wchar_t *)calloc(wcap, sizeof(wchar_t));
+    if (!wbuf) {
+        bd_sec_wipe_edit(g_sec_edit);
+        return -1;
+    }
+    int got = GetWindowTextW(g_sec_edit, wbuf, (int)wcap);
+    bd_sec_wipe_edit(g_sec_edit);
+    if (got <= 0) {
+        SecureZeroMemory(wbuf, wcap * sizeof(wchar_t));
+        free(wbuf);
+        return 0;
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, wbuf, got, NULL, 0, NULL, NULL);
+    if (need <= 0 || (size_t)need > cap) {
+        SecureZeroMemory(wbuf, wcap * sizeof(wchar_t));
+        free(wbuf);
+        return (need > 0 && (size_t)need > cap) ? -2 : -1;
+    }
+    int wrote = WideCharToMultiByte(CP_UTF8, 0, wbuf, got, (char *)out, (int)cap, NULL, NULL);
+    SecureZeroMemory(wbuf, wcap * sizeof(wchar_t));
+    free(wbuf);
+    if (wrote <= 0) {
+        SecureZeroMemory(out, cap);
+        return -1;
+    }
+    return (int32_t)wrote;
+}

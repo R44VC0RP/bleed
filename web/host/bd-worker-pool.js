@@ -566,6 +566,7 @@ export function createWorkerPool(opts = {}) {
   function failJob(job, kind, status, payload, extra = null) {
     if (!job || job.settled) return;
     job.settled = true;
+    if (job.secret) { try { job.secret.fill(0); } catch {} job.secret = null; }
     jobs.delete(job.jobId);
     heldDone.delete(job.jobId);
     emitMsg(job.jobId, kind, status, payload, extra);
@@ -926,11 +927,25 @@ export function createWorkerPool(opts = {}) {
     }
     const buf = encodeBdwk(BDWK_KIND.SUBMIT, job.jobId, job.op, job.payload, flags);
     const msg = hasFiles ? { buf, files: job.files } : { buf };
+    const xfer = [buf];
+    let secView = null;
+    if (job.secret instanceof Uint8Array && job.secret.byteLength > 0) {
+      if (job.secret.byteOffset === 0 && job.secret.byteLength === job.secret.buffer.byteLength) {
+        secView = job.secret;
+      } else {
+        secView = job.secret.slice();
+        job.secret.fill(0);
+      }
+      msg.secret = secView.buffer;
+      xfer.push(secView.buffer);
+    }
+    job.secret = null;
     job.payload = null;
     job.files = null;
     try {
-      slot.worker.postMessage(msg, [buf]);
+      slot.worker.postMessage(msg, xfer);
     } catch (err) {
+      if (secView && secView.byteLength > 0) { try { secView.fill(0); } catch {} }
       handleSlotCrash(slot, WORKER_STATUS.IO, String(err?.message || err), t);
     }
   }
@@ -1034,7 +1049,7 @@ export function createWorkerPool(opts = {}) {
     syncTimer();
   }
 
-  function submit({ modId, jobId, op, flags = 0, payload = EMPTY_U8, files = null }) {
+  function submit({ modId, jobId, op, flags = 0, payload = EMPTY_U8, files = null, secret = null }) {
     const mid = modId >>> 0;
     const jid = jobId >>> 0;
     if (destroyed) {
@@ -1069,6 +1084,7 @@ export function createWorkerPool(opts = {}) {
       flags: flags & 0xffff,
       payload: body,
       files: Array.isArray(files) ? files : null,
+      secret: secret instanceof Uint8Array ? secret : null,
       slot: null,
       queuedAt: t,
       startedAt: 0,
@@ -1083,7 +1099,7 @@ export function createWorkerPool(opts = {}) {
     return true;
   }
 
-  function submitRaw(rawBody, resolveFile = null) {
+  function submitRaw(rawBody, resolveFile = null, secret = null) {
     const req = decodeWorkerSubmit(rawBody);
     const files = [];
     if (resolveFile && req.fileIds.length > 0) {
@@ -1099,6 +1115,7 @@ export function createWorkerPool(opts = {}) {
       flags: req.flags,
       payload: req.payload,
       files,
+      secret,
     });
   }
 
@@ -1282,6 +1299,7 @@ export function createWorkerPool(opts = {}) {
       r.queue.length = 0;
       for (const s of [...r.slots]) discardSlot(s, { graceful: false, reason: "destroy" });
     }
+    for (const j of jobs.values()) { if (j.secret) { try { j.secret.fill(0); } catch {} j.secret = null; } }
     roles.clear();
     jobs.clear();
     heldDone.clear();

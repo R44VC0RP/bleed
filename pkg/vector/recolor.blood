@@ -1,0 +1,1297 @@
+/// Palette extraction, color harmony, and deterministic Recolor engine.
+///
+/// Reuses `pkg/geom/color.blood` (`Oklab`, `Oklch`, `from_oklch_gamut`, `Hsl`,
+/// `Hsv`, `srgb_to_linear`, `linear_to_srgb`, `luminance`) and `geom.Pcg32`.
+/// Supports linked/unlinked hue-wheel rotation, global adjustments (hue,
+/// saturation, brightness, lightness, temperature, vibrance), 5 remap modes
+/// (`Exact`, `Preserve`, `ScaleTints`, `TintsAndShades`, `HueShift`),
+/// white/black/gray preservation, deterministic weighted OKLab agglomerative
+/// color reduction (no external k-means), seeded randomization, and
+/// non-destructive preview deltas plus in-place `Doc`/`Node` application.
+///
+/// Strictly iterative (zero recursion; cycle-guarded stack walk over `Doc`).
+namespace vector
+
+/// Hard cap on unique palette entries extracted in one pass.
+pub const MAX_RECOLOR_PALETTE: u64 = 1_024u64
+/// Hard cap on groups run through exact weighted agglomerative clustering.
+pub const MAX_RECOLOR_CLUSTER: u64 = 256u64
+/// Default cap on recorded `RecolorDeltaEntry` rows.
+pub const DEFAULT_RECOLOR_MAX_DELTA: u64 = 4_096u64
+
+/// Color harmony rules for the Recolor wheel.
+@derive(Copy, Eq, Show)
+pub enum HarmonyRule {
+    Complementary
+    SplitComplementary
+    Analogous
+    Triadic
+    Tetradic
+    Square
+    Monochromatic
+    HighContrast
+    Shades
+    Compound
+}
+
+pub fn HarmonyRule.tag(r: HarmonyRule) -> str {
+    match r {
+        .Complementary => "complementary",
+        .SplitComplementary => "split-complementary",
+        .Analogous => "analogous",
+        .Triadic => "triadic",
+        .Tetradic => "tetradic",
+        .Square => "square",
+        .Monochromatic => "monochromatic",
+        .HighContrast => "high-contrast",
+        .Shades => "shades",
+        .Compound => "compound",
+    }
+}
+
+pub fn HarmonyRule.parse_tag(s: str) -> Option<HarmonyRule> {
+    match s {
+        "complementary" => .Some(.Complementary),
+        "split-complementary" | "split_complementary" | "split-comp" => .Some(.SplitComplementary),
+        "analogous" => .Some(.Analogous),
+        "triadic" | "triad" => .Some(.Triadic),
+        "tetradic" | "tetrad" => .Some(.Tetradic),
+        "square" => .Some(.Square),
+        "monochromatic" | "mono" => .Some(.Monochromatic),
+        "high-contrast" | "high_contrast" => .Some(.HighContrast),
+        "shades" => .Some(.Shades),
+        "compound" => .Some(.Compound),
+        _ => .None,
+    }
+}
+
+/// Working wheel space for harmony generation and hue-wheel rotation.
+@derive(Copy, Eq, Show)
+pub enum RecolorSpace {
+    Oklch
+    Hsv
+    Hsl
+}
+
+/// How source colors inside a `RecolorGroup` map toward `group.target`.
+@derive(Copy, Eq, Show)
+pub enum RecolorMapMode {
+    /// Replace every source color in the group with `target` (preserving alpha).
+    Exact
+    /// Keep the original source color unchanged (still subject to global `adjust` unless locked).
+    Preserve
+    /// Scale lightness and chroma proportionally to `source` vs `anchor` around `target`.
+    ScaleTints
+    /// Map luminance `<= 0.5` between black and `target`, `> 0.5` between `target` and white.
+    TintsAndShades
+    /// Rotate hue by `H(target) - H(anchor)` and shift lightness/chroma gently.
+    HueShift
+}
+
+pub fn RecolorMapMode.tag(m: RecolorMapMode) -> str {
+    match m {
+        .Exact => "exact",
+        .Preserve => "preserve",
+        .ScaleTints => "scale-tints",
+        .TintsAndShades => "tints-and-shades",
+        .HueShift => "hue-shift",
+    }
+}
+
+pub fn RecolorMapMode.parse_tag(s: str) -> Option<RecolorMapMode> {
+    match s {
+        "exact" => .Some(.Exact),
+        "preserve" => .Some(.Preserve),
+        "scale-tints" | "scale_tints" => .Some(.ScaleTints),
+        "tints-and-shades" | "tints_and_shades" => .Some(.TintsAndShades),
+        "hue-shift" | "hue_shift" => .Some(.HueShift),
+        _ => .None,
+    }
+}
+
+/// Global color adjustments applied after per-group mapping.
+/// `hue_deg` is in `-360..=360`; all other controls are in `-1..=1`.
+@derive(Copy, Eq, Show)
+pub struct RecolorAdjust {
+    pub hue_deg: f64 = 0.0
+    pub saturation: f64 = 0.0
+    pub brightness: f64 = 0.0
+    pub lightness: f64 = 0.0
+    pub temperature: f64 = 0.0
+    pub vibrance: f64 = 0.0
+}
+
+pub fn RecolorAdjust.is_identity(a: RecolorAdjust) -> bool {
+    std.f64.abs(gm_safe_f64(a.hue_deg, 0.0)) <= 1.0e-6
+        && std.f64.abs(gm_safe_f64(a.saturation, 0.0)) <= 1.0e-6
+        && std.f64.abs(gm_safe_f64(a.brightness, 0.0)) <= 1.0e-6
+        && std.f64.abs(gm_safe_f64(a.lightness, 0.0)) <= 1.0e-6
+        && std.f64.abs(gm_safe_f64(a.temperature, 0.0)) <= 1.0e-6
+        && std.f64.abs(gm_safe_f64(a.vibrance, 0.0)) <= 1.0e-6
+}
+
+/// Rules for keeping near-white, near-black, and neutral gray colors unchanged.
+@derive(Copy, Eq, Show)
+pub struct RecolorPreserve {
+    pub white: bool = true
+    pub black: bool = true
+    pub grays: bool = false
+    pub white_l_min: f64 = 0.97
+    pub black_l_max: f64 = 0.05
+    pub gray_c_max: f64 = 0.015
+}
+
+/// One unique opaque RGB color extracted from a selection.
+@derive(Copy, Eq, Show)
+pub struct PaletteEntry {
+    /// Quantized `0x00RRGGBB` key (alpha is preserved per occurrence).
+    pub key: u32
+    pub color: geom.Color
+    pub count: u64
+    pub weight: f64
+    pub locked: bool = false
+}
+
+/// One editable source-to-target mapping bucket in a `RecolorPlan`.
+@derive(Eq, Show)
+pub struct RecolorGroup {
+    pub id: u32
+    pub sources: Vec<PaletteEntry> = []
+    pub anchor: geom.Color = geom.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub target: geom.Color = geom.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub mode: RecolorMapMode = .ScaleTints
+    pub locked: bool = false
+    pub active: bool = true
+}
+
+/// Complete recolor state for preview or commit.
+@derive(Eq, Show)
+pub struct RecolorPlan {
+    pub groups: Vec<RecolorGroup> = []
+    pub space: RecolorSpace = .Oklch
+    pub linked: bool = true
+    pub preserve: RecolorPreserve = RecolorPreserve {}
+    pub adjust: RecolorAdjust = RecolorAdjust {}
+}
+
+/// One recorded color change in a preview or apply delta.
+@derive(Eq, Show)
+pub struct RecolorDeltaEntry {
+    pub node_id: geom.NodeId
+    pub mesh_id: geom.NodeId
+    pub site: str
+    pub before: geom.Color
+    pub after: geom.Color
+}
+
+/// Summary of a `recolor_preview_doc` or `recolor_apply_doc` run.
+@derive(Eq, Show)
+pub struct RecolorDelta {
+    pub entries: Vec<RecolorDeltaEntry> = []
+    pub changed_count: u64 = 0u64
+    pub untouched_count: u64 = 0u64
+    pub truncated: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Color helpers & preservation
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn recolor_rgb_key(c: geom.Color) -> u32 {
+    let sc = gm_safe_color(c)
+    (sc.r8().to_u32() << 16u32) | (sc.g8().to_u32() << 8u32) | sc.b8().to_u32()
+}
+
+@inline
+priv fn rc_wrap_hue(h: f64) -> f64 {
+    let x = gm_safe_f64(h, 0.0)
+    let r = x - std.f64.floor(x / 360.0) * 360.0
+    if r < 0.0 { r + 360.0 } else if r >= 360.0 { r - 360.0 } else { r }
+}
+
+/// Returns true when `c` matches an enabled white, black, or neutral-gray guard.
+pub fn recolor_is_preserved(c: geom.Color, p: RecolorPreserve) -> bool {
+    let lch = gm_safe_color(c).to_oklch()
+    let c_max = geom.clamp_f64(gm_safe_f64(p.gray_c_max, 0.015), 0.0, 0.2)
+    if p.white && lch.l >= geom.clamp_f64(p.white_l_min, 0.5, 1.0) && lch.c <= c_max {
+        return true
+    }
+    if p.black && lch.l <= geom.clamp_f64(p.black_l_max, 0.0, 0.5) && lch.c <= c_max {
+        return true
+    }
+    if p.grays && lch.c <= c_max {
+        return true
+    }
+    false
+}
+
+priv fn rc_shift_in_space(
+    c_in: geom.Color,
+    space: RecolorSpace,
+    dh: f64,
+    cs: f64,
+    ls: f64,
+) -> geom.Color {
+    let c = gm_safe_color(c_in)
+    let c_scale = geom.clamp_f64(gm_safe_f64(cs, 1.0), 0.0, 4.0)
+    let l_scale = geom.clamp_f64(gm_safe_f64(ls, 1.0), 0.0, 4.0)
+    match space {
+        .Oklch => {
+            let lch = c.to_oklch()
+            geom.Color.from_oklch_gamut(geom.Oklch {
+                l: geom.clamp_f64(lch.l * l_scale, 0.0, 1.0),
+                c: geom.clamp_f64(lch.c * c_scale, 0.0, 0.45),
+                h: rc_wrap_hue(lch.h + dh),
+                alpha: c.a.to_f64(),
+            })
+        },
+        .Hsv => {
+            let hsv = c.to_hsv()
+            geom.Color.from_hsv(geom.Hsv {
+                h: rc_wrap_hue(hsv.h + dh),
+                s: geom.clamp_f64(hsv.s * c_scale, 0.0, 1.0),
+                v: geom.clamp_f64(hsv.v * l_scale, 0.0, 1.0),
+                a: c.a.to_f64(),
+            })
+        },
+        .Hsl => {
+            let hsl = c.to_hsl()
+            geom.Color.from_hsl(geom.Hsl {
+                h: rc_wrap_hue(hsl.h + dh),
+                s: geom.clamp_f64(hsl.s * c_scale, 0.0, 1.0),
+                l: geom.clamp_f64(hsl.l * l_scale, 0.0, 1.0),
+                a: c.a.to_f64(),
+            })
+        },
+    }
+}
+
+/// Applies global hue/saturation/brightness/lightness/temperature/vibrance adjustments.
+pub fn recolor_apply_adjust(c_in: geom.Color, adj: RecolorAdjust) -> geom.Color {
+    let c = gm_safe_color(c_in)
+    if adj.is_identity() { return c }
+    let dh = geom.clamp_f64(gm_safe_f64(adj.hue_deg, 0.0), -360.0, 360.0)
+    let sat = geom.clamp_f64(gm_safe_f64(adj.saturation, 0.0), -1.0, 1.0)
+    let bri = geom.clamp_f64(gm_safe_f64(adj.brightness, 0.0), -1.0, 1.0)
+    let lgt = geom.clamp_f64(gm_safe_f64(adj.lightness, 0.0), -1.0, 1.0)
+    let tmp = geom.clamp_f64(gm_safe_f64(adj.temperature, 0.0), -1.0, 1.0)
+    let vib = geom.clamp_f64(gm_safe_f64(adj.vibrance, 0.0), -1.0, 1.0)
+
+    let lch = c.to_oklch()
+    let l = lch.l
+    if bri != 0.0 {
+        l = if bri > 0.0 { l + (1.0 - l) * bri * 0.65 } else { l * (1.0 + bri * 0.85) }
+    }
+    if lgt != 0.0 {
+        l = geom.clamp_f64(l + lgt * 0.5, 0.0, 1.0)
+    }
+    let ch = lch.c * (1.0 + sat)
+    if vib != 0.0 {
+        // Boost muted colors more strongly than already-saturated colors.
+        let norm_c = geom.clamp_f64(ch / 0.32, 0.0, 1.0)
+        let weight = 1.0 - norm_c * 0.75
+        ch = ch * (1.0 + vib * weight)
+    }
+    ch = geom.clamp_f64(ch, 0.0, 0.45)
+    let h = rc_wrap_hue(lch.h + dh)
+    let (sn, cs) = std.f64.sin_cos(h * geom.DEG_TO_RAD)
+    // Temperature shifts along the OKLab blue-yellow (b) axis with subtle warm red (a).
+    let la = ch * cs + tmp * 0.025
+    let lb = ch * sn + tmp * 0.11
+    let out_c = std.f64.hypot(la, lb)
+    let out_h = if out_c < 1.0e-6 { h } else { rc_wrap_hue(std.f64.atan2(lb, la) * geom.RAD_TO_DEG) }
+    geom.Color.from_oklch_gamut(geom.Oklch {
+        l: geom.clamp_f64(l, 0.0, 1.0),
+        c: geom.clamp_f64(out_c, 0.0, 0.45),
+        h: out_h,
+        alpha: c.a.to_f64(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Harmony rules & wheel editing
+// ---------------------------------------------------------------------------
+
+/// Generates a palette of `count` colors (`0` = canonical count for `rule`, capped at `32`)
+/// anchored at `base` under `rule` in `space`.
+pub fn recolor_harmony(
+    base_in: geom.Color,
+    rule: HarmonyRule,
+    space: RecolorSpace,
+    count_in: u32,
+) -> Vec<geom.Color> {
+    let base = gm_safe_color(base_in)
+    let offsets: Vec<(f64, f64, f64)> = match rule {
+        .Complementary => [(0.0, 1.0, 1.0), (180.0, 1.0, 1.0)],
+        .SplitComplementary => [(0.0, 1.0, 1.0), (150.0, 1.0, 1.0), (210.0, 1.0, 1.0)],
+        .Analogous => [(0.0, 1.0, 1.0), (-30.0, 1.0, 1.0), (30.0, 1.0, 1.0), (-60.0, 0.9, 1.05), (60.0, 0.9, 0.95)],
+        .Triadic => [(0.0, 1.0, 1.0), (120.0, 1.0, 1.0), (240.0, 1.0, 1.0)],
+        .Tetradic => [(0.0, 1.0, 1.0), (60.0, 1.0, 1.0), (180.0, 1.0, 1.0), (240.0, 1.0, 1.0)],
+        .Square => [(0.0, 1.0, 1.0), (90.0, 1.0, 1.0), (180.0, 1.0, 1.0), (270.0, 1.0, 1.0)],
+        .Monochromatic => [(0.0, 1.0, 1.0), (0.0, 0.75, 1.25), (0.0, 0.45, 1.45), (0.0, 1.0, 0.72), (0.0, 0.85, 0.48)],
+        .HighContrast => [(0.0, 1.0, 1.0), (180.0, 1.15, 1.35), (180.0, 1.1, 0.45), (30.0, 0.35, 1.6), (210.0, 0.5, 0.3)],
+        .Shades => [(0.0, 1.0, 1.0), (0.0, 1.0, 0.8), (0.0, 1.0, 0.6), (0.0, 1.0, 0.4), (0.0, 1.0, 0.25)],
+        .Compound => [(0.0, 1.0, 1.0), (30.0, 0.9, 1.1), (180.0, 1.0, 1.0), (150.0, 0.85, 0.85), (210.0, 0.75, 1.2)],
+    }
+    let want = if count_in == 0u32 { offsets.len() }
+        else if count_in > 32u32 { 32u64 }
+        else { count_in.to_u64() }
+    let out: Vec<geom.Color> = Vec.with_capacity(want)
+    let m = offsets.len()
+    for i in 0u64..want {
+        let (dh, cs, ls) = offsets[i % m]
+        let ring = i / m
+        let ring_l = if ring == 0u64 { 1.0 }
+            else if ring % 2u64 == 1u64 { 1.0 + 0.18 * ((ring + 1u64) / 2u64).to_f64() }
+            else { geom.max_f64(0.25, 1.0 - 0.18 * (ring / 2u64).to_f64()) }
+        let ring_c = if ring == 0u64 { 1.0 } else { geom.max_f64(0.35, 1.0 - 0.12 * ring.to_f64()) }
+        out.push(rc_shift_in_space(base, space, dh, cs * ring_c, ls * ring_l))
+    }
+    out
+}
+
+/// Assigns harmony colors generated from `(base, rule)` to all unlocked, active groups.
+pub fn recolor_apply_harmony(mut plan: RecolorPlan, base: geom.Color, rule: HarmonyRule) {
+    let active_n = 0u32
+    for i in 0u64..plan.groups.len() {
+        if plan.groups[i].active && !plan.groups[i].locked { active_n += 1u32 }
+    }
+    if active_n == 0u32 { return }
+    let pal = recolor_harmony(base, rule, plan.space, active_n)
+    let k = 0u64
+    for i in 0u64..plan.groups.len() {
+        if plan.groups[i].active && !plan.groups[i].locked {
+            plan.groups[i].target = pal[k % pal.len()].with_alpha(1.0f32)
+            k += 1u64
+        }
+    }
+}
+
+/// Rotates the hue wheel (and scales chroma/lightness). When `plan.linked` is true,
+/// shifts every unlocked active group together; otherwise shifts only `group_idx`.
+pub fn recolor_rotate_wheel(
+    mut plan: RecolorPlan,
+    group_idx: u64,
+    delta_hue_deg: f64,
+    chroma_scale: f64,
+    light_scale: f64,
+) {
+    if plan.linked {
+        for i in 0u64..plan.groups.len() {
+            if plan.groups[i].active && !plan.groups[i].locked {
+                plan.groups[i].target = rc_shift_in_space(
+                    plan.groups[i].target, plan.space, delta_hue_deg, chroma_scale, light_scale,
+                ).with_alpha(1.0f32)
+            }
+        }
+    } else if group_idx < plan.groups.len() && !plan.groups[group_idx].locked {
+        plan.groups[group_idx].target = rc_shift_in_space(
+            plan.groups[group_idx].target, plan.space, delta_hue_deg, chroma_scale, light_scale,
+        ).with_alpha(1.0f32)
+    }
+}
+
+/// Sets `plan.groups[group_idx].target`, propagating the relative `(dH, C, L)` delta
+/// to all other unlocked active groups when `plan.linked` is true.
+pub fn recolor_set_group_target(mut plan: RecolorPlan, group_idx: u64, new_target_in: geom.Color) -> bool {
+    if group_idx >= plan.groups.len() || plan.groups[group_idx].locked { return false }
+    let nt = gm_safe_color(new_target_in).with_alpha(1.0f32)
+    let old = plan.groups[group_idx].target
+    plan.groups[group_idx].target = nt
+    if plan.linked {
+        let o = old.to_oklch()
+        let n = nt.to_oklch()
+        let dh = if o.c > 1.0e-4 && n.c > 1.0e-4 { n.h - o.h } else { 0.0 }
+        let cs = if o.c > 1.0e-3 { geom.clamp_f64(n.c / o.c, 0.0, 4.0) } else { 1.0 }
+        let ls = if o.l > 1.0e-3 { geom.clamp_f64(n.l / o.l, 0.0, 4.0) } else { 1.0 }
+        for i in 0u64..plan.groups.len() {
+            if i != group_idx && plan.groups[i].active && !plan.groups[i].locked {
+                plan.groups[i].target = rc_shift_in_space(plan.groups[i].target, plan.space, dh, cs, ls).with_alpha(1.0f32)
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Palette extraction & plan construction
+// ---------------------------------------------------------------------------
+
+priv struct RcAccum {
+    entries: Vec<PaletteEntry>
+    index: Map<u32, u64>
+    mesh_ids: Vec<geom.NodeId>
+    mesh_seen: Set<geom.NodeId>
+}
+
+priv fn rc_accum_new() -> RcAccum {
+    RcAccum { entries: [], index: Map.new(), mesh_ids: [], mesh_seen: Set.new() }
+}
+
+priv fn rc_add_color(mut acc: RcAccum, c_in: geom.Color, weight_in: f64) {
+    let c = gm_safe_color(c_in)
+    let key = recolor_rgb_key(c)
+    let w = geom.max_f64(gm_safe_f64(weight_in, 1.0), 1.0e-3)
+    if acc.index.lookup(key) is .Some(idx) {
+        acc.entries[idx].count += 1u64
+        acc.entries[idx].weight += w
+    } else if acc.entries.len() < MAX_RECOLOR_PALETTE {
+        let idx = acc.entries.len()
+        acc.index.insert(key, idx)
+        acc.entries.push(PaletteEntry {
+            key,
+            color: c.with_alpha(1.0f32),
+            count: 1u64,
+            weight: w,
+            locked: false,
+        })
+    }
+}
+
+priv fn rc_collect_paint(mut acc: RcAccum, p: doc.Paint, include_hidden: bool, w: f64) {
+    if !p.visible && !include_hidden { return }
+    match p.kind {
+        .Solid => rc_add_color(mut acc, p.color, w),
+        .Linear | .Radial | .Angular | .Diamond => {
+            if p.stops.is_empty() {
+                rc_add_color(mut acc, p.color, w)
+            } else {
+                let sw = w / p.stops.len().to_f64()
+                for i in 0u64..p.stops.len() {
+                    rc_add_color(mut acc, p.stops[i].color, sw)
+                }
+            }
+        },
+        _ => {},
+    }
+    if p.ext is .Some(eb) && !eb.is_empty() {
+        let ex = eb.view()
+        if ex.freeform is .Some(ff) {
+            for i in 0u64..ff.points.len() {
+                rc_add_color(mut acc, ff.points[i].color, w * 0.5)
+            }
+        }
+        if ex.mesh_id.is_some() && !acc.mesh_seen.contains(ex.mesh_id) {
+            acc.mesh_seen.insert(ex.mesh_id)
+            acc.mesh_ids.push(ex.mesh_id)
+        }
+    }
+}
+
+priv fn rc_collect_node(mut acc: RcAccum, n: doc.Node, include_effects: bool, include_hidden: bool) {
+    if n.deleted || (!n.visible && !include_hidden) { return }
+    let area = geom.clamp_f64(gm_safe_f64(n.w * n.h, 1.0), 1.0, 1.0e6)
+    let w = std.f64.sqrt(area)
+    for i in 0u64..n.fills.len() {
+        rc_collect_paint(mut acc, n.fills[i], include_hidden, w)
+    }
+    for i in 0u64..n.strokes.len() {
+        rc_collect_paint(mut acc, n.strokes[i].paint, include_hidden, w * 0.5)
+    }
+    if n.text is .Some(td) {
+        if td.style.has_color { rc_add_color(mut acc, td.style.color, w) }
+        for i in 0u64..td.spans.len() {
+            if td.spans[i].style.has_color { rc_add_color(mut acc, td.spans[i].style.color, w * 0.5) }
+        }
+    }
+    if include_effects {
+        for i in 0u64..n.effects.len() {
+            let ef = n.effects[i]
+            if !ef.visible && !include_hidden { continue }
+            match ef.kind {
+                .DropShadow | .InnerShadow | .OuterGlow | .InnerGlow | .BevelEmboss | .ColorOverlay => {
+                    rc_add_color(mut acc, ef.color, 1.0)
+                },
+                _ => {},
+            }
+        }
+    }
+    if n.ext is .Some(nb) && !nb.is_empty() {
+        let ne = nb.view()
+        if include_effects {
+            for i in 0u64..ne.effect_ext.len() {
+                let ee = ne.effect_ext[i]
+                rc_add_color(mut acc, ee.highlight_color, 0.5)
+                rc_add_color(mut acc, ee.shadow_color, 0.5)
+                for si in 0u64..ee.stops.len() { rc_add_color(mut acc, ee.stops[si].color, 0.5) }
+            }
+        }
+        if ne.live_op is .Some(lb) && !lb.is_empty() {
+            if lb.view() is .RegionPaint { faces, edges, .. } {
+                for i in 0u64..faces.len() {
+                    if faces[i].fill is .Some(fp) { rc_collect_paint(mut acc, fp, include_hidden, 1.0) }
+                }
+                for i in 0u64..edges.len() {
+                    if edges[i].stroke is .Some(es) { rc_collect_paint(mut acc, es.paint, include_hidden, 0.5) }
+                }
+            }
+        }
+    }
+}
+
+/// Iterative, cycle-safe collection of node indices for `scope` (plus descendants),
+/// or all live nodes when `scope` is empty.
+priv fn rc_scope_indices(d: doc.Doc, scope: [geom.NodeId]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if scope.is_empty() {
+        for i in 0u64..d.nodes.len() {
+            if !d.nodes[i].deleted { out.push(i) }
+        }
+        return out
+    }
+    let visited: Set<geom.NodeId> = Set.new()
+    let stack: Vec<geom.NodeId> = Vec.with_capacity(scope.len())
+    for i in 0u64..scope.len() { stack.push(scope[i]) }
+    while !stack.is_empty() {
+        let top = stack.len() - 1u64
+        let id = stack[top]
+        stack.truncate(top)
+        if id.is_none() || visited.contains(id) { continue }
+        visited.insert(id)
+        let .Some(ni) = d.idx_of(id) else { continue }
+        if d.nodes[ni].deleted { continue }
+        out.push(ni)
+        let kids = d.nodes[ni].children
+        for k in 0u64..kids.len() {
+            let cid = kids[k]
+            if !visited.contains(cid) { stack.push(cid) }
+        }
+    }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+priv fn rc_sort_palette(mut entries: Vec<PaletteEntry>) {
+    entries.sort_by { a, b =>
+        if a.weight > b.weight + 1.0e-9 { .Less }
+        else if b.weight > a.weight + 1.0e-9 { .Greater }
+        else if a.key < b.key { .Less }
+        else if a.key > b.key { .Greater }
+        else { .Equal }
+    }
+}
+
+/// Options controlling `recolor_extract_nodes` and `recolor_extract_doc`.
+@derive(Copy, Eq, Show)
+pub struct RecolorExtractOptions {
+    pub include_effects: bool = true
+    pub include_hidden: bool = false
+}
+
+/// Extracts unique RGB palette entries (sorted by descending weight, tie-broken by key) from `nodes`.
+pub fn recolor_extract_nodes(nodes: [doc.Node], options: RecolorExtractOptions) -> Vec<PaletteEntry> {
+    let acc = rc_accum_new()
+    for i in 0u64..nodes.len() {
+        rc_collect_node(mut acc, nodes[i], options.include_effects, options.include_hidden)
+    }
+    let out = move acc.entries
+    rc_sort_palette(mut out)
+    out
+}
+
+/// Extracts unique RGB palette entries from `d` (including referenced `DocExt.meshes`).
+pub fn recolor_extract_doc(
+    d: doc.Doc,
+    scope: [geom.NodeId],
+    options: RecolorExtractOptions,
+) -> Vec<PaletteEntry> {
+    let acc = rc_accum_new()
+    let idxs = rc_scope_indices(d, scope)
+    for i in 0u64..idxs.len() {
+        rc_collect_node(mut acc, d.nodes[idxs[i]], options.include_effects, options.include_hidden)
+    }
+    for i in 0u64..acc.mesh_ids.len() {
+        if d.get_mesh_cloned(acc.mesh_ids[i]) is .Some(m) {
+            match m.data {
+                .Grid { verts, .. } => {
+                    for vi in 0u64..verts.len() { rc_add_color(mut acc, verts[vi].color, 1.0) }
+                },
+                .Patches { patches } => {
+                    for pi in 0u64..patches.len() {
+                        for k in 0u64..4u64 { rc_add_color(mut acc, patches[pi].colors[k], 1.0) }
+                    }
+                },
+            }
+        }
+    }
+    let out = move acc.entries
+    rc_sort_palette(mut out)
+    out
+}
+
+/// Builds a 1:1 identity `RecolorPlan` from `palette`, auto-locking preserved colors.
+pub fn recolor_plan_from_palette(palette: [PaletteEntry], preserve: RecolorPreserve) -> RecolorPlan {
+    let groups: Vec<RecolorGroup> = Vec.with_capacity(palette.len())
+    for i in 0u64..palette.len() {
+        let e = palette[i]
+        let locked = e.locked || recolor_is_preserved(e.color, preserve)
+        let c = gm_safe_color(e.color).with_alpha(1.0f32)
+        groups.push(RecolorGroup {
+            id: (i + 1u64).to_u32(),
+            sources: [e],
+            anchor: c,
+            target: c,
+            mode: .ScaleTints,
+            locked,
+            active: !locked,
+        })
+    }
+    RecolorPlan { groups: move groups, preserve }
+}
+
+/// Merges `src_idx` into `dst_idx`, keeping the higher-weight anchor as representative.
+pub fn recolor_merge_groups(mut plan: RecolorPlan, src_idx: u64, dst_idx: u64) -> bool {
+    let n = plan.groups.len()
+    if src_idx >= n || dst_idx >= n || src_idx == dst_idx { return false }
+    let src_sources = plan.groups[src_idx].sources.clone()
+    let dst_w = 0.0
+    for i in 0u64..plan.groups[dst_idx].sources.len() { dst_w += plan.groups[dst_idx].sources[i].weight }
+    let src_w = 0.0
+    for i in 0u64..src_sources.len() {
+        src_w += src_sources[i].weight
+        plan.groups[dst_idx].sources.push(src_sources[i])
+    }
+    if src_w > dst_w {
+        plan.groups[dst_idx].anchor = plan.groups[src_idx].anchor
+        plan.groups[dst_idx].target = plan.groups[src_idx].target
+    }
+    let next: Vec<RecolorGroup> = Vec.with_capacity(n - 1u64)
+    for i in 0u64..n {
+        if i != src_idx { next.push(plan.groups[i].clone()) }
+    }
+    plan.groups = move next
+    true
+}
+
+priv fn rc_group_weight(g: RecolorGroup) -> f64 {
+    let w = 0.0
+    for i in 0u64..g.sources.len() { w += geom.max_f64(g.sources[i].weight, 1.0e-3) }
+    if w <= 0.0 { 1.0 } else { w }
+}
+
+/// Deterministically reduces the number of unlocked active groups to `target_count`
+/// using weighted OKLab Ward-like agglomerative clustering (no external k-means).
+pub fn recolor_reduce_colors(mut plan: RecolorPlan, target_count_in: u64) {
+    let target_count = if target_count_in < 1u64 { 1u64 } else { target_count_in }
+    let locked_groups: Vec<RecolorGroup> = []
+    let free_groups: Vec<RecolorGroup> = []
+    let labs: Vec<geom.Oklab> = []
+    let weights: Vec<f64> = []
+
+    for i in 0u64..plan.groups.len() {
+        let g = plan.groups[i].clone()
+        if g.locked || !g.active {
+            locked_groups.push(move g)
+        } else {
+            let w = rc_group_weight(g)
+            let lab = g.anchor.to_oklab()
+            free_groups.push(move g)
+            labs.push(lab)
+            weights.push(w)
+        }
+    }
+    if free_groups.len() <= target_count { return }
+
+    // If very large, fold tail into nearest of the first MAX_RECOLOR_CLUSTER groups first.
+    if free_groups.len() > MAX_RECOLOR_CLUSTER {
+        for i in MAX_RECOLOR_CLUSTER..free_groups.len() {
+            let li = labs[i]
+            let best = 0u64
+            let best_d = 1.0e300
+            for j in 0u64..MAX_RECOLOR_CLUSTER {
+                let dl = li.l - labs[j].l
+                let da = li.a - labs[j].a
+                let db = li.b - labs[j].b
+                let d = dl * dl + da * da + db * db
+                if d < best_d { best_d = d; best = j }
+            }
+            for s in 0u64..free_groups[i].sources.len() {
+                free_groups[best].sources.push(free_groups[i].sources[s])
+            }
+            let wb = weights[best]; let wi = weights[i]; let wt = wb + wi
+            labs[best] = geom.Oklab {
+                l: (labs[best].l * wb + li.l * wi) / wt,
+                a: (labs[best].a * wb + li.a * wi) / wt,
+                b: (labs[best].b * wb + li.b * wi) / wt,
+                alpha: 1.0,
+            }
+            weights[best] = wt
+        }
+        free_groups.truncate(MAX_RECOLOR_CLUSTER)
+        labs.truncate(MAX_RECOLOR_CLUSTER)
+        weights.truncate(MAX_RECOLOR_CLUSTER)
+    }
+
+    // Exact Ward-like agglomerative merge with deterministic lowest-(i, j) tie-break.
+    let alive: Vec<bool> = Vec.with_capacity(free_groups.len())
+    for _ in 0u64..free_groups.len() { alive.push(true) }
+    let rem = free_groups.len()
+    let n = free_groups.len()
+    while rem > target_count {
+        let bi = 0u64
+        let bj = 0u64
+        let best_cost = 1.0e300
+        let found = false
+        for i in 0u64..n {
+            if !alive[i] { continue }
+            let li = labs[i]; let wi = weights[i]
+            for j in (i + 1u64)..n {
+                if !alive[j] { continue }
+                let lj = labs[j]; let wj = weights[j]
+                let dl = li.l - lj.l
+                let da = li.a - lj.a
+                let db = li.b - lj.b
+                let cost = (wi * wj / (wi + wj)) * (dl * dl + da * da + db * db)
+                if !found || cost < best_cost - 1.0e-15 {
+                    best_cost = cost; bi = i; bj = j; found = true
+                }
+            }
+        }
+        if !found { break }
+        let wi = weights[bi]; let wj = weights[bj]; let wt = wi + wj
+        let li = labs[bi]; let lj = labs[bj]
+        let merged_lab = geom.Oklab {
+            l: (li.l * wi + lj.l * wj) / wt,
+            a: (li.a * wi + lj.a * wj) / wt,
+            b: (li.b * wi + lj.b * wj) / wt,
+            alpha: 1.0,
+        }
+        let j_srcs = free_groups[bj].sources.clone()
+        for s in 0u64..j_srcs.len() { free_groups[bi].sources.push(j_srcs[s]) }
+        let mc = geom.Color.from_oklab(merged_lab).with_alpha(1.0f32)
+        free_groups[bi].anchor = mc
+        free_groups[bi].target = mc
+        labs[bi] = merged_lab
+        weights[bi] = wt
+        alive[bj] = false
+        rem -= 1u64
+    }
+
+    let out: Vec<RecolorGroup> = Vec.with_capacity(rem + locked_groups.len())
+    for i in 0u64..n {
+        if alive[i] { out.push(free_groups[i].clone()) }
+    }
+    for i in 0u64..locked_groups.len() {
+        out.push(locked_groups[i].clone())
+    }
+    plan.groups = move out
+}
+
+/// Deterministically shuffles `target` colors across unlocked active groups (Fisher-Yates + PCG32).
+pub fn recolor_randomize_order(mut plan: RecolorPlan, seed: u64) {
+    let idxs: Vec<u64> = []
+    for i in 0u64..plan.groups.len() {
+        if plan.groups[i].active && !plan.groups[i].locked { idxs.push(i) }
+    }
+    if idxs.len() < 2u64 { return }
+    let rng = geom.Pcg32.new(seed, 0x517cc1b7u64)
+    let k = idxs.len() - 1u64
+    while k > 0u64 {
+        let j = rng.next_u32().to_u64() % (k + 1u64)
+        let ia = idxs[k]
+        let ib = idxs[j]
+        let tmp = plan.groups[ia].target
+        plan.groups[ia].target = plan.groups[ib].target
+        plan.groups[ib].target = tmp
+        k -= 1u64
+    }
+}
+
+/// Deterministically perturbs saturation/chroma and brightness/lightness of unlocked
+/// active groups while keeping their hues intact.
+pub fn recolor_randomize_sat_bri(mut plan: RecolorPlan, seed: u64, amount_in: f64) {
+    let amt = geom.clamp_f64(gm_safe_f64(amount_in, 0.5), 0.0, 1.0)
+    if amt <= 0.0 { return }
+    let rng = geom.Pcg32.new(seed, 0x9e3779b9u64)
+    for i in 0u64..plan.groups.len() {
+        if !plan.groups[i].active || plan.groups[i].locked { continue }
+        let r_s = rng.next_f64() * 2.0 - 1.0
+        let r_b = rng.next_f64() * 2.0 - 1.0
+        let cs = geom.clamp_f64(1.0 + r_s * amt * 0.7, 0.15, 2.0)
+        let ls = geom.clamp_f64(1.0 + r_b * amt * 0.5, 0.25, 1.75)
+        plan.groups[i].target = rc_shift_in_space(plan.groups[i].target, plan.space, 0.0, cs, ls).with_alpha(1.0f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Color mapping, preview delta & application
+// ---------------------------------------------------------------------------
+
+priv fn rc_map_in_group(src: geom.Color, g: RecolorGroup) -> geom.Color {
+    let alpha = src.a
+    if g.locked || !g.active { return src }
+    match g.mode {
+        .Exact => g.target.with_alpha(alpha),
+        .Preserve => src,
+        .ScaleTints => {
+            let sl = src.to_oklch()
+            let al = g.anchor.to_oklch()
+            let tl = g.target.to_oklch()
+            let l_out = if sl.l >= al.l {
+                let denom = geom.max_f64(1.0 - al.l, 1.0e-4)
+                let t = geom.clamp_f64((sl.l - al.l) / denom, 0.0, 1.0)
+                tl.l + (1.0 - tl.l) * t
+            } else {
+                let denom = geom.max_f64(al.l, 1.0e-4)
+                let t = geom.clamp_f64(sl.l / denom, 0.0, 1.0)
+                tl.l * t
+            }
+            let c_ratio = if al.c > 1.0e-3 { geom.clamp_f64(sl.c / al.c, 0.0, 2.0) } else { 1.0 }
+            geom.Color.from_oklch_gamut(geom.Oklch {
+                l: geom.clamp_f64(l_out, 0.0, 1.0),
+                c: geom.clamp_f64(tl.c * c_ratio, 0.0, 0.45),
+                h: tl.h,
+                alpha: alpha.to_f64(),
+            })
+        },
+        .TintsAndShades => {
+            let y = geom.clamp_f64(src.luminance(), 0.0, 1.0)
+            let mapped = if y <= 0.5 {
+                geom.Color.lerp(geom.Color.black(), g.target, (y * 2.0).to_f32())
+            } else {
+                geom.Color.lerp(g.target, geom.Color.white(), ((y - 0.5) * 2.0).to_f32())
+            }
+            mapped.with_alpha(alpha)
+        },
+        .HueShift => {
+            let sl = src.to_oklch()
+            if sl.c < 1.0e-4 { return src }
+            let al = g.anchor.to_oklch()
+            let tl = g.target.to_oklch()
+            let dh = tl.h - al.h
+            let dl = (tl.l - al.l) * 0.5
+            let cs = if al.c > 1.0e-3 { geom.clamp_f64(tl.c / al.c, 0.25, 2.5) } else { 1.0 }
+            geom.Color.from_oklch_gamut(geom.Oklch {
+                l: geom.clamp_f64(sl.l + dl, 0.0, 1.0),
+                c: geom.clamp_f64(sl.c * cs, 0.0, 0.45),
+                h: rc_wrap_hue(sl.h + dh),
+                alpha: alpha.to_f64(),
+            })
+        },
+    }
+}
+
+priv fn rc_find_group(plan: RecolorPlan, key: u32) -> Option<u64> {
+    for gi in 0u64..plan.groups.len() {
+        let srcs = plan.groups[gi].sources
+        for si in 0u64..srcs.len() {
+            if srcs[si].key == key { return .Some(gi) }
+        }
+    }
+    .None
+}
+
+/// Maps a single color through `plan`, always preserving `src.a` and honoring
+/// `preserve` and per-group `locked` flags.
+pub fn recolor_map_color(plan: RecolorPlan, src_in: geom.Color) -> geom.Color {
+    let src = gm_safe_color(src_in)
+    if recolor_is_preserved(src, plan.preserve) { return src }
+    let key = recolor_rgb_key(src)
+    let mapped = if rc_find_group(plan, key) is .Some(gi) {
+        let g = plan.groups[gi]
+        if g.locked { return src }
+        rc_map_in_group(src, g)
+    } else {
+        src
+    }
+    recolor_apply_adjust(mapped, plan.adjust).with_alpha(src.a)
+}
+
+priv fn rc_record(
+    mut delta: RecolorDelta,
+    max_entries: u64,
+    node_id: geom.NodeId,
+    mesh_id: geom.NodeId,
+    site: str,
+    before: geom.Color,
+    after: geom.Color,
+) -> bool {
+    if recolor_rgb_key(before) == recolor_rgb_key(after) {
+        delta.untouched_count += 1u64
+        return false
+    }
+    delta.changed_count += 1u64
+    if delta.entries.len() < max_entries {
+        delta.entries.push(RecolorDeltaEntry { node_id, mesh_id, site: site.clone(), before, after })
+    } else {
+        delta.truncated = true
+    }
+    true
+}
+
+priv fn rc_apply_paint(
+    mut p: doc.Paint,
+    plan: RecolorPlan,
+    node_id: geom.NodeId,
+    site: str,
+    mut delta: RecolorDelta,
+    max_entries: u64,
+    mut mesh_ids: Vec<geom.NodeId>,
+    mut mesh_seen: Set<geom.NodeId>,
+) -> bool {
+    let changed = false
+    match p.kind {
+        .Solid => {
+            let nc = recolor_map_color(plan, p.color)
+            if rc_record(mut delta, max_entries, node_id, geom.NodeId.none(), site, p.color, nc) {
+                p.color = nc
+                p.var_id = geom.NodeId.none()
+                changed = true
+            }
+        },
+        .Linear | .Radial | .Angular | .Diamond => {
+            for i in 0u64..p.stops.len() {
+                let old = p.stops[i].color
+                let nc = recolor_map_color(plan, old)
+                if rc_record(mut delta, max_entries, node_id, geom.NodeId.none(), site, old, nc) {
+                    p.stops[i].color = nc
+                    p.stops[i].var_id = geom.NodeId.none()
+                    changed = true
+                }
+            }
+        },
+        _ => {},
+    }
+    let cur_ext = std.mem.replace(mut p.ext, .None)
+    if cur_ext is .Some(eb) {
+        if !eb.is_empty() {
+            let ex = eb.take()
+            if changed {
+                ex.color_val = .None
+                ex.stop_colors.clear()
+            }
+            let cur_ff = std.mem.replace(mut ex.freeform, .None)
+            if cur_ff is .Some(ff) {
+                let ffm = ff.clone()
+                for i in 0u64..ffm.points.len() {
+                    let old = ffm.points[i].color
+                    let nc = recolor_map_color(plan, old)
+                    if rc_record(mut delta, max_entries, node_id, geom.NodeId.none(), "freeform", old, nc) {
+                        ffm.points[i].color = nc
+                        ffm.points[i].color_val = .None
+                        changed = true
+                    }
+                }
+                ex.freeform = .Some(move ffm)
+            }
+            if ex.mesh_id.is_some() && !mesh_seen.contains(ex.mesh_id) {
+                mesh_seen.insert(ex.mesh_id)
+                mesh_ids.push(ex.mesh_id)
+            }
+            if !ex.is_default() {
+                eb.set(move ex)
+                p.ext = .Some(move eb)
+            }
+        }
+    }
+    changed
+}
+
+priv fn rc_apply_node_inner(
+    mut n: doc.Node,
+    plan: RecolorPlan,
+    include_effects: bool,
+    mut delta: RecolorDelta,
+    max_entries: u64,
+    mut mesh_ids: Vec<geom.NodeId>,
+    mut mesh_seen: Set<geom.NodeId>,
+) -> bool {
+    if n.deleted { return false }
+    let nid = n.id
+    let changed = false
+    for i in 0u64..n.fills.len() {
+        if rc_apply_paint(mut n.fills[i], plan, nid, "fill", mut delta, max_entries, mut mesh_ids, mut mesh_seen) {
+            changed = true
+        }
+    }
+    for i in 0u64..n.strokes.len() {
+        if rc_apply_paint(mut n.strokes[i].paint, plan, nid, "stroke", mut delta, max_entries, mut mesh_ids, mut mesh_seen) {
+            changed = true
+        }
+    }
+    let cur_txt = std.mem.replace(mut n.text, .None)
+    if cur_txt is .Some(td) {
+        let tdm = move td
+        if tdm.style.has_color {
+            let nc = recolor_map_color(plan, tdm.style.color)
+            if rc_record(mut delta, max_entries, nid, geom.NodeId.none(), "text", tdm.style.color, nc) {
+                tdm.style.color = nc
+                tdm.style.color_var_id = geom.NodeId.none()
+                changed = true
+            }
+        }
+        for i in 0u64..tdm.spans.len() {
+            if tdm.spans[i].style.has_color {
+                let old = tdm.spans[i].style.color
+                let nc = recolor_map_color(plan, old)
+                if rc_record(mut delta, max_entries, nid, geom.NodeId.none(), "text-span", old, nc) {
+                    tdm.spans[i].style.color = nc
+                    tdm.spans[i].style.color_var_id = geom.NodeId.none()
+                    changed = true
+                }
+            }
+        }
+        n.text = .Some(move tdm)
+    }
+    if include_effects {
+        for i in 0u64..n.effects.len() {
+            match n.effects[i].kind {
+                .DropShadow | .InnerShadow | .OuterGlow | .InnerGlow | .BevelEmboss | .ColorOverlay => {
+                    let old = n.effects[i].color
+                    let nc = recolor_map_color(plan, old)
+                    if rc_record(mut delta, max_entries, nid, geom.NodeId.none(), "effect", old, nc) {
+                        n.effects[i].color = nc
+                        changed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    let cur_ne = std.mem.replace(mut n.ext, .None)
+    if cur_ne is .Some(nb) {
+        if !nb.is_empty() {
+            let ne = nb.take()
+            if include_effects {
+                for i in 0u64..ne.effect_ext.len() {
+                    let oh = ne.effect_ext[i].highlight_color
+                    let nh = recolor_map_color(plan, oh)
+                    if rc_record(mut delta, max_entries, nid, geom.NodeId.none(), "effect-highlight", oh, nh) {
+                        ne.effect_ext[i].highlight_color = nh
+                        ne.effect_ext[i].highlight_color_val = .None
+                        changed = true
+                    }
+                    let os = ne.effect_ext[i].shadow_color
+                    let ns = recolor_map_color(plan, os)
+                    if rc_record(mut delta, max_entries, nid, geom.NodeId.none(), "effect-shadow", os, ns) {
+                        ne.effect_ext[i].shadow_color = ns
+                        ne.effect_ext[i].shadow_color_val = .None
+                        changed = true
+                    }
+                    for si in 0u64..ne.effect_ext[i].stops.len() {
+                        let oc = ne.effect_ext[i].stops[si].color
+                        let nc = recolor_map_color(plan, oc)
+                        if rc_record(mut delta, max_entries, nid, geom.NodeId.none(), "effect-stop", oc, nc) {
+                            ne.effect_ext[i].stops[si].color = nc
+                            changed = true
+                        }
+                    }
+                }
+            }
+            let cur_lo = std.mem.replace(mut ne.live_op, .None)
+            if cur_lo is .Some(lb) {
+                if !lb.is_empty() {
+                    let lo = lb.take()
+                    match move lo {
+                        .RegionPaint { gap_detect, gap_max, faces, edges } => {
+                            let fs = move faces
+                            let es = move edges
+                            for i in 0u64..fs.len() {
+                                let cf = std.mem.replace(mut fs[i].fill, .None)
+                                if cf is .Some(fp) {
+                                    let fpm = move fp
+                                    if rc_apply_paint(mut fpm, plan, nid, "region-face", mut delta, max_entries, mut mesh_ids, mut mesh_seen) {
+                                        changed = true
+                                    }
+                                    fs[i].fill = .Some(move fpm)
+                                }
+                            }
+                            for i in 0u64..es.len() {
+                                let cs = std.mem.replace(mut es[i].stroke, .None)
+                                if cs is .Some(st) {
+                                    let stm = move st
+                                    if rc_apply_paint(mut stm.paint, plan, nid, "region-edge", mut delta, max_entries, mut mesh_ids, mut mesh_seen) {
+                                        changed = true
+                                    }
+                                    es[i].stroke = .Some(move stm)
+                                }
+                            }
+                            lb.set(doc.LiveOp.RegionPaint { gap_detect, gap_max, faces: move fs, edges: move es })
+                        },
+                        other => lb.set(move other),
+                    }
+                    ne.live_op = .Some(move lb)
+                }
+            }
+            if !ne.is_default() {
+                nb.set(move ne)
+                n.ext = .Some(move nb)
+            }
+        }
+    }
+    if changed { n.rev += 1u64 }
+    changed
+}
+
+priv fn rc_apply_mesh(mut m: doc.GradientMesh, plan: RecolorPlan, mut delta: RecolorDelta, max_entries: u64) -> bool {
+    let mid = m.id
+    let changed = false
+    let cur = std.mem.replace(mut m.data, doc.GradientMeshData.Grid { rows: 0u32, cols: 0u32, verts: [] })
+    match move cur {
+        .Grid { rows, cols, verts } => {
+            let vs = move verts
+            for i in 0u64..vs.len() {
+                let old = vs[i].color
+                let nc = recolor_map_color(plan, old)
+                if rc_record(mut delta, max_entries, geom.NodeId.none(), mid, "mesh-vertex", old, nc) {
+                    vs[i].color = nc
+                    vs[i].color_val = .None
+                    changed = true
+                }
+            }
+            m.data = doc.GradientMeshData.Grid { rows, cols, verts: move vs }
+        },
+        .Patches { patches } => {
+            let ps = move patches
+            for i in 0u64..ps.len() {
+                for k in 0u64..4u64 {
+                    let old = ps[i].colors[k]
+                    let nc = recolor_map_color(plan, old)
+                    if rc_record(mut delta, max_entries, geom.NodeId.none(), mid, "mesh-patch", old, nc) {
+                        ps[i].colors[k] = nc
+                        ps[i].color_vals[k] = .None
+                        changed = true
+                    }
+                }
+            }
+            m.data = doc.GradientMeshData.Patches { patches: move ps }
+        },
+    }
+    if changed { m.rev += 1u64 }
+    changed
+}
+
+/// Applies `plan` in place to a single `doc.Node`, returning the number of changed color sites.
+pub fn recolor_apply_node(mut n: doc.Node, plan: RecolorPlan, include_effects: bool) -> u64 {
+    let delta = RecolorDelta {}
+    let mids: Vec<geom.NodeId> = []
+    let mseen: Set<geom.NodeId> = Set.new()
+    let _ = rc_apply_node_inner(mut n, plan, include_effects, mut delta, 0u64, mut mids, mut mseen)
+    delta.changed_count
+}
+
+/// Computes a non-destructive preview delta for applying `plan` to `scope` in `d`.
+pub fn recolor_preview_doc(
+    d: doc.Doc,
+    scope: [geom.NodeId],
+    plan: RecolorPlan,
+    include_effects: bool,
+    max_entries_in: u64,
+) -> RecolorDelta {
+    let max_e = if max_entries_in == 0u64 { DEFAULT_RECOLOR_MAX_DELTA } else { max_entries_in }
+    let delta = RecolorDelta {}
+    let mids: Vec<geom.NodeId> = []
+    let mseen: Set<geom.NodeId> = Set.new()
+    let idxs = rc_scope_indices(d, scope)
+    for i in 0u64..idxs.len() {
+        let copy = d.nodes[idxs[i]].clone()
+        let _ = rc_apply_node_inner(mut copy, plan, include_effects, mut delta, max_e, mut mids, mut mseen)
+    }
+    for i in 0u64..mids.len() {
+        if d.get_mesh_cloned(mids[i]) is .Some(m) {
+            let mm = move m
+            let _ = rc_apply_mesh(mut mm, plan, mut delta, max_e)
+        }
+    }
+    delta
+}
+
+/// Applies `plan` in place to `scope` (and referenced `DocExt.meshes`) in `d`.
+pub fn recolor_apply_doc(
+    mut d: doc.Doc,
+    scope: [geom.NodeId],
+    plan: RecolorPlan,
+    include_effects: bool,
+) -> RecolorDelta {
+    let delta = RecolorDelta {}
+    let mids: Vec<geom.NodeId> = []
+    let mseen: Set<geom.NodeId> = Set.new()
+    let idxs = rc_scope_indices(d, scope)
+    let any = false
+    for i in 0u64..idxs.len() {
+        let ni = idxs[i]
+        if rc_apply_node_inner(mut d.nodes[ni], plan, include_effects, mut delta, DEFAULT_RECOLOR_MAX_DELTA, mut mids, mut mseen) {
+            any = true
+        }
+    }
+    for i in 0u64..mids.len() {
+        if d.get_mesh_cloned(mids[i]) is .Some(m) {
+            let mm = move m
+            if rc_apply_mesh(mut mm, plan, mut delta, DEFAULT_RECOLOR_MAX_DELTA) {
+                d.set_mesh(move mm)
+                any = true
+            }
+        }
+    }
+    if any { d.bump() }
+    delta
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "vector.recolor: extract, harmonies, linked/unlinked, preserve WB/gray, reduce, seeded random, apply" {
+    let d = doc.Doc.new("d1", "Recolor", 1u64)
+    let page = d.pages[0u64]
+    let n1 = doc.Node.new(d.alloc_id(), .Rect, "R1")
+    n1.fills = [
+        doc.Paint.solid(geom.Color.rgb_u32(0xe03030u32).with_alpha(0.6f32)),
+        doc.Paint.solid(geom.Color.white()),
+        doc.Paint.solid(geom.Color.black()),
+    ]
+    n1.strokes = [doc.Stroke.solid(geom.Color.rgb_u32(0x3080e0u32), 2.0, .Center)]
+    let id1 = d.add_node(page, move n1)
+
+    let n2 = doc.Node.new(d.alloc_id(), .Rect, "R2")
+    n2.fills = [doc.Paint.linear(geom.Color.rgb_u32(0xe43434u32), geom.Color.rgb_u32(0x808080u32), geom.Pt.zero(), geom.Pt.new(1.0, 0.0))]
+    let id2 = d.add_node(page, move n2)
+
+    let scope: Vec<geom.NodeId> = [id1, id2]
+    let pal = recolor_extract_doc(d, scope.view_of(), RecolorExtractOptions {})
+    assert pal.len() == 6u64
+
+    // Harmonies
+    let tri = recolor_harmony(geom.Color.rgb_u32(0xe03030u32), .Triadic, .Oklch, 0u32)
+    assert tri.len() == 3u64
+    let hc = recolor_harmony(geom.Color.rgb_u32(0x3080e0u32), .HighContrast, .Oklch, 0u32)
+    assert hc.len() == 5u64
+    let comp = recolor_harmony(geom.Color.rgb_u32(0xff0000u32), .Complementary, .Hsv, 0u32)
+    assert comp.len() == 2u64 && comp[1u64].r < 0.05f32 && comp[1u64].g > 0.95f32 && comp[1u64].b > 0.95f32
+
+    // Preserve white, black, and grays.
+    let pres = RecolorPreserve { white: true, black: true, grays: true }
+    let plan = recolor_plan_from_palette(pal.view_of(), pres)
+    recolor_rotate_wheel(mut plan, 0u64, 120.0, 1.0, 1.0)
+    plan.adjust = RecolorAdjust { temperature: 0.2, vibrance: 0.3 }
+    assert recolor_rgb_key(recolor_map_color(plan, geom.Color.white())) == 0xffffffu32
+    assert recolor_rgb_key(recolor_map_color(plan, geom.Color.black())) == 0x000000u32
+    assert recolor_rgb_key(recolor_map_color(plan, geom.Color.rgb_u32(0x808080u32))) == 0x808080u32
+    // Alpha preserved on mapped red.
+    let mr = recolor_map_color(plan, geom.Color.rgb_u32(0xe03030u32).with_alpha(0.6f32))
+    assert geom.approx_eq(mr.a.to_f64(), 0.6, 1.0e-5)
+    assert recolor_rgb_key(mr) != 0xe03030u32
+
+    // Deterministic weighted reduction merges the two close reds (3 chromatic -> 2).
+    let p_red_a = recolor_plan_from_palette(pal.view_of(), pres)
+    let p_red_b = recolor_plan_from_palette(pal.view_of(), pres)
+    recolor_reduce_colors(mut p_red_a, 2u64)
+    recolor_reduce_colors(mut p_red_b, 2u64)
+    assert p_red_a == p_red_b
+    assert p_red_a.groups.len() == 5u64 // 2 chromatic + 3 locked (W, B, gray)
+
+    // Seeded randomization is deterministic.
+    recolor_randomize_order(mut p_red_a, 42u64)
+    recolor_randomize_order(mut p_red_b, 42u64)
+    recolor_randomize_sat_bri(mut p_red_a, 99u64, 0.5)
+    recolor_randomize_sat_bri(mut p_red_b, 99u64, 0.5)
+    assert p_red_a == p_red_b
+
+    // Preview matches apply without mutating doc.
+    let rev0 = d.rev
+    let prev = recolor_preview_doc(d, scope.view_of(), plan, true, 128u64)
+    assert d.rev == rev0 && prev.changed_count == 3u64
+    let applied = recolor_apply_doc(mut d, scope.view_of(), plan, true)
+    assert d.rev > rev0 && applied.changed_count == prev.changed_count
+}

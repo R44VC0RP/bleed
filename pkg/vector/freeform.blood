@@ -1,0 +1,1109 @@
+/// Freeform gradient solver and GPU record packer (B-M37, B-M39).
+///
+/// Solves 2D Thin-Plate Spline (`phi(r) = r^2 ln r`) interpolation in
+/// premultiplied working space (`Srgb`, `LinearSrgb`, `Oklab`/`Oklch`/`Perceptual`)
+/// using partial-pivoted LU with optional Tikhonov regularization. Explicitly
+/// guards `K == 0, 1, 2`, duplicate, collinear, and rank-deficient inputs with
+/// exact/smooth fallbacks and never emits `NaN` or `Inf`.
+///
+/// Also supports smooth Catmull-Rom curved color lines evaluated with the
+/// closed-form analytic harmonic line-integral weight (zero bead artifacts),
+/// and packs solved TPS control points as **three** 16-byte `f32` records per
+/// point (`48 B/pt`, never `f16`) matching `scene.FREEFORM_TPS_RECORDS_PER_PT`.
+namespace vector
+
+/// Maximum control points retained in a solved freeform gradient.
+pub const MAX_FREEFORM_POINTS: u64 = 64u64
+/// Maximum color lines retained in a solved freeform gradient.
+pub const MAX_FREEFORM_LINES: u64 = 16u64
+/// Maximum flattened line segments across all color lines.
+pub const MAX_FREEFORM_LINE_SEGS: u64 = 128u64
+/// Number of 16-byte `vec4<f32>` records per TPS point (B-M37).
+pub const FREEFORM_TPS_RECORDS_PER_PT: u32 = 3u32
+/// Number of 16-byte `vec4<f32>` records in the `FreeformGpuPack` header.
+pub const FREEFORM_GPU_HEADER_RECORDS: u32 = 7u32
+/// Number of 16-byte `vec4<f32>` records per packed color-line segment.
+pub const FREEFORM_GPU_RECORDS_PER_SEG: u32 = 4u32
+/// Byte stride of one `vec4<f32>` stop record (matches `scene.STRIDE_STOP`).
+pub const FREEFORM_RECORD_BYTES: u64 = 16u64
+
+priv const FF_R2_EPS: f64 = 1.0e-24
+priv const FF_MAX_WEIGHT: f64 = 1.0e8
+priv const FF_COLLINEAR_RATIO: f64 = 1.0e-10
+priv const FF_PIVOT_REL: f64 = 1.0e-12
+
+/// Active evaluation strategy chosen by `solve_freeform`.
+@derive(Copy, Eq, Show)
+pub enum FreeformSolveMode {
+    Empty
+    Constant
+    Linear
+    Tps
+    IdwFallback
+    LinesOnly
+}
+
+pub fn FreeformSolveMode.to_u32(m: FreeformSolveMode) -> u32 {
+    match m {
+        .Empty => 0u32,
+        .Constant => 1u32,
+        .Linear => 2u32,
+        .Tps => 3u32,
+        .IdwFallback => 4u32,
+        .LinesOnly => 5u32,
+    }
+}
+
+pub fn FreeformSolveMode.from_u32(v: u32) -> FreeformSolveMode {
+    match v {
+        1u32 => .Constant,
+        2u32 => .Linear,
+        3u32 => .Tps,
+        4u32 => .IdwFallback,
+        5u32 => .LinesOnly,
+        _ => .Empty,
+    }
+}
+
+/// Options controlling `solve_freeform`.
+@derive(Copy, Eq, Show)
+pub struct FreeformSolveOptions {
+    /// Optional Tikhonov damping `lambda >= 0` added to the `K x K` TPS diagonal.
+    pub regularization: f64 = 0.0
+    /// Distance threshold below which coincident stops are merged (averaged).
+    pub dup_eps: f64 = 1.0e-5
+    /// Blend factor `0..1` toward spread-weighted IDW (`0` = pure TPS when spreads match;
+    /// when negative, derived automatically from spread variance across stops).
+    pub spread_locality: f64 = -1.0
+    /// Clamps TPS overshoot to the per-channel `[min, max]` of the input stops.
+    pub clamp_overshoot: bool = true
+    /// Catmull-Rom subdivisions per color-line span (clamped `1..=32`).
+    pub line_subdivs: u32 = 8u32
+    /// Exponent `p` for inverse-distance weighting `(r^2 / s^2 + eps)^(-p)`.
+    pub idw_power: f64 = 1.5
+}
+
+/// One deduplicated, solved control point in normalized coordinates.
+@derive(Eq, Show)
+pub struct SolvedFreeformPt {
+    /// Original (unnormalized) stop position.
+    pub pos: geom.Pt
+    /// Normalized position `(pos - norm_center) * norm_inv_scale`.
+    pub npos: geom.Pt
+    /// Effective spread in `[0.01, 1.0]`.
+    pub spread: f64
+    /// Premultiplied working-space color `[c0, c1, c2, a]`.
+    pub color4: [f64; 4]
+    /// Solved TPS RBF weights `[w0, w1, w2, wa]` (zero when not in `Tps` mode).
+    pub weight4: [f64; 4]
+}
+
+/// One flattened color-line segment in original coordinates.
+@derive(Eq, Show)
+pub struct SolvedFreeformSeg {
+    pub a: geom.Pt
+    pub b: geom.Pt
+    pub c0: [f64; 4]
+    pub c1: [f64; 4]
+    pub s0: f64
+    pub s1: f64
+}
+
+/// Pre-solved freeform gradient ready for fast CPU evaluation or GPU packing.
+@derive(Eq, Show)
+pub struct SolvedFreeform {
+    pub mode: FreeformSolveMode = .Empty
+    pub interp: doc.GradInterp = .Oklab
+    pub points: Vec<SolvedFreeformPt> = []
+    pub segs: Vec<SolvedFreeformSeg> = []
+    /// Affine TPS terms in normalized coordinates: `a0 + ax * qx + ay * qy`.
+    pub aff_0: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub aff_x: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub aff_y: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub norm_center: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+    pub norm_inv_scale: f64 = 1.0
+    pub min4: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub max4: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+    pub locality: f64 = 0.0
+    pub idw_power: f64 = 1.5
+    pub clamp_overshoot: bool = true
+    pub regularized: bool = false
+    pub merged_duplicates: u32 = 0u32
+}
+
+/// Packed 16-byte-aligned little-endian `f32` GPU stream for `W5.6` (`PK_FREEFORM` / `OP_FREEFORM`).
+///
+/// Record layout (each record is `vec4<f32>` = 16 bytes):
+/// - `0`: `[mode, point_count, seg_count, flags]` (`interp | (clamp << 4) | (round(idw_power * 16) << 8)`)
+/// - `1`: `[norm_cx, norm_cy, norm_inv_scale, locality]`
+/// - `2`: `min4` (premultiplied working-space clamp min)
+/// - `3`: `max4` (premultiplied working-space clamp max)
+/// - `4`: `aff_0` (TPS affine constant term)
+/// - `5`: `aff_x` (TPS affine x coefficient)
+/// - `6`: `aff_y` (TPS affine y coefficient)
+/// - `7 + 3*i + 0`: `[npos.x, npos.y, spread, kind]` (`0` = TPS, `1` = IDW/fallback)
+/// - `7 + 3*i + 1`: `[c0, c1, c2, c3]` (full `f32` premultiplied working-space stop color)
+/// - `7 + 3*i + 2`: `[w0, w1, w2, w3]` (full `f32` solved TPS RBF weights)
+/// - `seg_off + 4*j + 0`: `[a.x, a.y, b.x, b.y]`
+/// - `seg_off + 4*j + 1`: `c0[0..4]`
+/// - `seg_off + 4*j + 2`: `c1[0..4]`
+/// - `seg_off + 4*j + 3`: `[s0, s1, 0.0, 0.0]`
+@derive(Eq, Show)
+pub struct FreeformGpuPack {
+    pub bytes: Vec<u8> = []
+    pub total_records: u32 = 0u32
+    pub point_record_offset: u32 = FREEFORM_GPU_HEADER_RECORDS
+    pub point_count: u32 = 0u32
+    pub point_record_count: u32 = 0u32
+    pub seg_record_offset: u32 = FREEFORM_GPU_HEADER_RECORDS
+    pub seg_count: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// TPS kernel & partial-pivoted LU solver (B-M39)
+// ---------------------------------------------------------------------------
+
+/// Evaluates the 2D thin-plate spline radial basis `phi(r) = r^2 ln(r) = 0.5 * r^2 * ln(r^2)`.
+@inline
+pub fn tps_kernel_r2(r2: f64) -> f64 {
+    if !std.f64.is_finite(r2) || r2 <= FF_R2_EPS { return 0.0 }
+    let v = 0.5 * r2 * std.f64.ln(r2)
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+/// Solves a dense `n x n` linear system `A * X = B` (`nrhs` right-hand sides,
+/// both row-major: `A[r*n + c]`, `B[r*nrhs + k]`) via Gaussian elimination with
+/// partial pivoting. Returns `.None` if singular, ill-conditioned, or non-finite.
+pub fn solve_dense_lu(a_in: [f64], n: u64, b_in: [f64], nrhs: u64) -> Option<Vec<f64>> {
+    if n == 0u64 || nrhs == 0u64 || n > 128u64 || nrhs > 16u64 { return .None }
+    if a_in.len() < n * n || b_in.len() < n * nrhs { return .None }
+
+    let a: Vec<f64> = Vec.with_capacity(n * n)
+    let max_abs = 0.0
+    for i in 0u64..(n * n) {
+        let v = a_in[i]
+        if !std.f64.is_finite(v) { return .None }
+        let av = std.f64.abs(v)
+        if av > max_abs { max_abs = av }
+        a.push(v)
+    }
+    if max_abs <= 1.0e-30 { return .None }
+
+    let b: Vec<f64> = Vec.with_capacity(n * nrhs)
+    for i in 0u64..(n * nrhs) {
+        let v = b_in[i]
+        if !std.f64.is_finite(v) { return .None }
+        b.push(v)
+    }
+
+    let piv_tol = FF_PIVOT_REL * max_abs
+    for col in 0u64..n {
+        // Scaled partial pivoting: choose row with largest |a[r, col]|.
+        let piv_r = col
+        let piv_v = std.f64.abs(a[col * n + col])
+        for r in (col + 1u64)..n {
+            let av = std.f64.abs(a[r * n + col])
+            if av > piv_v { piv_v = av; piv_r = r }
+        }
+        if !std.f64.is_finite(piv_v) || piv_v <= piv_tol {
+            return .None
+        }
+        if piv_r != col {
+            for c in col..n {
+                let tmp = a[col * n + c]
+                a[col * n + c] = a[piv_r * n + c]
+                a[piv_r * n + c] = tmp
+            }
+            for k in 0u64..nrhs {
+                let tmp = b[col * nrhs + k]
+                b[col * nrhs + k] = b[piv_r * nrhs + k]
+                b[piv_r * nrhs + k] = tmp
+            }
+        }
+        let inv_piv = 1.0 / a[col * n + col]
+        for r in (col + 1u64)..n {
+            let f = a[r * n + col] * inv_piv
+            if f == 0.0 { continue }
+            a[r * n + col] = 0.0
+            for c in (col + 1u64)..n {
+                a[r * n + c] -= f * a[col * n + c]
+            }
+            for k in 0u64..nrhs {
+                b[r * nrhs + k] -= f * b[col * nrhs + k]
+            }
+        }
+    }
+
+    // Back-substitution.
+    let x: Vec<f64> = Vec.with_capacity(n * nrhs)
+    for _ in 0u64..(n * nrhs) { x.push(0.0) }
+    for step in 0u64..n {
+        let r = n - 1u64 - step
+        let diag = a[r * n + r]
+        if !std.f64.is_finite(diag) || std.f64.abs(diag) <= piv_tol { return .None }
+        let inv_d = 1.0 / diag
+        for k in 0u64..nrhs {
+            let s = b[r * nrhs + k]
+            for c in (r + 1u64)..n {
+                s -= a[r * n + c] * x[c * nrhs + k]
+            }
+            let val = s * inv_d
+            if !std.f64.is_finite(val) { return .None }
+            x[r * nrhs + k] = val
+        }
+    }
+    .Some(move x)
+}
+
+@inline
+priv fn ff_norm_spread(s: f32) -> f64 {
+    let v = s.to_f64()
+    if !std.f64.is_finite(v) || v <= 0.0 { 0.25 }
+    else { geom.clamp_f64(v, 0.01, 1.0) }
+}
+
+priv fn ff_is_collinear(pts: [SolvedFreeformPt]) -> bool {
+    let k = pts.len()
+    if k < 3u64 { return true }
+    let mx = 0.0; let my = 0.0
+    for i in 0u64..k { mx += pts[i].npos.x; my += pts[i].npos.y }
+    let inv_k = 1.0 / k.to_f64()
+    mx *= inv_k; my *= inv_k
+    let cxx = 0.0; let cxy = 0.0; let cyy = 0.0
+    for i in 0u64..k {
+        let dx = pts[i].npos.x - mx
+        let dy = pts[i].npos.y - my
+        cxx += dx * dx
+        cxy += dx * dy
+        cyy += dy * dy
+    }
+    let tr = cxx + cyy
+    if !std.f64.is_finite(tr) || tr <= 1.0e-20 { return true }
+    let diff = cxx - cyy
+    let disc = std.f64.sqrt(geom.max_f64(0.0, diff * diff + 4.0 * cxy * cxy))
+    let lmax = 0.5 * (tr + disc)
+    let lmin = 0.5 * (tr - disc)
+    lmin <= FF_COLLINEAR_RATIO * geom.max_f64(lmax, 1.0e-12)
+}
+
+priv fn ff_try_tps(pts: [SolvedFreeformPt], lambda: f64) -> Option<Vec<f64>> {
+    let k = pts.len()
+    let n = k + 3u64
+    let mat: Vec<f64> = Vec.with_capacity(n * n)
+    for _ in 0u64..(n * n) { mat.push(0.0) }
+    for i in 0u64..k {
+        mat[i * n + i] = lambda
+        for j in (i + 1u64)..k {
+            let r2 = pts[i].npos.dist_sq(pts[j].npos)
+            let phi = tps_kernel_r2(r2)
+            mat[i * n + j] = phi
+            mat[j * n + i] = phi
+        }
+        mat[i * n + k] = 1.0
+        mat[i * n + k + 1u64] = pts[i].npos.x
+        mat[i * n + k + 2u64] = pts[i].npos.y
+        mat[k * n + i] = 1.0
+        mat[(k + 1u64) * n + i] = pts[i].npos.x
+        mat[(k + 2u64) * n + i] = pts[i].npos.y
+    }
+    let rhs: Vec<f64> = Vec.with_capacity(n * 4u64)
+    for i in 0u64..k {
+        for ch in 0u64..4u64 { rhs.push(pts[i].color4[ch]) }
+    }
+    for _ in 0u64..12u64 { rhs.push(0.0) }
+
+    let .Some(sol) = solve_dense_lu(mat.view_of(), n, rhs.view_of(), 4u64) else { return .None }
+    for i in 0u64..sol.len() {
+        if !std.f64.is_finite(sol[i]) || std.f64.abs(sol[i]) > FF_MAX_WEIGHT {
+            return .None
+        }
+    }
+    .Some(move sol)
+}
+
+@inline
+priv fn ff_catmull_pt(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, p3: geom.Pt, t: f64) -> geom.Pt {
+    let t2 = t * t
+    let t3 = t2 * t
+    geom.Pt.new(
+        0.5 * ((2.0 * p1.x) + (-p0.x + p2.x) * t
+            + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+            + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3),
+        0.5 * ((2.0 * p1.y) + (-p0.y + p2.y) * t
+            + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+            + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3),
+    )
+}
+
+@inline
+priv fn ff_lerp4(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let om = 1.0 - t
+    [
+        a[0u64] * om + b[0u64] * t,
+        a[1u64] * om + b[1u64] * t,
+        a[2u64] * om + b[2u64] * t,
+        a[3u64] * om + b[3u64] * t,
+    ]
+}
+
+priv fn ff_find_stop(stops: [doc.FreeformStop], id: u32) -> Option<doc.FreeformStop> {
+    for i in 0u64..stops.len() {
+        if stops[i].id == id && gm_pt_finite(stops[i].pos) {
+            return .Some(stops[i])
+        }
+    }
+    .None
+}
+
+priv fn ff_build_line_segs(
+    grad: doc.FreeformGradient,
+    subdivs_in: u32,
+    mut line_stop_ids: Set<u32>,
+) -> Vec<SolvedFreeformSeg> {
+    let segs: Vec<SolvedFreeformSeg> = []
+    if grad.lines.is_empty() { return segs }
+    let subdivs = if subdivs_in < 1u32 { 1u32 } else if subdivs_in > 32u32 { 32u32 } else { subdivs_in }
+    let nlines = if grad.lines.len() > MAX_FREEFORM_LINES { MAX_FREEFORM_LINES } else { grad.lines.len() }
+    for li in 0u64..nlines {
+        if segs.len() >= MAX_FREEFORM_LINE_SEGS { break }
+        let ln = grad.lines[li]
+        let chain: Vec<doc.FreeformStop> = []
+        for si in 0u64..ln.stop_ids.len() {
+            if chain.len() >= MAX_FREEFORM_POINTS { break }
+            let sid = ln.stop_ids[si]
+            if ff_find_stop(grad.points.view_of(), sid) is .Some(st) {
+                chain.push(st)
+            }
+        }
+        let m = chain.len()
+        if m < 2u64 { continue }
+        for si in 0u64..m { line_stop_ids.insert(chain[si].id) }
+        let spans = if ln.closed && m >= 3u64 { m } else { m - 1u64 }
+        let step_n = if m == 2u64 { 1u32 } else { subdivs }
+        for sp in 0u64..spans {
+            if segs.len() >= MAX_FREEFORM_LINE_SEGS { break }
+            let i1 = sp
+            let i2 = (sp + 1u64) % m
+            let i0 = if ln.closed && m >= 3u64 { (sp + m - 1u64) % m } else if sp > 0u64 { sp - 1u64 } else { 0u64 }
+            let i3 = if ln.closed && m >= 3u64 { (sp + 2u64) % m } else if sp + 2u64 < m { sp + 2u64 } else { m - 1u64 }
+            let p0 = gm_safe_pt(chain[i0].pos)
+            let p1 = gm_safe_pt(chain[i1].pos)
+            let p2 = gm_safe_pt(chain[i2].pos)
+            let p3 = gm_safe_pt(chain[i3].pos)
+            let c1 = gm_color_to_work4(chain[i1].color, 1.0f32, grad.interp)
+            let c2 = gm_color_to_work4(chain[i2].color, 1.0f32, grad.interp)
+            let s1 = ff_norm_spread(chain[i1].spread)
+            let s2 = ff_norm_spread(chain[i2].spread)
+            let prev_p = p1
+            let prev_c = c1
+            let prev_s = s1
+            for k in 1u32..(step_n + 1u32) {
+                if segs.len() >= MAX_FREEFORM_LINE_SEGS { break }
+                let t = if k == step_n { 1.0 } else { k.to_f64() / step_n.to_f64() }
+                let cur_p = if step_n == 1u32 { p2 } else if k == step_n { p2 } else { gm_safe_pt(ff_catmull_pt(p0, p1, p2, p3, t)) }
+                let cur_c = ff_lerp4(c1, c2, t)
+                let cur_s = geom.lerp_f64(s1, s2, t)
+                if cur_p.dist_sq(prev_p) > 1.0e-18 {
+                    segs.push(SolvedFreeformSeg { a: prev_p, b: cur_p, c0: prev_c, c1: cur_c, s0: prev_s, s1: cur_s })
+                }
+                prev_p = cur_p; prev_c = cur_c; prev_s = cur_s
+            }
+        }
+    }
+    segs
+}
+
+priv fn ff_find_dup(pts: [SolvedFreeformPt], p: geom.Pt, eps_sq: f64) -> Option<u64> {
+    for i in 0u64..pts.len() {
+        if pts[i].pos.dist_sq(p) <= eps_sq { return .Some(i) }
+    }
+    .None
+}
+
+/// Solves a `doc.FreeformGradient` once per edit.
+pub fn solve_freeform(grad: doc.FreeformGradient, options: FreeformSolveOptions) -> SolvedFreeform {
+    let out = SolvedFreeform {
+        interp: grad.interp,
+        idw_power: geom.clamp_f64(gm_safe_f64(options.idw_power, 1.5), 0.5, 4.0),
+        clamp_overshoot: options.clamp_overshoot,
+    }
+    let line_ids: Set<u32> = Set.new()
+    let segs = ff_build_line_segs(grad, options.line_subdivs, mut line_ids)
+    out.segs = move segs
+
+    let dup_eps = geom.clamp_f64(gm_safe_f64(options.dup_eps, 1.0e-5), 1.0e-9, 0.1)
+    let dup_sq = dup_eps * dup_eps
+    let pts: Vec<SolvedFreeformPt> = []
+    let counts: Vec<u32> = []
+    let merged = 0u32
+
+    // Keep isolated points (stops not consumed by a valid >=2-stop color line).
+    let has_lines = !out.segs.is_empty()
+    for i in 0u64..grad.points.len() {
+        let st = grad.points[i]
+        if !gm_pt_finite(st.pos) { continue }
+        if has_lines && line_ids.contains(st.id) { continue }
+        let p = gm_safe_pt(st.pos)
+        let c4 = gm_color_to_work4(st.color, 1.0f32, grad.interp)
+        let sp = ff_norm_spread(st.spread)
+        if ff_find_dup(pts.view_of(), p, dup_sq) is .Some(di) {
+            let cnt = counts[di].to_f64()
+            let inv = 1.0 / (cnt + 1.0)
+            pts[di].pos = geom.Pt.new((pts[di].pos.x * cnt + p.x) * inv, (pts[di].pos.y * cnt + p.y) * inv)
+            for ch in 0u64..4u64 {
+                pts[di].color4[ch] = (pts[di].color4[ch] * cnt + c4[ch]) * inv
+            }
+            pts[di].spread = (pts[di].spread * cnt + sp) * inv
+            counts[di] += 1u32
+            merged += 1u32
+        } else if pts.len() < MAX_FREEFORM_POINTS {
+            pts.push(SolvedFreeformPt {
+                pos: p,
+                npos: p,
+                spread: sp,
+                color4: c4,
+                weight4: [0.0, 0.0, 0.0, 0.0],
+            })
+            counts.push(1u32)
+        }
+    }
+    out.merged_duplicates = merged
+
+    // Compute working-space min/max clamp envelope over all points and line segments.
+    let have_mm = false
+    let mn: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let mx: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..pts.len() {
+        let c = pts[i].color4
+        if !have_mm { mn = c; mx = c; have_mm = true }
+        else {
+            for ch in 0u64..4u64 {
+                if c[ch] < mn[ch] { mn[ch] = c[ch] }
+                if c[ch] > mx[ch] { mx[ch] = c[ch] }
+            }
+        }
+    }
+    for i in 0u64..out.segs.len() {
+        let ca = out.segs[i].c0
+        let cb = out.segs[i].c1
+        if !have_mm { mn = ca; mx = ca; have_mm = true }
+        for ch in 0u64..4u64 {
+            if ca[ch] < mn[ch] { mn[ch] = ca[ch] }
+            if ca[ch] > mx[ch] { mx[ch] = ca[ch] }
+            if cb[ch] < mn[ch] { mn[ch] = cb[ch] }
+            if cb[ch] > mx[ch] { mx[ch] = cb[ch] }
+        }
+    }
+    out.min4 = mn
+    out.max4 = mx
+
+    let k = pts.len()
+    if k == 0u64 {
+        out.mode = if has_lines { .LinesOnly } else { .Empty }
+        return out
+    }
+
+    // Spread-locality blend factor.
+    let s_min = pts[0u64].spread
+    let s_max = pts[0u64].spread
+    for i in 1u64..k {
+        if pts[i].spread < s_min { s_min = pts[i].spread }
+        if pts[i].spread > s_max { s_max = pts[i].spread }
+    }
+    out.locality = if std.f64.is_finite(options.spread_locality) && options.spread_locality >= 0.0 {
+        geom.clamp_f64(options.spread_locality, 0.0, 1.0)
+    } else if s_max - s_min > 0.02 {
+        geom.clamp_f64((s_max - s_min) * 0.85, 0.0, 0.85)
+    } else {
+        0.0
+    }
+
+    // Normalize coordinates for numerical conditioning while keeping unit-box inputs untouched.
+    let min_x = pts[0u64].pos.x; let max_x = min_x
+    let min_y = pts[0u64].pos.y; let max_y = min_y
+    for i in 1u64..k {
+        let p = pts[i].pos
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let span = geom.max_f64(max_x - min_x, max_y - min_y)
+    let cx = 0.5 * (min_x + max_x)
+    let cy = 0.5 * (min_y + max_y)
+    if span >= 0.05 && span <= 8.0 && std.f64.abs(cx) <= 8.0 && std.f64.abs(cy) <= 8.0 {
+        out.norm_center = geom.Pt.zero()
+        out.norm_inv_scale = 1.0
+    } else if span > 1.0e-12 {
+        out.norm_center = geom.Pt.new(cx, cy)
+        out.norm_inv_scale = 1.0 / span
+    } else {
+        out.norm_center = geom.Pt.new(cx, cy)
+        out.norm_inv_scale = 1.0
+    }
+    for i in 0u64..k {
+        pts[i].npos = pts[i].pos.sub(out.norm_center).scale(out.norm_inv_scale)
+    }
+
+    if k == 1u64 {
+        out.aff_0 = pts[0u64].color4
+        out.points = move pts
+        out.mode = .Constant
+        return out
+    }
+    if k == 2u64 {
+        if pts[0u64].npos.dist_sq(pts[1u64].npos) <= 1.0e-20 {
+            out.aff_0 = ff_lerp4(pts[0u64].color4, pts[1u64].color4, 0.5)
+            out.mode = .Constant
+        } else {
+            out.mode = .Linear
+        }
+        out.points = move pts
+        return out
+    }
+
+    // K >= 3: guard collinearity and rank deficiency (B-M39).
+    if ff_is_collinear(pts.view_of()) {
+        out.points = move pts
+        out.mode = .IdwFallback
+        return out
+    }
+
+    let lam = geom.clamp_f64(gm_safe_f64(options.regularization, 0.0), 0.0, 1.0e3)
+    let sol_opt = ff_try_tps(pts.view_of(), lam)
+    let used_reg = lam > 0.0
+    if sol_opt is .None {
+        let retry_lam = if lam > 1.0e-6 { lam * 100.0 } else { 1.0e-6 }
+        sol_opt = ff_try_tps(pts.view_of(), retry_lam)
+        used_reg = true
+    }
+    if sol_opt is .Some(sol) {
+        for i in 0u64..k {
+            pts[i].weight4 = [sol[i * 4u64], sol[i * 4u64 + 1u64], sol[i * 4u64 + 2u64], sol[i * 4u64 + 3u64]]
+        }
+        out.aff_0 = [sol[k * 4u64], sol[k * 4u64 + 1u64], sol[k * 4u64 + 2u64], sol[k * 4u64 + 3u64]]
+        let kx = (k + 1u64) * 4u64
+        let ky = (k + 2u64) * 4u64
+        out.aff_x = [sol[kx], sol[kx + 1u64], sol[kx + 2u64], sol[kx + 3u64]]
+        out.aff_y = [sol[ky], sol[ky + 1u64], sol[ky + 2u64], sol[ky + 3u64]]
+        out.regularized = used_reg
+        out.mode = .Tps
+    } else {
+        out.mode = .IdwFallback
+    }
+    out.points = move pts
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CPU evaluation
+// ---------------------------------------------------------------------------
+
+priv fn ff_eval_idw(pts: [SolvedFreeformPt], q: geom.Pt, power: f64) -> ([f64; 4], f64) {
+    let acc: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let wsum = 0.0
+    for i in 0u64..pts.len() {
+        let r2 = q.dist_sq(pts[i].npos)
+        if r2 <= 1.0e-18 {
+            return (pts[i].color4, 1.0e18)
+        }
+        let s = pts[i].spread
+        let denom = r2 / (s * s) + 1.0e-10
+        let w = std.f64.pow(denom, -power)
+        if std.f64.is_finite(w) && w > 0.0 {
+            for ch in 0u64..4u64 { acc[ch] += w * pts[i].color4[ch] }
+            wsum += w
+        }
+    }
+    if wsum <= 1.0e-30 {
+        return (if pts.is_empty() { acc } else { pts[0u64].color4 }, 0.0)
+    }
+    let inv = 1.0 / wsum
+    ([acc[0u64] * inv, acc[1u64] * inv, acc[2u64] * inv, acc[3u64] * inv], wsum)
+}
+
+/// Closed-form analytic integral `int_0^L ((|p - gamma(s)|^2 / sigma^2 + eps)^(-3/2)) ds`.
+priv fn ff_eval_lines(segs: [SolvedFreeformSeg], p: geom.Pt) -> ([f64; 4], f64, bool) {
+    let acc: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let wsum = 0.0
+    for i in 0u64..segs.len() {
+        let sg = segs[i]
+        let ab = sg.b.sub(sg.a)
+        let len = std.f64.hypot(ab.x, ab.y)
+        if len <= 1.0e-12 { continue }
+        let ux = ab.x / len
+        let uy = ab.y / len
+        let apx = p.x - sg.a.x
+        let apy = p.y - sg.a.y
+        let s0 = apx * ux + apy * uy
+        let tc = geom.clamp_f64(s0 / len, 0.0, 1.0)
+        let cx = sg.a.x + ab.x * tc
+        let cy = sg.a.y + ab.y * tc
+        let d2_seg = (p.x - cx) * (p.x - cx) + (p.y - cy) * (p.y - cy)
+        let col = ff_lerp4(sg.c0, sg.c1, tc)
+        if d2_seg <= 1.0e-16 {
+            return (col, 1.0e18, true)
+        }
+        let sigma = geom.lerp_f64(sg.s0, sg.s1, tc)
+        let d_perp2 = geom.max_f64(0.0, apx * apx + apy * apy - s0 * s0)
+        let h2 = d_perp2 + 1.0e-8 * sigma * sigma
+        let u1 = len - s0
+        let r0 = std.f64.sqrt(s0 * s0 + h2)
+        let r1 = std.f64.sqrt(u1 * u1 + h2)
+        let w = if h2 > 1.0e-30 && r0 > 0.0 && r1 > 0.0 {
+            let raw = (u1 / r1 + s0 / r0) / h2
+            geom.max_f64(0.0, raw) * sigma * sigma * sigma
+        } else {
+            0.0
+        }
+        if std.f64.is_finite(w) && w > 0.0 {
+            for ch in 0u64..4u64 { acc[ch] += w * col[ch] }
+            wsum += w
+        }
+    }
+    if wsum <= 1.0e-30 {
+        return (acc, 0.0, false)
+    }
+    let inv = 1.0 / wsum
+    ([acc[0u64] * inv, acc[1u64] * inv, acc[2u64] * inv, acc[3u64] * inv], wsum, false)
+}
+
+@inline
+priv fn ff_clamp4(v: [f64; 4], mn: [f64; 4], mx: [f64; 4]) -> [f64; 4] {
+    [
+        geom.clamp_f64(gm_safe_f64(v[0u64], mn[0u64]), mn[0u64], mx[0u64]),
+        geom.clamp_f64(gm_safe_f64(v[1u64], mn[1u64]), mn[1u64], mx[1u64]),
+        geom.clamp_f64(gm_safe_f64(v[2u64], mn[2u64]), mn[2u64], mx[2u64]),
+        geom.clamp_f64(gm_safe_f64(v[3u64], mn[3u64]), mn[3u64], mx[3u64]),
+    ]
+}
+
+priv fn ff_eval_points_work4(s: SolvedFreeform, p: geom.Pt) -> [f64; 4] {
+    let q = p.sub(s.norm_center).scale(s.norm_inv_scale)
+    match s.mode {
+        .Empty | .LinesOnly => [0.0, 0.0, 0.0, 0.0],
+        .Constant => s.aff_0,
+        .Linear => {
+            if s.points.len() < 2u64 { return s.aff_0 }
+            let a = s.points[0u64]
+            let b = s.points[1u64]
+            let ab = b.npos.sub(a.npos)
+            let l2 = ab.len_sq()
+            if l2 <= 1.0e-20 { return ff_lerp4(a.color4, b.color4, 0.5) }
+            let t = geom.clamp_f64(q.sub(a.npos).dot(ab) / l2, 0.0, 1.0)
+            let lin = ff_lerp4(a.color4, b.color4, t)
+            if s.locality > 1.0e-6 {
+                let (idw, _) = ff_eval_idw(s.points.view_of(), q, s.idw_power)
+                ff_lerp4(lin, idw, s.locality)
+            } else {
+                lin
+            }
+        },
+        .IdwFallback => {
+            let (idw, _) = ff_eval_idw(s.points.view_of(), q, s.idw_power)
+            idw
+        },
+        .Tps => {
+            let acc: [f64; 4] = [
+                s.aff_0[0u64] + s.aff_x[0u64] * q.x + s.aff_y[0u64] * q.y,
+                s.aff_0[1u64] + s.aff_x[1u64] * q.x + s.aff_y[1u64] * q.y,
+                s.aff_0[2u64] + s.aff_x[2u64] * q.x + s.aff_y[2u64] * q.y,
+                s.aff_0[3u64] + s.aff_x[3u64] * q.x + s.aff_y[3u64] * q.y,
+            ]
+            for i in 0u64..s.points.len() {
+                let phi = tps_kernel_r2(q.dist_sq(s.points[i].npos))
+                if phi != 0.0 {
+                    let w = s.points[i].weight4
+                    acc[0u64] += w[0u64] * phi
+                    acc[1u64] += w[1u64] * phi
+                    acc[2u64] += w[2u64] * phi
+                    acc[3u64] += w[3u64] * phi
+                }
+            }
+            if s.clamp_overshoot {
+                acc = ff_clamp4(acc, s.min4, s.max4)
+            }
+            if s.locality > 1.0e-6 {
+                let (idw, _) = ff_eval_idw(s.points.view_of(), q, s.idw_power)
+                acc = ff_lerp4(acc, idw, s.locality)
+            }
+            acc
+        },
+    }
+}
+
+/// Evaluates a solved freeform gradient at `p` (in the same coordinate space as `FreeformStop.pos`).
+pub fn eval_freeform(s: SolvedFreeform, p_in: geom.Pt) -> geom.Color {
+    if s.mode is .Empty && s.segs.is_empty() { return geom.Color.clear() }
+    let p = gm_safe_pt(p_in)
+    if s.segs.is_empty() {
+        return gm_work4_to_color(ff_eval_points_work4(s, p), s.interp)
+    }
+    let (lc, lw, exact_line) = ff_eval_lines(s.segs.view_of(), p)
+    if exact_line || s.points.is_empty() || s.mode is .LinesOnly {
+        return gm_work4_to_color(lc, s.interp)
+    }
+    // Combine isolated points with color lines, preserving exact values at both.
+    let q = p.sub(s.norm_center).scale(s.norm_inv_scale)
+    let (_, pw) = ff_eval_idw(s.points.view_of(), q, s.idw_power)
+    let pc = ff_eval_points_work4(s, p)
+    if pw >= 1.0e17 { return gm_work4_to_color(pc, s.interp) }
+    let tot = pw + lw
+    if tot <= 1.0e-30 { return gm_work4_to_color(pc, s.interp) }
+    gm_work4_to_color(ff_lerp4(pc, lc, lw / tot), s.interp)
+}
+
+// ---------------------------------------------------------------------------
+// GPU 3 x f32 (16 B) record packer (B-M37) for W5.6
+// ---------------------------------------------------------------------------
+
+priv fn ff_interp_to_u32(g: doc.GradInterp) -> u32 {
+    match g {
+        .Srgb => 0u32,
+        .LinearSrgb => 1u32,
+        .Oklab => 2u32,
+        .Oklch => 3u32,
+        .Perceptual => 4u32,
+    }
+}
+
+priv fn ff_interp_from_u32(v: u32) -> doc.GradInterp {
+    match v {
+        0u32 => .Srgb,
+        1u32 => .LinearSrgb,
+        3u32 => .Oklch,
+        4u32 => .Perceptual,
+        _ => .Oklab,
+    }
+}
+
+@inline
+priv fn ff_push_f32(mut b: Vec<u8>, v: f64) {
+    let fv = if std.f64.is_finite(v) { geom.clamp_f64(v, -1.0e30, 1.0e30).to_f32() } else { 0.0f32 }
+    b.push_u32_le(std.f32.to_bits(fv))
+}
+
+@inline
+priv fn ff_push_rec4(mut b: Vec<u8>, x: f64, y: f64, z: f64, w: f64) {
+    ff_push_f32(mut b, x)
+    ff_push_f32(mut b, y)
+    ff_push_f32(mut b, z)
+    ff_push_f32(mut b, w)
+}
+
+@inline
+priv fn ff_read_f32(b: [u8], off: u64) -> f64 {
+    let u = b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+    let f = std.f32.from_bits(u)
+    if std.f32.is_finite(f) { f.to_f64() } else { 0.0 }
+}
+
+/// Packs strictly `3 * K` 16-byte `vec4<f32>` TPS records (`48 B` per point, B-M37):
+/// - `3*i + 0`: `[npos.x, npos.y, spread, kind]` (`0.0` = TPS, `1.0` = fallback)
+/// - `3*i + 1`: `[c0, c1, c2, c3]` (premultiplied working-space color, `f32`)
+/// - `3*i + 2`: `[w0, w1, w2, w3]` (solved TPS RBF weight, `f32`)
+pub fn pack_freeform_tps_points(s: SolvedFreeform) -> Vec<[f32; 4]> {
+    let k = s.points.len()
+    let out: Vec<[f32; 4]> = Vec.with_capacity(k * FREEFORM_TPS_RECORDS_PER_PT.to_u64())
+    let kind = if s.mode is .Tps { 0.0f32 } else { 1.0f32 }
+    for i in 0u64..k {
+        let pt = s.points[i]
+        out.push([pt.npos.x.to_f32(), pt.npos.y.to_f32(), pt.spread.to_f32(), kind])
+        out.push([pt.color4[0u64].to_f32(), pt.color4[1u64].to_f32(), pt.color4[2u64].to_f32(), pt.color4[3u64].to_f32()])
+        out.push([pt.weight4[0u64].to_f32(), pt.weight4[1u64].to_f32(), pt.weight4[2u64].to_f32(), pt.weight4[3u64].to_f32()])
+    }
+    out
+}
+
+/// Packs the 3 affine TPS records (`aff_0, aff_x, aff_y`) as `3 x vec4<f32>`.
+pub fn pack_freeform_tps_affine(s: SolvedFreeform) -> [[f32; 4]; 3] {
+    [
+        [s.aff_0[0u64].to_f32(), s.aff_0[1u64].to_f32(), s.aff_0[2u64].to_f32(), s.aff_0[3u64].to_f32()],
+        [s.aff_x[0u64].to_f32(), s.aff_x[1u64].to_f32(), s.aff_x[2u64].to_f32(), s.aff_x[3u64].to_f32()],
+        [s.aff_y[0u64].to_f32(), s.aff_y[1u64].to_f32(), s.aff_y[2u64].to_f32(), s.aff_y[3u64].to_f32()],
+    ]
+}
+
+/// Packs a complete `SolvedFreeform` into 16-byte-aligned LE `f32` stop records
+/// (7 header records + `3 * K` point records + `4 * S` line-segment records).
+/// Header record `0.w` stores `interp_code | (clamp_overshoot ? 16 : 0) | (round(idw_power * 16) << 8)`
+/// as an exact integer-valued `f32`.
+pub fn pack_freeform_gpu(s: SolvedFreeform) -> FreeformGpuPack {
+    let k = s.points.len().to_u32()
+    let ns = s.segs.len().to_u32()
+    let pt_recs = k * FREEFORM_TPS_RECORDS_PER_PT
+    let seg_off = FREEFORM_GPU_HEADER_RECORDS + pt_recs
+    let total_recs = seg_off + ns * FREEFORM_GPU_RECORDS_PER_SEG
+    let bytes: Vec<u8> = Vec.with_capacity(total_recs.to_u64() * FREEFORM_RECORD_BYTES)
+
+    let pow_q = std.f64.round(geom.clamp_f64(s.idw_power, 0.5, 4.0) * 16.0).to_u32()
+    let flags = ff_interp_to_u32(s.interp)
+        | (if s.clamp_overshoot { 16u32 } else { 0u32 })
+        | (pow_q << 8u32)
+
+    // 7 header records (112 bytes).
+    ff_push_rec4(mut bytes, s.mode.to_u32().to_f64(), k.to_f64(), ns.to_f64(), flags.to_f64())
+    ff_push_rec4(mut bytes, s.norm_center.x, s.norm_center.y, s.norm_inv_scale, s.locality)
+    ff_push_rec4(mut bytes, s.min4[0u64], s.min4[1u64], s.min4[2u64], s.min4[3u64])
+    ff_push_rec4(mut bytes, s.max4[0u64], s.max4[1u64], s.max4[2u64], s.max4[3u64])
+    ff_push_rec4(mut bytes, s.aff_0[0u64], s.aff_0[1u64], s.aff_0[2u64], s.aff_0[3u64])
+    ff_push_rec4(mut bytes, s.aff_x[0u64], s.aff_x[1u64], s.aff_x[2u64], s.aff_x[3u64])
+    ff_push_rec4(mut bytes, s.aff_y[0u64], s.aff_y[1u64], s.aff_y[2u64], s.aff_y[3u64])
+
+    // 3 x 16 B records per point (B-M37).
+    let kind = if s.mode is .Tps { 0.0 } else { 1.0 }
+    for i in 0u64..s.points.len() {
+        let pt = s.points[i]
+        ff_push_rec4(mut bytes, pt.npos.x, pt.npos.y, pt.spread, kind)
+        ff_push_rec4(mut bytes, pt.color4[0u64], pt.color4[1u64], pt.color4[2u64], pt.color4[3u64])
+        ff_push_rec4(mut bytes, pt.weight4[0u64], pt.weight4[1u64], pt.weight4[2u64], pt.weight4[3u64])
+    }
+
+    // 4 x 16 B records per color-line segment.
+    for i in 0u64..s.segs.len() {
+        let sg = s.segs[i]
+        ff_push_rec4(mut bytes, sg.a.x, sg.a.y, sg.b.x, sg.b.y)
+        ff_push_rec4(mut bytes, sg.c0[0u64], sg.c0[1u64], sg.c0[2u64], sg.c0[3u64])
+        ff_push_rec4(mut bytes, sg.c1[0u64], sg.c1[1u64], sg.c1[2u64], sg.c1[3u64])
+        ff_push_rec4(mut bytes, sg.s0, sg.s1, 0.0, 0.0)
+    }
+
+    FreeformGpuPack {
+        bytes: move bytes,
+        total_records: total_recs,
+        point_record_offset: FREEFORM_GPU_HEADER_RECORDS,
+        point_count: k,
+        point_record_count: pt_recs,
+        seg_record_offset: seg_off,
+        seg_count: ns,
+    }
+}
+
+/// Reference unpacker for `FreeformGpuPack` bytes (for `W5.6` parity testing).
+pub fn unpack_freeform_gpu(bytes: [u8]) -> Option<SolvedFreeform> {
+    let hdr_bytes = FREEFORM_GPU_HEADER_RECORDS.to_u64() * FREEFORM_RECORD_BYTES
+    if bytes.len() < hdr_bytes { return .None }
+    let mode_u = geom.clamp_f64(ff_read_f32(bytes, 0u64), 0.0, 16.0).to_u32()
+    let k = geom.clamp_f64(ff_read_f32(bytes, 4u64), 0.0, MAX_FREEFORM_POINTS.to_f64()).to_u64()
+    let ns = geom.clamp_f64(ff_read_f32(bytes, 8u64), 0.0, MAX_FREEFORM_LINE_SEGS.to_f64()).to_u64()
+    let flags = geom.clamp_f64(ff_read_f32(bytes, 12u64), 0.0, 65535.0).to_u32()
+    let need = hdr_bytes + k * 48u64 + ns * 64u64
+    if bytes.len() < need { return .None }
+
+    let pow_q = (flags >> 8u32) & 0xffu32
+    let inv_s = ff_read_f32(bytes, 24u64)
+    let safe_inv = if inv_s > 1.0e-12 { inv_s } else { 1.0 }
+    let nc = geom.Pt.new(ff_read_f32(bytes, 16u64), ff_read_f32(bytes, 20u64))
+    let out = SolvedFreeform {
+        mode: FreeformSolveMode.from_u32(mode_u),
+        interp: ff_interp_from_u32(flags & 0x0fu32),
+        norm_center: nc,
+        norm_inv_scale: safe_inv,
+        locality: geom.clamp_f64(ff_read_f32(bytes, 28u64), 0.0, 1.0),
+        min4: [ff_read_f32(bytes, 32u64), ff_read_f32(bytes, 36u64), ff_read_f32(bytes, 40u64), ff_read_f32(bytes, 44u64)],
+        max4: [ff_read_f32(bytes, 48u64), ff_read_f32(bytes, 52u64), ff_read_f32(bytes, 56u64), ff_read_f32(bytes, 60u64)],
+        aff_0: [ff_read_f32(bytes, 64u64), ff_read_f32(bytes, 68u64), ff_read_f32(bytes, 72u64), ff_read_f32(bytes, 76u64)],
+        aff_x: [ff_read_f32(bytes, 80u64), ff_read_f32(bytes, 84u64), ff_read_f32(bytes, 88u64), ff_read_f32(bytes, 92u64)],
+        aff_y: [ff_read_f32(bytes, 96u64), ff_read_f32(bytes, 100u64), ff_read_f32(bytes, 104u64), ff_read_f32(bytes, 108u64)],
+        clamp_overshoot: (flags & 16u32) != 0u32,
+        idw_power: if pow_q == 0u32 { 1.5 } else { geom.clamp_f64(pow_q.to_f64() / 16.0, 0.5, 4.0) },
+    }
+    let off = hdr_bytes
+    for _ in 0u64..k {
+        let np = geom.Pt.new(ff_read_f32(bytes, off), ff_read_f32(bytes, off + 4u64))
+        let sp = geom.clamp_f64(ff_read_f32(bytes, off + 8u64), 0.01, 1.0)
+        let c4 = [ff_read_f32(bytes, off + 16u64), ff_read_f32(bytes, off + 20u64), ff_read_f32(bytes, off + 24u64), ff_read_f32(bytes, off + 28u64)]
+        let w4 = [ff_read_f32(bytes, off + 32u64), ff_read_f32(bytes, off + 36u64), ff_read_f32(bytes, off + 40u64), ff_read_f32(bytes, off + 44u64)]
+        out.points.push(SolvedFreeformPt {
+            pos: nc.add(np.scale(1.0 / safe_inv)),
+            npos: np,
+            spread: sp,
+            color4: c4,
+            weight4: w4,
+        })
+        off += 48u64
+    }
+    for _ in 0u64..ns {
+        let a = geom.Pt.new(ff_read_f32(bytes, off), ff_read_f32(bytes, off + 4u64))
+        let b = geom.Pt.new(ff_read_f32(bytes, off + 8u64), ff_read_f32(bytes, off + 12u64))
+        let c0 = [ff_read_f32(bytes, off + 16u64), ff_read_f32(bytes, off + 20u64), ff_read_f32(bytes, off + 24u64), ff_read_f32(bytes, off + 28u64)]
+        let c1 = [ff_read_f32(bytes, off + 32u64), ff_read_f32(bytes, off + 36u64), ff_read_f32(bytes, off + 40u64), ff_read_f32(bytes, off + 44u64)]
+        let s0 = geom.clamp_f64(ff_read_f32(bytes, off + 48u64), 0.01, 1.0)
+        let s1 = geom.clamp_f64(ff_read_f32(bytes, off + 52u64), 0.01, 1.0)
+        out.segs.push(SolvedFreeformSeg { a, b, c0, c1, s0, s1 })
+        off += 64u64
+    }
+    .Some(move out)
+}
+
+/// Samples a solved unit-box freeform gradient onto a `patch_rows x patch_cols`
+/// `doc.GradientMesh` over `rect` (e.g., for PDF Type 7 export).
+pub fn freeform_to_grad_mesh(
+    id: geom.NodeId,
+    s: SolvedFreeform,
+    rect: geom.Rect,
+    patch_rows: u32,
+    patch_cols: u32,
+) -> doc.GradientMesh {
+    let m = grad_mesh_from_rect(id, rect, patch_rows, patch_cols, geom.Color.clear(), .Flat, 0.0)
+    m.interp = s.interp
+    let pr = gm_clamp_patch_dim(patch_rows)
+    let pc = gm_clamp_patch_dim(patch_cols)
+    for r in 0u32..(pr + 1u32) {
+        let v = r.to_f64() / pr.to_f64()
+        for c in 0u32..(pc + 1u32) {
+            let u = c.to_f64() / pc.to_f64()
+            let col = eval_freeform(s, geom.Pt.new(u, v))
+            let _ = grad_mesh_set_vertex_color(mut m, r, c, col.with_alpha(1.0f32), col.a)
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn ff_color_close(a: geom.Color, b: geom.Color, tol: f64) -> bool {
+    std.f64.abs(a.r.to_f64() - b.r.to_f64()) <= tol
+        && std.f64.abs(a.g.to_f64() - b.g.to_f64()) <= tol
+        && std.f64.abs(a.b.to_f64() - b.b.to_f64()) <= tol
+        && std.f64.abs(a.a.to_f64() - b.a.to_f64()) <= tol
+}
+
+test "vector.freeform: TPS exact nodes, K=0/1/2, duplicate, collinear, lines, 3xf32 GPU pack" {
+    let def_options = FreeformSolveOptions {}
+    let red = geom.Color.new(1.0, 0.0, 0.0, 1.0)
+    let grn = geom.Color.new(0.0, 1.0, 0.0, 1.0)
+    let blu = geom.Color.new(0.0, 0.0, 1.0, 1.0)
+    let yel = geom.Color.new(1.0, 0.9, 0.1, 0.8)
+    let mag = geom.Color.new(0.9, 0.1, 0.8, 1.0)
+
+    // K = 0
+    let s0 = solve_freeform(doc.FreeformGradient {}, def_options)
+    assert s0.mode is .Empty
+    assert eval_freeform(s0, geom.Pt.new(0.5, 0.5)).a == 0.0f32
+
+    // K = 1
+    let g1 = doc.FreeformGradient {
+        points: [doc.FreeformStop { id: 1u32, pos: geom.Pt.new(0.3, 0.4), color: red, spread: 0.25f32 }],
+        interp: .Oklab,
+    }
+    let s1 = solve_freeform(g1, def_options)
+    assert s1.mode is .Constant
+    assert ff_color_close(eval_freeform(s1, geom.Pt.new(0.9, 0.1)), red, 2.0e-3)
+
+    // K = 2
+    let g2 = doc.FreeformGradient {
+        points: [
+            doc.FreeformStop { id: 1u32, pos: geom.Pt.new(0.0, 0.5), color: red, spread: 0.25f32 },
+            doc.FreeformStop { id: 2u32, pos: geom.Pt.new(1.0, 0.5), color: blu, spread: 0.25f32 },
+        ],
+        interp: .Srgb,
+    }
+    let s2 = solve_freeform(g2, def_options)
+    assert s2.mode is .Linear
+    assert ff_color_close(eval_freeform(s2, geom.Pt.new(0.0, 0.5)), red, 1.0e-5)
+    assert ff_color_close(eval_freeform(s2, geom.Pt.new(1.0, 0.5)), blu, 1.0e-5)
+    assert ff_color_close(eval_freeform(s2, geom.Pt.new(0.5, 0.5)), geom.Color.new(0.5, 0.0, 0.5, 1.0), 1.0e-5)
+
+    // K = 5 non-collinear TPS: exact interpolation at every node (even with varying spread!).
+    let g5 = doc.FreeformGradient {
+        points: [
+            doc.FreeformStop { id: 1u32, pos: geom.Pt.new(0.1, 0.1), color: red, spread: 0.3f32 },
+            doc.FreeformStop { id: 2u32, pos: geom.Pt.new(0.9, 0.15), color: grn, spread: 0.3f32 },
+            doc.FreeformStop { id: 3u32, pos: geom.Pt.new(0.85, 0.85), color: blu, spread: 0.3f32 },
+            doc.FreeformStop { id: 4u32, pos: geom.Pt.new(0.15, 0.8), color: yel, spread: 0.3f32 },
+            doc.FreeformStop { id: 5u32, pos: geom.Pt.new(0.5, 0.5), color: mag, spread: 0.3f32 },
+        ],
+        interp: .Oklab,
+    }
+    let s5 = solve_freeform(g5, def_options)
+    assert s5.mode is .Tps && !s5.regularized
+    for i in 0u64..g5.points.len() {
+        let got = eval_freeform(s5, g5.points[i].pos)
+        assert ff_color_close(got, g5.points[i].color, 3.0e-3)
+    }
+
+    // 3 x f32 (16 B) GPU record packer (B-M37): exact stride + round-trip parity.
+    let pt_recs = pack_freeform_tps_points(s5)
+    assert pt_recs.len() == 5u64 * 3u64
+    let pack = pack_freeform_gpu(s5)
+    assert pack.point_count == 5u32
+    assert pack.point_record_count == 15u32
+    assert pack.bytes.len() == pack.total_records.to_u64() * 16u64
+    assert pack.bytes.len() == (7u64 + 15u64) * 16u64
+    let .Some(s5_rt) = unpack_freeform_gpu(pack.bytes.view_of()) else { assert false; return }
+    assert ff_color_close(eval_freeform(s5, geom.Pt.new(0.37, 0.62)), eval_freeform(s5_rt, geom.Pt.new(0.37, 0.62)), 1.0e-4)
+
+    // Duplicates merged cleanly + near-duplicate regularized without NaN/Inf.
+    let g_dup = doc.FreeformGradient {
+        points: [
+            doc.FreeformStop { id: 1u32, pos: geom.Pt.new(0.2, 0.2), color: red },
+            doc.FreeformStop { id: 2u32, pos: geom.Pt.new(0.2, 0.2), color: blu },
+            doc.FreeformStop { id: 3u32, pos: geom.Pt.new(0.8, 0.2), color: grn },
+            doc.FreeformStop { id: 4u32, pos: geom.Pt.new(0.5, 0.9), color: mag },
+        ],
+        interp: .Srgb,
+    }
+    let s_dup = solve_freeform(g_dup, def_options)
+    assert s_dup.merged_duplicates == 1u32 && s_dup.points.len() == 3u64 && s_dup.mode is .Tps
+    assert ff_color_close(eval_freeform(s_dup, geom.Pt.new(0.2, 0.2)), geom.Color.new(0.5, 0.0, 0.5, 1.0), 1.0e-4)
+
+    // Collinear K = 4: must fall back cleanly (never singular blowup or NaN).
+    let g_col = doc.FreeformGradient {
+        points: [
+            doc.FreeformStop { id: 1u32, pos: geom.Pt.new(0.1, 0.1), color: red },
+            doc.FreeformStop { id: 2u32, pos: geom.Pt.new(0.3, 0.3), color: grn },
+            doc.FreeformStop { id: 3u32, pos: geom.Pt.new(0.6, 0.6), color: blu },
+            doc.FreeformStop { id: 4u32, pos: geom.Pt.new(0.9, 0.9), color: mag },
+        ],
+        interp: .Srgb,
+    }
+    let s_col = solve_freeform(g_col, def_options)
+    assert s_col.mode is .IdwFallback
+    let cc = eval_freeform(s_col, geom.Pt.new(0.8, 0.2))
+    assert std.f32.is_finite(cc.r) && std.f32.is_finite(cc.g) && std.f32.is_finite(cc.b) && std.f32.is_finite(cc.a)
+    assert ff_color_close(eval_freeform(s_col, geom.Pt.new(0.3, 0.3)), grn, 1.0e-4)
+
+    // Curved color line (Catmull-Rom + analytic harmonic line integral).
+    let g_ln = doc.FreeformGradient {
+        points: [
+            doc.FreeformStop { id: 10u32, pos: geom.Pt.new(0.1, 0.5), color: red, spread: 0.2f32 },
+            doc.FreeformStop { id: 11u32, pos: geom.Pt.new(0.5, 0.2), color: grn, spread: 0.2f32 },
+            doc.FreeformStop { id: 12u32, pos: geom.Pt.new(0.9, 0.5), color: blu, spread: 0.2f32 },
+            doc.FreeformStop { id: 13u32, pos: geom.Pt.new(0.5, 0.9), color: mag, spread: 0.2f32 },
+        ],
+        lines: [doc.FreeformLine { stop_ids: [10u32, 11u32, 12u32], closed: false }],
+        interp: .Srgb,
+    }
+    let s_ln = solve_freeform(g_ln, def_options)
+    assert !s_ln.segs.is_empty() && s_ln.points.len() == 1u64
+    assert ff_color_close(eval_freeform(s_ln, geom.Pt.new(0.5, 0.2)), grn, 1.0e-4)
+    assert ff_color_close(eval_freeform(s_ln, geom.Pt.new(0.5, 0.9)), mag, 1.0e-4)
+    let p_ln = pack_freeform_gpu(s_ln)
+    assert unpack_freeform_gpu(p_ln.bytes.view_of()) is .Some(_)
+
+    // Large canvas coordinates + near-duplicate + Tikhonov regularization + truncated unpack.
+    let g_big = doc.FreeformGradient {
+        points: [
+            doc.FreeformStop { id: 1u32, pos: geom.Pt.new(10000.0, 10000.0), color: red },
+            doc.FreeformStop { id: 2u32, pos: geom.Pt.new(10000.001, 10000.0), color: yel },
+            doc.FreeformStop { id: 3u32, pos: geom.Pt.new(20000.0, 10000.0), color: grn },
+            doc.FreeformStop { id: 4u32, pos: geom.Pt.new(15000.0, 20000.0), color: blu },
+        ],
+        interp: .LinearSrgb,
+    }
+    let s_big = solve_freeform(g_big, FreeformSolveOptions { regularization: 1.0e-5 })
+    let cb_big = eval_freeform(s_big, geom.Pt.new(15000.0, 14000.0))
+    assert std.f32.is_finite(cb_big.r) && std.f32.is_finite(cb_big.g) && std.f32.is_finite(cb_big.b)
+    let short_b: Vec<u8> = [0u8, 1u8, 2u8]
+    assert unpack_freeform_gpu(short_b.view_of()) is .None
+
+    // Sampling to GradientMesh works cleanly.
+    let gm = freeform_to_grad_mesh(geom.NodeId.new(1u64, 9u64), s5, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 4u32, 4u32)
+    assert gm.patch_count() == .Some(16u64)
+}

@@ -362,3 +362,19 @@ uint32_t bd_os_disk_free(const uint8_t *path, size_t n, uint64_t *free_out, uint
     if (total_out) *total_out = mul_sat_u64((uint64_t)st.f_blocks, unit);
     return 1u;
 }
+
+// pkg/ui/linux exposes no native X11 Window or Wayland wl_surface handle, and
+// Wayland forbids embedding or positioning a foreign GTK widget inside another
+// surface. Returning 0 selects HostServices's host-owned fallback buffer, which
+// captures EV_TEXT/EV_COMMIT/EV_KEY directly in the shared password field
+// without entering editor App state, Msg, undo, logs, or the document, and
+// wipes bytes with volatile_zero on take, cancel, and shutdown.
+uint32_t bd_os_secret_sync(uint64_t ui_host, uint32_t req_id, float x, float y, float w, float h, uint32_t flags) {
+    (void)ui_host; (void)req_id; (void)x; (void)y; (void)w; (void)h; (void)flags;
+    return 0u;
+}
+
+int32_t bd_os_secret_take(uint32_t req_id, uint8_t *out, size_t cap) {
+    (void)req_id; (void)out; (void)cap;
+    return -1;
+}

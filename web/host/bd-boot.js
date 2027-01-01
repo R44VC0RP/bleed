@@ -310,6 +310,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
 
   function afterApply() {
     refreshRefs();
+    syncSecretField();
     // notify() can apply a complete patch inside withWasm. Coalesce its layout reads
     // until the host can call bd_resize again, retaining any explicit stage.sync.
     if (!inWasm) syncResize(needStageSync);
@@ -417,7 +418,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (!destroyed && !app?.retired) sendExt({ op: "file.err", msg });
   }
 
-  const WORKER_ROUTED_EXT_RE = /\.(?:psd|psb|tif|tiff|exr|hdr|abr|pat|asl|grd|aco|act|acv|alv|ahu|blw|cha|asv|axt|atn|csh|shc|cube|3dl|look|gpl|ase|acb|icc|icm|dng|cr2|cr3|nef|nrw|arw|srf|sr2|raf|orf|ori|rw2|pef|srw|3fr|fff|iiq|rwl|dcr|kdc|erf|mef|mos|mrw|x3f|heic|heif|xmp)$/i;
+  const WORKER_ROUTED_EXT_RE = /\.(?:psd|psb|pdf|ai|ait|eps|epsf|ps|dxf|svgz|tif|tiff|exr|hdr|abr|pat|asl|grd|aco|act|acv|alv|ahu|blw|cha|asv|axt|atn|csh|shc|cube|3dl|look|gpl|ase|acb|icc|icm|dng|cr2|cr3|nef|nrw|arw|srf|sr2|raf|orf|ori|rw2|pef|srw|3fr|fff|iiq|rwl|dcr|kdc|erf|mef|mos|mrw|x3f|heic|heif|xmp)$/i;
 
   // Routes 16-bit PNG, CMYK/YCCK JPEG (4-component SOF), and confirmed gain-map UltraHDR JPEG
   // (hdrgm: / ISO 21496 / jhgm — NOT bare MPF, which ordinary camera/phone JPEGs carry)
@@ -627,6 +628,95 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   };
   const secrets = new Map();
   let nextSecretId = 1;
+  let activeSecretReqId = 0;
+  let boundSecretEl = null;
+  let boundSecretHasInput = false;
+  const replySecret = (reqId, status, sid) => sendBin(packTag(24, 9, (d) => {
+    d.setUint32(1, reqId >>> 0, true); d.setUint8(5, status & 0xff); d.setUint32(6, sid >>> 0, true);
+  }));
+  const wipeSecretId = (sid) => {
+    const k = sid >>> 0;
+    if (!k) return;
+    const b = secrets.get(k);
+    if (b) { b.fill(0); secrets.delete(k); }
+  };
+  const captureSecretField = (reqId) => {
+    const rid = (reqId || activeSecretReqId) >>> 0;
+    if (!rid) return;
+    const inp = doc.getElementById?.("bd-pdf-secret");
+    if (!inp || (inp.dataset?.req && (Number(inp.dataset.req) >>> 0) !== rid)) {
+      replySecret(rid, FILE_STATUS.CANCELLED, 0);
+      return;
+    }
+    const val = typeof inp.value === "string" ? inp.value : "";
+    inp.value = "";
+    boundSecretHasInput = false;
+    if (!val || destroyed) {
+      sendExt({ op: "secret.input", reqId: rid, hasInput: false });
+      replySecret(rid, FILE_STATUS.BAD_FD, 0);
+      return;
+    }
+    const bytes = te.encode(val);
+    if (bytes.byteLength > 4096) {
+      bytes.fill(0);
+      sendExt({ op: "secret.input", reqId: rid, hasInput: false });
+      replySecret(rid, FILE_STATUS.TOO_LARGE, 0);
+      return;
+    }
+    const sid = nextSecretId; nextSecretId = (nextSecretId + 1) >>> 0 || 1;
+    secrets.set(sid, bytes);
+    if (activeSecretReqId === rid) activeSecretReqId = 0;
+    replySecret(rid, FILE_STATUS.OK, sid);
+  };
+  const syncSecretField = () => {
+    if (destroyed) return;
+    const inp = doc.getElementById?.("bd-pdf-secret") || null;
+    if (boundSecretEl && boundSecretEl !== inp) {
+      try { boundSecretEl.value = ""; } catch {}
+      boundSecretEl = null;
+      boundSecretHasInput = false;
+    }
+    if (!inp || !activeSecretReqId) return;
+    const elReq = Number(inp.dataset?.req || 0) >>> 0;
+    if (elReq !== activeSecretReqId || boundSecretEl === inp) return;
+    boundSecretEl = inp;
+    boundSecretHasInput = Boolean(inp.value && inp.value.length > 0);
+    inp.addEventListener("input", () => {
+      if (destroyed || boundSecretEl !== inp) return;
+      const has = Boolean(inp.value && inp.value.length > 0);
+      if (has !== boundSecretHasInput) {
+        boundSecretHasInput = has;
+        sendExt({ op: "secret.input", reqId: elReq, hasInput: has });
+      }
+    });
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        inp.value = "";
+        boundSecretHasInput = false;
+        if (activeSecretReqId === elReq) activeSecretReqId = 0;
+        replySecret(elReq, FILE_STATUS.CANCELLED, 0);
+      } else if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (inp.value && inp.value.length > 0) captureSecretField(elReq);
+      }
+    });
+    if (boundSecretHasInput) sendExt({ op: "secret.input", reqId: elReq, hasInput: true });
+    queueMicrotask(() => { if (inp.isConnected && !inp.disabled && doc.activeElement !== inp) { try { inp.focus(); } catch {} } });
+  };
+  const FONT_BYTES_HOSTS = new Set([
+    "cdn.jsdelivr.net", "fonts.bunny.net", "fonts.gstatic.com", "cdn.fontshare.com", "fontlibrary.org",
+  ]);
+  const isAllowedFontBytesUrl = (raw) => {
+    if (typeof raw !== "string" || !raw || raw.includes("#") || raw.includes("..") || raw.includes("\\")) return false;
+    if (raw.startsWith("/fonts/") && !raw.startsWith("//")) return /\.(?:woff2|woff|ttf|otf)$/i.test(raw);
+    try {
+      const u = new URL(raw);
+      return u.protocol === "https:" && !u.username && !u.password && !u.port && FONT_BYTES_HOSTS.has(u.hostname);
+    } catch { return false; }
+  };
   let scratch = null, workerPool = null, catalogShim = null, catalogShimP = null;
   const iccInflight = new Set();
   const catalogJobs = new Set();
@@ -1103,9 +1193,28 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       }
       const pool = getWorkerPool();
       if (!pool) return;
+      let secFrame = null;
+      if (req.modId === 3 && (req.op === 0x00030401 || req.op === 0x00030402) && req.payload && req.payload.byteLength >= 21) {
+        const pdv = new DataView(req.payload.buffer, req.payload.byteOffset, req.payload.byteLength);
+        if (pdv.getUint16(0, true) === 0x3557 && req.payload[2] === 1 && req.payload[3] === 0x31) {
+          const sid = pdv.getUint32(17, true);
+          if (sid !== 0 && secrets.has(sid)) {
+            const rawSec = secrets.get(sid);
+            secrets.delete(sid);
+            if (rawSec.byteLength <= 4096) {
+              secFrame = new Uint8Array(4 + rawSec.byteLength);
+              new DataView(secFrame.buffer).setUint32(0, sid, true);
+              secFrame.set(rawSec, 4);
+            }
+            rawSec.fill(0);
+          }
+        }
+      }
       try {
-        pool.submitRaw(body, (fid) => fileHost.getWorkerDescriptor(fid));
+        const ok = pool.submitRaw(body, (fid) => fileHost.getWorkerDescriptor(fid), secFrame);
+        if (!ok && secFrame && secFrame.byteLength > 0) secFrame.fill(0);
       } catch (err) {
+        if (secFrame && secFrame.byteLength > 0) { try { secFrame.fill(0); } catch {} }
         sendBin(encodeWorkerMsg(req.jobId, HI_WORKER_MSG.ERR, WORKER_STATUS.BAD_ARG, te.encode(String(err?.message || err).slice(0, 240)), true));
       }
       return;
@@ -1215,33 +1324,10 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       if (raw.byteLength < 8) return;
       const reqId = dv.getUint32(1, true), kind = raw[5], llen = dv.getUint16(6, true);
       if (8 + llen > raw.byteLength) return;
-      const reply = (status, sid) => sendBin(packTag(24, 9, (d) => {
-        d.setUint32(1, reqId, true); d.setUint8(5, status & 0xff); d.setUint32(6, sid >>> 0, true);
-      }));
-      if (kind !== 1 || typeof doc.createElement !== "function" || !doc.body) return reply(FILE_STATUS.UNSUPPORTED, 0);
-      const label = rd(8, llen) || "Enter password";
-      const dlg = doc.createElement("dialog");
-      if (typeof dlg.showModal !== "function") return reply(FILE_STATUS.UNSUPPORTED, 0);
-      const form = doc.createElement("form"); form.method = "dialog";
-      const lbl = doc.createElement("label"); lbl.textContent = label;
-      const inp = doc.createElement("input"); inp.type = "password"; inp.autocomplete = "off";
-      const okBtn = doc.createElement("button"); okBtn.type = "submit"; okBtn.value = "ok"; okBtn.textContent = "Unlock";
-      const cancelBtn = doc.createElement("button"); cancelBtn.type = "button"; cancelBtn.textContent = "Cancel";
-      cancelBtn.addEventListener("click", () => dlg.close("cancel"));
-      form.append(lbl, inp, cancelBtn, okBtn);
-      dlg.appendChild(form);
-      dlg.addEventListener("close", () => {
-        const val = dlg.returnValue === "ok" ? inp.value : "";
-        inp.value = "";
-        dlg.remove();
-        if (!val || destroyed) return reply(FILE_STATUS.CANCELLED, 0);
-        const sid = nextSecretId; nextSecretId = (nextSecretId + 1) >>> 0 || 1;
-        secrets.set(sid, te.encode(val));
-        reply(FILE_STATUS.OK, sid);
-      }, { once: true });
-      doc.body.appendChild(dlg);
-      dlg.showModal();
-      inp.focus();
+      if (kind !== 1 || typeof doc.getElementById !== "function") return replySecret(reqId, FILE_STATUS.UNSUPPORTED, 0);
+      activeSecretReqId = reqId >>> 0;
+      syncSecretField();
+      queueMicrotask(syncSecretField);
       return;
     }
   }
@@ -1462,6 +1548,40 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     "font.fetch_css": (m) => void trackFontOp(text.fetchText(m.url).then((css) => sendExt({ op: "font.css", reqId: m.reqId, url: m.url, css }))),
     "font.local": () => text.queryLocalFonts().then((fs) => sendExt({ op: "font.local_list", families: [...new Set(fs.map((f) => f.family).filter(Boolean))] })),
     "fonts.ensure": () => void ensureFonts(),
+    "font.load_bytes": (m) => {
+      const reqId = (m?.reqId || 0) >>> 0;
+      const url = String(m?.url || "");
+      const fail = (err) => { if (!destroyed && !app?.retired) sendExt({ op: "font.bytes_ready", reqId, ok: false, fileId: 0, size: 0, error: String(err || "fetch_failed").slice(0, 120) }); };
+      if (!reqId || !isAllowedFontBytesUrl(url)) return fail("not_allowed");
+      const isBundled = url.startsWith("/fonts/");
+      void (async () => {
+        try {
+          const res = await fetch(url, { credentials: isBundled ? "same-origin" : "omit" });
+          if (!res.ok) return fail(`http_${res.status}`);
+          const u8 = new Uint8Array(await res.arrayBuffer());
+          if (u8.byteLength < 12 || u8.byteLength > 33_554_432) return fail("size_invalid");
+          if (destroyed || app?.retired) return;
+          const leaf = (url.split("/").pop() || "font.woff2").split("?")[0] || "font.woff2";
+          const blob = typeof File === "function" ? new File([u8], leaf, { type: "font/sfnt" }) : new Blob([u8], { type: "font/sfnt" });
+          const reg = fileHost.register(blob, { kind: "file", name: leaf, mime: "font/sfnt" });
+          const fid = typeof reg === "number" ? reg : (reg?.fileId ?? 0);
+          if (!fid) return fail("register_failed");
+          sendExt({ op: "font.bytes_ready", reqId, ok: true, fileId: fid >>> 0, size: u8.byteLength, bundled: isBundled });
+        } catch (err) {
+          fail(err?.message || "fetch_failed");
+        }
+      })();
+    },
+    "secret.capture": (m) => captureSecretField((m?.reqId || 0) >>> 0),
+    "secret.cancel": (m) => {
+      const rid = (m?.reqId || 0) >>> 0;
+      if (!rid || activeSecretReqId === rid) activeSecretReqId = 0;
+      if (m?.secretId) wipeSecretId(m.secretId);
+      const inp = doc.getElementById?.("bd-pdf-secret");
+      if (inp && (!rid || !inp.dataset?.req || (Number(inp.dataset.req) >>> 0) === rid)) inp.value = "";
+      if (boundSecretEl) { try { boundSecretEl.value = ""; } catch {} }
+      boundSecretHasInput = false;
+    },
     "ml.status": (m) => void readMlStatus().then((s) => sendExt({ op: "ml.status", reqId: (m.reqId || 0) >>> 0, ...s })).catch(() => sendExt({ op: "ml.status", reqId: (m.reqId || 0) >>> 0, supported: false, cachedFast: false, cachedHd: false, loadedFast: false, loadedHd: false })),
     "ml.preload": (m) => { const model = ML_MODELS.includes(m.model) && m.model !== "auto" ? m.model : "fast", reqId = (m.reqId || 0) >>> 0; void getMl().then(async (ml) => { const ok = ml ? !!(await ml.preload(model).catch(() => false)) : false; const s = await readMlStatus(); sendExt({ op: "ml.preload", reqId, model, ok, ...s }); }).catch(() => sendExt({ op: "ml.preload", reqId, model, ok: false })); },
     "text_edit.open": text.openTextEdit,
@@ -2026,6 +2146,8 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     dragCleanup?.(); ro?.disconnect(); talksObs?.disconnect(); cleanups.forEach((fn) => fn());
     mlP?.then((m) => m?.dispose?.()).catch(noop);
     catalogJobs.clear();
+    if (boundSecretEl) { try { boundSecretEl.value = ""; } catch {} boundSecretEl = null; }
+    activeSecretReqId = 0;
     for (const buf of secrets.values()) buf.fill(0);
     secrets.clear();
     hostBufs.clear();

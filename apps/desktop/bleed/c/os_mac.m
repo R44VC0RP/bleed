@@ -1352,3 +1352,160 @@ int32_t bd_os_confirm_handoff(const uint8_t *name, size_t n) {
         return resp == NSAlertFirstButtonReturn ? 1 : 0;
     }
 }
+
+// ── Host-owned native secure password field (PDF unlock; B-M55) ──────────────
+
+@interface BdSecretFieldDelegate : NSObject <NSTextFieldDelegate>
+@property (nonatomic, assign) BOOL submitted;
+@property (nonatomic, assign) BOOL cancelled;
+@end
+
+@implementation BdSecretFieldDelegate
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
+    (void)control;
+    (void)textView;
+    if (commandSelector == @selector(insertNewline:)) {
+        self.submitted = YES;
+        return YES;
+    }
+    if (commandSelector == @selector(cancelOperation:)) {
+        self.cancelled = YES;
+        return YES;
+    }
+    return NO;
+}
+@end
+
+static NSTextField *g_bd_sec_field = nil;
+static BdSecretFieldDelegate *g_bd_sec_del = nil;
+static uint32_t g_bd_sec_req = 0u;
+static BOOL g_bd_sec_reveal = NO;
+
+static void bd_sec_clear_and_remove(void) {
+    if (g_bd_sec_field) {
+        g_bd_sec_field.stringValue = @"";
+        g_bd_sec_field.delegate = nil;
+        [g_bd_sec_field removeFromSuperview];
+        g_bd_sec_field = nil;
+    }
+    g_bd_sec_del = nil;
+    g_bd_sec_req = 0u;
+    g_bd_sec_reveal = NO;
+}
+
+static NSTextField *bd_sec_make_field(NSRect frame, BOOL reveal, BOOL dark, BOOL disabled, BdSecretFieldDelegate *del) {
+    NSTextField *tf = reveal ? [[NSTextField alloc] initWithFrame:frame]
+                             : [[NSSecureTextField alloc] initWithFrame:frame];
+    tf.bordered = NO;
+    tf.bezeled = NO;
+    tf.drawsBackground = YES;
+    tf.focusRingType = NSFocusRingTypeNone;
+    tf.font = [NSFont systemFontOfSize:13.0];
+    tf.placeholderString = @"Enter password";
+    tf.backgroundColor = dark ? [NSColor colorWithSRGBRed:0.14 green:0.14 blue:0.16 alpha:1.0]
+                              : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0];
+    tf.textColor = dark ? [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.96 alpha:1.0]
+                        : [NSColor colorWithSRGBRed:0.10 green:0.10 blue:0.12 alpha:1.0];
+    tf.enabled = !disabled;
+    tf.editable = !disabled;
+    tf.selectable = !disabled;
+    tf.usesSingleLineMode = YES;
+    tf.lineBreakMode = NSLineBreakByTruncatingHead;
+    tf.delegate = del;
+    if ([tf.cell isKindOfClass:[NSTextFieldCell class]]) {
+        ((NSTextFieldCell *)tf.cell).scrollable = YES;
+    }
+    return tf;
+}
+
+uint32_t bd_os_secret_sync(uint64_t ui_host, uint32_t req_id, float x, float y, float w, float h, uint32_t flags) {
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return 0u;
+        if (ui_host == 0u || req_id == 0u) {
+            bd_sec_clear_and_remove();
+            return 1u;
+        }
+        NSWindow *win = (__bridge NSWindow *)blood_mac_nswindow(ui_host);
+        NSView *cv = win ? win.contentView : nil;
+        if (!win || !cv) return 0u;
+        if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w < 8.0f || h < 8.0f) {
+            return 1u;
+        }
+        BOOL reveal = (flags & 1u) != 0u;
+        BOOL disabled = (flags & 2u) != 0u;
+        BOOL dark = (flags & 4u) != 0u;
+        CGFloat pad_x = 6.0;
+        CGFloat fh = fmin((CGFloat)h - 4.0, 22.0);
+        CGFloat fy_top = (CGFloat)y + ((CGFloat)h - fh) * 0.5;
+        CGFloat fy = cv.isFlipped ? fy_top : (cv.bounds.size.height - fy_top - fh);
+        NSRect frame = NSMakeRect((CGFloat)x + pad_x, fy, fmax(8.0, (CGFloat)w - pad_x * 2.0), fh);
+
+        if (g_bd_sec_req != req_id || !g_bd_sec_field) {
+            bd_sec_clear_and_remove();
+            g_bd_sec_del = [[BdSecretFieldDelegate alloc] init];
+            g_bd_sec_field = bd_sec_make_field(frame, reveal, dark, disabled, g_bd_sec_del);
+            g_bd_sec_req = req_id;
+            g_bd_sec_reveal = reveal;
+            [cv addSubview:g_bd_sec_field];
+            if (!disabled) [win makeFirstResponder:g_bd_sec_field];
+        } else if (g_bd_sec_reveal != reveal) {
+            NSString *cur = [g_bd_sec_field.stringValue copy] ?: @"";
+            g_bd_sec_field.stringValue = @"";
+            g_bd_sec_field.delegate = nil;
+            [g_bd_sec_field removeFromSuperview];
+            g_bd_sec_field = bd_sec_make_field(frame, reveal, dark, disabled, g_bd_sec_del);
+            g_bd_sec_field.stringValue = cur;
+            g_bd_sec_reveal = reveal;
+            [cv addSubview:g_bd_sec_field];
+            if (!disabled) [win makeFirstResponder:g_bd_sec_field];
+        } else {
+            if (!NSEqualRects(g_bd_sec_field.frame, frame)) g_bd_sec_field.frame = frame;
+            if (g_bd_sec_field.superview != cv) [cv addSubview:g_bd_sec_field];
+            g_bd_sec_field.enabled = !disabled;
+            g_bd_sec_field.editable = !disabled;
+            g_bd_sec_field.backgroundColor = dark ? [NSColor colorWithSRGBRed:0.14 green:0.14 blue:0.16 alpha:1.0]
+                                                  : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0];
+            g_bd_sec_field.textColor = dark ? [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.96 alpha:1.0]
+                                            : [NSColor colorWithSRGBRed:0.10 green:0.10 blue:0.12 alpha:1.0];
+        }
+
+        uint32_t out = 1u;
+        if (g_bd_sec_field.stringValue.length > 0) out |= 2u;
+        if (g_bd_sec_del && g_bd_sec_del.submitted) {
+            g_bd_sec_del.submitted = NO;
+            out |= 4u;
+        }
+        if (g_bd_sec_del && g_bd_sec_del.cancelled) {
+            g_bd_sec_del.cancelled = NO;
+            out |= 8u;
+        }
+        return out;
+    }
+}
+
+int32_t bd_os_secret_take(uint32_t req_id, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        if (![NSThread isMainThread] || req_id == 0u || g_bd_sec_req != req_id || !g_bd_sec_field) {
+            return -1;
+        }
+        NSString *s = g_bd_sec_field.stringValue ?: @"";
+        NSUInteger max_len = [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (max_len > cap || !out) {
+            g_bd_sec_field.stringValue = @"";
+            return -2;
+        }
+        NSUInteger used = 0;
+        if (s.length > 0) {
+            BOOL ok = [s getBytes:out maxLength:cap usedLength:&used encoding:NSUTF8StringEncoding
+                          options:0 range:NSMakeRange(0, s.length) remainingRange:NULL];
+            if (!ok) {
+                volatile uint8_t *vp = (volatile uint8_t *)out;
+                for (size_t zi = 0; zi < cap; zi++) vp[zi] = 0;
+                g_bd_sec_field.stringValue = @"";
+                return -1;
+            }
+        }
+        g_bd_sec_field.stringValue = @"";
+        return (int32_t)used;
+    }
+}

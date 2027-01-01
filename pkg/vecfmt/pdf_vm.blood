@@ -1,0 +1,2977 @@
+/// Clean-room, strictly iterative PDF 1.7/2.0 content-stream graphics-state VM
+/// and Optional Content Group (OCG) resolver (ISO 32000-1 §8, §9, §11, §14.6).
+///
+/// Uses an explicit `Vec<VmFrame>` stack for page streams, Form XObjects
+/// (cycle-guarded, depth-capped), `SMask` transparency groups, and Type 3
+/// `/CharProcs` (zero recursion; safe on the 1 MiB wasm32 shadow stack).
+///
+/// Key invariants:
+/// - **B-M47:** Isolated transparency groups (`/Group << /S /Transparency /I true >>`)
+///   set `doc.BF_ISOLATED` AND **preserve `gstate.blend`** (never clobbered to `.Normal`).
+/// - **B-m26:** Color operators carry up to 32 `DeviceN` components.
+/// - **B-m27:** Anisotropic/sheared strokes call `vector.expand_stroke`.
+/// - Strict caps on `q/Q` depth, fuel, nodes, path verbs, images, and assets.
+namespace vecfmt
+
+priv const VM_MAX_OPERANDS: u64 = 1_024u64
+priv const VM_MAX_ARRAY_ITEMS: u64 = 65_536u64
+priv const VM_MAX_OCGS: u64 = 4_096u64
+priv const VM_MAX_OCG_STACK: u64 = 64u64
+priv const VM_MAX_CLIPS: u64 = 4_096u64
+priv const VM_MAX_PATTERNS: u64 = 1_024u64
+priv const VM_MAX_SMASKS: u64 = 1_024u64
+
+// ---------------------------------------------------------------------------
+// Optional Content Groups (OCG / OCMD, ISO 32000-1 §8.11)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct PdfOcg {
+    pub obj_num: u32
+    pub name: str
+    pub visible: bool
+    pub locked: bool
+    pub order_rank: u32
+}
+
+@derive(Eq, Show)
+pub struct PdfOcgTable {
+    pub groups: Vec<PdfOcg> = []
+    priv by_num: Map<u32, u32> = Map.new()
+}
+
+pub fn PdfOcgTable.new() -> PdfOcgTable { PdfOcgTable {} }
+
+pub fn PdfOcgTable.lookup(t: PdfOcgTable, obj_num: u32) -> Option<PdfOcg> {
+    let .Some(i) = t.by_num.lookup(obj_num) else { return .None }
+    if i.to_u64() >= t.groups.len() { return .None }
+    .Some(t.groups[i.to_u64()].clone())
+}
+
+/// Parses Catalog `/OCProperties` iteratively.
+pub fn parse_ocg_table(mut pdf: OwnedPdf, catalog: PdfObj) -> Result<PdfOcgTable, FormatError> needs { worker_proto.ByteStore } {
+    let tbl = PdfOcgTable.new()
+    let .Some(ocp) = pdf.resolve_key(catalog, catalog.root, "OCProperties")? else { return .Ok(tbl) }
+    let d_opt = pdf.resolve_key(ocp, ocp.root, "D")?
+    let base_on = true
+    if d_opt is .Some(dd) {
+        if dd.get_name(dd.root, "BaseState") is .Some(bs) {
+            if bs == "OFF" { base_on = false }
+        }
+    }
+    if pdf.resolve_key(ocp, ocp.root, "OCGs")? is .Some(arr) {
+        let n = arr.array_len(arr.root)
+        let cap = if n > VM_MAX_OCGS { VM_MAX_OCGS } else { n }
+        for i in 0u64..cap {
+            let .Some(ci) = arr.array_at(arr.root, i) else { continue }
+            let (go, gref) = pdf.resolve_with_ref(arr, ci)?
+            let .Some(r) = gref else { continue }
+            if tbl.by_num.contains(r.num) { continue }
+            let nm = match go.get_bytes(go.root, "Name") {
+                .Some(b) => vf_sanitize_label(pdf_decode_text_string(b.view_of())),
+                .None => "Layer",
+            }
+            let idx = tbl.groups.len().to_u32()
+            tbl.by_num.insert(r.num, idx)
+            tbl.groups.push(PdfOcg {
+                obj_num: r.num,
+                name: if nm.is_empty() { "Layer" } else { nm },
+                visible: base_on,
+                locked: false,
+                order_rank: idx,
+            })
+        }
+    }
+    if d_opt is .Some(dd) {
+        if pdf.resolve_key(dd, dd.root, "ON")? is .Some(on_a) {
+            for i in 0u64..on_a.array_len(on_a.root) {
+                if on_a.array_at(on_a.root, i) is .Some(ci) {
+                    if on_a.ref_val(ci) is .Some(r) {
+                        if tbl.by_num.lookup(r.num) is .Some(gi) {
+                            tbl.groups[gi.to_u64()].visible = true
+                        }
+                    }
+                }
+            }
+        }
+        if pdf.resolve_key(dd, dd.root, "OFF")? is .Some(off_a) {
+            for i in 0u64..off_a.array_len(off_a.root) {
+                if off_a.array_at(off_a.root, i) is .Some(ci) {
+                    if off_a.ref_val(ci) is .Some(r) {
+                        if tbl.by_num.lookup(r.num) is .Some(gi) {
+                            tbl.groups[gi.to_u64()].visible = false
+                        }
+                    }
+                }
+            }
+        }
+        if pdf.resolve_key(dd, dd.root, "Locked")? is .Some(lk_a) {
+            for i in 0u64..lk_a.array_len(lk_a.root) {
+                if lk_a.array_at(lk_a.root, i) is .Some(ci) {
+                    if lk_a.ref_val(ci) is .Some(r) {
+                        if tbl.by_num.lookup(r.num) is .Some(gi) {
+                            tbl.groups[gi.to_u64()].locked = true
+                        }
+                    }
+                }
+            }
+        }
+        // Iterative flatten of nested /Order array to assign monotonic ranks.
+        if pdf.resolve_key(dd, dd.root, "Order")? is .Some(ord) {
+            let stack: Vec<(u32, u64)> = [(ord.root, 0u64)]
+            let rank = 0u32
+            let steps = 0u64
+            while !stack.is_empty() && steps < VM_MAX_OCGS * 4u64 {
+                steps += 1u64
+                let top = stack.len() - 1u64
+                let (ai, pos) = stack[top]
+                if pos >= ord.array_len(ai) {
+                    let _ = stack.try_pop()
+                    continue
+                }
+                stack[top] = (ai, pos + 1u64)
+                let .Some(ci) = ord.array_at(ai, pos) else { continue }
+                if ord.ref_val(ci) is .Some(r) {
+                    if tbl.by_num.lookup(r.num) is .Some(gi) {
+                        tbl.groups[gi.to_u64()].order_rank = rank
+                        rank += 1u32
+                    }
+                } else if ord.is_array(ci) && stack.len() < 32u64 {
+                    stack.push((ci, 0u64))
+                }
+            }
+        }
+    }
+    .Ok(move tbl)
+}
+
+@derive(Copy)
+priv struct VeFrame {
+    priv op: u8 // 0=And, 1=Or, 2=Not
+    priv arr_idx: u32
+    priv next_pos: u64
+    priv acc: bool
+    priv saw_any: bool
+}
+
+/// Evaluates an `/OCMD` `/VE` boolean visibility expression strictly iteratively.
+priv fn eval_ocmd_ve(tbl: PdfOcgTable, obj: PdfObj, root_idx: u32) -> bool {
+    if !obj.is_array(root_idx) || obj.array_len(root_idx) == 0u64 { return true }
+    let stack: Vec<VeFrame> = []
+    let .Some(o0) = obj.array_at(root_idx, 0u64) else { return true }
+    let .Some(op0_s) = obj.name(o0) else { return true }
+    let op0: u8 = if op0_s == "Or" { 1u8 } else if op0_s == "Not" { 2u8 } else { 0u8 }
+    stack.push(VeFrame { op: op0, arr_idx: root_idx, next_pos: 1u64, acc: op0 == 0u8, saw_any: false })
+    let last_val = true
+    let has_ret = false
+    let steps = 0u32
+
+    while !stack.is_empty() && steps < 1_024u32 {
+        steps += 1u32
+        let top = stack.len() - 1u64
+        if has_ret {
+            has_ret = false
+            let f = stack[top]
+            if f.op == 0u8 {
+                stack[top].acc = f.acc && last_val
+            } else if f.op == 1u8 {
+                stack[top].acc = f.acc || last_val
+            } else {
+                stack[top].acc = !last_val
+            }
+            stack[top].saw_any = true
+        }
+        let f = stack[top]
+        let alen = obj.array_len(f.arr_idx)
+        if f.next_pos >= alen {
+            last_val = if f.saw_any { f.acc } else { true }
+            has_ret = true
+            let _ = stack.try_pop()
+            continue
+        }
+        stack[top].next_pos = f.next_pos + 1u64
+        let .Some(ci) = obj.array_at(f.arr_idx, f.next_pos) else { continue }
+        if obj.ref_val(ci) is .Some(r) {
+            let v = match tbl.lookup(r.num) { .Some(g) => g.visible, .None => true }
+            last_val = v
+            has_ret = true
+        } else if obj.is_array(ci) && obj.array_len(ci) > 0u64 && stack.len() < 16u64 {
+            if obj.array_at(ci, 0u64) is .Some(oi) {
+                if obj.name(oi) is .Some(os) {
+                    let cop: u8 = if os == "Or" { 1u8 } else if os == "Not" { 2u8 } else { 0u8 }
+                    stack.push(VeFrame { op: cop, arr_idx: ci, next_pos: 1u64, acc: cop == 0u8, saw_any: false })
+                }
+            }
+        }
+    }
+    last_val
+}
+
+/// Evaluates an `/OC` entry (either `/OCG` or `/OCMD`).
+/// Returns `(visible, locked, name, ocg_num_or_0)`.
+priv fn eval_oc_entry(
+    mut pdf: OwnedPdf,
+    tbl: PdfOcgTable,
+    obj: PdfObj,
+    idx: u32,
+) -> Result<(bool, bool, str, u32), FormatError> needs { worker_proto.ByteStore } {
+    let (ro, rref) = pdf.resolve_with_ref(obj, idx)?
+    if rref is .Some(r) {
+        if tbl.lookup(r.num) is .Some(g) {
+            return .Ok((g.visible, g.locked, g.name, g.obj_num))
+        }
+    }
+    let ty = match ro.get_name(ro.root, "Type") { .Some(s) => s, .None => "" }
+    if ty == "OCG" {
+        let nm = match ro.get_bytes(ro.root, "Name") {
+            .Some(b) => pdf_decode_text_string(b.view_of()),
+            .None => "Layer",
+        }
+        let num = match rref { .Some(r) => r.num, .None => 0u32 }
+        return .Ok((true, false, nm, num))
+    }
+    if ty == "OCMD" {
+        if pdf.resolve_key(ro, ro.root, "VE")? is .Some(ve) {
+            return .Ok((eval_ocmd_ve(tbl, ve, ve.root), false, "Optional Content", 0u32))
+        }
+        let pol = match ro.get_name(ro.root, "P") { .Some(s) => s, .None => "AnyOn" }
+        let vis_list: Vec<bool> = []
+        if ro.get(ro.root, "OCGs") is .Some(oi) {
+            if ro.ref_val(oi) is .Some(r) {
+                if tbl.lookup(r.num) is .Some(g) { vis_list.push(g.visible) }
+            } else {
+                let oa = pdf.resolve(ro, oi)?
+                for i in 0u64..oa.array_len(oa.root) {
+                    if oa.array_at(oa.root, i) is .Some(ci) {
+                        if oa.ref_val(ci) is .Some(r) {
+                            if tbl.lookup(r.num) is .Some(g) { vis_list.push(g.visible) }
+                        }
+                    }
+                }
+            }
+        }
+        if vis_list.is_empty() { return .Ok((true, false, "Optional Content", 0u32)) }
+        let any_on = false
+        let all_on = true
+        for i in 0u64..vis_list.len() {
+            if vis_list[i] { any_on = true } else { all_on = false }
+        }
+        let vis = if pol == "AllOn" { all_on }
+            else if pol == "AnyOff" { !all_on }
+            else if pol == "AllOff" { !any_on }
+            else { any_on }
+        return .Ok((vis, false, "Optional Content", 0u32))
+    }
+    .Ok((true, false, "", 0u32))
+}
+
+// ---------------------------------------------------------------------------
+// Graphics state, blend modes, and VM structures
+// ---------------------------------------------------------------------------
+
+/// Maps a PDF blend-mode name (ISO 32000-1 Tables 136-137) to `doc.BlendMode`.
+pub fn pdf_blend_mode_from_name(name: str) -> Option<doc.BlendMode> {
+    match name {
+        "Normal" | "Compatible" => .Some(.Normal),
+        "Multiply" => .Some(.Multiply),
+        "Screen" => .Some(.Screen),
+        "Overlay" => .Some(.Overlay),
+        "Darken" => .Some(.Darken),
+        "Lighten" => .Some(.Lighten),
+        "ColorDodge" => .Some(.ColorDodge),
+        "ColorBurn" => .Some(.ColorBurn),
+        "HardLight" => .Some(.HardLight),
+        "SoftLight" => .Some(.SoftLight),
+        "Difference" => .Some(.Difference),
+        "Exclusion" => .Some(.Exclusion),
+        "Hue" => .Some(.Hue),
+        "Saturation" => .Some(.Saturation),
+        "Color" => .Some(.Color),
+        "Luminosity" => .Some(.Luminosity),
+        _ => .None,
+    }
+}
+
+/// Computes `(node_blend, blend_ext)` for a PDF transparency group (B-M47).
+///
+/// When `isolated == true`, `doc.BF_ISOLATED` is set and `gstate_blend` is
+/// **preserved verbatim** (never overwritten with `.Normal`!).
+/// When `isolated == false`, `Normal` at unit alpha with no soft mask becomes
+/// `.PassThrough`; any other blend mode is preserved.
+@derive(Copy, Eq, Show)
+pub struct GroupBlendFlags {
+    pub has_smask: bool = false
+    pub isolated: bool = false
+    pub knockout: bool = false
+}
+
+pub fn compute_group_blend(
+    gstate_blend: doc.BlendMode,
+    fill_alpha: f32,
+    group: GroupBlendFlags,
+) -> (doc.BlendMode, Option<doc.BlendExt>) {
+    let flags = doc.BF_DEFAULT
+    if group.isolated { flags = flags | doc.BF_ISOLATED }
+    if group.knockout { flags = flags | doc.BF_KNOCKOUT_GROUP }
+    let blend = if group.isolated {
+        gstate_blend
+    } else if gstate_blend is .Normal && fill_alpha >= 0.9999f32 && !group.has_smask {
+        doc.BlendMode.PassThrough
+    } else {
+        gstate_blend
+    }
+    let ext: Option<doc.BlendExt> = if flags != doc.BF_DEFAULT {
+        .Some(doc.BlendExt { flags })
+    } else {
+        .None
+    }
+    (blend, ext)
+}
+
+@derive(Eq, Show)
+pub struct PdfGState {
+    pub ctm: geom.Affine
+    /// Index into `PdfVm.clips` (`0` = unclipped root).
+    pub clip_id: u32 = 0u32
+    pub fill_cs: u32 = 0u32
+    pub stroke_cs: u32 = 0u32
+    pub fill_color: PdfColorVal = PdfColorVal {}
+    pub stroke_color: PdfColorVal = PdfColorVal {}
+    pub line_width: f64 = 1.0
+    pub line_cap: doc.StrokeCap = .None
+    pub line_join: doc.StrokeJoin = .Miter
+    /// PDF default miter limit is `10.0` (ISO 32000-1 Table 52).
+    pub miter_limit: f64 = 10.0
+    pub dash: Vec<f64> = []
+    pub dash_phase: f64 = 0.0
+    pub fill_alpha: f32 = 1.0f32
+    pub stroke_alpha: f32 = 1.0f32
+    pub alpha_is_shape: bool = false
+    pub blend: doc.BlendMode = .Normal
+    pub smask_node: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub op_fill: bool = false
+    pub op_stroke: bool = false
+    pub opm: u8 = 0u8
+    pub intent: u8 = 1u8
+    pub text: PdfTextState = PdfTextState {}
+}
+
+priv struct ClipEntry {
+    priv parent_clip: u32
+    priv rect: Option<geom.Rect>
+    priv path: Option<doc.VectorData>
+    priv materialized_under: geom.NodeId
+    priv materialized_node: geom.NodeId
+    priv origin_x: f64
+    priv origin_y: f64
+}
+
+@derive(Eq, Show)
+priv enum VmOperand {
+    Null
+    Bool(bool)
+    Num(f64)
+    Name(str)
+    Str(Vec<u8>)
+    Array(Vec<VmOperand>)
+    Dict(PdfObj)
+}
+
+@derive(Copy, Eq, Show)
+priv enum VmFrameKind {
+    Page
+    Form
+    SoftMask
+    Type3Glyph
+}
+
+@derive(Copy)
+priv struct OcgMark {
+    priv is_oc: bool
+    priv saved_parent: geom.NodeId
+    priv saved_ox: f64
+    priv saved_oy: f64
+    priv saved_clip_id: u32
+}
+
+priv struct VmFrame {
+    priv kind: VmFrameKind
+    priv bytes: Vec<u8>
+    priv pos: u64
+    priv resources: PdfObj
+    priv obj_num: u32
+    priv form_level: u32
+    priv t3_level: u32
+    priv saved_gs_len: u64
+    priv saved_gs: PdfGState
+    priv saved_parent: geom.NodeId
+    priv saved_ox: f64
+    priv saved_oy: f64
+    priv saved_ocg_len: u64
+    priv operands: Vec<VmOperand>
+    priv text_obj: PdfTextObj
+    priv path: doc.VectorData
+    priv path_cur: geom.Pt
+    priv path_has_cur: bool
+    priv path_rect: Option<geom.Rect>
+    priv path_only_rect: bool
+    priv pending_clip: Option<doc.FillRule>
+    priv cs_cache: Map<str, u32> = Map.new()
+    priv font_cache: Map<str, Option<u32>> = Map.new()
+    priv gs_sub: VmResSubdict = VmResSubdict {}
+    priv gs_cache: Map<str, Option<PdfObj>> = Map.new()
+    priv xo_sub: VmResSubdict = VmResSubdict {}
+    priv xo_cache: Map<str, Option<(PdfObj, Option<PdfRef>)>> = Map.new()
+    priv font_sub: VmResSubdict = VmResSubdict {}
+    priv sh_sub: VmResSubdict = VmResSubdict {}
+    priv prop_sub: VmResSubdict = VmResSubdict {}
+}
+
+priv struct VmResSubdict {
+    priv loaded: bool = false
+    priv inline_in_res: bool = false
+    priv obj: Option<PdfObj> = .None
+    priv idx: Map<str, u32> = Map.new()
+}
+
+/// Shared mutable state across all pages of one PDF import.
+pub struct PdfImportCtx {
+    pub doc: doc.Doc
+    pub doc_ext: doc.DocExt
+    pub colors: PdfColorTable
+    pub fonts: PdfFontTable
+    pub ocgs: PdfOcgTable
+    pub assets: Vec<codec.ImportedAsset>
+    priv asset_hashes: Map<str, bool>
+    priv image_ref_cache: Map<u32, (str, u32, u32)>
+    priv mask_ref_cache: Map<u64, (str, u32, u32)>
+    priv pattern_ref_cache: Map<u32, geom.NodeId>
+    pub assets_bytes: u64
+    pub node_count: u32
+    pub verb_count: u64
+    pub fuel_used: u64
+    pub report: codec.ImportReportBuilder
+    pub limits: ImportLimits
+    pub text_mode: TextImportMode
+    pub skip_invisible_text: bool
+}
+
+pub fn PdfImportCtx.new(
+    move d: doc.Doc,
+    move ocgs: PdfOcgTable,
+    source_name: str,
+    file_len: u64,
+    limits: ImportLimits,
+    text_mode: TextImportMode,
+    skip_invisible_text: bool,
+) -> PdfImportCtx {
+    PdfImportCtx {
+        doc: move d,
+        doc_ext: doc.DocExt {},
+        colors: PdfColorTable.new(),
+        fonts: PdfFontTable.new(),
+        ocgs: move ocgs,
+        assets: [],
+        asset_hashes: Map.new(),
+        image_ref_cache: Map.new(),
+        mask_ref_cache: Map.new(),
+        pattern_ref_cache: Map.new(),
+        assets_bytes: 0u64,
+        node_count: 0u32,
+        verb_count: 0u64,
+        fuel_used: 0u64,
+        report: codec.ImportReportBuilder.new("pdf", vf_sanitize_source_name(source_name), file_len),
+        limits: limits.clone(),
+        text_mode,
+        skip_invisible_text,
+    }
+}
+
+priv fn ctx_charge_fuel(mut ctx: PdfImportCtx, cost: u64) -> Result<(), FormatError> {
+    let next = std.u64.saturating_add(ctx.fuel_used, cost)
+    if next > ctx.limits.max_vm_fuel {
+        ctx.fuel_used = ctx.limits.max_vm_fuel
+        return .Err(.FuelExhausted { ops: ctx.limits.max_vm_fuel, suggest_desktop: !ctx.limits.is_desktop })
+    }
+    ctx.fuel_used = next
+    .Ok(())
+}
+
+priv fn vm_index_dict_first_wins(o: PdfObj, d_idx: u32, mut map: Map<str, u32>) {
+    let n = o.dict_len(d_idx)
+    for i in 0u64..n {
+        if o.dict_entry(d_idx, i) is .Some((k, vi)) {
+            if !map.contains(k) { map.insert(move k, vi) }
+        }
+    }
+}
+
+priv fn vm_subdict_resolve(
+    mut pdf: OwnedPdf,
+    mut ctx: PdfImportCtx,
+    resources: PdfObj,
+    mut sub: VmResSubdict,
+    cat: str,
+    name: str,
+) -> Result<Option<(PdfObj, Option<PdfRef>)>, FormatError> needs { worker_proto.ByteStore } {
+    if !sub.loaded {
+        sub.loaded = true
+        if resources.get(resources.root, cat) is .Some(vi) && !resources.is_null(vi) {
+            if resources.ref_val(vi) is .Some(_) {
+                let d = pdf.resolve(resources, vi)?
+                if !d.is_null(d.root) {
+                    ctx_charge_fuel(mut ctx, std.u64.saturating_add(1u64, d.nodes.len() / 8u64))?
+                    vm_index_dict_first_wins(d, d.root, mut sub.idx)
+                    sub.obj = .Some(move d)
+                }
+            } else {
+                ctx_charge_fuel(mut ctx, std.u64.saturating_add(1u64, resources.dict_len(vi) / 8u64))?
+                vm_index_dict_first_wins(resources, vi, mut sub.idx)
+                sub.inline_in_res = true
+            }
+        }
+    }
+    let .Some(ei) = sub.idx.lookup(name) else { return .Ok(.None) }
+    let (val, vref) = if sub.inline_in_res {
+        pdf.resolve_with_ref(resources, ei)?
+    } else if sub.obj is .Some(d) {
+        pdf.resolve_with_ref(d, ei)?
+    } else {
+        return .Ok(.None)
+    }
+    if val.nodes.len() > 16u64 {
+        ctx_charge_fuel(mut ctx, val.nodes.len() / 16u64)?
+    }
+    if val.is_null(val.root) { return .Ok(.None) }
+    .Ok(.Some((move val, vref)))
+}
+
+/// Extracts a minimal `/Resources` wrapper containing only `/ColorSpace` so
+/// color-space parsing never clones unrelated large resource subdictionaries.
+priv fn vm_extract_cs_res(mut ctx: PdfImportCtx, resources: PdfObj) -> Result<Option<PdfObj>, FormatError> {
+    let .Some(csi) = resources.get(resources.root, "ColorSpace") else { return .Ok(.None) }
+    if resources.is_null(csi) { return .Ok(.None) }
+    if resources.ref_val(csi) is .Some(r) {
+        return .Ok(.Some(PdfObj {
+            nodes: [.Dict([PdfEntry { key: "ColorSpace", val: 1u32 }]), .Ref(r)],
+            root: 0u32,
+        }))
+    }
+    let ext = resources.extract(csi)
+    if ext.nodes.len() > 16u64 {
+        ctx_charge_fuel(mut ctx, ext.nodes.len() / 8u64)?
+    }
+    let child_root = ext.root
+    let nodes = ext.nodes
+    let root_idx = nodes.len().to_u32()
+    nodes.push(.Dict([PdfEntry { key: "ColorSpace", val: child_root }]))
+    .Ok(.Some(PdfObj { nodes: move nodes, root: root_idx }))
+}
+
+priv fn vm_mask_cache_key(obj_num: u32, col: geom.Color) -> u64 {
+    (obj_num.to_u64() << 32u32)
+        | (col.r8().to_u64() << 16u32)
+        | (col.g8().to_u64() << 8u32)
+        | col.b8().to_u64()
+}
+
+priv fn ctx_add_node(mut ctx: PdfImportCtx, parent: geom.NodeId, move n: doc.Node) -> Result<geom.NodeId, FormatError> {
+    if ctx.node_count >= ctx.limits.max_nodes {
+        return .Err(.LimitExceeded {
+            limit: "max_nodes",
+            observed: ctx.node_count.to_u64() + 1u64,
+            max: ctx.limits.max_nodes.to_u64(),
+            suggest_desktop: !ctx.limits.is_desktop,
+        })
+    }
+    ctx.node_count += 1u32
+    .Ok(ctx.doc.add_node(parent, move n))
+}
+
+priv fn ctx_charge_verbs(mut ctx: PdfImportCtx, add: u64) -> Result<(), FormatError> {
+    let next = std.u64.saturating_add(ctx.verb_count, add)
+    if next > ctx.limits.max_path_verbs {
+        return .Err(.LimitExceeded {
+            limit: "max_path_verbs",
+            observed: next,
+            max: ctx.limits.max_path_verbs,
+            suggest_desktop: !ctx.limits.is_desktop,
+        })
+    }
+    ctx.verb_count = next
+    .Ok(())
+}
+
+priv fn ctx_store_asset(
+    mut ctx: PdfImportCtx,
+    name: str,
+    ext: str,
+    mime: str,
+    w: u32,
+    h: u32,
+    kind: doc.AssetKind,
+    move bytes: Vec<u8>,
+) -> Result<str, FormatError> {
+    let hash = pdf_sha256_hex(bytes.view_of())
+    if ctx.asset_hashes.contains(hash) {
+        return .Ok(hash)
+    }
+    let blen = bytes.len()
+    let next = std.u64.saturating_add(ctx.assets_bytes, blen)
+    if next > ctx.limits.max_assets_total {
+        return .Err(.LimitExceeded {
+            limit: "max_assets_total",
+            observed: next,
+            max: ctx.limits.max_assets_total,
+            suggest_desktop: !ctx.limits.is_desktop,
+        })
+    }
+    ctx.assets_bytes = next
+    let safe_name = path_safe.sanitize_leaf_lossy(name, "image")
+    ctx.asset_hashes.insert(hash.clone(), true)
+    ctx.doc.assets.insert(hash.clone(), doc.AssetMeta {
+        hash: hash.clone(),
+        name: safe_name.clone(),
+        mime: mime.clone(),
+        ext: ext.clone(),
+        width: w,
+        height: h,
+        bytes_len: blen,
+        kind,
+    })
+    ctx.assets.push(codec.ImportedAsset {
+        hash: hash.clone(),
+        name: safe_name,
+        ext: ext.clone(),
+        mime: mime.clone(),
+        bytes: move bytes,
+    })
+    .Ok(hash)
+}
+
+priv fn vec_bounds(v: doc.VectorData) -> geom.Rect {
+    let r = geom.Rect.empty()
+    for i in 0u64..v.pts.len() { r = r.include_pt(v.pts[i]) }
+    if r.w < 0.0 || r.h < 0.0 { geom.Rect.zero() } else { r }
+}
+
+priv fn vec_transform(v: doc.VectorData, xf: geom.Affine) -> doc.VectorData {
+    let pts: Vec<geom.Pt> = Vec.with_capacity(v.pts.len())
+    for i in 0u64..v.pts.len() {
+        let q = xf.apply(v.pts[i])
+        pts.push(geom.Pt.new(pdf_safe_coord(q.x), pdf_safe_coord(q.y)))
+    }
+    doc.VectorData {
+        verbs: v.verbs.clone(),
+        pts: move pts,
+        fill_rule: v.fill_rule,
+        closed: v.closed,
+    }
+}
+
+priv fn vec_shift(mut v: doc.VectorData, dx: f64, dy: f64) {
+    for i in 0u64..v.pts.len() {
+        v.pts[i] = geom.Pt.new(v.pts[i].x + dx, v.pts[i].y + dy)
+    }
+}
+
+priv fn op_num(ops: [VmOperand], i: u64) -> Option<f64> {
+    if i >= ops.len() { return .None }
+    match ops[i] { .Num(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }, _ => .None }
+}
+
+priv fn op_name(ops: [VmOperand], i: u64) -> Option<str> {
+    if i >= ops.len() { return .None }
+    match ops[i] { .Name(s) => .Some(s.clone()), _ => .None }
+}
+
+priv fn op_str(ops: [VmOperand], i: u64) -> Option<Vec<u8>> {
+    if i >= ops.len() { return .None }
+    match ops[i] { .Str(b) => .Some(b.clone()), _ => .None }
+}
+
+/// Checks if `m` is a uniform (possibly rotated/flipped, shear-free) transform.
+priv fn affine_uniform_scale(m: geom.Affine) -> Option<f64> {
+    let sx = std.f64.hypot(m.a, m.b)
+    let sy = std.f64.hypot(m.c, m.d)
+    if sx < 1.0e-9 || sy < 1.0e-9 { return .Some(0.0) }
+    let dot = m.a * m.c + m.b * m.d
+    let cos_ang = std.f64.abs(dot) / (sx * sy)
+    if std.f64.abs(sx - sy) <= 1.0e-4 * geom.max_f64(sx, sy) && cos_ang <= 1.0e-4 {
+        .Some(sx)
+    } else {
+        .None
+    }
+}
+
+/// Materializes the active clip chain under `base_parent` (with origin `base_ox, base_oy`),
+/// returning `(target_parent, ox, oy)`. Strictly iterative!
+priv fn vm_materialize_clip(
+    mut ctx: PdfImportCtx,
+    mut clips: Vec<ClipEntry>,
+    clip_id: u32,
+    base_parent: geom.NodeId,
+    base_ox: f64,
+    base_oy: f64,
+) -> Result<(geom.NodeId, f64, f64), FormatError> {
+    if clip_id == 0u32 || clip_id.to_u64() >= clips.len() {
+        return .Ok((base_parent, base_ox, base_oy))
+    }
+    let ci = clip_id.to_u64()
+    if clips[ci].materialized_node.is_some() && clips[ci].materialized_under == base_parent {
+        return .Ok((clips[ci].materialized_node, clips[ci].origin_x, clips[ci].origin_y))
+    }
+    // Walk up to root or first already-materialized ancestor under base_parent.
+    let chain: Vec<u32> = []
+    let cur = clip_id
+    while cur != 0u32 && cur.to_u64() < clips.len() && chain.len() < 64u64 {
+        let e = clips[cur.to_u64()]
+        if e.materialized_node.is_some() && e.materialized_under == base_parent {
+            break
+        }
+        chain.push(cur)
+        cur = e.parent_clip
+    }
+    let (par, ox, oy) = if cur != 0u32 && cur.to_u64() < clips.len() && clips[cur.to_u64()].materialized_node.is_some() {
+        (clips[cur.to_u64()].materialized_node, clips[cur.to_u64()].origin_x, clips[cur.to_u64()].origin_y)
+    } else {
+        (base_parent, base_ox, base_oy)
+    }
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        let id = chain[k].to_u64()
+        if clips[id].rect is .Some(r) {
+            let nid = ctx.doc.alloc_id()
+            let fn_node = doc.Node {
+                id: nid,
+                kind: .Frame,
+                name: "Clip",
+                x: r.x - ox,
+                y: r.y - oy,
+                w: geom.max_f64(r.w, 0.01),
+                h: geom.max_f64(r.h, 0.01),
+                clip_content: true,
+                blend: .PassThrough,
+            }
+            let added = ctx_add_node(mut ctx, par, move fn_node)?
+            par = added
+            ox = r.x
+            oy = r.y
+        } else if clips[id].path is .Some(p) {
+            let gid = ctx.doc.alloc_id()
+            let grp = doc.Node {
+                id: gid,
+                kind: .Group,
+                name: "Clip Group",
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                blend: .PassThrough,
+            }
+            let added_g = ctx_add_node(mut ctx, par, move grp)?
+            let mp = p.clone()
+            let mb = vec_bounds(mp)
+            vec_shift(mut mp, -mb.x, -mb.y)
+            let mid = ctx.doc.alloc_id()
+            let mnode = doc.Node {
+                id: mid,
+                kind: .Vector,
+                name: "Clip Path",
+                x: mb.x - ox,
+                y: mb.y - oy,
+                w: geom.max_f64(mb.w, 0.01),
+                h: geom.max_f64(mb.h, 0.01),
+                mask: .Vector,
+                blend: .Normal,
+                vector: .Some(move mp),
+            }
+            let _ = ctx_add_node(mut ctx, added_g, move mnode)?
+            par = added_g
+        }
+        clips[id].materialized_under = base_parent
+        clips[id].materialized_node = par
+        clips[id].origin_x = ox
+        clips[id].origin_y = oy
+    }
+    .Ok((par, ox, oy))
+}
+
+priv fn vm_push_clip_rect(
+    mut clips: Vec<ClipEntry>,
+    parent_clip: u32,
+    r: geom.Rect,
+    page_box: geom.Rect,
+) -> u32 {
+    // Drop clips strictly containing the active page box.
+    if r.x <= page_box.x - 0.5 && r.y <= page_box.y - 0.5
+        && r.right() >= page_box.right() + 0.5 && r.bottom() >= page_box.bottom() + 0.5 {
+        return parent_clip
+    }
+    if clips.len() >= VM_MAX_CLIPS { return parent_clip }
+    let id = clips.len().to_u32()
+    clips.push(ClipEntry {
+        parent_clip,
+        rect: .Some(r),
+        path: .None,
+        materialized_under: geom.NodeId.none(),
+        materialized_node: geom.NodeId.none(),
+        origin_x: 0.0,
+        origin_y: 0.0,
+    })
+    id
+}
+
+priv fn vm_push_clip_path(
+    mut clips: Vec<ClipEntry>,
+    parent_clip: u32,
+    move p: doc.VectorData,
+) -> u32 {
+    if p.verbs.is_empty() || clips.len() >= VM_MAX_CLIPS { return parent_clip }
+    let id = clips.len().to_u32()
+    clips.push(ClipEntry {
+        parent_clip,
+        rect: .None,
+        path: .Some(move p),
+        materialized_under: geom.NodeId.none(),
+        materialized_node: geom.NodeId.none(),
+        origin_x: 0.0,
+        origin_y: 0.0,
+    })
+    id
+}
+
+priv fn vm_attach_smask(mut node: doc.Node, smask_id: geom.NodeId) {
+    if smask_id.is_none() { return }
+    let prev = std.mem.replace(mut node.ext, .None)
+    let ne = if prev is .Some(b) && !b.is_empty() { b.get() } else { doc.NodeExt {} }
+    ne.opacity_mask = .Some(doc.OpacityMaskRef { mask_node: smask_id, clip: true, invert: false, linked: true, enabled: true })
+    node.ext = .Some(std.Box.new(move ne))
+}
+
+/// Builds a `doc.Paint` for the current fill or stroke color (including
+/// `PatternType 1` tiling and `PatternType 2` shading patterns).
+priv fn vm_build_paint(
+    mut pdf: OwnedPdf,
+    mut ctx: PdfImportCtx,
+    resources: PdfObj,
+    page_xf: geom.Affine,
+    cs_id: u32,
+    cval: PdfColorVal,
+    alpha: f32,
+    overprint: bool,
+    opm: u8,
+    node_box: geom.Rect,
+) -> Result<Option<doc.Paint>, FormatError> needs { worker_proto.ByteStore } {
+    if !cval.pattern.is_empty() {
+        if pdf.resolve_key(resources, resources.root, "Pattern")? is .Some(pd) {
+            if pd.get(pd.root, cval.pattern) is .Some(pi) {
+                let (po, pref) = pdf.resolve_with_ref(pd, pi)?
+                let ptype = match po.get_int(po.root, "PatternType") { .Some(v) => v, .None => 1i64 }
+                let pmat = match pdf.resolve_key(po, po.root, "Matrix")? {
+                    .Some(mo) => match mo.affine_val(mo.root) { .Some(m) => m, .None => geom.Affine.identity() },
+                    .None => geom.Affine.identity(),
+                }
+                // ISO 32000-1 §8.7.2: pattern matrix is relative to default page space!
+                let pat_xf = pdf_safe_affine(page_xf.mul(pmat))
+                if ptype == 2i64 {
+                    if po.get(po.root, "Shading") is .Some(si) {
+                        let cs_res = vm_extract_cs_res(mut ctx, resources)?
+                        let sh = parse_pdf_shading(mut pdf, mut ctx.colors, po, si, cs_res)?
+                        let pnt = shading_to_paint(sh, pat_xf, node_box, alpha, mut ctx.doc, mut ctx.doc_ext)
+                        return .Ok(.Some(move pnt))
+                    }
+                } else if ptype == 1i64 {
+                    let bbox = match pdf.resolve_key(po, po.root, "BBox")? {
+                        .Some(bo) => match bo.rect_val(bo.root) { .Some(r) => r, .None => geom.Rect.new(0.0, 0.0, 16.0, 16.0) },
+                        .None => geom.Rect.new(0.0, 0.0, 16.0, 16.0),
+                    }
+                    let xs_raw = match po.get_num(po.root, "XStep") { .Some(v) => std.f64.abs(v), .None => bbox.w }
+                    let ys_raw = match po.get_num(po.root, "YStep") { .Some(v) => std.f64.abs(v), .None => bbox.h }
+                    let xs = geom.clamp_f64(xs_raw, 1.0e-3, PDF_MAX_COORD)
+                    let ys = geom.clamp_f64(ys_raw, 1.0e-3, PDF_MAX_COORD)
+                    let pat_id = if pref is .Some(r) && ctx.pattern_ref_cache.lookup(r.num) is .Some(eid) {
+                        eid
+                    } else {
+                        let nid = ctx.doc.alloc_id()
+                        if ctx.doc_ext.patterns.len() < VM_MAX_PATTERNS {
+                            ctx.doc_ext.patterns.push(doc.PatternDef {
+                                id: nid,
+                                name: cval.pattern.clone(),
+                                is_vector: true,
+                                width: xs,
+                                height: ys,
+                            })
+                        }
+                        if pref is .Some(r) { ctx.pattern_ref_cache.insert(r.num, nid) }
+                        nid
+                    }
+                    let preview = if cval.count > 0u8 {
+                        ctx.colors.eval(cs_id, cval.comps[0u64..cval.count.to_u64()], ctx.limits.max_fn_fuel).rgba
+                    } else {
+                        geom.Color.new(0.5f32, 0.5f32, 0.5f32, 1.0f32)
+                    }
+                    let pe = doc.PaintExt {
+                        overprint,
+                        overprint_mode: opm,
+                        pattern: .Some(doc.PatternPaint { pattern_id: pat_id, xf: pat_xf }),
+                    }
+                    return .Ok(.Some(doc.Paint {
+                        id: ctx.doc.alloc_local_id(),
+                        kind: .Solid,
+                        opacity: alpha,
+                        color: preview,
+                        ext: .Some(std.Box.new(move pe)),
+                    }))
+                }
+            }
+        }
+    }
+
+    let n = cval.count.to_u64()
+    let rc = ctx.colors.eval(cs_id, cval.comps[0u64..n], ctx.limits.max_fn_fuel)
+    if rc.is_none_sep { return .Ok(.None) }
+    let pe = doc.PaintExt {
+        color_val: rc.value,
+        overprint,
+        overprint_mode: opm,
+        swatch_tint: rc.spot_tint,
+    }
+    let ext: Option<Box<doc.PaintExt>> = if pe.is_default() { .None } else { .Some(std.Box.new(move pe)) }
+    .Ok(.Some(doc.Paint {
+        id: ctx.doc.alloc_local_id(),
+        kind: .Solid,
+        opacity: alpha,
+        color: rc.rgba,
+        ext: move ext,
+    }))
+}
+
+/// Flushes accumulated `PdfGlyph`s into `doc.NodeKind.Text` (and outlined
+/// `Vector` fallback nodes when requested or when Unicode is missing).
+priv fn vm_flush_glyphs(
+    mut ctx: PdfImportCtx,
+    mut glyphs: Vec<PdfGlyph>,
+    parent_origins: Map<geom.NodeId, (f64, f64)>,
+) -> Result<(), FormatError> {
+    if glyphs.is_empty() { return .Ok(()) }
+    let batch = std.mem.replace(mut glyphs, [])
+    let editable: Vec<PdfGlyph> = []
+
+    for i in 0u64..batch.len() {
+        let g = batch[i]
+        if pdf_tr_invisible(g.tr) && ctx.skip_invisible_text { continue }
+        let want_outline = (ctx.text_mode is .Outlines)
+            || ((ctx.text_mode is .EditableWithOutlineFallback) && !g.has_unicode)
+        if want_outline && g.font_id.to_u64() < ctx.fonts.fonts.len() {
+            if ctx.fonts.fonts[g.font_id.to_u64()].glyph_outline_em(g.code, g.code_len) is .Some(ol) {
+                let vd = doc.VectorData {}
+                if append_outline_to_vector(ol, g.trm, mut vd, ctx.limits.max_path_verbs) && !vd.verbs.is_empty() {
+                    ctx_charge_verbs(mut ctx, vd.verbs.len())?
+                    let vb = vec_bounds(vd)
+                    vec_shift(mut vd, -vb.x, -vb.y)
+                    let (ox, oy): (f64, f64) = match parent_origins.lookup(g.parent_id) { .Some(p) => p, .None => (0.0, 0.0) }
+                    let fills: Vec<doc.Paint> = if pdf_tr_fills(g.tr) {
+                        [doc.Paint { id: ctx.doc.alloc_local_id(), kind: .Solid, opacity: g.fill_alpha, color: g.fill_color }]
+                    } else { [] }
+                    let strokes: Vec<doc.Stroke> = if pdf_tr_strokes(g.tr) {
+                        [doc.Stroke {
+                            paint: doc.Paint { id: ctx.doc.alloc_local_id(), kind: .Solid, opacity: g.stroke_alpha, color: g.stroke_color },
+                            weight: geom.max_f64(g.stroke_width, 0.25),
+                            align: .Center,
+                        }]
+                    } else { [] }
+                    let nid = ctx.doc.alloc_id()
+                    let _ = ctx_add_node(mut ctx, g.parent_id, doc.Node {
+                        id: nid,
+                        kind: .Vector,
+                        name: "Glyph",
+                        x: vb.x - ox,
+                        y: vb.y - oy,
+                        w: geom.max_f64(vb.w, 0.01),
+                        h: geom.max_f64(vb.h, 0.01),
+                        visible: !pdf_tr_invisible(g.tr),
+                        blend: g.blend,
+                        fills: move fills,
+                        strokes: move strokes,
+                        vector: .Some(move vd),
+                    })?
+                    if !g.has_unicode {
+                        ctx.report.push_code(.Approx, "pdf.text_outlined_no_tounicode")
+                    }
+                    continue
+                }
+            }
+        }
+        let ge = g.clone()
+        if !ge.has_unicode {
+            ge.text = "\u{FFFD}"
+            ctx.report.push_code(.Approx, "pdf.text_missing_tounicode")
+        }
+        editable.push(move ge)
+    }
+
+    let blocks = group_pdf_glyphs(editable.view_of())
+    for i in 0u64..blocks.len() {
+        let b = blocks[i]
+        let (ox, oy): (f64, f64) = match parent_origins.lookup(b.parent_id) { .Some(p) => p, .None => (0.0, 0.0) }
+        let fills: Vec<doc.Paint> = if pdf_tr_fills(b.tr) || pdf_tr_invisible(b.tr) {
+            [doc.Paint { id: ctx.doc.alloc_local_id(), kind: .Solid, opacity: b.fill_alpha, color: b.fill_color }]
+        } else { [] }
+        let strokes: Vec<doc.Stroke> = if pdf_tr_strokes(b.tr) {
+            [doc.Stroke {
+                paint: doc.Paint { id: ctx.doc.alloc_local_id(), kind: .Solid, opacity: b.stroke_alpha, color: b.stroke_color },
+                weight: geom.max_f64(b.stroke_width, 0.25),
+                align: .Center,
+            }]
+        } else { [] }
+        let ext: Option<Box<doc.NodeExt>> = if b.wmode == 1u8 {
+            let te = doc.TextExt { writing_mode: .VerticalRl }
+            .Some(std.Box.new(doc.NodeExt { text_ext: .Some(std.Box.new(move te)) }))
+        } else { .None }
+        let is_inv = pdf_tr_invisible(b.tr)
+        let label = if is_inv { "Hidden text" } else { vf_sanitize_label(b.content) }
+        let td = doc.TextData {
+            content: b.content.clone(),
+            style: b.style.clone(),
+            spans: b.spans.clone(),
+        }
+        let nid = ctx.doc.alloc_id()
+        let _ = ctx_add_node(mut ctx, b.parent_id, doc.Node {
+            id: nid,
+            kind: .Text,
+            name: label,
+            x: b.x - ox,
+            y: b.y - oy,
+            w: b.w,
+            h: b.h,
+            rotation: if std.f64.abs(b.angle_deg) < 0.05 { 0.0 } else { b.angle_deg },
+            visible: !is_inv,
+            blend: b.blend,
+            fills: move fills,
+            strokes: move strokes,
+            text: .Some(move td),
+            ext: move ext,
+        })?
+    }
+    .Ok(())
+}
+
+/// Decodes raw PDF image samples (1/2/4/8/16 bpc) into RGBA8 and encodes as PNG.
+/// When `w * h` exceeds `image.MAX_RASTER_PIXELS` (reachable under desktop limits,
+/// e.g. high-DPI 1-bit scanned masks), downsamples by the smallest integer stride
+/// that fits inside `image.MAX_RASTER_PIXELS` and returns `(png, out_w, out_h)`.
+priv fn vm_decode_image_to_png(
+    mut ctx: PdfImportCtx,
+    raw: [u8],
+    w: u32,
+    h: u32,
+    bpc: u32,
+    cs_id: u32,
+    is_mask: bool,
+    mask_color: geom.Color,
+    decode: [f64],
+    color_key: [i64],
+    smask_gray: Option<(Vec<u8>, u32, u32)>,
+    matte: [f64],
+) -> Result<(Vec<u8>, u32, u32), FormatError> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let nc: u64 = if is_mask { 1u64 } else { ctx.colors.num_components(cs_id).to_u64() }
+    if nc == 0u64 || nc > PDF_MAX_DEVICEN {
+        return .Err(.Malformed { at: 0u64, msg: "invalid image component count" })
+    }
+    let eff_bpc: u64 = if is_mask { 1u64 } else { bpc.to_u64() }
+    let row_bits = std.u64.saturating_mul(std.u64.saturating_mul(wu, nc), eff_bpc)
+    let row_bytes = std.u64.saturating_add(row_bits, 7u64) / 8u64
+    let expected = std.u64.saturating_mul(row_bytes, hu)
+    // Real files are often a few rows short, so only mostly empty data is refused.
+    if raw.len() < expected / 2u64 {
+        return .Err(.Malformed { at: 0u64, msg: "truncated PDF image data" })
+    }
+    let step = 1u64
+    while ((wu + step - 1u64) / step) * ((hu + step - 1u64) / step) > image.MAX_RASTER_PIXELS {
+        step += 1u64
+    }
+    let ow = (wu + step - 1u64) / step
+    let oh = (hu + step - 1u64) / step
+    let out_pixels = ow * oh
+    let rgba_len = out_pixels * 4u64
+    if rgba_len > ctx.limits.max_stream_decode {
+        return .Err(.LimitExceeded { limit: "max_stream_decode", observed: rgba_len, max: ctx.limits.max_stream_decode, suggest_desktop: !ctx.limits.is_desktop })
+    }
+    let work_px = if is_mask && step > 1u64 { std.u64.saturating_mul(wu, hu) } else { std.u64.saturating_mul(wu, oh) }
+    ctx_charge_fuel(mut ctx, std.u64.saturating_add(work_px / 64u64, 16u64))?
+    let rgba = Vec.zeroed_u8(rgba_len)
+
+    if is_mask && step > 1u64 {
+        // Area-average 1-bit stencil masks so 1-pixel hairlines survive downsampling.
+        let d0 = if decode.len() >= 2u64 { decode[0u64] } else { 0.0 }
+        let d1 = if decode.len() >= 2u64 { decode[1u64] } else { 1.0 }
+        let paint_zero = d0 < 0.5
+        let paint_one = d1 < 0.5
+        let mr = mask_color.r8(); let mg = mask_color.g8(); let mb = mask_color.b8()
+        for oy in 0u64..oh {
+            let y0 = oy * step
+            let y1 = if y0 + step < hu { y0 + step } else { hu }
+            for ox in 0u64..ow {
+                let x0 = ox * step
+                let x1 = if x0 + step < wu { x0 + step } else { wu }
+                let lit = 0u64
+                let cnt = (y1 - y0) * (x1 - x0)
+                for sy in y0..y1 {
+                    let roff = sy * row_bytes
+                    for sx in x0..x1 {
+                        let bi = roff + (sx >> 3u64)
+                        let bit = if bi < raw.len() {
+                            (raw[bi] >> (7u64 - (sx & 7u64)).to_u8()) & 1u8
+                        } else {
+                            1u8
+                        }
+                        if (bit == 0u8 && paint_zero) || (bit == 1u8 && paint_one) { lit += 1u64 }
+                    }
+                }
+                let dst = (oy * ow + ox) * 4u64
+                rgba[dst] = mr
+                rgba[dst + 1u64] = mg
+                rgba[dst + 2u64] = mb
+                rgba[dst + 3u64] = ((lit * 255u64 + cnt / 2u64) / cnt).to_u8()
+            }
+        }
+    } else {
+        let max_s = bits_max_f64(bpc)
+        let comps: [f64; 32] = [0.0; 32]
+        let fuel = ctx.limits.max_fn_fuel
+        for oy in 0u64..oh {
+            let y = oy * step
+            let roff = y * row_bytes
+            let rslice = if roff < raw.len() {
+                let rend = if roff + row_bytes <= raw.len() { roff + row_bytes } else { raw.len() }
+                raw[roff..rend]
+            } else {
+                raw[0u64..0u64]
+            }
+            let br = PdfBitReader.new(rslice)
+            for x in 0u64..wu {
+                if is_mask {
+                    let sv = match br.read_bits(1u32) { .Some(v) => v, .None => 1u32 }
+                    let d0 = if decode.len() >= 2u64 { decode[0u64] } else { 0.0 }
+                    let d1 = if decode.len() >= 2u64 { decode[1u64] } else { 1.0 }
+                    let dv = if sv == 0u32 { d0 } else { d1 }
+                    // ISO 32000-1 §8.9.6.2: decoded 0 paints with current fill color; 1 is transparent.
+                    let a: u8 = if dv < 0.5 { 255u8 } else { 0u8 }
+                    let dst = (oy * ow + x) * 4u64
+                    rgba[dst] = mask_color.r8()
+                    rgba[dst + 1u64] = mask_color.g8()
+                    rgba[dst + 2u64] = mask_color.b8()
+                    rgba[dst + 3u64] = a
+                    continue
+                }
+                let keep = step == 1u64 || (x % step) == 0u64
+                if !keep {
+                    for _ in 0u64..nc { let _ = br.read_bits(bpc) }
+                    continue
+                }
+                let keyed = color_key.len() >= nc * 2u64
+                for c in 0u64..nc {
+                    let sv = match br.read_bits(bpc) { .Some(v) => v, .None => 0u32 }
+                    if keyed {
+                        let kmin = color_key[c * 2u64]
+                        let kmax = color_key[c * 2u64 + 1u64]
+                        if sv.to_i64() < kmin || sv.to_i64() > kmax { keyed = false }
+                    }
+                    let d0 = if c * 2u64 + 1u64 < decode.len() { decode[c * 2u64] } else { 0.0 }
+                    let d1 = if c * 2u64 + 1u64 < decode.len() { decode[c * 2u64 + 1u64] } else { 1.0 }
+                    comps[c] = pdf_interpolate(sv.to_f64(), 0.0, max_s, d0, d1)
+                }
+                let alpha_u8: u8 = if keyed { 0u8 } else { 255u8 }
+                if smask_gray is .Some((sg, sw, sh)) && sw > 0u32 && sh > 0u32 {
+                    let sx = (x * sw.to_u64()) / wu
+                    let sy = (y * sh.to_u64()) / hu
+                    let si = sy * sw.to_u64() + sx
+                    let sa = if si < sg.len() { sg[si] } else { 255u8 }
+                    if matte.len() >= nc && sa > 0u8 && sa < 255u8 {
+                        let af = sa.to_f64() / 255.0
+                        for c in 0u64..nc {
+                            let m = matte[c]
+                            comps[c] = m + (comps[c] - m) / af
+                        }
+                    }
+                    alpha_u8 = ((alpha_u8.to_u32() * sa.to_u32() + 127u32) / 255u32).to_u8()
+                }
+                let rc = ctx.colors.eval(cs_id, comps[0u64..nc], fuel)
+                let ox = if step == 1u64 { x } else { x / step }
+                let dst = (oy * ow + ox) * 4u64
+                rgba[dst] = rc.rgba.r8()
+                rgba[dst + 1u64] = rc.rgba.g8()
+                rgba[dst + 2u64] = rc.rgba.b8()
+                rgba[dst + 3u64] = if rc.is_none_sep { 0u8 } else { alpha_u8 }
+            }
+        }
+    }
+    let out_w = ow.to_u32()
+    let out_h = oh.to_u32()
+    let img = image.Image { w: out_w, h: out_h, pixels: move rgba }
+    match (try image.png_encode(img)) {
+        .Ok(png) => .Ok((move png, out_w, out_h)),
+        .Err(e) => {
+            if e is .PixelLimit { .. } {
+                .Err(.LimitExceeded {
+                    limit: "max_image_pixels",
+                    observed: out_pixels,
+                    max: image.MAX_RASTER_PIXELS,
+                    suggest_desktop: false,
+                })
+            } else {
+                .Err(.Malformed { at: 0u64, msg: "failed to encode decoded PDF image as PNG" })
+            }
+        }
+    }
+}
+
+priv fn vm_emit_image_node(
+    mut ctx: PdfImportCtx,
+    parent: geom.NodeId,
+    ox: f64,
+    oy: f64,
+    gs: PdfGState,
+    name: str,
+    hash: str,
+    w: u32,
+    h: u32,
+    visible: bool,
+) -> Result<(), FormatError> {
+    // PDF image unit square [0,1]x[0,1] has row 0 at y=1 (top in Y-up space).
+    let img_xf = pdf_safe_affine(gs.ctm.mul(geom.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 1.0 }))
+    let r = img_xf.transform_rect(geom.Rect.new(0.0, 0.0, 1.0, 1.0))
+    let pnt = doc.Paint.image(hash, w, h, .Fill)
+    pnt.id = ctx.doc.alloc_local_id()
+    pnt.opacity = gs.fill_alpha
+    let nid = ctx.doc.alloc_id()
+    let node = doc.Node {
+        id: nid,
+        kind: .Rect,
+        name: vf_sanitize_label(name),
+        x: pdf_safe_coord(r.x - ox),
+        y: pdf_safe_coord(r.y - oy),
+        w: geom.max_f64(r.w, 0.01),
+        h: geom.max_f64(r.h, 0.01),
+        visible,
+        blend: gs.blend,
+        fills: [move pnt],
+    }
+    if !img_xf.is_axis_aligned() {
+        node.ext = .Some(std.Box.new(doc.NodeExt { image_xf: .Some(img_xf) }))
+    }
+    vm_attach_smask(mut node, gs.smask_node)
+    let _ = ctx_add_node(mut ctx, parent, move node)?
+    .Ok(())
+}
+
+priv fn vm_check_image_dims(w: i64, h: i64, limits: ImportLimits) -> Result<(u32, u32), FormatError> {
+    if w <= 0i64 || h <= 0i64 {
+        return .Err(.Malformed { at: 0u64, msg: "non-positive PDF image dimensions" })
+    }
+    let wu = w.to_u64(); let hu = h.to_u64()
+    if wu > limits.max_image_side.to_u64() || hu > limits.max_image_side.to_u64() {
+        return .Err(.LimitExceeded {
+            limit: "max_image_side",
+            observed: if wu > hu { wu } else { hu },
+            max: limits.max_image_side.to_u64(),
+            suggest_desktop: !limits.is_desktop,
+        })
+    }
+    let .Some(px) = codec_io.checked_mul_u64(wu, hu) else {
+        return .Err(.LimitExceeded { limit: "max_image_pixels", observed: limits.max_image_pixels + 1u64, max: limits.max_image_pixels, suggest_desktop: !limits.is_desktop })
+    }
+    if px > limits.max_image_pixels {
+        return .Err(.LimitExceeded { limit: "max_image_pixels", observed: px, max: limits.max_image_pixels, suggest_desktop: !limits.is_desktop })
+    }
+    .Ok((wu.to_u32(), hu.to_u32()))
+}
+
+priv fn vm_handle_image_xobj(
+    mut pdf: OwnedPdf,
+    mut ctx: PdfImportCtx,
+    resources: PdfObj,
+    xo: PdfObj,
+    xobj_ref: Option<PdfRef>,
+    xname: str,
+    parent: geom.NodeId,
+    ox: f64,
+    oy: f64,
+    gs: PdfGState,
+    visible: bool,
+) -> Result<(), FormatError> needs { worker_proto.ByteStore } {
+    let is_mask = match xo.get_bool(xo.root, "ImageMask") { .Some(b) => b, .None => false }
+    let mask_col = if is_mask {
+        ctx.colors.eval(gs.fill_cs, gs.fill_color.comps[0u64..gs.fill_color.count.to_u64()], ctx.limits.max_fn_fuel).rgba
+    } else {
+        geom.Color.black()
+    }
+    if xobj_ref is .Some(r) {
+        if is_mask {
+            if ctx.mask_ref_cache.lookup(vm_mask_cache_key(r.num, mask_col)) is .Some((ch, cw, ch_h)) {
+                return vm_emit_image_node(mut ctx, parent, ox, oy, gs, xname, ch, cw, ch_h, visible)
+            }
+        } else if ctx.image_ref_cache.lookup(r.num) is .Some((ch, cw, ch_h)) {
+            return vm_emit_image_node(mut ctx, parent, ox, oy, gs, xname, ch, cw, ch_h, visible)
+        }
+    }
+    let wi = match xo.get_int(xo.root, "Width") { .Some(v) => v, .None => 0i64 }
+    let hi = match xo.get_int(xo.root, "Height") { .Some(v) => v, .None => 0i64 }
+    let (w, h) = vm_check_image_dims(wi, hi, ctx.limits)?
+    let bpc_i = match xo.get_int(xo.root, "BitsPerComponent") { .Some(v) => v, .None => if is_mask { 1i64 } else { 8i64 } }
+    let bpc: u32 = if bpc_i == 1i64 || bpc_i == 2i64 || bpc_i == 4i64 || bpc_i == 8i64 || bpc_i == 16i64 { bpc_i.to_u32() } else { 8u32 }
+
+    let cs_id = if is_mask {
+        CS_DEVICE_GRAY
+    } else if xo.get(xo.root, "ColorSpace") is .Some(csi) {
+        let cs_res = vm_extract_cs_res(mut ctx, resources)?
+        ctx.colors.parse(mut pdf, xo, csi, cs_res)?
+    } else {
+        CS_DEVICE_RGB
+    }
+    let decode: Vec<f64> = match pdf.resolve_key(xo, xo.root, "Decode")? {
+        .Some(do_) => match do_.num_array(do_.root, PDF_MAX_DEVICEN * 2u64) {
+            .Some(v) => v,
+            .None => ctx.colors.default_decode(cs_id, bpc),
+        },
+        .None => if is_mask { [0.0, 1.0] } else { ctx.colors.default_decode(cs_id, bpc) },
+    }
+    let has_smask = xo.has_key(xo.root, "SMask")
+    let has_mask = xo.has_key(xo.root, "Mask")
+
+    let decoded = match pdf.read_stream_for_image(xo, xo.root) {
+        .Ok(ds) => ds,
+        .Err(e) => {
+            if e.is_limit() { return .Err(e) }
+            if e is .UnsupportedFeature { what } && what == "JBIG2Decode" {
+                ctx.report.push_code(.Warning, "pdf.jbig2_unsupported")
+            } else {
+                ctx.report.push_code(.Warning, "pdf.image_decode_failed")
+            }
+            // Emit a visible placeholder rect so artwork isn't silently dropped.
+            let r = gs.ctm.transform_rect(geom.Rect.new(0.0, 0.0, 1.0, 1.0))
+            let nid = ctx.doc.alloc_id()
+            let _ = ctx_add_node(mut ctx, parent, doc.Node {
+                id: nid, kind: .Rect, name: vf_sanitize_label(xname),
+                x: r.x - ox, y: r.y - oy, w: geom.max_f64(r.w, 1.0), h: geom.max_f64(r.h, 1.0),
+                visible, blend: gs.blend,
+                fills: [doc.Paint.solid(geom.Color.new(0.85f32, 0.85f32, 0.85f32, 0.5f32))],
+            })?
+            return .Ok(())
+        }
+    }
+
+    match decoded {
+        .PassthroughDct { bytes, .. } => {
+            // Keep verbatim JPEG bytes when RGB/Gray without SMask/Mask (zero re-encode!).
+            let hash = ctx_store_asset(mut ctx, xname, "jpg", "image/jpeg", w, h, .Image, move bytes)?
+            if !is_mask && !has_smask && !has_mask {
+                if xobj_ref is .Some(r) { ctx.image_ref_cache.insert(r.num, (hash.clone(), w, h)) }
+            }
+            if cs_id == CS_DEVICE_CMYK {
+                ctx.report.push_code(.Approx, "pdf.dct_cmyk_passthrough")
+            }
+            vm_emit_image_node(mut ctx, parent, ox, oy, gs, xname, hash, w, h, visible)
+        }
+        .PassthroughJpx { bytes } => {
+            let _ = ctx_store_asset(mut ctx, xname, "jp2", "image/jp2", w, h, .Passthrough, move bytes)?
+            ctx.report.push_code(.Warning, "pdf.jpx_unsupported")
+            let r = gs.ctm.transform_rect(geom.Rect.new(0.0, 0.0, 1.0, 1.0))
+            let nid = ctx.doc.alloc_id()
+            let _ = ctx_add_node(mut ctx, parent, doc.Node {
+                id: nid, kind: .Rect, name: vf_sanitize_label(xname),
+                x: r.x - ox, y: r.y - oy, w: geom.max_f64(r.w, 1.0), h: geom.max_f64(r.h, 1.0),
+                visible, blend: gs.blend,
+                fills: [doc.Paint.solid(geom.Color.new(0.8f32, 0.8f32, 0.85f32, 0.5f32))],
+            })?
+            .Ok(())
+        }
+        .Bytes(raw) => {
+            let color_key: Vec<i64> = []
+            if pdf.resolve_key(xo, xo.root, "Mask")? is .Some(mo) && mo.is_array(mo.root) {
+                for i in 0u64..mo.array_len(mo.root) {
+                    if i >= PDF_MAX_DEVICEN * 2u64 { break }
+                    if mo.array_at(mo.root, i) is .Some(ci) {
+                        if mo.int_val(ci) is .Some(iv) { color_key.push(iv) }
+                    }
+                }
+            }
+            let smask_gray: Option<(Vec<u8>, u32, u32)> = .None
+            let matte: Vec<f64> = []
+            if pdf.resolve_key(xo, xo.root, "SMask")? is .Some(smo) && smo.is_stream(smo.root) {
+                let swi = match smo.get_int(smo.root, "Width") { .Some(v) => v, .None => 0i64 }
+                let shi = match smo.get_int(smo.root, "Height") { .Some(v) => v, .None => 0i64 }
+                if vm_check_image_dims(swi, shi, ctx.limits) is .Ok((sw, sh)) {
+                    match pdf.read_stream_bytes(smo, smo.root) {
+                        .Ok(sb) => {
+                            if pdf.resolve_key(smo, smo.root, "Matte")? is .Some(mto) {
+                                if mto.num_array(mto.root, PDF_MAX_DEVICEN) is .Some(mv) { matte = move mv }
+                            }
+                            smask_gray = .Some((move sb, sw, sh))
+                        }
+                        .Err(e) => { if e.is_limit() { return .Err(e) } }
+                    }
+                }
+            }
+            let (png, pw, ph) = vm_decode_image_to_png(
+                mut ctx, raw.view_of(), w, h, bpc, cs_id, is_mask, mask_col,
+                decode.view_of(), color_key.view_of(), smask_gray, matte.view_of(),
+            )?
+            if pw != w || ph != h {
+                ctx.report.push_code(.Approx, "pdf.image_downsampled")
+            }
+            let hash = ctx_store_asset(mut ctx, xname, "png", "image/png", pw, ph, .Image, move png)?
+            if xobj_ref is .Some(r) {
+                if is_mask {
+                    if ctx.mask_ref_cache.len() < 4_096u64 {
+                        ctx.mask_ref_cache.insert(vm_mask_cache_key(r.num, mask_col), (hash.clone(), pw, ph))
+                    }
+                } else {
+                    ctx.image_ref_cache.insert(r.num, (hash.clone(), pw, ph))
+                }
+            }
+            vm_emit_image_node(mut ctx, parent, ox, oy, gs, xname, hash, pw, ph, visible)
+        }
+    }
+}
+
+/// Parses and emits an inline image (`BI ... ID <1 ws> <bytes> EI`).
+/// Returns the new byte position immediately after `EI`.
+priv fn vm_handle_inline_image(
+    mut pdf: OwnedPdf,
+    mut ctx: PdfImportCtx,
+    resources: PdfObj,
+    stream: [u8],
+    start_pos: u64,
+    parent: geom.NodeId,
+    ox: f64,
+    oy: f64,
+    gs: PdfGState,
+) -> Result<u64, FormatError> needs { worker_proto.ByteStore } {
+    let lx = PdfLexer.at(stream, start_pos, 0u64, 65_536u64)
+    let w_i = 0i64; let h_i = 0i64; let bpc_i = 8i64
+    let is_mask = false
+    let cs_name = "DeviceRGB"
+    let filter_name = ""
+    let explicit_len: Option<u64> = .None
+    let decode: Vec<f64> = []
+    let fp = FilterParams {}
+    let steps = 0u32
+
+    while steps < 128u32 {
+        steps += 1u32
+        let kt = lx.next_tok()?
+        if kt is .Eof { return .Ok(stream.len()) }
+        if kt is .Keyword(kw) && kw == "ID" { break }
+        let .Name(key) = kt else { continue }
+        let vt = lx.next_tok()?
+        if key == "W" || key == "Width" {
+            if vt is .Int(v) { w_i = v }
+        } else if key == "H" || key == "Height" {
+            if vt is .Int(v) { h_i = v }
+        } else if key == "BPC" || key == "BitsPerComponent" {
+            if vt is .Int(v) { bpc_i = v }
+        } else if key == "IM" || key == "ImageMask" {
+            if vt is .Bool(b) { is_mask = b }
+        } else if key == "L" || key == "Length" {
+            if vt is .Int(v) && v >= 0i64 { explicit_len = .Some(v.to_u64()) }
+        } else if key == "CS" || key == "ColorSpace" {
+            if vt is .Name(nm) {
+                cs_name = if nm == "G" { "DeviceGray" } else if nm == "RGB" { "DeviceRGB" } else if nm == "CMYK" { "DeviceCMYK" } else { nm.clone() }
+            } else if vt is .ArrayStart {
+                // Consume inline array (e.g. [/I /RGB ...]).
+                let d = 1u32
+                while d > 0u32 && !lx.is_eof() {
+                    match lx.next_tok()? { .ArrayStart => { d += 1u32 }, .ArrayEnd => { d -= 1u32 }, .Eof => break, _ => {} }
+                }
+            }
+        } else if key == "F" || key == "Filter" {
+            if vt is .Name(nm) { filter_name = canonical_filter_name(nm) }
+            else if vt is .ArrayStart {
+                while !lx.is_eof() {
+                    match lx.next_tok()? {
+                        .ArrayEnd | .Eof => break,
+                        .Name(nm) => { if filter_name.is_empty() { filter_name = canonical_filter_name(nm) } }
+                        _ => {}
+                    }
+                }
+            }
+        } else if key == "D" || key == "Decode" {
+            if vt is .ArrayStart {
+                while !lx.is_eof() {
+                    match lx.next_tok()? {
+                        .ArrayEnd | .Eof => break,
+                        .Int(v) => { if decode.len() < 64u64 { decode.push(v.to_f64()) } }
+                        .Real(v) => { if decode.len() < 64u64 { decode.push(v) } }
+                        _ => {}
+                    }
+                }
+            }
+        } else if key == "DP" || key == "DecodeParms" {
+            if vt is .DictStart && lx.pos >= 2u64 {
+                match parse_pdf_obj_from_slice(stream, lx.pos - 2u64, 0u64, ctx.limits.max_nest_depth, 256u64, 4_096u64) {
+                    .Ok((dpo, end_p)) => {
+                        fp = parse_filter_params(dpo, dpo.root)
+                        lx.pos = end_p
+                    }
+                    .Err(e) => {
+                        if e.is_limit() { return .Err(e) }
+                        let d = 1u32
+                        while d > 0u32 && !lx.is_eof() {
+                            match lx.next_tok()? { .DictStart => { d += 1u32 }, .DictEnd => { d -= 1u32 }, .Eof => break, _ => {} }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    lx.skip_inline_id_ws()
+    let data_start = lx.pos
+    let tail = stream[data_start..stream.len()]
+    let (w, h) = match vm_check_image_dims(w_i, h_i, ctx.limits) {
+        .Ok(wh) => wh,
+        .Err(e) => {
+            if e.is_limit() { return .Err(e) }
+            return .Ok(vm_scan_ei(stream, data_start))
+        }
+    }
+    let bpc: u32 = if is_mask { 1u32 } else if bpc_i == 1i64 || bpc_i == 2i64 || bpc_i == 4i64 || bpc_i == 8i64 || bpc_i == 16i64 { bpc_i.to_u32() } else { 8u32 }
+    let cs_id = if is_mask {
+        CS_DEVICE_GRAY
+    } else if cs_name == "DeviceGray" {
+        CS_DEVICE_GRAY
+    } else if cs_name == "DeviceRGB" {
+        CS_DEVICE_RGB
+    } else if cs_name == "DeviceCMYK" {
+        CS_DEVICE_CMYK
+    } else {
+        let nm_obj = PdfObj { nodes: [.Name(cs_name.clone())], root: 0u32 }
+        let cs_res = vm_extract_cs_res(mut ctx, resources)?
+        ctx.colors.parse(mut pdf, nm_obj, 0u32, cs_res)?
+    }
+    let nc = if is_mask { 1u64 } else { ctx.colors.num_components(cs_id).to_u64() }
+    let row_bits = std.u64.saturating_mul(std.u64.saturating_mul(w.to_u64(), nc), bpc.to_u64())
+    let row_bytes = std.u64.saturating_add(row_bits, 7u64) / 8u64
+    let expected_raw = std.u64.saturating_mul(row_bytes, h.to_u64())
+    let rem_total = if pdf.total_decoded >= ctx.limits.max_total_decode { 0u64 } else { ctx.limits.max_total_decode - pdf.total_decoded }
+    let cap = if ctx.limits.max_stream_decode < rem_total { ctx.limits.max_stream_decode } else { rem_total }
+    if expected_raw > ctx.limits.max_stream_decode {
+        return .Err(.LimitExceeded { limit: "max_stream_decode", observed: expected_raw, max: ctx.limits.max_stream_decode, suggest_desktop: !ctx.limits.is_desktop })
+    }
+
+    let consumed = 0u64
+    let charged_total = false
+    let decoded_opt: Option<DecodedStream> = .None
+    if explicit_len is .Some(el) && el <= tail.len() {
+        let slice = tail[0u64..el]
+        let specs: Vec<FilterSpec> = if filter_name.is_empty() { [] } else { [FilterSpec { name: filter_name.clone(), params: fp }] }
+        match decode_filter_chain(slice, specs.view_of(), ctx.limits, mut pdf.total_decoded, true) {
+            .Ok(ds) => { decoded_opt = .Some(move ds); charged_total = true }
+            .Err(e) => { if e.is_limit() { return .Err(e) } }
+        }
+        consumed = el
+    } else if filter_name.is_empty() && expected_raw <= tail.len() {
+        decoded_opt = .Some(.Bytes(vf_copy_bytes(tail[0u64..expected_raw])))
+        consumed = expected_raw
+    } else if filter_name == "ASCIIHexDecode" {
+        match decode_ascii_hex(tail, cap) {
+            .Ok((b, u)) => { decoded_opt = .Some(.Bytes(move b)); consumed = u }
+            .Err(e) => { if e.is_limit() { return .Err(e) } }
+        }
+    } else if filter_name == "ASCII85Decode" {
+        match decode_ascii85(tail, cap) {
+            .Ok((b, u)) => { decoded_opt = .Some(.Bytes(move b)); consumed = u }
+            .Err(e) => { if e.is_limit() { return .Err(e) } }
+        }
+    } else if filter_name == "RunLengthDecode" {
+        match decode_run_length(tail, cap) {
+            .Ok((b, u)) => { decoded_opt = .Some(.Bytes(move b)); consumed = u }
+            .Err(e) => { if e.is_limit() { return .Err(e) } }
+        }
+    } else if filter_name == "FlateDecode" {
+        match decode_flate(tail, cap, ctx.limits.max_expand_ratio, ctx.limits.expand_ratio_min_out, !ctx.limits.is_desktop) {
+            .Ok((b, u)) => {
+                match apply_predictor(b.view_of(), fp, cap) {
+                    .Ok(pb) => { decoded_opt = .Some(.Bytes(move pb)) }
+                    .Err(e) => { if e.is_limit() { return .Err(e) } }
+                }
+                consumed = u
+            }
+            .Err(e) => { if e.is_limit() { return .Err(e) } }
+        }
+    } else if filter_name == "LZWDecode" {
+        match decode_lzw(tail, fp.early_change, cap, ctx.limits.max_expand_ratio, ctx.limits.expand_ratio_min_out, !ctx.limits.is_desktop) {
+            .Ok((b, u)) => {
+                match apply_predictor(b.view_of(), fp, cap) {
+                    .Ok(pb) => { decoded_opt = .Some(.Bytes(move pb)) }
+                    .Err(e) => { if e.is_limit() { return .Err(e) } }
+                }
+                consumed = u
+            }
+            .Err(e) => { if e.is_limit() { return .Err(e) } }
+        }
+    } else if filter_name == "CCITTFaxDecode" {
+        let ei_end = vm_scan_ei(stream, data_start)
+        let data_end = if ei_end >= data_start + 2u64 && stream[ei_end - 2u64] == 0x45u8 && stream[ei_end - 1u64] == 0x49u8 {
+            ei_end - 2u64
+        } else {
+            ei_end
+        }
+        let cp = fp.ccitt
+        if cp.rows == 0u32 { cp.rows = h }
+        match ccitt_decode(stream[data_start..data_end], cp, cap) {
+            .Ok(b) => { decoded_opt = .Some(.Bytes(move b)) }
+            .Err(e) => { if e.is_limit() { return .Err(e) } }
+        }
+        consumed = data_end - data_start
+    } else if filter_name == "DCTDecode" {
+        if scan_jpeg_end(tail) is .Some(u) {
+            decoded_opt = .Some(.PassthroughDct { bytes: vf_copy_bytes(tail[0u64..u]), color_transform: -1i32 })
+            consumed = u
+        }
+    }
+
+    let after_ei = vm_scan_ei(stream, data_start + consumed)
+    if after_ei > start_pos {
+        ctx_charge_fuel(mut ctx, (after_ei - start_pos) / 64u64)?
+    }
+    if decoded_opt is .Some(ds) {
+        match ds {
+            .PassthroughDct { bytes, .. } => {
+                let hash = ctx_store_asset(mut ctx, "inline.jpg", "jpg", "image/jpeg", w, h, .Image, move bytes)?
+                vm_emit_image_node(mut ctx, parent, ox, oy, gs, "Inline Image", hash, w, h, true)?
+            }
+            .Bytes(raw) => {
+                if !charged_total {
+                    let next_tot = std.u64.saturating_add(pdf.total_decoded, raw.len())
+                    if next_tot > ctx.limits.max_total_decode {
+                        return .Err(.LimitExceeded { limit: "max_total_decode", observed: next_tot, max: ctx.limits.max_total_decode, suggest_desktop: !ctx.limits.is_desktop })
+                    }
+                    pdf.total_decoded = next_tot
+                }
+                let dec: Vec<f64> = if decode.is_empty() {
+                    if is_mask { [0.0, 1.0] } else { ctx.colors.default_decode(cs_id, bpc) }
+                } else { decode }
+                let no_ck: [i64; 0] = []
+                let no_mt: [f64; 0] = []
+                let mc = ctx.colors.eval(gs.fill_cs, gs.fill_color.comps[0u64..gs.fill_color.count.to_u64()], ctx.limits.max_fn_fuel).rgba
+                let (png, pw, ph) = vm_decode_image_to_png(mut ctx, raw.view_of(), w, h, bpc, cs_id, is_mask, mc, dec.view_of(), no_ck, .None, no_mt)?
+                if pw != w || ph != h {
+                    ctx.report.push_code(.Approx, "pdf.image_downsampled")
+                }
+                let hash = ctx_store_asset(mut ctx, "inline.png", "png", "image/png", pw, ph, .Image, move png)?
+                vm_emit_image_node(mut ctx, parent, ox, oy, gs, "Inline Image", hash, pw, ph, true)?
+            }
+            .PassthroughJpx { .. } => {
+                ctx.report.push_code(.Warning, "pdf.jpx_unsupported")
+            }
+        }
+    }
+    .Ok(after_ei)
+}
+
+priv fn vm_scan_ei(stream: [u8], from: u64) -> u64 {
+    let n = stream.len()
+    let i = from
+    while i + 1u64 < n {
+        if stream[i] == 0x45u8 && stream[i + 1u64] == 0x49u8 {
+            let ok_before = i == from || pdf_is_ws(stream[i - 1u64])
+            let ok_after = i + 2u64 >= n || pdf_is_ws(stream[i + 2u64]) || pdf_is_delim(stream[i + 2u64])
+            if ok_before && ok_after { return i + 2u64 }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Reads a content-stream array operand `[ ... ]` iteratively.
+priv fn vm_read_array_operand(mut lx: PdfLexer, max_depth: u32) -> Result<VmOperand, FormatError> {
+    let stack: Vec<Vec<VmOperand>> = [[]]
+    let total = 0u64
+    while !stack.is_empty() {
+        let tok = lx.next_tok()?
+        total += 1u64
+        if total > VM_MAX_ARRAY_ITEMS {
+            return .Err(.LimitExceeded { limit: "max_content_array", observed: total, max: VM_MAX_ARRAY_ITEMS, suggest_desktop: false })
+        }
+        let top = stack.len() - 1u64
+        match tok {
+            .Eof => break,
+            .ArrayStart => {
+                if stack.len() >= max_depth.to_u64() {
+                    return .Err(.LimitExceeded { limit: "max_nest_depth", observed: stack.len() + 1u64, max: max_depth.to_u64(), suggest_desktop: false })
+                }
+                stack.push([])
+            }
+            .ArrayEnd => {
+                let .Some(done) = stack.try_pop() else { return .Ok(.Array([])) }
+                if stack.is_empty() { return .Ok(.Array(move done)) }
+                let p = stack.len() - 1u64
+                stack[p].push(.Array(move done))
+            }
+            .Int(v) => stack[top].push(.Num(v.to_f64())),
+            .Real(v) => stack[top].push(.Num(v)),
+            .Bool(b) => stack[top].push(.Bool(b)),
+            .Null => stack[top].push(.Null),
+            .Name(s) => stack[top].push(.Name(move s)),
+            .Str(b) => stack[top].push(.Str(move b)),
+            _ => {}
+        }
+    }
+    .Ok(.Array([]))
+}
+
+/// Executes a PDF page's concatenated content stream strictly iteratively.
+pub fn run_pdf_page_vm(
+    mut pdf: OwnedPdf,
+    mut ctx: PdfImportCtx,
+    move content: Vec<u8>,
+    move page_resources: PdfObj,
+    page_frame_id: geom.NodeId,
+    page_box: geom.Rect,
+    page_xf: geom.Affine,
+) -> Result<(), FormatError> needs { worker_proto.ByteStore } {
+    let gs = PdfGState { ctm: page_xf }
+    let gs_stack: Vec<PdfGState> = []
+    let clips: Vec<ClipEntry> = [ClipEntry {
+        parent_clip: 0u32, rect: .None, path: .None,
+        materialized_under: geom.NodeId.none(), materialized_node: geom.NodeId.none(),
+        origin_x: 0.0, origin_y: 0.0,
+    }]
+    let cur_parent = page_frame_id
+    let cur_ox = 0.0
+    let cur_oy = 0.0
+    let parent_origins: Map<geom.NodeId, (f64, f64)> = Map.new()
+    parent_origins.insert(page_frame_id, (0.0, 0.0))
+
+    let ocg_stack: Vec<OcgMark> = []
+    let ocg_last_num: u32 = 0u32
+    let ocg_last_node: geom.NodeId = geom.NodeId.none()
+    let ocg_seen_counts: Map<u32, u32> = Map.new()
+    let pending_glyphs: Vec<PdfGlyph> = []
+    let smask_count = 0u64
+
+    let frames: Vec<VmFrame> = [VmFrame {
+        kind: .Page,
+        bytes: move content,
+        pos: 0u64,
+        resources: move page_resources,
+        obj_num: 0u32,
+        form_level: 0u32,
+        t3_level: 0u32,
+        saved_gs_len: 0u64,
+        saved_gs: gs.clone(),
+        saved_parent: page_frame_id,
+        saved_ox: 0.0,
+        saved_oy: 0.0,
+        saved_ocg_len: 0u64,
+        operands: [],
+        text_obj: PdfTextObj {},
+        path: doc.VectorData {},
+        path_cur: geom.Pt.zero(),
+        path_has_cur: false,
+        path_rect: .None,
+        path_only_rect: true,
+        pending_clip: .None,
+    }]
+
+    while !frames.is_empty() {
+        let fi = frames.len() - 1u64
+        if ctx.fuel_used >= ctx.limits.max_vm_fuel {
+            return .Err(.FuelExhausted { ops: ctx.fuel_used, suggest_desktop: !ctx.limits.is_desktop })
+        }
+        ctx.fuel_used += 1u64
+
+        // Tokenize one token from the top frame.
+        let tok_res: Result<(PdfTok, u64), FormatError> = {
+            let lx = PdfLexer.at(frames[fi].bytes.view_of(), frames[fi].pos, 0u64, ctx.limits.max_obj_bytes)
+            match lx.next_tok() {
+                .Ok(t) => {
+                    if t is .ArrayStart {
+                        match vm_read_array_operand(mut lx, ctx.limits.max_nest_depth) {
+                            .Ok(arr_op) => {
+                                if frames[fi].operands.len() < VM_MAX_OPERANDS {
+                                    frames[fi].operands.push(move arr_op)
+                                }
+                                frames[fi].pos = lx.pos
+                                continue
+                            }
+                            .Err(e) => .Err(e),
+                        }
+                    } else if t is .DictStart {
+                        let dstart = if lx.pos >= 2u64 { lx.pos - 2u64 } else { 0u64 }
+                        match parse_pdf_obj_from_slice(frames[fi].bytes.view_of(), dstart, 0u64, ctx.limits.max_nest_depth, 4_096u64, 65_536u64) {
+                            .Ok((dobj, dend)) => {
+                                if frames[fi].operands.len() < VM_MAX_OPERANDS {
+                                    frames[fi].operands.push(.Dict(move dobj))
+                                }
+                                frames[fi].pos = dend
+                                continue
+                            }
+                            .Err(e) => .Err(e),
+                        }
+                    } else {
+                        .Ok((move t, lx.pos))
+                    }
+                }
+                .Err(e) => .Err(e),
+            }
+        }
+
+        let (tok, new_pos) = match tok_res {
+            .Ok(pair) => pair,
+            .Err(e) => {
+                if e.is_limit() { return .Err(e) }
+                // Recover from a single stray/corrupt byte inside a content stream.
+                let blen = frames[fi].bytes.len()
+                if frames[fi].pos < blen {
+                    frames[fi].pos += 1u64
+                    continue
+                }
+                (PdfTok.Eof, blen)
+            }
+        }
+        frames[fi].pos = new_pos
+
+        let op_kw = match tok {
+            .Eof => {
+                vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+                let .Some(done) = frames.try_pop() else { break }
+                while gs_stack.len() > done.saved_gs_len {
+                    let _ = gs_stack.try_pop()
+                }
+                while ocg_stack.len() > done.saved_ocg_len {
+                    let _ = ocg_stack.try_pop()
+                }
+                if !(done.kind is .Page) {
+                    gs = done.saved_gs
+                    cur_parent = done.saved_parent
+                    cur_ox = done.saved_ox
+                    cur_oy = done.saved_oy
+                }
+                continue
+            }
+            .Int(v) => {
+                if frames[fi].operands.len() < VM_MAX_OPERANDS { frames[fi].operands.push(.Num(v.to_f64())) }
+                continue
+            }
+            .Real(v) => {
+                if frames[fi].operands.len() < VM_MAX_OPERANDS { frames[fi].operands.push(.Num(v)) }
+                continue
+            }
+            .Bool(b) => {
+                if frames[fi].operands.len() < VM_MAX_OPERANDS { frames[fi].operands.push(.Bool(b)) }
+                continue
+            }
+            .Null => {
+                if frames[fi].operands.len() < VM_MAX_OPERANDS { frames[fi].operands.push(.Null) }
+                continue
+            }
+            .Name(s) => {
+                if frames[fi].operands.len() < VM_MAX_OPERANDS { frames[fi].operands.push(.Name(move s)) }
+                continue
+            }
+            .Str(b) => {
+                if frames[fi].operands.len() < VM_MAX_OPERANDS { frames[fi].operands.push(.Str(move b)) }
+                continue
+            }
+            .Keyword(kw) => kw,
+            _ => continue,
+        }
+
+        let ops = std.mem.replace(mut frames[fi].operands, [])
+        let ov = ops.view_of()
+
+        // --- Graphics state operators ---
+        if op_kw == "q" {
+            if gs_stack.len() >= ctx.limits.max_gstate_depth.to_u64() {
+                return .Err(.LimitExceeded {
+                    limit: "max_gstate_depth",
+                    observed: gs_stack.len() + 1u64,
+                    max: ctx.limits.max_gstate_depth.to_u64(),
+                    suggest_desktop: false,
+                })
+            }
+            gs_stack.push(gs.clone())
+        } else if op_kw == "Q" {
+            if gs_stack.len() > frames[fi].saved_gs_len {
+                if !pending_glyphs.is_empty() {
+                    vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+                }
+                let .Some(prev) = gs_stack.try_pop() else { continue }
+                gs = move prev
+            }
+        } else if op_kw == "cm" && ov.len() >= 6u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64), op_num(ov, 3u64), op_num(ov, 4u64), op_num(ov, 5u64)) {
+                (.Some(a), .Some(b), .Some(c), .Some(d), .Some(e), .Some(f)) => {
+                    let m = geom.Affine { a, b, c, d, tx: e, ty: f }
+                    if pdf_affine_is_finite(m) {
+                        gs.ctm = pdf_safe_affine(gs.ctm.mul(m))
+                    }
+                }
+                _ => {}
+            }
+        } else if op_kw == "w" {
+            if op_num(ov, 0u64) is .Some(v) { gs.line_width = geom.clamp_f64(std.f64.abs(v), 0.0, PDF_MAX_COORD) }
+        } else if op_kw == "J" {
+            if op_num(ov, 0u64) is .Some(v) {
+                let iv = pdf_f64_to_i32(v)
+                gs.line_cap = if iv == 1i32 { .Round } else if iv == 2i32 { .Square } else { .None }
+            }
+        } else if op_kw == "j" {
+            if op_num(ov, 0u64) is .Some(v) {
+                let iv = pdf_f64_to_i32(v)
+                gs.line_join = if iv == 1i32 { .Round } else if iv == 2i32 { .Bevel } else { .Miter }
+            }
+        } else if op_kw == "M" {
+            if op_num(ov, 0u64) is .Some(v) { gs.miter_limit = geom.clamp_f64(v, 1.0, 1000.0) }
+        } else if op_kw == "d" && ov.len() >= 2u64 {
+            let da: Vec<f64> = []
+            if ov[0u64] is .Array(items) {
+                for k in 0u64..items.len() {
+                    if k >= 64u64 { break }
+                    if items[k] is .Num(v) && std.f64.is_finite(v) && v >= 0.0 { da.push(v) }
+                }
+            }
+            gs.dash = move da
+            gs.dash_phase = match op_num(ov, 1u64) { .Some(p) => p, .None => 0.0 }
+        } else if op_kw == "ri" {
+            if op_name(ov, 0u64) is .Some(nm) {
+                gs.intent = if nm == "Perceptual" { 0u8 } else if nm == "Saturation" { 2u8 } else if nm == "AbsoluteColorimetric" { 3u8 } else { 1u8 }
+            }
+        } else if op_kw == "gs" {
+            if op_name(ov, 0u64) is .Some(gn) {
+                let eg_opt: Option<PdfObj> = match frames[fi].gs_cache.lookup(gn) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let sub = std.mem.replace(mut frames[fi].gs_sub, VmResSubdict {})
+                        let hit_r = vm_subdict_resolve(mut pdf, mut ctx, frames[fi].resources, mut sub, "ExtGState", gn)
+                        frames[fi].gs_sub = move sub
+                        let found: Option<PdfObj> = match hit_r? { .Some((o, _)) => .Some(move o), .None => .None }
+                        let cacheable = match found { .Some(o) => o.nodes.len() <= 256u64, .None => true }
+                        if cacheable && frames[fi].gs_cache.len() < 4_096u64 {
+                            frames[fi].gs_cache.insert(gn.clone(), found.clone())
+                        }
+                        found
+                    }
+                }
+                if eg_opt is .Some(eg) {
+                    if eg.get_num(eg.root, "LW") is .Some(v) { gs.line_width = geom.clamp_f64(std.f64.abs(v), 0.0, PDF_MAX_COORD) }
+                    if eg.get_int(eg.root, "LC") is .Some(v) { gs.line_cap = if v == 1i64 { .Round } else if v == 2i64 { .Square } else { .None } }
+                    if eg.get_int(eg.root, "LJ") is .Some(v) { gs.line_join = if v == 1i64 { .Round } else if v == 2i64 { .Bevel } else { .Miter } }
+                    if eg.get_num(eg.root, "ML") is .Some(v) { gs.miter_limit = geom.clamp_f64(v, 1.0, 1000.0) }
+                    if eg.get_num(eg.root, "CA") is .Some(v) { gs.stroke_alpha = geom.clamp_f64(v, 0.0, 1.0).to_f32() }
+                    if eg.get_num(eg.root, "ca") is .Some(v) { gs.fill_alpha = geom.clamp_f64(v, 0.0, 1.0).to_f32() }
+                    if eg.get_bool(eg.root, "AIS") is .Some(b) { gs.alpha_is_shape = b }
+                    // ISO 32000-1 Table 58: /OP sets BOTH stroke and fill unless /op is also present!
+                    if eg.get_bool(eg.root, "OP") is .Some(b) {
+                        gs.op_stroke = b
+                        if !eg.has_key(eg.root, "op") { gs.op_fill = b }
+                    }
+                    if eg.get_bool(eg.root, "op") is .Some(b) { gs.op_fill = b }
+                    if eg.get_int(eg.root, "OPM") is .Some(v) { gs.opm = if v == 1i64 { 1u8 } else { 0u8 } }
+                    if pdf.resolve_key(eg, eg.root, "D")? is .Some(da_o) && da_o.array_len(da_o.root) >= 2u64 {
+                        if da_o.array_at(da_o.root, 0u64) is .Some(a0) {
+                            if da_o.num_array(a0, 64u64) is .Some(dv) { gs.dash = move dv }
+                        }
+                        if da_o.array_at(da_o.root, 1u64) is .Some(a1) {
+                            if da_o.num_val(a1) is .Some(ph) { gs.dash_phase = ph }
+                        }
+                    }
+                    if pdf.resolve_key(eg, eg.root, "Font")? is .Some(fo) && fo.array_len(fo.root) >= 2u64 {
+                        if fo.array_at(fo.root, 0u64) is .Some(f0) {
+                            let fid = ctx.fonts.load(mut pdf, fo, f0)?
+                            gs.text.font_id = .Some(fid)
+                        }
+                        if fo.array_at(fo.root, 1u64) is .Some(f1) {
+                            if fo.num_val(f1) is .Some(sz) { gs.text.font_size = sz }
+                        }
+                    }
+                    if pdf.resolve_key(eg, eg.root, "BM")? is .Some(bmo) {
+                        if bmo.name(bmo.root) is .Some(bn) {
+                            if pdf_blend_mode_from_name(bn) is .Some(bm) { gs.blend = bm }
+                        } else if bmo.is_array(bmo.root) {
+                            for k in 0u64..bmo.array_len(bmo.root) {
+                                if bmo.array_at(bmo.root, k) is .Some(ki) {
+                                    if bmo.name(ki) is .Some(bn) {
+                                        if pdf_blend_mode_from_name(bn) is .Some(bm) { gs.blend = bm; break }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if pdf.resolve_key(eg, eg.root, "SMask")? is .Some(smo) {
+                        if smo.name(smo.root) is .Some("None") {
+                            gs.smask_node = geom.NodeId.none()
+                        } else if smo.is_dict(smo.root) && smask_count < VM_MAX_SMASKS && frames[fi].form_level < ctx.limits.max_form_depth {
+                            if smo.get(smo.root, "G") is .Some(gi) {
+                                let (go, gref) = pdf.resolve_with_ref(smo, gi)?
+                                let gnum = match gref { .Some(r) => r.num, .None => 0u32 }
+                                let cyc = false
+                                if gnum != 0u32 {
+                                    for k in 0u64..frames.len() {
+                                        if frames[k].obj_num == gnum { cyc = true; break }
+                                    }
+                                }
+                                if !cyc && go.is_stream(go.root) {
+                                    let sub = match smo.get_name(smo.root, "S") { .Some(s) => s, .None => "Alpha" }
+                                    let mkind: doc.MaskKind = if sub == "Luminosity" { .Luminance } else { .Alpha }
+                                    let sbytes = pdf.read_stream_bytes(go, go.root)?
+                                    let gres = match pdf.resolve_key(go, go.root, "Resources")? {
+                                        .Some(r) => r,
+                                        .None => {
+                                            ctx_charge_fuel(mut ctx, std.u64.saturating_add(1u64, frames[fi].resources.nodes.len() / 8u64))?
+                                            frames[fi].resources.clone()
+                                        },
+                                    }
+                                    let gmat = match pdf.resolve_key(go, go.root, "Matrix")? {
+                                        .Some(mo) => match mo.affine_val(mo.root) { .Some(m) => m, .None => geom.Affine.identity() },
+                                        .None => geom.Affine.identity(),
+                                    }
+                                    let gbbox: Option<geom.Rect> = match pdf.resolve_key(go, go.root, "BBox")? {
+                                        .Some(bo) => bo.rect_val(bo.root),
+                                        .None => .None,
+                                    }
+                                    let mgid = ctx.doc.alloc_id()
+                                    let mgrp = doc.Node {
+                                        id: mgid, kind: .Group, name: "Soft Mask",
+                                        x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+                                        mask: mkind, visible: true, blend: .Normal,
+                                    }
+                                    let added_m = ctx_add_node(mut ctx, cur_parent, move mgrp)?
+                                    parent_origins.insert(added_m, (cur_ox, cur_oy))
+                                    smask_count += 1u64
+                                    gs.smask_node = added_m
+                                    let saved_gs = gs.clone()
+                                    let saved_p = cur_parent; let sox = cur_ox; let soy = cur_oy
+                                    gs.ctm = pdf_safe_affine(gs.ctm.mul(gmat))
+                                    gs.clip_id = 0u32
+                                    if gbbox is .Some(bb) && gs.ctm.is_axis_aligned() {
+                                        gs.clip_id = vm_push_clip_rect(mut clips, 0u32, gs.ctm.transform_rect(bb), page_box)
+                                    }
+                                    gs.fill_alpha = 1.0f32; gs.stroke_alpha = 1.0f32
+                                    gs.blend = .Normal; gs.smask_node = geom.NodeId.none()
+                                    cur_parent = added_m
+                                    let next_fl = frames[fi].form_level + 1u32
+                                    let cur_t3 = frames[fi].t3_level
+                                    frames.push(VmFrame {
+                                        kind: .SoftMask, bytes: move sbytes, pos: 0u64,
+                                        resources: move gres, obj_num: gnum,
+                                        form_level: next_fl, t3_level: cur_t3,
+                                        saved_gs_len: gs_stack.len(), saved_gs: move saved_gs,
+                                        saved_parent: saved_p, saved_ox: sox, saved_oy: soy,
+                                        saved_ocg_len: ocg_stack.len(), operands: [],
+                                        text_obj: PdfTextObj {}, path: doc.VectorData {},
+                                        path_cur: geom.Pt.zero(), path_has_cur: false,
+                                        path_rect: .None, path_only_rect: true, pending_clip: .None,
+                                    })
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Color operators (up to 32 DeviceN components, B-m26) ---
+        else if op_kw == "g" {
+            if op_num(ov, 0u64) is .Some(v) { gs.fill_cs = CS_DEVICE_GRAY; gs.fill_color = PdfColorVal.gray(v) }
+        } else if op_kw == "G" {
+            if op_num(ov, 0u64) is .Some(v) { gs.stroke_cs = CS_DEVICE_GRAY; gs.stroke_color = PdfColorVal.gray(v) }
+        } else if op_kw == "rg" && ov.len() >= 3u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64)) {
+                (.Some(r), .Some(g), .Some(b)) => { gs.fill_cs = CS_DEVICE_RGB; gs.fill_color = PdfColorVal.rgb(r, g, b) }
+                _ => {}
+            }
+        } else if op_kw == "RG" && ov.len() >= 3u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64)) {
+                (.Some(r), .Some(g), .Some(b)) => { gs.stroke_cs = CS_DEVICE_RGB; gs.stroke_color = PdfColorVal.rgb(r, g, b) }
+                _ => {}
+            }
+        } else if op_kw == "k" && ov.len() >= 4u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64), op_num(ov, 3u64)) {
+                (.Some(c), .Some(m), .Some(y), .Some(k)) => { gs.fill_cs = CS_DEVICE_CMYK; gs.fill_color = PdfColorVal.cmyk(c, m, y, k) }
+                _ => {}
+            }
+        } else if op_kw == "K" && ov.len() >= 4u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64), op_num(ov, 3u64)) {
+                (.Some(c), .Some(m), .Some(y), .Some(k)) => { gs.stroke_cs = CS_DEVICE_CMYK; gs.stroke_color = PdfColorVal.cmyk(c, m, y, k) }
+                _ => {}
+            }
+        } else if op_kw == "cs" || op_kw == "CS" {
+            if op_name(ov, 0u64) is .Some(nm) {
+                let cid = match frames[fi].cs_cache.lookup(nm) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let no = PdfObj { nodes: [.Name(nm.clone())], root: 0u32 }
+                        let cs_res = vm_extract_cs_res(mut ctx, frames[fi].resources)?
+                        let parsed = ctx.colors.parse(mut pdf, no, 0u32, cs_res)?
+                        if frames[fi].cs_cache.len() < 4_096u64 {
+                            frames[fi].cs_cache.insert(move nm, parsed)
+                        }
+                        parsed
+                    }
+                }
+                if op_kw == "cs" {
+                    gs.fill_cs = cid; gs.fill_color = ctx.colors.default_color(cid)
+                } else {
+                    gs.stroke_cs = cid; gs.stroke_color = ctx.colors.default_color(cid)
+                }
+            }
+        } else if op_kw == "sc" || op_kw == "scn" || op_kw == "SC" || op_kw == "SCN" {
+            let vals: Vec<f64> = []
+            let pat = ""
+            for k in 0u64..ov.len() {
+                match ov[k] {
+                    .Num(v) => { if vals.len() < PDF_MAX_DEVICEN { vals.push(v) } }
+                    .Name(s) => { pat = s.clone() }
+                    _ => {}
+                }
+            }
+            let cv = PdfColorVal.from_slice(vals.view_of(), move pat)
+            if op_kw == "sc" || op_kw == "scn" { gs.fill_color = move cv } else { gs.stroke_color = move cv }
+        }
+
+        // --- Path construction operators ---
+        else if op_kw == "m" && ov.len() >= 2u64 {
+            if op_num(ov, 0u64) is .Some(x) && op_num(ov, 1u64) is .Some(y) {
+                ctx_charge_verbs(mut ctx, 1u64)?
+                let p = geom.Pt.new(pdf_safe_coord(x), pdf_safe_coord(y))
+                frames[fi].path.verbs.push(doc.VERB_MOVE)
+                frames[fi].path.pts.push(p)
+                frames[fi].path_cur = p
+                frames[fi].path_has_cur = true
+                frames[fi].path_only_rect = false
+            }
+        } else if op_kw == "l" && ov.len() >= 2u64 {
+            if op_num(ov, 0u64) is .Some(x) && op_num(ov, 1u64) is .Some(y) {
+                ctx_charge_verbs(mut ctx, 1u64)?
+                let p = geom.Pt.new(pdf_safe_coord(x), pdf_safe_coord(y))
+                frames[fi].path.verbs.push(doc.VERB_LINE)
+                frames[fi].path.pts.push(p)
+                frames[fi].path_cur = p
+                frames[fi].path_has_cur = true
+                frames[fi].path_only_rect = false
+            }
+        } else if op_kw == "c" && ov.len() >= 6u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64), op_num(ov, 3u64), op_num(ov, 4u64), op_num(ov, 5u64)) {
+                (.Some(x1), .Some(y1), .Some(x2), .Some(y2), .Some(x3), .Some(y3)) => {
+                    ctx_charge_verbs(mut ctx, 1u64)?
+                    let p3 = geom.Pt.new(pdf_safe_coord(x3), pdf_safe_coord(y3))
+                    frames[fi].path.verbs.push(doc.VERB_CUBIC)
+                    frames[fi].path.pts.push(geom.Pt.new(pdf_safe_coord(x1), pdf_safe_coord(y1)))
+                    frames[fi].path.pts.push(geom.Pt.new(pdf_safe_coord(x2), pdf_safe_coord(y2)))
+                    frames[fi].path.pts.push(p3)
+                    frames[fi].path_cur = p3
+                    frames[fi].path_has_cur = true
+                    frames[fi].path_only_rect = false
+                }
+                _ => {}
+            }
+        } else if op_kw == "v" && ov.len() >= 4u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64), op_num(ov, 3u64)) {
+                (.Some(x2), .Some(y2), .Some(x3), .Some(y3)) => {
+                    ctx_charge_verbs(mut ctx, 1u64)?
+                    let p1 = frames[fi].path_cur
+                    let p3 = geom.Pt.new(pdf_safe_coord(x3), pdf_safe_coord(y3))
+                    frames[fi].path.verbs.push(doc.VERB_CUBIC)
+                    frames[fi].path.pts.push(p1)
+                    frames[fi].path.pts.push(geom.Pt.new(pdf_safe_coord(x2), pdf_safe_coord(y2)))
+                    frames[fi].path.pts.push(p3)
+                    frames[fi].path_cur = p3
+                    frames[fi].path_only_rect = false
+                }
+                _ => {}
+            }
+        } else if op_kw == "y" && ov.len() >= 4u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64), op_num(ov, 3u64)) {
+                (.Some(x1), .Some(y1), .Some(x3), .Some(y3)) => {
+                    ctx_charge_verbs(mut ctx, 1u64)?
+                    let p3 = geom.Pt.new(pdf_safe_coord(x3), pdf_safe_coord(y3))
+                    frames[fi].path.verbs.push(doc.VERB_CUBIC)
+                    frames[fi].path.pts.push(geom.Pt.new(pdf_safe_coord(x1), pdf_safe_coord(y1)))
+                    frames[fi].path.pts.push(p3)
+                    frames[fi].path.pts.push(p3)
+                    frames[fi].path_cur = p3
+                    frames[fi].path_only_rect = false
+                }
+                _ => {}
+            }
+        } else if op_kw == "h" {
+            if !frames[fi].path.verbs.is_empty() {
+                ctx_charge_verbs(mut ctx, 1u64)?
+                frames[fi].path.verbs.push(doc.VERB_CLOSE)
+                frames[fi].path.closed = true
+            }
+        } else if op_kw == "re" && ov.len() >= 4u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64), op_num(ov, 3u64)) {
+                (.Some(x), .Some(y), .Some(w), .Some(h)) => {
+                    ctx_charge_verbs(mut ctx, 5u64)?
+                    let sx = pdf_safe_coord(x); let sy = pdf_safe_coord(y)
+                    let sw = pdf_safe_coord(w); let sh = pdf_safe_coord(h)
+                    let was_empty = frames[fi].path.verbs.is_empty()
+                    frames[fi].path.verbs.push(doc.VERB_MOVE); frames[fi].path.pts.push(geom.Pt.new(sx, sy))
+                    frames[fi].path.verbs.push(doc.VERB_LINE); frames[fi].path.pts.push(geom.Pt.new(sx + sw, sy))
+                    frames[fi].path.verbs.push(doc.VERB_LINE); frames[fi].path.pts.push(geom.Pt.new(sx + sw, sy + sh))
+                    frames[fi].path.verbs.push(doc.VERB_LINE); frames[fi].path.pts.push(geom.Pt.new(sx, sy + sh))
+                    frames[fi].path.verbs.push(doc.VERB_CLOSE)
+                    frames[fi].path.closed = true
+                    frames[fi].path_cur = geom.Pt.new(sx, sy)
+                    frames[fi].path_has_cur = true
+                    if was_empty && frames[fi].path_only_rect {
+                        frames[fi].path_rect = .Some(geom.Rect.new(sx, sy, sw, sh).normalize())
+                    } else {
+                        frames[fi].path_only_rect = false
+                        frames[fi].path_rect = .None
+                    }
+                }
+                _ => {}
+            }
+        } else if op_kw == "W" {
+            frames[fi].pending_clip = .Some(.NonZero)
+        } else if op_kw == "W*" {
+            frames[fi].pending_clip = .Some(.EvenOdd)
+        }
+
+        // --- Path painting operators ---
+        else if op_kw == "S" || op_kw == "s" || op_kw == "f" || op_kw == "F" || op_kw == "f*"
+            || op_kw == "B" || op_kw == "B*" || op_kw == "b" || op_kw == "b*" || op_kw == "n" {
+            let raw_path = std.mem.replace(mut frames[fi].path, doc.VectorData {})
+            let raw_rect = frames[fi].path_rect
+            let only_rect = frames[fi].path_only_rect && (raw_rect is .Some(_))
+            let pclip = frames[fi].pending_clip
+            frames[fi].path_has_cur = false
+            frames[fi].path_rect = .None
+            frames[fi].path_only_rect = true
+            frames[fi].pending_clip = .None
+
+            let close_first = op_kw == "s" || op_kw == "b" || op_kw == "b*"
+            let do_fill = op_kw == "f" || op_kw == "F" || op_kw == "f*" || op_kw == "B" || op_kw == "B*" || op_kw == "b" || op_kw == "b*"
+            let do_stroke = op_kw == "S" || op_kw == "s" || op_kw == "B" || op_kw == "B*" || op_kw == "b" || op_kw == "b*"
+            let even_odd = op_kw == "f*" || op_kw == "B*" || op_kw == "b*"
+
+            if close_first && !raw_path.verbs.is_empty() {
+                raw_path.verbs.push(doc.VERB_CLOSE)
+                raw_path.closed = true
+            }
+
+            if (do_fill || do_stroke) && !raw_path.verbs.is_empty() {
+                if !pending_glyphs.is_empty() {
+                    vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+                }
+                let (par, ox, oy) = vm_materialize_clip(mut ctx, mut clips, gs.clip_id, cur_parent, cur_ox, cur_oy)?
+                parent_origins.insert(par, (ox, oy))
+                let xpath = vec_transform(raw_path, gs.ctm)
+                xpath.fill_rule = if even_odd { .EvenOdd } else { .NonZero }
+                let xb = vec_bounds(xpath)
+                let uni_scale = affine_uniform_scale(gs.ctm)
+
+                let fills: Vec<doc.Paint> = []
+                if do_fill {
+                    if vm_build_paint(mut pdf, mut ctx, frames[fi].resources, page_xf, gs.fill_cs, gs.fill_color.clone(), gs.fill_alpha, gs.op_fill, gs.opm, xb)? is .Some(fp) {
+                        fills.push(move fp)
+                    }
+                }
+                let strokes: Vec<doc.Stroke> = []
+                let emit_outlined_stroke = false
+                if do_stroke {
+                    if uni_scale is .Some(sc) {
+                        if vm_build_paint(mut pdf, mut ctx, frames[fi].resources, page_xf, gs.stroke_cs, gs.stroke_color.clone(), gs.stroke_alpha, gs.op_stroke, gs.opm, xb)? is .Some(sp) {
+                            let is_hairline = gs.line_width <= 0.0
+                            let wt = if is_hairline { 0.25 } else { geom.max_f64(gs.line_width * sc, 0.01) }
+                            let sd: Vec<f64> = Vec.with_capacity(gs.dash.len())
+                            for k in 0u64..gs.dash.len() { sd.push(gs.dash[k] * sc) }
+                            let se = doc.StrokeExt {
+                                non_scaling: is_hairline,
+                                overprint: gs.op_stroke,
+                                overprint_mode: gs.opm,
+                            }
+                            let sext: Option<Box<doc.StrokeExt>> = if se.is_default() { .None } else { .Some(std.Box.new(move se)) }
+                            strokes.push(doc.Stroke {
+                                paint: move sp,
+                                weight: wt,
+                                align: .Center,
+                                cap_start: gs.line_cap,
+                                cap_end: gs.line_cap,
+                                join: gs.line_join,
+                                miter_limit: gs.miter_limit,
+                                dash: move sd,
+                                dash_offset: gs.dash_phase * sc,
+                                ext: move sext,
+                            })
+                        }
+                    } else {
+                        emit_outlined_stroke = true
+                    }
+                }
+
+                if !fills.is_empty() || !strokes.is_empty() {
+                    let is_aa_rect = only_rect && gs.ctm.is_axis_aligned()
+                    let nid = ctx.doc.alloc_id()
+                    let node = if is_aa_rect {
+                        doc.Node {
+                            id: nid, kind: .Rect, name: "Rectangle",
+                            x: xb.x - ox, y: xb.y - oy,
+                            w: geom.max_f64(xb.w, 0.01), h: geom.max_f64(xb.h, 0.01),
+                            blend: gs.blend, fills: move fills, strokes: move strokes,
+                        }
+                    } else {
+                        let lp = xpath.clone()
+                        vec_shift(mut lp, -xb.x, -xb.y)
+                        doc.Node {
+                            id: nid, kind: .Vector, name: "Path",
+                            x: xb.x - ox, y: xb.y - oy,
+                            w: geom.max_f64(xb.w, 0.01), h: geom.max_f64(xb.h, 0.01),
+                            blend: gs.blend, fills: move fills, strokes: move strokes,
+                            vector: .Some(move lp),
+                        }
+                    }
+                    vm_attach_smask(mut node, gs.smask_node)
+                    let _ = ctx_add_node(mut ctx, par, move node)?
+                }
+
+                // B-m27: anisotropic/sheared CTM stroke -> vector.expand_stroke in pre-CTM space.
+                if emit_outlined_stroke && raw_path.verbs.len() <= 16_384u64 {
+                    let lw = if gs.line_width <= 0.0 { 0.25 } else { gs.line_width }
+                    let expanded = vector.expand_stroke(raw_path, lw, gs.line_cap, gs.line_join, gs.miter_limit)
+                    if !expanded.verbs.is_empty() {
+                        let xe = vec_transform(expanded, gs.ctm)
+                        let eb = vec_bounds(xe)
+                        vec_shift(mut xe, -eb.x, -eb.y)
+                        if vm_build_paint(mut pdf, mut ctx, frames[fi].resources, page_xf, gs.stroke_cs, gs.stroke_color.clone(), gs.stroke_alpha, gs.op_stroke, gs.opm, eb)? is .Some(sp) {
+                            let nid = ctx.doc.alloc_id()
+                            let sn = doc.Node {
+                                id: nid, kind: .Vector, name: "Stroke",
+                                x: eb.x - ox, y: eb.y - oy,
+                                w: geom.max_f64(eb.w, 0.01), h: geom.max_f64(eb.h, 0.01),
+                                blend: gs.blend, fills: [move sp], vector: .Some(move xe),
+                            }
+                            vm_attach_smask(mut sn, gs.smask_node)
+                            let _ = ctx_add_node(mut ctx, par, move sn)?
+                            ctx.report.push_code(.Approx, "pdf.stroke_outlined_shear")
+                        }
+                    }
+                }
+            }
+
+            // Apply deferred W / W* clip after painting (ISO 32000-1 §8.5.4).
+            if pclip is .Some(rule) && !raw_path.verbs.is_empty() {
+                if only_rect && gs.ctm.is_axis_aligned() {
+                    if raw_rect is .Some(rr) {
+                        let xr = gs.ctm.transform_rect(rr)
+                        gs.clip_id = vm_push_clip_rect(mut clips, gs.clip_id, xr, page_box)
+                    }
+                } else {
+                    let cp = vec_transform(raw_path, gs.ctm)
+                    cp.fill_rule = rule
+                    gs.clip_id = vm_push_clip_path(mut clips, gs.clip_id, move cp)
+                }
+            }
+        }
+
+        // --- Shading operator `sh` ---
+        else if op_kw == "sh" {
+            if op_name(ov, 0u64) is .Some(sn) {
+                if !pending_glyphs.is_empty() {
+                    vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+                }
+                let sh_sub = std.mem.replace(mut frames[fi].sh_sub, VmResSubdict {})
+                let sh_r = vm_subdict_resolve(mut pdf, mut ctx, frames[fi].resources, mut sh_sub, "Shading", sn)
+                frames[fi].sh_sub = move sh_sub
+                if sh_r? is .Some((so, _)) {
+                    let cs_res = vm_extract_cs_res(mut ctx, frames[fi].resources)?
+                    let sh = parse_pdf_shading(mut pdf, mut ctx.colors, so, so.root, cs_res)?
+                    let target_box = match sh {
+                        .Mesh { bounds, bbox, .. } => {
+                            let b = match bbox { .Some(bb) => bb, .None => bounds }
+                            if b.is_empty() { page_box } else { gs.ctm.transform_rect(b) }
+                        }
+                        .Linear { bbox, .. } | .Radial { bbox, .. } => {
+                            match bbox {
+                                .Some(bb) => gs.ctm.transform_rect(bb),
+                                .None => {
+                                    let cb = page_box
+                                    let cc = gs.clip_id
+                                    let hops = 0u32
+                                    while cc != 0u32 && cc.to_u64() < clips.len() && hops < 64u32 {
+                                        if clips[cc.to_u64()].rect is .Some(cr) {
+                                            let ir = cb.intersect(cr)
+                                            if !ir.is_empty() { cb = ir }
+                                        }
+                                        cc = clips[cc.to_u64()].parent_clip
+                                        hops += 1u32
+                                    }
+                                    cb
+                                },
+                            }
+                        }
+                    }
+                    let (par, ox, oy) = vm_materialize_clip(mut ctx, mut clips, gs.clip_id, cur_parent, cur_ox, cur_oy)?
+                    parent_origins.insert(par, (ox, oy))
+                    let pnt = shading_to_paint(sh, gs.ctm, target_box, gs.fill_alpha, mut ctx.doc, mut ctx.doc_ext)
+                    let nid = ctx.doc.alloc_id()
+                    let node = doc.Node {
+                        id: nid, kind: .Rect, name: "Shading",
+                        x: target_box.x - ox, y: target_box.y - oy,
+                        w: geom.max_f64(target_box.w, 0.01), h: geom.max_f64(target_box.h, 0.01),
+                        blend: gs.blend, fills: [move pnt],
+                    }
+                    vm_attach_smask(mut node, gs.smask_node)
+                    let _ = ctx_add_node(mut ctx, par, move node)?
+                }
+            }
+        }
+
+        // --- Inline image `BI ... ID ... EI` ---
+        else if op_kw == "BI" {
+            if !pending_glyphs.is_empty() {
+                vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+            }
+            let (par, ox, oy) = vm_materialize_clip(mut ctx, mut clips, gs.clip_id, cur_parent, cur_ox, cur_oy)?
+            parent_origins.insert(par, (ox, oy))
+            let bi_res = std.mem.replace(mut frames[fi].resources, PdfObj.empty_dict())
+            let bi_r = vm_handle_inline_image(mut pdf, mut ctx, bi_res, frames[fi].bytes.view_of(), frames[fi].pos, par, ox, oy, gs.clone())
+            frames[fi].resources = move bi_res
+            frames[fi].pos = bi_r?
+        }
+
+        // --- XObject `Do` (Form & Image) ---
+        else if op_kw == "Do" {
+            if op_name(ov, 0u64) is .Some(xn) {
+                if !pending_glyphs.is_empty() {
+                    vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+                }
+                let xo_opt: Option<(PdfObj, Option<PdfRef>)> = match frames[fi].xo_cache.lookup(xn) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let xsub = std.mem.replace(mut frames[fi].xo_sub, VmResSubdict {})
+                        let xr = vm_subdict_resolve(mut pdf, mut ctx, frames[fi].resources, mut xsub, "XObject", xn)
+                        frames[fi].xo_sub = move xsub
+                        let found = xr?
+                        let cacheable = match found { .Some((o, _)) => o.nodes.len() <= 256u64, .None => true }
+                        if cacheable && frames[fi].xo_cache.len() < 4_096u64 {
+                            frames[fi].xo_cache.insert(xn.clone(), found.clone())
+                        }
+                        found
+                    }
+                }
+                if xo_opt is .Some((xo, xref)) {
+                    let oc_vis = if xo.get(xo.root, "OC") is .Some(oci) {
+                        let (v, _, _, _) = eval_oc_entry(mut pdf, ctx.ocgs, xo, oci)?
+                        v
+                    } else { true }
+                    let sub = match xo.get_name(xo.root, "Subtype") { .Some(s) => s, .None => "" }
+                    if sub == "Image" {
+                        let (par, ox, oy) = vm_materialize_clip(mut ctx, mut clips, gs.clip_id, cur_parent, cur_ox, cur_oy)?
+                        parent_origins.insert(par, (ox, oy))
+                        vm_handle_image_xobj(mut pdf, mut ctx, frames[fi].resources, xo, xref, xn, par, ox, oy, gs.clone(), oc_vis)?
+                    } else if sub == "Form" && xo.is_stream(xo.root) {
+                        let xnum = match xref { .Some(r) => r.num, .None => 0u32 }
+                        let is_cycle = false
+                        if xnum != 0u32 {
+                            for k in 0u64..frames.len() {
+                                if frames[k].obj_num == xnum { is_cycle = true; break }
+                            }
+                        }
+                        if is_cycle {
+                            ctx.report.push_code(.Warning, codec.IMP_SOURCE_CYCLE)
+                            continue
+                        }
+                        if frames[fi].form_level >= ctx.limits.max_form_depth {
+                            ctx.report.push_code(.Warning, codec.IMP_SOURCE_DEPTH_LIMIT)
+                            continue
+                        }
+                        let is_transp = false
+                        let isolated = false
+                        let knockout = false
+                        if pdf.resolve_key(xo, xo.root, "Group")? is .Some(grp_d) {
+                            if grp_d.get_name(grp_d.root, "S") is .Some("Transparency") {
+                                is_transp = true
+                                isolated = match grp_d.get_bool(grp_d.root, "I") { .Some(b) => b, .None => false }
+                                knockout = match grp_d.get_bool(grp_d.root, "K") { .Some(b) => b, .None => false }
+                            }
+                        }
+                        let (par, ox, oy) = vm_materialize_clip(mut ctx, mut clips, gs.clip_id, cur_parent, cur_ox, cur_oy)?
+                        parent_origins.insert(par, (ox, oy))
+                        // B-M47: preserve gstate.blend on isolated groups!
+                        let (g_blend, g_bext): (doc.BlendMode, Option<doc.BlendExt>) = if is_transp {
+                            compute_group_blend(gs.blend, gs.fill_alpha, GroupBlendFlags { has_smask: gs.smask_node.is_some(), isolated, knockout })
+                        } else {
+                            (doc.BlendMode.PassThrough, .None)
+                        }
+                        let gid = ctx.doc.alloc_id()
+                        let gnode = doc.Node {
+                            id: gid,
+                            kind: .Group,
+                            name: xn,
+                            x: 0.0,
+                            y: 0.0,
+                            w: 0.0,
+                            h: 0.0,
+                            visible: oc_vis,
+                            opacity: if is_transp { gs.fill_alpha } else { 1.0f32 },
+                            blend: g_blend,
+                            ext: match g_bext {
+                                .Some(be) => .Some(std.Box.new(doc.NodeExt { blend_ext: .Some(be) })),
+                                .None => .None,
+                            },
+                        }
+                        if is_transp { vm_attach_smask(mut gnode, gs.smask_node) }
+                        let added_g = ctx_add_node(mut ctx, par, move gnode)?
+                        parent_origins.insert(added_g, (ox, oy))
+
+                        let fbytes = pdf.read_stream_bytes(xo, xo.root)?
+                        let fres = match pdf.resolve_key(xo, xo.root, "Resources")? {
+                            .Some(r) => r,
+                            .None => {
+                                ctx_charge_fuel(mut ctx, std.u64.saturating_add(1u64, frames[fi].resources.nodes.len() / 8u64))?
+                                frames[fi].resources.clone()
+                            },
+                        }
+                        let fmat = match pdf.resolve_key(xo, xo.root, "Matrix")? {
+                            .Some(mo) => match mo.affine_val(mo.root) { .Some(m) => m, .None => geom.Affine.identity() },
+                            .None => geom.Affine.identity(),
+                        }
+                        let fbbox: Option<geom.Rect> = match pdf.resolve_key(xo, xo.root, "BBox")? {
+                            .Some(bo) => bo.rect_val(bo.root),
+                            .None => .None,
+                        }
+                        let saved_gs = gs.clone()
+                        let saved_p = cur_parent; let sox = cur_ox; let soy = cur_oy
+                        gs.ctm = pdf_safe_affine(gs.ctm.mul(fmat))
+                        gs.clip_id = 0u32 // parent clip already materialized around added_g
+                        if fbbox is .Some(bb) {
+                            if gs.ctm.is_axis_aligned() {
+                                gs.clip_id = vm_push_clip_rect(mut clips, 0u32, gs.ctm.transform_rect(bb), page_box)
+                            }
+                        }
+                        if is_transp {
+                            // ISO 32000-1 §11.6.6: reset alpha/blend/smask inside transparency group.
+                            gs.fill_alpha = 1.0f32
+                            gs.stroke_alpha = 1.0f32
+                            gs.blend = .Normal
+                            gs.smask_node = geom.NodeId.none()
+                        }
+                        cur_parent = added_g
+                        cur_ox = ox
+                        cur_oy = oy
+                        let next_fl = frames[fi].form_level + 1u32
+                        let cur_t3 = frames[fi].t3_level
+                        frames.push(VmFrame {
+                            kind: .Form, bytes: move fbytes, pos: 0u64,
+                            resources: move fres, obj_num: xnum,
+                            form_level: next_fl, t3_level: cur_t3,
+                            saved_gs_len: gs_stack.len(), saved_gs: move saved_gs,
+                            saved_parent: saved_p, saved_ox: sox, saved_oy: soy,
+                            saved_ocg_len: ocg_stack.len(), operands: [],
+                            text_obj: PdfTextObj {}, path: doc.VectorData {},
+                            path_cur: geom.Pt.zero(), path_has_cur: false,
+                            path_rect: .None, path_only_rect: true, pending_clip: .None,
+                        })
+                        continue
+                    }
+                }
+            }
+        }
+
+        // --- Text object & text state operators ---
+        else if op_kw == "BT" {
+            frames[fi].text_obj.begin()
+        } else if op_kw == "ET" {
+            if frames[fi].text_obj.end() is .Some(cp) {
+                vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+                gs.clip_id = vm_push_clip_path(mut clips, gs.clip_id, move cp)
+            }
+        } else if op_kw == "Tc" {
+            if op_num(ov, 0u64) is .Some(v) { gs.text.tc = pdf_safe_coord(v) }
+        } else if op_kw == "Tw" {
+            if op_num(ov, 0u64) is .Some(v) { gs.text.tw = pdf_safe_coord(v) }
+        } else if op_kw == "Tz" {
+            if op_num(ov, 0u64) is .Some(v) { gs.text.tz = geom.clamp_f64(v, -10_000.0, 10_000.0) }
+        } else if op_kw == "TL" {
+            if op_num(ov, 0u64) is .Some(v) { gs.text.tl = pdf_safe_coord(v) }
+        } else if op_kw == "Tr" {
+            if op_num(ov, 0u64) is .Some(v) {
+                let iv = pdf_f64_to_i32(v)
+                if iv >= 0i32 && iv <= 7i32 { gs.text.tr = iv.to_u8() }
+            }
+        } else if op_kw == "Ts" {
+            if op_num(ov, 0u64) is .Some(v) { gs.text.ts = pdf_safe_coord(v) }
+        } else if op_kw == "Tf" && ov.len() >= 2u64 {
+            if op_name(ov, 0u64) is .Some(fnm) && op_num(ov, 1u64) is .Some(sz) {
+                gs.text.font_size = geom.clamp_f64(sz, -10_000.0, 10_000.0)
+                let fid_opt: Option<u32> = match frames[fi].font_cache.lookup(fnm) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let fsub = std.mem.replace(mut frames[fi].font_sub, VmResSubdict {})
+                        let fr = vm_subdict_resolve(mut pdf, mut ctx, frames[fi].resources, mut fsub, "Font", fnm)
+                        frames[fi].font_sub = move fsub
+                        let loaded: Option<u32> = match fr? {
+                            .Some((fo, fref)) => {
+                                let fid = if fref is .Some(r) {
+                                    let wrap = PdfObj { nodes: [.Ref(r)], root: 0u32 }
+                                    ctx.fonts.load(mut pdf, wrap, 0u32)?
+                                } else {
+                                    ctx.fonts.load(mut pdf, fo, fo.root)?
+                                }
+                                .Some(fid)
+                            }
+                            .None => .None,
+                        }
+                        if frames[fi].font_cache.len() < 4_096u64 {
+                            frames[fi].font_cache.insert(fnm.clone(), loaded)
+                        }
+                        loaded
+                    }
+                }
+                if fid_opt is .Some(fid) { gs.text.font_id = .Some(fid) }
+            }
+        } else if op_kw == "Td" && ov.len() >= 2u64 {
+            if op_num(ov, 0u64) is .Some(tx) && op_num(ov, 1u64) is .Some(ty) {
+                frames[fi].text_obj.op_td(tx, ty)
+            }
+        } else if op_kw == "TD" && ov.len() >= 2u64 {
+            if op_num(ov, 0u64) is .Some(tx) && op_num(ov, 1u64) is .Some(ty) {
+                frames[fi].text_obj.op_td_lead(mut gs.text, tx, ty)
+            }
+        } else if op_kw == "Tm" && ov.len() >= 6u64 {
+            match (op_num(ov, 0u64), op_num(ov, 1u64), op_num(ov, 2u64), op_num(ov, 3u64), op_num(ov, 4u64), op_num(ov, 5u64)) {
+                (.Some(a), .Some(b), .Some(c), .Some(d), .Some(e), .Some(f)) => {
+                    frames[fi].text_obj.op_tm(geom.Affine { a, b, c, d, tx: e, ty: f })
+                }
+                _ => {}
+            }
+        } else if op_kw == "T*" {
+            frames[fi].text_obj.op_tstar(gs.text)
+        } else if op_kw == "Tj" || op_kw == "TJ" || op_kw == "'" || op_kw == "\"" {
+            if op_kw == "'" {
+                frames[fi].text_obj.op_tstar(gs.text)
+            } else if op_kw == "\"" && ov.len() >= 3u64 {
+                if op_num(ov, 0u64) is .Some(aw) { gs.text.tw = pdf_safe_coord(aw) }
+                if op_num(ov, 1u64) is .Some(ac) { gs.text.tc = pdf_safe_coord(ac) }
+                frames[fi].text_obj.op_tstar(gs.text)
+            }
+            if gs.text.font_id is .Some(fid) && fid.to_u64() < ctx.fonts.fonts.len() {
+                let (par, ox, oy) = vm_materialize_clip(mut ctx, mut clips, gs.clip_id, cur_parent, cur_ox, cur_oy)?
+                parent_origins.insert(par, (ox, oy))
+                let fc = ctx.colors.eval(gs.fill_cs, gs.fill_color.comps[0u64..gs.fill_color.count.to_u64()], ctx.limits.max_fn_fuel).rgba
+                let sc = ctx.colors.eval(gs.stroke_cs, gs.stroke_color.comps[0u64..gs.stroke_color.count.to_u64()], ctx.limits.max_fn_fuel).rgba
+                let sw = gs.line_width * gs.ctm.scale_x()
+                let is_t3 = ctx.fonts.fonts[fid.to_u64()].subtype is .Type3
+                let wmode = ctx.fonts.fonts[fid.to_u64()].wmode
+                let items: Vec<VmOperand> = if op_kw == "TJ" && !ov.is_empty() {
+                    match ov[0u64] { .Array(a) => a.clone(), _ => [] }
+                } else if op_kw == "\"" && ov.len() >= 3u64 {
+                    match op_str(ov, 2u64) { .Some(b) => [.Str(move b)], .None => [] }
+                } else {
+                    match op_str(ov, 0u64) { .Some(b) => [.Str(move b)], .None => [] }
+                }
+
+                // Collect any Type 3 glyph frames to push in reverse order so they execute in order!
+                let t3_pending: Vec<VmFrame> = []
+                let t3_depth = frames[fi].t3_level
+                let cur_fl = frames[fi].form_level
+                for ii in 0u64..items.len() {
+                    match items[ii] {
+                        .Num(adj) => {
+                            pdf_text_apply_tj_adjust(mut frames[fi].text_obj, gs.text, wmode, adj)
+                        }
+                        .Str(sb) => {
+                            if is_t3 && t3_depth < ctx.limits.max_type3_depth && cur_fl < ctx.limits.max_form_depth && t3_pending.len() < 1_024u64 {
+                                let fm = ctx.fonts.fonts[fid.to_u64()].font_matrix
+                                let t3_res_len = match ctx.fonts.fonts[fid.to_u64()].type3_resources {
+                                    .Some(r) => r.nodes.len(),
+                                    .None => frames[fi].resources.nodes.len(),
+                                }
+                                ctx_charge_fuel(mut ctx, std.u64.saturating_add(1u64, t3_res_len / 8u64))?
+                                let t3_res = match ctx.fonts.fonts[fid.to_u64()].type3_resources {
+                                    .Some(r) => r.clone(),
+                                    .None => frames[fi].resources.clone(),
+                                }
+                                for bi in 0u64..sb.len() {
+                                    let code = sb[bi]
+                                    let trm = pdf_text_rendering_matrix(gs.text, frames[fi].text_obj.tm, gs.ctm)
+                                    let w0_em = ctx.fonts.fonts[fid.to_u64()].width_for_code(code.to_u32(), 1u8) / 1000.0
+                                    if ctx.fonts.fonts[fid.to_u64()].glyph_name_for_byte(code) is .Some(gn) {
+                                        let cp_len = ctx.fonts.fonts[fid.to_u64()].char_procs.len()
+                                        for ci in 0u64..cp_len {
+                                            if ctx.fonts.fonts[fid.to_u64()].char_procs[ci].name == gn {
+                                                let sr = ctx.fonts.fonts[fid.to_u64()].char_procs[ci].stream_ref
+                                                let so = ctx.fonts.fonts[fid.to_u64()].char_procs[ci].stream_obj.clone()
+                                                let st_opt: Option<PdfObj> = match sr {
+                                                    .Some(r) => match pdf.get_obj(r) { .Ok(o) => .Some(o), .Err(_) => .None },
+                                                    .None => so,
+                                                }
+                                                if st_opt is .Some(sto) && sto.is_stream(sto.root) {
+                                                    if pdf.read_stream_bytes(sto, sto.root) is .Ok(cb) {
+                                                        let g_gs = gs.clone()
+                                                        g_gs.ctm = pdf_safe_affine(trm.mul(fm))
+                                                        if t3_pending.len() < 1_024u64 {
+                                                        t3_pending.push(VmFrame {
+                                                            kind: .Type3Glyph, bytes: move cb, pos: 0u64,
+                                                            resources: t3_res.clone(), obj_num: 0u32,
+                                                            form_level: cur_fl, t3_level: t3_depth + 1u32,
+                                                            saved_gs_len: gs_stack.len(), saved_gs: move g_gs,
+                                                            saved_parent: cur_parent, saved_ox: cur_ox, saved_oy: cur_oy,
+                                                            saved_ocg_len: ocg_stack.len(), operands: [],
+                                                            text_obj: PdfTextObj {}, path: doc.VectorData {},
+                                                            path_cur: geom.Pt.zero(), path_has_cur: false,
+                                                            path_rect: .None, path_only_rect: true, pending_clip: .None,
+                                                        })
+                                                        }
+                                                    }
+                                                }
+                                                break
+                                            }
+                                        }
+                                    }
+                                    let ws = if code == 0x20u8 { gs.text.tw } else { 0.0 }
+                                    let tx = (w0_em * gs.text.font_size + gs.text.tc + ws) * (gs.text.tz / 100.0)
+                                    frames[fi].text_obj.tm = pdf_safe_affine(frames[fi].text_obj.tm.mul(geom.Affine.translate(tx, 0.0)))
+                                }
+                            } else {
+                                pdf_text_show_bytes(
+                                    mut frames[fi].text_obj, gs.text, gs.ctm,
+                                    fid, ctx.fonts.fonts[fid.to_u64()], sb.view_of(),
+                                    fc, gs.fill_alpha, sc, gs.stroke_alpha, sw, gs.blend,
+                                    par, ctx.limits.max_path_verbs, mut pending_glyphs,
+                                )
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !t3_pending.is_empty() {
+                    // Push Type 3 glyph frames in reverse so glyph 0 runs first;
+                    // each frame restores the *next* glyph's gs, and the last restores caller gs!
+                    let orig_gs = gs.clone()
+                    let first_gs = t3_pending[0u64].saved_gs.clone()
+                    let tn = t3_pending.len()
+                    for k in 0u64..tn {
+                        t3_pending[k].saved_gs = if k + 1u64 < tn {
+                            t3_pending[k + 1u64].saved_gs.clone()
+                        } else {
+                            orig_gs.clone()
+                        }
+                    }
+                    while !t3_pending.is_empty() {
+                        let .Some(tf) = t3_pending.try_pop() else { break }
+                        frames.push(move tf)
+                    }
+                    gs = first_gs
+                    continue
+                }
+            }
+        }
+
+        // --- Marked content & OCG layers (`BMC`, `BDC`, `EMC`) ---
+        else if op_kw == "BMC" {
+            if ocg_stack.len() < VM_MAX_OCG_STACK {
+                ocg_stack.push(OcgMark { is_oc: false, saved_parent: cur_parent, saved_ox: cur_ox, saved_oy: cur_oy, saved_clip_id: gs.clip_id })
+            }
+        } else if op_kw == "BDC" {
+            let tag = match op_name(ov, 0u64) { .Some(s) => s, .None => "" }
+            if tag == "OC" && ov.len() >= 2u64 && ocg_stack.len() < VM_MAX_OCG_STACK {
+                if !pending_glyphs.is_empty() {
+                    vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+                }
+                let oc_info: Option<(bool, bool, str, u32)> = if op_name(ov, 1u64) is .Some(pnm) {
+                    let psub = std.mem.replace(mut frames[fi].prop_sub, VmResSubdict {})
+                    let pr = vm_subdict_resolve(mut pdf, mut ctx, frames[fi].resources, mut psub, "Properties", pnm)
+                    frames[fi].prop_sub = move psub
+                    match pr? {
+                        .Some((po, pref)) => {
+                            if pref is .Some(r) {
+                                let wrap = PdfObj { nodes: [.Ref(r)], root: 0u32 }
+                                .Some(eval_oc_entry(mut pdf, ctx.ocgs, wrap, 0u32)?)
+                            } else {
+                                .Some(eval_oc_entry(mut pdf, ctx.ocgs, po, po.root)?)
+                            }
+                        }
+                        .None => .None,
+                    }
+                } else if ov[1u64] is .Dict(dobj) {
+                    .Some(eval_oc_entry(mut pdf, ctx.ocgs, dobj, dobj.root)?)
+                } else { .None }
+
+                if oc_info is .Some((vis, locked, nm, ocg_num)) {
+                    ocg_stack.push(OcgMark { is_oc: true, saved_parent: cur_parent, saved_ox: cur_ox, saved_oy: cur_oy, saved_clip_id: gs.clip_id })
+                    let is_top_page = (frames[fi].kind is .Page) && cur_parent == page_frame_id && ocg_num != 0u32
+                    if is_top_page && ocg_last_num == ocg_num && ocg_last_node.is_some() {
+                        cur_parent = ocg_last_node
+                    } else {
+                        let label = nm
+                        if is_top_page {
+                            let prev_cnt = match ocg_seen_counts.lookup(ocg_num) { .Some(c) => c, .None => 0u32 }
+                            if prev_cnt > 0u32 {
+                                // Interleaved OCG (A, B, A): preserve paint order & warn!
+                                let s = std.text.with_capacity(label.len() + 8u64)
+                                std.text.push(mut s, label)
+                                std.text.push(mut s, " (")
+                                std.text.push_u64(mut s, (prev_cnt + 1u32).to_u64())
+                                std.text.push(mut s, ")")
+                                label = move s
+                                ctx.report.push_code(.Warning, codec.IMP_PDF_OCG_INTERLEAVED)
+                            }
+                            ocg_seen_counts.insert(ocg_num, prev_cnt + 1u32)
+                        }
+                        let gid = ctx.doc.alloc_id()
+                        let gnode = doc.Node {
+                            id: gid, kind: .Group,
+                            name: if label.is_empty() { "Layer" } else { label },
+                            x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+                            visible: vis, blend: .PassThrough,
+                        }
+                        if locked { gnode.set_locked(true) }
+                        let added = ctx_add_node(mut ctx, cur_parent, move gnode)?
+                        parent_origins.insert(added, (cur_ox, cur_oy))
+                        if is_top_page {
+                            ocg_last_num = ocg_num
+                            ocg_last_node = added
+                        }
+                        cur_parent = added
+                    }
+                } else {
+                    ocg_stack.push(OcgMark { is_oc: false, saved_parent: cur_parent, saved_ox: cur_ox, saved_oy: cur_oy, saved_clip_id: gs.clip_id })
+                }
+            } else if ocg_stack.len() < VM_MAX_OCG_STACK {
+                ocg_stack.push(OcgMark { is_oc: false, saved_parent: cur_parent, saved_ox: cur_ox, saved_oy: cur_oy, saved_clip_id: gs.clip_id })
+            }
+        } else if op_kw == "EMC" {
+            if ocg_stack.len() > frames[fi].saved_ocg_len {
+                let .Some(mk) = ocg_stack.try_pop() else { continue }
+                if mk.is_oc {
+                    if !pending_glyphs.is_empty() {
+                        vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?
+                    }
+                    cur_parent = mk.saved_parent
+                    cur_ox = mk.saved_ox
+                    cur_oy = mk.saved_oy
+                    let _ = mk.saved_clip_id
+                }
+            }
+        }
+        // `i`, `MP`, `DP`, `BX`, `EX`, `d0`, `d1`, and unknown operators inside
+        // compatibility sections are safely ignored.
+    }
+
+    vm_flush_glyphs(mut ctx, mut pending_glyphs, parent_origins)?;
+    .Ok(())
+}
+
+test "vecfmt.pdf_vm isolated-group blend (B-M47), cyclic Form, OCG, inline image, and caps" {
+    // 1. Direct B-M47 check.
+    let (bm_iso, be_iso) = compute_group_blend(.Multiply, 0.8f32, GroupBlendFlags { isolated: true })
+    assert bm_iso is .Multiply
+    assert be_iso is .Some(be) && (be.flags & doc.BF_ISOLATED) != 0u8
+    let (bm_pt, _) = compute_group_blend(.Normal, 1.0f32, GroupBlendFlags {})
+    assert bm_pt is .PassThrough
+
+    // 2. End-to-end PDF with:
+    //    - Isolated Form XObject drawn with /BM /Multiply (must keep .Multiply + BF_ISOLATED!)
+    //    - Cyclic Form XObject (obj 6 calls /Self -> obj 6, must not loop/trap!)
+    //    - Interleaved OCGs (A, B, A -> emits pdf.ocg_interleaved, B hidden!)
+    //    - Inline image BI/ID/EI (2x1 RGB via ASCIIHex)
+    //    - Even-odd clip W* n
+    let page_cs = "q /GS1 gs /FmIso Do Q q /FmCyc Do Q /OC /L1 BDC 1 0 0 rg 0 0 10 10 re f EMC /OC /L2 BDC 0 1 0 rg 10 0 10 10 re f EMC /OC /L1 BDC 0 0 1 rg 20 0 10 10 re f EMC q 0 0 50 50 re W* n 5 5 20 20 re f* Q q 10 0 0 10 30 30 cm BI /W 2 /H 1 /CS /RGB /BPC 8 /F /AHx ID FF0000 00FF00> EI Q"
+    let pcs_body: Vec<u8> = []
+    let ph = std.text.with_capacity(64u64)
+    std.text.push(mut ph, "<< /Length "); std.text.push_u64(mut ph, page_cs.len()); std.text.push(mut ph, " >>\nstream\n")
+    vf_push_str_bytes(mut pcs_body, ph); vf_push_str_bytes(mut pcs_body, page_cs); vf_push_str_bytes(mut pcs_body, "\nendstream")
+
+    let fm_iso_cs = "0 0 20 20 re f"
+    let fm_iso: Vec<u8> = []
+    let fh = std.text.with_capacity(128u64)
+    std.text.push(mut fh, "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Group << /S /Transparency /I true /K true >> /Length ")
+    std.text.push_u64(mut fh, fm_iso_cs.len()); std.text.push(mut fh, " >>\nstream\n")
+    vf_push_str_bytes(mut fm_iso, fh); vf_push_str_bytes(mut fm_iso, fm_iso_cs); vf_push_str_bytes(mut fm_iso, "\nendstream")
+
+    let fm_cyc_cs = "/Self Do"
+    let fm_cyc: Vec<u8> = []
+    let ch = std.text.with_capacity(128u64)
+    std.text.push(mut ch, "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /Self 6 0 R >> >> /Length ")
+    std.text.push_u64(mut ch, fm_cyc_cs.len()); std.text.push(mut ch, " >>\nstream\n")
+    vf_push_str_bytes(mut fm_cyc, ch); vf_push_str_bytes(mut fm_cyc, fm_cyc_cs); vf_push_str_bytes(mut fm_cyc, "\nendstream")
+
+    let pdf_b = test_build_pdf([
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R 8 0 R] /D << /BaseState /ON /OFF [8 0 R] /Locked [7 0 R] /Order [7 0 R 8 0 R] >> >> >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
+        vf_copy_bytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /GS1 << /BM /Multiply /ca 0.75 >> >> /XObject << /FmIso 5 0 R /FmCyc 6 0 R >> /Properties << /L1 7 0 R /L2 8 0 R >> >> /Contents 4 0 R >>"),
+        pcs_body,
+        fm_iso,
+        fm_cyc,
+        vf_copy_bytes("<< /Type /OCG /Name (Layer A) >>"),
+        vf_copy_bytes("<< /Type /OCG /Name (Layer B) >>"),
+    ], 1u32, "")
+
+    let .Ok(res) = import_pdf_bytes(pdf_b.view_of(), PdfImportOptions {}) else { assert false; return }
+    let found_iso = false
+    let found_b_hidden = false
+    let found_a_locked = false
+    let found_a2 = false
+    for i in 0u64..res.doc.nodes.len() {
+        let n = res.doc.nodes[i]
+        if n.name == "FmIso" {
+            found_iso = true
+            assert n.blend is .Multiply
+            assert n.ext is .Some(ne) && ne.view().blend_ext is .Some(be)
+                && (be.flags & doc.BF_ISOLATED) != 0u8
+                && (be.flags & doc.BF_KNOCKOUT_GROUP) != 0u8
+        }
+        if n.name == "Layer B" && !n.visible { found_b_hidden = true }
+        if n.name == "Layer A" && n.locked { found_a_locked = true }
+        if n.name == "Layer A (2)" { found_a2 = true }
+    }
+    assert found_iso && found_b_hidden && found_a_locked && found_a2
+    assert res.assets.len() == 1u64 // inline image encoded to PNG
+
+    let saw_cycle = false
+    let saw_interleaved = false
+    for i in 0u64..res.issues.len() {
+        if res.issues[i].code == codec.IMP_SOURCE_CYCLE { saw_cycle = true }
+        if res.issues[i].code == codec.IMP_PDF_OCG_INTERLEAVED { saw_interleaved = true }
+    }
+    assert saw_cycle && saw_interleaved
+
+    // 3. Fuel & node & gstate-depth caps.
+    let low_fuel = PdfImportOptions { limits: ImportLimits { max_vm_fuel: 5u64 } }
+    assert import_pdf_bytes(pdf_b.view_of(), low_fuel) is .Err(.FuelExhausted { .. })
+    let low_nodes = PdfImportOptions { limits: ImportLimits { max_nodes: 2u32 } }
+    assert import_pdf_bytes(pdf_b.view_of(), low_nodes) is .Err(.LimitExceeded { .. })
+    let low_gs = PdfImportOptions { limits: ImportLimits { max_gstate_depth: 0u32 } }
+    assert import_pdf_bytes(pdf_b.view_of(), low_gs) is .Err(.LimitExceeded { .. })
+}
+
+test "vecfmt.pdf_vm rejects short image data, charges pixel fuel, and caches image masks" {
+    // 1. Short 1-bit mask (1 byte for 64x64 = 512 bytes expected) is rejected.
+    let short_pdf = test_build_pdf([
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
+        vf_copy_bytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>"),
+        vf_copy_bytes("<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /BitsPerComponent 1 /ImageMask true /Length 1 >>\nstream\n\x00\nendstream"),
+        vf_copy_bytes("<< /Length 7 >>\nstream\n/Im0 Do\nendstream"),
+    ], 1u32, "")
+    assert import_pdf_bytes(short_pdf.view_of(), PdfImportOptions {}) is .Err(.Malformed { .. })
+
+    // 2. Valid 256x256 1-bit mask (8192 bytes, 65536 px -> 1040 pixel fuel) drawn 4x in same color:
+    //    decoded once (cached by object + color), so 1500 fuel succeeds while 500 fuel fails.
+    let mb = std.bytes.Bytes.new()
+    mb.push_str("<< /Type /XObject /Subtype /Image /Width 256 /Height 256 /BitsPerComponent 1 /ImageMask true /Length 8192 >>\nstream\n")
+    mb.push_bytes(Vec.zeroed_u8(8_192u64).view_of())
+    mb.push_str("\nendstream")
+    let mask_pdf = test_build_pdf([
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
+        vf_copy_bytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>"),
+        std.bytes.Bytes.into_vec(move mb),
+        vf_copy_bytes("<< /Length 40 >>\nstream\n1 0 0 rg /Im0 Do /Im0 Do /Im0 Do /Im0 Do\nendstream"),
+    ], 1u32, "")
+    assert import_pdf_bytes(mask_pdf.view_of(), PdfImportOptions { limits: ImportLimits { max_vm_fuel: 500u64 } }) is .Err(.FuelExhausted { .. })
+    let .Ok(mr) = import_pdf_bytes(mask_pdf.view_of(), PdfImportOptions { limits: ImportLimits { max_vm_fuel: 1_500u64 } }) else { assert false; return }
+    assert mr.assets.len() == 1u64
+}

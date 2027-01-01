@@ -1,0 +1,767 @@
+/// Live and destructive corner rounding on line-line, line-curve, and
+/// curve-curve corners (`Round`, `InvertedRound`, `Chamfer`), supporting
+/// `Absolute` (true circular radius) and `Relative` (tangent-trim) modes,
+/// per-anchor `doc.CornerSpec`s, and adjacent-corner collision clamping.
+///
+/// Strictly iterative (zero recursion): uses `offset_cubic_seg` + budgeted
+/// fat-line intersection, bounded 2D damped Newton-Raphson, and bounded
+/// bisection for max-radius clamping. Outputs clean cubic Beziers.
+namespace vector
+
+priv const CN_SMOOTH_MARGIN_RAD: f64 = 0.017453292519943295 // ~1 deg from straight
+priv const CN_MIN_ANGLE_RAD: f64 = 1.0e-4
+priv const CN_MAX_SINGLE_ARC: f64 = 1.6307963267948966 // PI/2 + 0.06 (~93.4 deg)
+priv const CN_NEWTON_ITERS: u32 = 16u32
+priv const CN_BISECT_ITERS: u32 = 16u32
+priv const CN_GAP_SKIP: f64 = 1.0e-3
+
+/// Diagnostic metadata for one sharp (filletable) corner anchor (for live UI widgets).
+@derive(Copy, Eq, Show)
+pub struct CornerInfo {
+    pub pos: geom.Pt
+    pub bisector: geom.Pt
+    pub angle_rad: f64
+    pub max_radius: f64
+    pub anchor: u32
+    pub clamped: bool
+}
+
+/// Output of `apply_corners`, `round_all_corners`, and `bake_live_corners`.
+@derive(Eq, Show)
+pub struct CornerResult {
+    pub path: doc.VectorData
+    pub rounded_count: u64
+    pub clamped_count: u64
+}
+
+/// Solved fillet between `A = prev_seg.reverse()` and `B = next_seg` (non-Copy: > 64 B).
+@derive(Eq, Show)
+priv struct CnFillet {
+    ta: f64
+    tb: f64
+    pa: geom.Pt
+    pb: geom.Pt
+    center: geom.Pt
+    r_arc: f64
+    sweep: f64
+    style: doc.CornerStyle
+    clamped: bool
+}
+
+/// Returns `(u1, u2, theta, s1, s2)` for a sharp corner between `a` and `b`
+/// both departing from vertex `V = a.p0 = b.p0`, or `.None` if smooth/degenerate.
+priv fn cn_corner_frame(a: CubicSeg, b: CubicSeg) -> Option<(geom.Pt, geom.Pt, f64, f64, f64)> {
+    if !a.is_finite() || !b.is_finite() || a.poly_len() <= 1.0e-9 || b.poly_len() <= 1.0e-9 {
+        return .None
+    }
+    let u1 = a.tangent_start()
+    let u2 = b.tangent_start()
+    if u1.len_sq() < 0.25 || u2.len_sq() < 0.25 { return .None }
+    let cos_t = geom.clamp_f64(u1.dot(u2), -1.0, 1.0)
+    let theta = std.f64.acos(cos_t)
+    if !std.f64.is_finite(theta) || theta < CN_MIN_ANGLE_RAD || theta > geom.PI - CN_SMOOTH_MARGIN_RAD {
+        return .None
+    }
+    let cr = bz_det2(u1.x, u1.y, u2.x, u2.y)
+    if std.f64.abs(cr) <= 1.0e-9 { return .None }
+    // When u1 x u2 > 0, interior lies on A's left (+N_left) and B's right (-N_left).
+    let (s1, s2) = if cr > 0.0 { (1.0f64, -1.0f64) } else { (-1.0f64, 1.0f64) }
+    .Some((u1, u2, theta, s1, s2))
+}
+
+priv fn cn_arc_sweep(center: geom.Pt, pa: geom.Pt, pb: geom.Pt, fwd_a: geom.Pt) -> Option<f64> {
+    let va = pa.sub(center)
+    let vb = pb.sub(center)
+    let la = std.f64.hypot(va.x, va.y)
+    let lb = std.f64.hypot(vb.x, vb.y)
+    if la <= 1.0e-12 || lb <= 1.0e-12 { return .None }
+    let cr = bz_det2(va.x, va.y, vb.x, vb.y)
+    let dt = va.dot(vb)
+    let sw = std.f64.atan2(cr, dt)
+    if !std.f64.is_finite(sw) || std.f64.abs(sw) <= 1.0e-6 || std.f64.abs(sw) >= geom.PI - 1.0e-4 {
+        return .None
+    }
+    // Verify arc departs `pa` in the same direction as the incoming segment tangent `fwd_a`.
+    let want = bz_det2(va.x, va.y, fwd_a.x, fwd_a.y)
+    if (want > 0.0 && sw < 0.0) || (want < 0.0 && sw > 0.0) {
+        return .None
+    }
+    .Some(sw)
+}
+
+/// Damped 2D Newton-Raphson refining `(ta, tb)` so `A(ta) + s1*r*N_A(ta) == B(tb) + s2*r*N_B(tb)`.
+priv fn cn_newton_fillet(
+    a: CubicSeg,
+    b: CubicSeg,
+    s1: f64,
+    s2: f64,
+    r: f64,
+    ta0: f64,
+    tb0: f64,
+    ta_max: f64,
+    tb_max: f64,
+    style: doc.CornerStyle,
+) -> Option<CnFillet> {
+    let ta = geom.clamp_f64(ta0, 1.0e-6, ta_max)
+    let tb = geom.clamp_f64(tb0, 1.0e-6, tb_max)
+    let res_tol = geom.max_f64(1.0e-5, r * 2.0e-4)
+
+    for _ in 0u32..CN_NEWTON_ITERS {
+        let (pa, ua, spa, ka) = of_curvature_at(a, ta)
+        let (pb, ub, spb, kb) = of_curvature_at(b, tb)
+        let oa = pa.add(ua.perp().scale(s1 * r))
+        let ob = pb.add(ub.perp().scale(s2 * r))
+        let fx = oa.x - ob.x
+        let fy = oa.y - ob.y
+        let err = std.f64.hypot(fx, fy)
+        if !std.f64.is_finite(err) { return .None }
+        if err <= res_tol * 0.1 { break }
+
+        let ga = (1.0 - s1 * r * ka) * spa
+        let gb = (1.0 - s2 * r * kb) * spb
+        let j00 = ga * ua.x
+        let j10 = ga * ua.y
+        let j01 = -gb * ub.x
+        let j11 = -gb * ub.y
+        let det = bz_det2(j00, j10, j01, j11)
+        let jscale = std.f64.abs(ga * gb)
+        if !std.f64.is_finite(det) || jscale <= 1.0e-18 || std.f64.abs(det) <= jscale * 1.0e-8 {
+            break
+        }
+        // Solve J * [dta, dtb] = -F.
+        let dta = bz_det2(-fx, -fy, j01, j11) / det
+        let dtb = bz_det2(j00, j10, -fx, -fy) / det
+        if !std.f64.is_finite(dta) || !std.f64.is_finite(dtb) { break }
+
+        // Backtracking line search keeping (ta, tb) inside [1e-7, t_max].
+        let step = 1.0
+        let max_d = geom.max_f64(std.f64.abs(dta), std.f64.abs(dtb))
+        if max_d > 0.35 { step = 0.35 / max_d }
+        let accepted = for _ in 0u32..6u32 {
+            let nta = geom.clamp_f64(ta + dta * step, 1.0e-7, ta_max)
+            let ntb = geom.clamp_f64(tb + dtb * step, 1.0e-7, tb_max)
+            let (npa, nua, _, _) = of_curvature_at(a, nta)
+            let (npb, nub, _, _) = of_curvature_at(b, ntb)
+            let noa = npa.add(nua.perp().scale(s1 * r))
+            let nob = npb.add(nub.perp().scale(s2 * r))
+            let nerr = noa.dist(nob)
+            if nerr < err {
+                ta = nta
+                tb = ntb
+                break true
+            }
+            step *= 0.5
+        } else { false }
+        if !accepted { break }
+    }
+
+    let (pa, ua, _, ka) = of_curvature_at(a, ta)
+    let (pb, ub, _, kb) = of_curvature_at(b, tb)
+    if 1.0 - s1 * r * ka < -1.0e-3 || 1.0 - s2 * r * kb < -1.0e-3 { return .None }
+    let oa = pa.add(ua.perp().scale(s1 * r))
+    let ob = pb.add(ub.perp().scale(s2 * r))
+    if oa.dist(ob) > res_tol * 2.5 { return .None }
+    if ta <= 1.0e-6 || tb <= 1.0e-6 || ta > ta_max + 1.0e-9 || tb > tb_max + 1.0e-9 { return .None }
+    let center = oa.mid(ob)
+    let rad_tol = geom.max_f64(1.0e-4, r * 1.0e-3)
+    if std.f64.abs(pa.dist(center) - r) > rad_tol || std.f64.abs(pb.dist(center) - r) > rad_tol {
+        return .None
+    }
+    if pa.dist(pb) <= 1.0e-6 { return .None }
+    let .Some(sweep) = cn_arc_sweep(center, pa, pb, ua.scale(-1.0)) else { return .None }
+    .Some(CnFillet { ta, tb, pa, pb, center, r_arc: r, sweep, style, clamped: false })
+}
+
+/// Attempts an exact circular fillet of radius `r` on a line-curve or curve-curve corner.
+priv fn cn_try_curve_fillet(
+    a: CubicSeg,
+    b: CubicSeg,
+    len_a: f64,
+    len_b: f64,
+    theta: f64,
+    s1: f64,
+    s2: f64,
+    r: f64,
+    ta_max: f64,
+    tb_max: f64,
+    style: doc.CornerStyle,
+) -> Option<CnFillet> {
+    if r <= 1.0e-6 || ta_max <= 1.0e-6 || tb_max <= 1.0e-6 { return .None }
+    let tan_h = std.f64.tan(theta * 0.5)
+    let seeds: Vec<(f64, f64)> = []
+
+    // Seed 1: tangent-line approximation at the corner vertex.
+    if tan_h > 1.0e-6 {
+        let d0 = r / tan_h
+        if d0 <= len_a * 1.5 && d0 <= len_b * 1.5 {
+            let atol = geom.max_f64(1.0e-4, d0 * 0.01)
+            let sa = a.t_at_arc_length(geom.min_f64(d0, len_a), atol)
+            let sb = b.t_at_arc_length(geom.min_f64(d0, len_b), atol)
+            seeds.push((geom.min_f64(sa, ta_max), geom.min_f64(sb, tb_max)))
+        }
+    }
+
+    // Seed 2: intersect inward parallel offset curves via `bezier.blood` fat-line clipping.
+    let otol = geom.clamp_f64(r * 0.01, 1.0e-4, 0.5)
+    let asub = a.subseg(0.0, ta_max)
+    let bsub = b.subseg(0.0, tb_max)
+    let oa = offset_cubic_seg(asub, s1 * r, otol, 16u64)
+    let ob = offset_cubic_seg(bsub, s2 * r, otol, 16u64)
+    let budget = BezierBudget.new(4096u64)
+    let ieps = geom.max_f64(1.0e-5, otol * 0.25)
+    for i in 0u64..oa.len() {
+        for j in 0u64..ob.len() {
+            if bz_intersect_budgeted(oa[i], ob[j], ieps, mut budget) is .Ok(ix) {
+                for k in 0u64..ix.hits.len() {
+                    let hp = ix.hits[k].pt
+                    let (ta0, _) = a.closest_in(hp, 0.0, ta_max)
+                    let (tb0, _) = b.closest_in(hp, 0.0, tb_max)
+                    if ta0 > 1.0e-6 && tb0 > 1.0e-6 {
+                        seeds.push((ta0, tb0))
+                    }
+                }
+            }
+            if budget.remaining == 0u64 { break }
+        }
+        if budget.remaining == 0u64 { break }
+    }
+
+    let best: Option<CnFillet> = .None
+    let best_score = std.f64.INFINITY
+    for i in 0u64..seeds.len() {
+        let (ta0, tb0) = seeds[i]
+        if cn_newton_fillet(a, b, s1, s2, r, ta0, tb0, ta_max, tb_max, style) is .Some(f) {
+            let score = f.ta + f.tb
+            if score < best_score {
+                best_score = score
+                best = .Some(move f)
+            }
+        }
+    }
+    best
+}
+
+/// Solves a corner fillet (line-line, line-curve, or curve-curve), clamping the
+/// radius with bounded bisection when `r` exceeds the allowed parameter bounds.
+priv fn cn_solve_fillet(
+    a: CubicSeg,
+    b: CubicSeg,
+    len_a: f64,
+    len_b: f64,
+    r_in: f64,
+    style: doc.CornerStyle,
+    relative: bool,
+    ta_max_in: f64,
+    tb_max_in: f64,
+) -> Option<CnFillet> {
+    if !std.f64.is_finite(r_in) || r_in <= 1.0e-6 { return .None }
+    let ta_max = geom.clamp_f64(ta_max_in, 0.0, 1.0)
+    let tb_max = geom.clamp_f64(tb_max_in, 0.0, 1.0)
+    if ta_max <= 1.0e-6 || tb_max <= 1.0e-6 { return .None }
+    let .Some((u1, u2, theta, s1, s2)) = cn_corner_frame(a, b) else { return .None }
+    let tan_h = std.f64.tan(theta * 0.5)
+    if !std.f64.is_finite(tan_h) || tan_h <= 1.0e-6 { return .None }
+
+    if a.is_line && b.is_line {
+        let d_req = if relative { r_in } else { r_in / tan_h }
+        let d_max = geom.min_f64(len_a * ta_max, len_b * tb_max)
+        if d_max <= 1.0e-6 { return .None }
+        let clamped = d_req > d_max + 1.0e-9
+        let d = geom.min_f64(d_req, d_max)
+        let r_arc = d * tan_h
+        if r_arc <= 1.0e-6 { return .None }
+        let v = a.p0
+        let pa = v.add(u1.scale(d))
+        let pb = v.add(u2.scale(d))
+        let center = pa.add(u1.perp().scale(s1 * r_arc))
+        let .Some(sweep) = cn_arc_sweep(center, pa, pb, u1.scale(-1.0)) else { return .None }
+        return .Some(CnFillet {
+            ta: geom.clamp_f64(d / len_a, 0.0, ta_max),
+            tb: geom.clamp_f64(d / len_b, 0.0, tb_max),
+            pa, pb, center, r_arc, sweep, style, clamped,
+        })
+    }
+
+    let r_target = if relative { r_in * tan_h } else { r_in }
+    let r_cap = geom.max_f64(len_a, len_b) * geom.max_f64(1.0, tan_h) * 2.0
+    let r_try = geom.min_f64(r_target, r_cap)
+    let was_capped = r_target > r_cap + 1.0e-9
+    if cn_try_curve_fillet(a, b, len_a, len_b, theta, s1, s2, r_try, ta_max, tb_max, style) is .Some(f) {
+        f.clamped = was_capped
+        return .Some(move f)
+    }
+
+    // Bounded bisection for the largest valid radius inside (0, ta_max] x (0, tb_max].
+    let lo = 0.0
+    let hi = r_try
+    let best: Option<CnFillet> = .None
+    for _ in 0u32..CN_BISECT_ITERS {
+        let mid = 0.5 * (lo + hi)
+        if mid <= 1.0e-6 { break }
+        if cn_try_curve_fillet(a, b, len_a, len_b, theta, s1, s2, mid, ta_max, tb_max, style) is .Some(f) {
+            lo = mid
+            f.clamped = true
+            best = .Some(move f)
+        } else {
+            hi = mid
+        }
+    }
+    best
+}
+
+/// Emits a fillet transition from `f.pa` (already `b.cur`) to `f.pb`, pushing
+/// anchor kinds for any newly created anchors after `f.pa`.
+priv fn cn_emit_fillet(mut b: PathBuilder, mut kinds: Vec<u8>, f: CnFillet, emit_end_kind: bool) {
+    if f.style is .Chamfer {
+        b.line_to(f.pb.x, f.pb.y)
+        if emit_end_kind { kinds.push(ANCHOR_CORNER) }
+        return
+    }
+    let (center, sweep, end_kind) = if f.style is .InvertedRound {
+        // Reflect fillet center across chord midpoint (Pa + Pb)/2 -> concave notch.
+        let o_ref = geom.Pt.new(f.pa.x + f.pb.x - f.center.x, f.pa.y + f.pb.y - f.center.y)
+        (o_ref, -f.sweep, ANCHOR_CORNER)
+    } else {
+        (f.center, f.sweep, ANCHOR_SMOOTH)
+    }
+    let r = f.r_arc
+    let a0 = std.f64.atan2(f.pa.y - center.y, f.pa.x - center.x)
+    let n: u64 = if std.f64.abs(sweep) <= CN_MAX_SINGLE_ARC { 1u64 } else { 2u64 }
+    let dt = sweep / n.to_f64()
+    let alpha = (4.0 / 3.0) * std.f64.tan(dt * 0.25)
+    let (s0, c0) = std.f64.sin_cos(a0)
+    for i in 0u64..n {
+        let a1 = a0 + dt * (i + 1u64).to_f64()
+        let (s1, c1) = std.f64.sin_cos(a1)
+        let cp1x = center.x + r * (c0 - alpha * s0)
+        let cp1y = center.y + r * (s0 + alpha * c0)
+        let cp2x = center.x + r * (c1 + alpha * s1)
+        let cp2y = center.y + r * (s1 - alpha * c1)
+        let is_last = i + 1u64 == n
+        let ep = if is_last { f.pb } else { geom.Pt.new(center.x + r * c1, center.y + r * s1) }
+        b.cubic_to(cp1x, cp1y, cp2x, cp2y, ep.x, ep.y)
+        if !is_last {
+            kinds.push(ANCHOR_SMOOTH)
+        } else if emit_end_kind {
+            kinds.push(end_kind)
+        }
+        s0 = s1
+        c0 = c1
+    }
+}
+
+priv fn cn_anchor_seg(u: Anchor, w: Anchor) -> CubicSeg {
+    if u.has_out || w.has_in {
+        let c1 = if u.has_out { u.out_h } else { u.pos }
+        let c2 = if w.has_in { w.in_h } else { w.pos }
+        CubicSeg.cubic(u.pos, c1, c2, w.pos)
+    } else {
+        CubicSeg.line(u.pos, w.pos)
+    }
+}
+
+priv fn cn_lookup_spec(specs: [doc.CornerSpec], global_idx: u64) -> Option<doc.CornerSpec> {
+    let found: Option<doc.CornerSpec> = .None
+    for i in 0u64..specs.len() {
+        if specs[i].anchor.to_u64() == global_idx {
+            found = .Some(specs[i])
+        }
+    }
+    found
+}
+
+/// Computes the maximum standalone fillet radius between `prev_seg` (ending at
+/// the corner) and `next_seg` (starting at the corner).
+pub fn corner_max_radius(prev_seg: CubicSeg, next_seg: CubicSeg, relative: bool) -> f64 {
+    let a = prev_seg.reverse()
+    let b = next_seg
+    let .Some((_, _, theta, _, _)) = cn_corner_frame(a, b) else { return 0.0 }
+    let tan_h = std.f64.tan(theta * 0.5)
+    let la = a.arc_length(1.0e-3)
+    let lb = b.arc_length(1.0e-3)
+    if a.is_line && b.is_line {
+        let d = geom.min_f64(la, lb)
+        return if relative { d } else { d * tan_h }
+    }
+    let big = geom.max_f64(la, lb) * geom.max_f64(1.0, tan_h) * 2.0
+    if cn_solve_fillet(a, b, la, lb, big, .Round, relative, 0.999, 0.999) is .Some(f) {
+        if relative && tan_h > 1.0e-6 { f.r_arc / tan_h } else { f.r_arc }
+    } else {
+        0.0
+    }
+}
+
+/// Inspects all sharp (filletable) corners in `v`, returning anchor indices,
+/// positions, interior unit bisectors, interior angles, and standalone `max_radius`.
+pub fn inspect_corners(v: doc.VectorData) -> Vec<CornerInfo> {
+    let out: Vec<CornerInfo> = []
+    let anchors = extract_anchors(v)
+    if anchors.len() < 2u64 { return out }
+    let ranges = contour_ranges(anchors.view_of())
+    for ci in 0u64..ranges.len() {
+        let (s, e, closed) = ranges[ci]
+        let len = e - s
+        if len < 2u64 || (!closed && len < 3u64) { continue }
+        for k in 0u64..len {
+            if !closed && (k == 0u64 || k + 1u64 == len) { continue }
+            let kp = if k == 0u64 { len - 1u64 } else { k - 1u64 }
+            let kn = if k + 1u64 < len { k + 1u64 } else { 0u64 }
+            let prev_s = cn_anchor_seg(anchors[s + kp], anchors[s + k])
+            let next_s = cn_anchor_seg(anchors[s + k], anchors[s + kn])
+            let a = prev_s.reverse()
+            let .Some((u1, u2, theta, _, _)) = cn_corner_frame(a, next_s) else { continue }
+            let bis = u1.add(u2).norm()
+            let gi = s + k
+            let mr = corner_max_radius(prev_s, next_s, false)
+            let is_clamped = if cn_lookup_spec(v.corners.view_of(), gi) is .Some(sp) {
+                sp.radius > mr + 1.0e-4
+            } else { false }
+            out.push(CornerInfo {
+                pos: anchors[gi].pos,
+                bisector: bis,
+                angle_rad: theta,
+                max_radius: mr,
+                anchor: gi.to_u32(),
+                clamped: is_clamped,
+            })
+        }
+    }
+    out
+}
+
+/// Inserts, updates, or (when `spec.radius <= 0` or non-finite) removes a live
+/// `doc.CornerSpec` on `v.corners`, keeping entries sorted by `anchor`.
+pub fn set_live_corner(mut v: doc.VectorData, spec: doc.CornerSpec) {
+    let keep = std.f64.is_finite(spec.radius) && spec.radius > 1.0e-6
+    let next: Vec<doc.CornerSpec> = Vec.with_capacity(v.corners.len() + 1u64)
+    let inserted = false
+    for i in 0u64..v.corners.len() {
+        let cur = v.corners[i]
+        if cur.anchor == spec.anchor { continue }
+        if keep && !inserted && cur.anchor > spec.anchor {
+            next.push(spec)
+            inserted = true
+        }
+        next.push(cur)
+    }
+    if keep && !inserted { next.push(spec) }
+    v.corners = move next
+}
+
+/// Applies per-anchor `specs` to `v` across line-line, line-curve, and curve-curve
+/// corners, proportionally clamping adjacent fillets so they never collide or invert.
+pub fn apply_corners(v: doc.VectorData, specs: [doc.CornerSpec]) -> CornerResult {
+    if v.verbs.is_empty() || specs.is_empty() {
+        let cp = v.clone()
+        cp.corners = []
+        return CornerResult { path: move cp, rounded_count: 0u64, clamped_count: 0u64 }
+    }
+    let any_pos = for i in 0u64..specs.len() {
+        if std.f64.is_finite(specs[i].radius) && specs[i].radius > 1.0e-6 { break true }
+    } else { false }
+    if !any_pos {
+        let cp = v.clone()
+        cp.corners = []
+        return CornerResult { path: move cp, rounded_count: 0u64, clamped_count: 0u64 }
+    }
+
+    let anchors = extract_anchors(v)
+    let ranges = contour_ranges(anchors.view_of())
+    let b = PathBuilder.with_fill_rule(v.fill_rule)
+    let out_kinds: Vec<u8> = []
+    let had_kinds = !v.anchor_kinds.is_empty()
+    let rounded_count: u64 = 0u64
+    let clamped_count: u64 = 0u64
+
+    for ci in 0u64..ranges.len() {
+        let (s, e, closed) = ranges[ci]
+        let len = e - s
+        if len == 0u64 { continue }
+        if len == 1u64 {
+            b.move_to(anchors[s].pos.x, anchors[s].pos.y)
+            if closed { b.close() }
+            out_kinds.push(anchors[s].kind.to_u8())
+            continue
+        }
+        let nseg = if closed { len } else { len - 1u64 }
+        let segs: Vec<CubicSeg> = Vec.with_capacity(nseg)
+        let slens: Vec<f64> = Vec.with_capacity(nseg)
+        for k in 0u64..nseg {
+            let kn = if k + 1u64 < len { k + 1u64 } else { 0u64 }
+            let sg = cn_anchor_seg(anchors[s + k], anchors[s + kn])
+            slens.push(sg.arc_length(1.0e-3))
+            segs.push(sg)
+        }
+
+        // Gather per-vertex requested specs and initial parameter limits.
+        let reqs: Vec<Option<doc.CornerSpec>> = Vec.with_capacity(len)
+        let d_req: Vec<f64> = Vec.filled(len, 0.0)
+        for k in 0u64..len {
+            let eligible = closed || (k > 0u64 && k + 1u64 < len)
+            if !eligible {
+                reqs.push(.None)
+                continue
+            }
+            if cn_lookup_spec(specs, s + k) is .Some(sp) {
+                if std.f64.is_finite(sp.radius) && sp.radius > 1.0e-6 {
+                    let kp = if k == 0u64 { nseg - 1u64 } else { k - 1u64 }
+                    let a = segs[kp].reverse()
+                    let nx = segs[k]
+                    if cn_corner_frame(a, nx) is .Some((_, _, theta, _, _)) {
+                        let th = std.f64.tan(theta * 0.5)
+                        if th > 1.0e-6 {
+                            d_req[k] = if sp.relative { sp.radius } else { sp.radius / th }
+                        }
+                    }
+                    reqs.push(.Some(sp))
+                    continue
+                }
+            }
+            reqs.push(.None)
+        }
+
+        let ta_lim: Vec<f64> = Vec.filled(len, 1.0)
+        let tb_lim: Vec<f64> = Vec.filled(len, 1.0)
+
+        // Exact proportional pre-clamp on shared straight edges (preserves 80:40 ratio on 100px edge).
+        for k in 0u64..nseg {
+            if !segs[k].is_line || slens[k] <= 1.0e-9 { continue }
+            let kn = if k + 1u64 < len { k + 1u64 } else { 0u64 }
+            let d0 = d_req[k]
+            let d1 = d_req[kn]
+            if d0 > 0.0 && d1 > 0.0 && d0 + d1 > slens[k] {
+                let share0 = d0 / (d0 + d1)
+                tb_lim[k] = geom.min_f64(tb_lim[k], share0)
+                ta_lim[kn] = geom.min_f64(ta_lim[kn], 1.0 - share0)
+            }
+        }
+
+        // Solve each corner, then relax any remaining shared-segment overlap (including curves).
+        let fillets: Vec<Option<CnFillet>> = Vec.with_capacity(len)
+        for k in 0u64..len {
+            if reqs[k] is .Some(sp) {
+                let kp = if k == 0u64 { nseg - 1u64 } else { k - 1u64 }
+                let f = cn_solve_fillet(
+                    segs[kp].reverse(), segs[k], slens[kp], slens[k],
+                    sp.radius, sp.style, sp.relative, ta_lim[k], tb_lim[k],
+                )
+                fillets.push(move f)
+            } else {
+                fillets.push(.None)
+            }
+        }
+
+        for _ in 0u32..3u32 {
+            let changed = false
+            for k in 0u64..nseg {
+                let kn = if k + 1u64 < len { k + 1u64 } else { 0u64 }
+                let tb0 = match fillets[k] { .Some(f) => f.tb, .None => 0.0 }
+                let ta1 = match fillets[kn] { .Some(f) => f.ta, .None => 0.0 }
+                if tb0 > 0.0 && ta1 > 0.0 && tb0 + ta1 > 1.0 + 1.0e-7 {
+                    let frac = geom.clamp_f64(tb0 / (tb0 + ta1), 0.01, 0.99)
+                    let margin = if segs[k].is_line { 0.0 } else { 1.0e-4 }
+                    tb_lim[k] = geom.min_f64(tb_lim[k], geom.max_f64(0.0, frac - margin))
+                    ta_lim[kn] = geom.min_f64(ta_lim[kn], geom.max_f64(0.0, 1.0 - frac - margin))
+                    if reqs[k] is .Some(sp0) {
+                        let kp0 = if k == 0u64 { nseg - 1u64 } else { k - 1u64 }
+                        let nf = cn_solve_fillet(
+                            segs[kp0].reverse(), segs[k], slens[kp0], slens[k],
+                            sp0.radius, sp0.style, sp0.relative, ta_lim[k], tb_lim[k],
+                        )
+                        if nf is .Some(fv) { fv.clamped = true; fillets[k] = .Some(move fv) } else { fillets[k] = .None }
+                    }
+                    if reqs[kn] is .Some(sp1) {
+                        let nf = cn_solve_fillet(
+                            segs[k].reverse(), segs[kn], slens[k], slens[kn],
+                            sp1.radius, sp1.style, sp1.relative, ta_lim[kn], tb_lim[kn],
+                        )
+                        if nf is .Some(fv) { fv.clamped = true; fillets[kn] = .Some(move fv) } else { fillets[kn] = .None }
+                    }
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+
+        // Count rounded & clamped corners.
+        for k in 0u64..len {
+            if fillets[k] is .Some(f) {
+                rounded_count += 1u64
+                if f.clamped { clamped_count += 1u64 }
+            }
+        }
+
+        // Emit trimmed segments and fillets in exact contour order.
+        let c_start_pt = match fillets[0u64] {
+            .Some(f0) => f0.pa,
+            .None => anchors[s].pos,
+        }
+        let c_start_kind = match fillets[0u64] {
+            .Some(f0) => if f0.style is .Round { ANCHOR_SMOOTH } else { ANCHOR_CORNER },
+            .None => anchors[s].kind.to_u8(),
+        }
+        b.move_to(c_start_pt.x, c_start_pt.y)
+        out_kinds.push(c_start_kind)
+
+        for k in 0u64..nseg {
+            if fillets[k] is .Some(fk) {
+                let is_last_closed_wrap = closed && k + 1u64 == nseg && fk.pb.dist(c_start_pt) <= CN_GAP_SKIP
+                cn_emit_fillet(mut b, mut out_kinds, fk, !is_last_closed_wrap)
+            }
+            let kn = if k + 1u64 < len { k + 1u64 } else { 0u64 }
+            let t0 = match fillets[k] { .Some(fk) => fk.tb, .None => 0.0 }
+            let t1 = match fillets[kn] { .Some(fnx) => 1.0 - fnx.ta, .None => 1.0 }
+            let end_kind = match fillets[kn] {
+                .Some(fnx) => if fnx.style is .Round { ANCHOR_SMOOTH } else { ANCHOR_CORNER },
+                .None => anchors[s + kn].kind.to_u8(),
+            }
+            let is_closing_seg = closed && k + 1u64 == nseg
+            if t1 > t0 + 1.0e-7 {
+                let sub = segs[k].subseg(t0, t1)
+                let seg_len = if sub.is_line { sub.p0.dist(sub.p3) } else { sub.poly_len() }
+                if seg_len > CN_GAP_SKIP || (!closed && k + 1u64 == nseg && seg_len > 1.0e-9) {
+                    if sub.is_line {
+                        if !is_closing_seg {
+                            b.line_to(sub.p3.x, sub.p3.y)
+                            out_kinds.push(end_kind)
+                        }
+                    } else {
+                        let ep = if is_closing_seg { c_start_pt } else { sub.p3 }
+                        b.cubic_to(sub.p1.x, sub.p1.y, sub.p2.x, sub.p2.y, ep.x, ep.y)
+                        if !is_closing_seg { out_kinds.push(end_kind) }
+                    }
+                }
+            }
+        }
+        if closed {
+            // If a trimmed corner met the start point directly, keep the contour watertight.
+            if b.cur.dist_sq(c_start_pt) <= CN_GAP_SKIP * CN_GAP_SKIP && b.pts.len() > 0u64 {
+                let li = b.pts.len() - 1u64
+                b.pts[li] = c_start_pt
+                b.cur = c_start_pt
+            }
+            b.close()
+        }
+    }
+
+    let out = b.build()
+    out.bool_op = v.bool_op
+    if had_kinds {
+        let ea_len = extract_anchors(out).len()
+        if out_kinds.len() > ea_len {
+            out_kinds.truncate(ea_len)
+        } else if ea_len > out_kinds.len() {
+            out_kinds.resize_u8(ea_len, ANCHOR_CORNER)
+        }
+        out.anchor_kinds = vec_pack_anchor_kinds(out_kinds.view_of())
+    }
+    CornerResult { path: move out, rounded_count, clamped_count }
+}
+
+/// Applies a uniform `radius`, `style`, and `relative` mode to every sharp corner of `v`.
+pub fn round_all_corners(
+    v: doc.VectorData,
+    radius: f64,
+    style: doc.CornerStyle,
+    relative: bool,
+) -> CornerResult {
+    if !std.f64.is_finite(radius) || radius <= 1.0e-6 || v.verbs.is_empty() {
+        return CornerResult { path: v.clone(), rounded_count: 0u64, clamped_count: 0u64 }
+    }
+    let n = extract_anchors(v).len()
+    let specs: Vec<doc.CornerSpec> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        specs.push(doc.CornerSpec { anchor: i.to_u32(), radius, style, relative })
+    }
+    apply_corners(v, specs.view_of())
+}
+
+/// Evaluates non-destructive `v.corners` (fast clone when empty) and returns the baked path.
+pub fn apply_live_corners(v: doc.VectorData) -> doc.VectorData {
+    if v.corners.is_empty() { return v.clone() }
+    apply_corners(v, v.corners.view_of()).path
+}
+
+/// Destructively bakes `v.corners` into geometry, returning counts of rounded/clamped corners.
+pub fn bake_live_corners(v: doc.VectorData) -> CornerResult {
+    if v.corners.is_empty() {
+        return CornerResult { path: v.clone(), rounded_count: 0u64, clamped_count: 0u64 }
+    }
+    apply_corners(v, v.corners.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "vector.corners: line-line, line-curve, curve-curve, 3 styles, relative, clamp, and live" {
+    let sq = parse_svg_d("M0 0H100V100H0Z")
+
+    // 1. Line-line: Round, InvertedRound, Chamfer exact areas on 100x100 square with r=20.
+    let rr = round_all_corners(sq, 20.0, .Round, false)
+    assert rr.rounded_count == 4u64 && rr.clamped_count == 0u64
+    let exp_round = 10000.0 - (4.0 - geom.PI) * 400.0
+    assert geom.approx_eq(path_signed_area(rr.path), exp_round, 2.0)
+
+    let ri = round_all_corners(sq, 20.0, .InvertedRound, false)
+    assert ri.rounded_count == 4u64
+    let exp_inv = 10000.0 - geom.PI * 400.0
+    assert geom.approx_eq(path_signed_area(ri.path), exp_inv, 2.0)
+    assert !point_in_path(ri.path, geom.Pt.new(10.0, 10.0), 0.1)
+
+    let rc = round_all_corners(sq, 20.0, .Chamfer, false)
+    assert rc.rounded_count == 4u64
+    assert geom.approx_eq(path_signed_area(rc.path), 10000.0 - 4.0 * 200.0, 0.1)
+    assert bo_count_verb(rc.path, doc.VERB_CUBIC) == 0u64
+
+    // 2. Relative vs Absolute on an acute 60-degree corner (equilateral triangle, side 100).
+    let tri = parse_svg_d("M0 100 L50 13.39746 L100 100 Z")
+    let t_abs = round_all_corners(tri, 10.0, .Round, false)
+    let t_rel = round_all_corners(tri, 10.0, .Round, true)
+    assert t_abs.rounded_count == 3u64 && t_rel.rounded_count == 3u64
+    // At 60 deg, Absolute trims 10/tan(30)=17.32, Relative trims 10 -> Relative keeps more area.
+    assert path_signed_area(t_rel.path) > path_signed_area(t_abs.path) + 50.0
+
+    // 3. Line-curve corner: D-shape (straight left edge + semicircular/curved right edge meeting at 90 deg).
+    let d_shape = parse_svg_d("M0 0 C 80 0 80 100 0 100 Z")
+    let d_rnd = round_all_corners(d_shape, 12.0, .Round, false)
+    assert d_rnd.rounded_count == 2u64
+    assert !point_in_path(d_rnd.path, geom.Pt.new(1.0, 1.0), 0.1)
+    assert !point_in_path(d_rnd.path, geom.Pt.new(1.0, 99.0), 0.1)
+    assert path_signed_area(d_rnd.path) < path_signed_area(d_shape)
+    assert path_signed_area(d_rnd.path) > path_signed_area(d_shape) - 200.0
+    assert bo_count_verb(d_rnd.path, doc.VERB_CUBIC) >= 3u64
+
+    // 4. Curve-curve corner: lens (two opposing cubic arcs meeting at sharp tips (0,50) and (100,50)).
+    let lens = parse_svg_d("M0 50 C 30 0 70 0 100 50 C 70 100 30 100 0 50 Z")
+    let l_rnd = round_all_corners(lens, 10.0, .Round, false)
+    assert l_rnd.rounded_count == 2u64
+    let lbb = path_bounds(l_rnd.path)
+    // Sharp tips at x=0 and x=100 are pulled inward symmetrically.
+    assert lbb.x > 1.5 && lbb.right() < 98.5
+    assert geom.approx_eq(lbb.x, 100.0 - lbb.right(), 0.2)
+    assert bo_count_verb(l_rnd.path, doc.VERB_CUBIC) >= 4u64
+    // Oversized radius on curve-curve lens clamps cleanly without inverting.
+    let l_big = round_all_corners(lens, 500.0, .Round, false)
+    assert l_big.clamped_count >= 1u64
+    assert path_signed_area(l_big.path) > 0.0 && path_signed_area(l_big.path) < path_signed_area(lens)
+    assert inspect_corners(lens).len() == 2u64
+    let l_inv = round_all_corners(lens, 8.0, .InvertedRound, false)
+    let l_ch = round_all_corners(lens, 8.0, .Chamfer, false)
+    assert l_inv.rounded_count == 2u64 && l_ch.rounded_count == 2u64
+    assert path_signed_area(l_inv.path) < path_signed_area(l_ch.path)
+
+    // 5. Live corner helpers + inspect_corners + anchor_kinds preservation.
+    let live = sq.clone()
+    live.anchor_kinds = [ANCHOR_CORNER, ANCHOR_CORNER, ANCHOR_SMOOTH, ANCHOR_CORNER]
+    set_live_corner(mut live, doc.CornerSpec { anchor: 0u32, radius: 15.0, style: .Round, relative: false })
+    set_live_corner(mut live, doc.CornerSpec { anchor: 2u32, radius: 10.0, style: .Chamfer, relative: false })
+    assert live.corners.len() == 2u64
+    let info = inspect_corners(live)
+    assert info.len() == 4u64 && geom.approx_eq(info[0u64].max_radius, 100.0, 1.0e-3)
+    let baked = bake_live_corners(live)
+    assert baked.rounded_count == 2u64 && baked.path.corners.is_empty()
+    assert !baked.path.anchor_kinds.is_empty()
+    set_live_corner(mut live, doc.CornerSpec { anchor: 0u32, radius: 0.0 })
+    assert live.corners.len() == 1u64
+}

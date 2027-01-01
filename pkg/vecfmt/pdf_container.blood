@@ -1,0 +1,2212 @@
+/// Shared `pkg/vecfmt` types, error/limit contracts, flat non-recursive `PdfObj`
+/// model, and `OwnedPdf` container over `worker_proto.ByteStore` / `PagedReader`.
+///
+/// Supports PDF 1.0-2.9 headers (within first 1,024 B, shifted or raw offsets),
+/// Catalog `/Version` override, classic `xref` tables, XRef streams, hybrid
+/// `/XRefStm`, `/Prev` incremental update chains (cycle-guarded, cap 128),
+/// `/ObjStm` (including Flate and LZW, bounded cache), `R=2..6` decryption,
+/// `> 512 MiB` and non-limit-error routing (B-M46), and streaming repair
+/// fallback. Zero direct or mutual recursion.
+namespace vecfmt
+
+/// B-M46 threshold: inputs larger than 512 MiB always route directly to
+/// `OwnedPdf` over `ByteStore` (never buffered into a single slice).
+pub const PDF_FAST_PATH_MAX_BYTES: u64 = 536_870_912u64
+
+/// B-m26: maximum `DeviceN` colorants supported across PDF color & predictors.
+pub const PDF_MAX_DEVICEN: u64 = 32u64
+
+priv const PDF_HEADER_SCAN_BYTES: u64 = 1_024u64
+priv const PDF_TAIL_SCAN_INIT: u64 = 4_096u64
+priv const PDF_TAIL_SCAN_MAX: u64 = 65_536u64
+priv const PDF_OBJ_CACHE_CAP: u64 = 4_096u64
+priv const PDF_OBJSTM_CACHE_CAP: u64 = 8u64
+priv const PDF_OBJSTM_CACHE_MAX_BYTES: u64 = 33_554_432u64
+priv const PDF_MAX_OBJ_NODES: u64 = 262_144u64
+
+// ---------------------------------------------------------------------------
+// Shared pkg/vecfmt enums, errors, and limits (aligned with W5.10 / W5.11)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum VecFormat { Pdf, Ai, Ait, Eps, Ps, Svg, Svgz, Dxf }
+
+/// Multi-page placement mode (`Frames` follows the §1.9 glossary).
+@derive(Copy, Eq, Show)
+pub enum PageLayoutMode { Frames, Pages, Single }
+
+/// Which PDF page boundary box defines the imported frame geometry.
+@derive(Copy, Eq, Show)
+pub enum PageBoxKind { Media, Crop, Bleed, Trim, Art }
+
+@derive(Copy, Eq, Show)
+pub enum TextImportMode { EditableWithOutlineFallback, EditableOnly, Outlines }
+
+@derive(Copy, Eq, Show)
+pub enum UnitPolicy { KeepPoints, CssPixels96, Millimeters, Custom }
+
+/// Which container open path handled a PDF (B-M46 observability).
+@derive(Copy, Eq, Show)
+pub enum PdfOpenRoute {
+    /// Opened directly in `OwnedPdf` (`<= 512 MiB`, streaming `ByteStore`).
+    OwnedDirect
+    /// Routed to `OwnedPdf` because `file_len > 512 MiB` (B-M46).
+    OwnedLargeFile
+    /// Routed to `OwnedPdf` (or its repair/encrypted path) after a non-limit error (B-M46).
+    OwnedFallback
+}
+
+/// Unified `pkg/vecfmt` error enum. Never contains raw passwords or secret bytes.
+@derive(Eq, Show)
+pub enum FormatError {
+    InvalidMagic { expected: str }
+    Malformed { at: u64, msg: str }
+    PasswordRequired { revision: u8, needs_owner: bool }
+    WrongPassword
+    PermissionDenied { revision: u8, perms: i32, missing_modify: bool, missing_copy: bool }
+    SecretUnavailable { secret_id: u32 }
+    UnsupportedEncryption { handler: str, version: u8, revision: u8 }
+    UnsupportedFeature { what: str }
+    NoPdfContent { has_private_data: bool }
+    MissingOutputProfile { profile_name: str }
+    PreflightFailed { errors: Vec<doc.ExportIssue> }
+    LimitExceeded { limit: str, observed: u64, max: u64, suggest_desktop: bool }
+    FuelExhausted { ops: u64, suggest_desktop: bool }
+    Io { at: u64, kind: worker_proto.IoErr }
+    WorkerFault { msg: str }
+}
+
+pub fn FormatError.is_limit(e: FormatError) -> bool {
+    e is .LimitExceeded { .. } || e is .FuelExhausted { .. }
+}
+
+pub fn FormatError.code(e: FormatError) -> str {
+    match e {
+        .InvalidMagic { .. } => "format.invalid_magic",
+        .Malformed { .. } => "format.malformed",
+        .PasswordRequired { .. } => "pdf.password_required",
+        .WrongPassword => "pdf.wrong_password",
+        .PermissionDenied { .. } => "pdf.permission_denied",
+        .SecretUnavailable { .. } => "pdf.secret_unavailable",
+        .UnsupportedEncryption { .. } => "pdf.unsupported_encryption",
+        .UnsupportedFeature { .. } => "format.unsupported_feature",
+        .NoPdfContent { .. } => "pdf.no_pdf_stub",
+        .MissingOutputProfile { .. } => "pdf.missing_output_profile",
+        .PreflightFailed { .. } => "pdf.preflight_failed",
+        .LimitExceeded { .. } => "limit.too_large",
+        .FuelExhausted { .. } => "limit.fuel_exhausted",
+        .Io { .. } => "io.error",
+        .WorkerFault { .. } => "worker.fault",
+    }
+}
+
+priv fn vf_format_preflight_failed(errors: [doc.ExportIssue]) -> str {
+    if errors.is_empty() { return "PDF preflight failed" }
+    let first_code = errors[0u64].code
+    let prefix = if first_code.starts_with("eps.") {
+        "EPS export failed: "
+    } else if first_code.starts_with("dxf.") {
+        "DXF export failed: "
+    } else if first_code.starts_with("svgz.") {
+        "SVGZ export failed: "
+    } else {
+        "PDF preflight failed: "
+    }
+    let max_shown = 3u64
+    let shown = if errors.len() < max_shown { errors.len() } else { max_shown }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(prefix)
+    for i in 0u64..shown {
+        if i > 0u64 { out.push_byte(' ') }
+        let msg = vf_sanitize_label(format_pdf_preflight_issue(errors[i]))
+        out.push_str(msg)
+    }
+    if errors.len() > shown {
+        let rem = errors.len() - shown
+        out.push_str(" (+$rem more)")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Returns a concise, secret-free US English diagnostic string.
+pub fn FormatError.message(e: FormatError) -> str {
+    match e {
+        .InvalidMagic { expected } => std.text.concat("invalid file header; expected ", expected),
+        .Malformed { msg, .. } => msg.clone(),
+        .PasswordRequired { needs_owner, .. } => {
+            if needs_owner { "PDF owner password required" } else { "PDF password required" }
+        }
+        .WrongPassword => "incorrect PDF password",
+        .PermissionDenied { missing_modify, missing_copy, .. } => {
+            if missing_modify && missing_copy {
+                "PDF permissions forbid modifying and copying; owner password required"
+            } else if missing_modify {
+                "PDF permissions forbid modifying; owner password required"
+            } else {
+                "PDF permissions forbid copying; owner password required"
+            }
+        }
+        .SecretUnavailable { .. } => "password secret handle is missing or already consumed",
+        .UnsupportedEncryption { handler, .. } => std.text.concat("unsupported PDF encryption handler: ", handler),
+        .UnsupportedFeature { what } => std.text.concat("unsupported format feature: ", what),
+        .NoPdfContent { .. } => "file contains no readable PDF content stream",
+        .MissingOutputProfile { profile_name } => std.text.concat("missing output ICC profile: ", profile_name),
+        .PreflightFailed { errors } => vf_format_preflight_failed(errors.view_of()),
+        .LimitExceeded { limit, .. } => std.text.concat("import limit exceeded: ", limit),
+        .FuelExhausted { .. } => "interpreter fuel limit exhausted",
+        .Io { .. } => "byte-store read error",
+        .WorkerFault { msg } => msg.clone(),
+    }
+}
+
+/// B-M46 router: routes `> 512 MiB` files to `OwnedLargeFile` and any non-limit
+/// fast-path error to `OwnedFallback`, while propagating `LimitExceeded` and
+/// `FuelExhausted` unchanged.
+pub fn select_pdf_open_route(file_len: u64, fast_err: Option<FormatError>) -> Result<PdfOpenRoute, FormatError> {
+    if file_len > PDF_FAST_PATH_MAX_BYTES {
+        return .Ok(.OwnedLargeFile)
+    }
+    match fast_err {
+        .None => .Ok(.OwnedDirect),
+        .Some(err) => {
+            if err.is_limit() { .Err(err.clone()) } else { .Ok(.OwnedFallback) }
+        }
+    }
+}
+
+/// Resource, bomb, depth, and fuel caps for `pkg/vecfmt` importers.
+@derive(Eq, Show)
+pub struct ImportLimits {
+    pub max_file_bytes: u64 = 268_435_456u64       // 256 MiB (browser)
+    pub max_stream_decode: u64 = 134_217_728u64    // 128 MiB
+    pub max_total_decode: u64 = 536_870_912u64     // 512 MiB
+    /// Expansion-ratio guard (0 = disabled; B-m31 keeps a generous threshold
+    /// above `expand_ratio_min_out` alongside strict absolute caps).
+    pub max_expand_ratio: u32 = 1_024u32
+    pub expand_ratio_min_out: u64 = 16_777_216u64  // 16 MiB
+    pub max_filter_chain: u32 = 8u32
+    pub max_objects: u32 = 500_000u32
+    pub max_obj_bytes: u64 = 16_777_216u64         // 16 MiB
+    pub max_xref_prev: u32 = 128u32
+    pub max_pages_import: u32 = 200u32
+    pub max_pages_inspect: u32 = 100_000u32
+    pub max_nodes: u32 = 150_000u32
+    pub max_path_verbs: u64 = 4_000_000u64
+    pub max_image_side: u32 = 16_384u32
+    pub max_image_pixels: u64 = 67_108_864u64      // 64 MP
+    pub max_assets_total: u64 = 536_870_912u64     // 512 MiB
+    pub max_nest_depth: u32 = 64u32
+    pub max_form_depth: u32 = 24u32
+    pub max_type3_depth: u32 = 4u32
+    pub max_gstate_depth: u32 = 128u32
+    pub max_mesh_patches: u32 = 32_768u32
+    pub max_vm_fuel: u64 = 20_000_000u64
+    pub max_fn_fuel: u64 = 4_096u64
+    pub max_cmap_entries: u32 = 131_072u32
+    pub max_repair_scan_bytes: u64 = 268_435_456u64
+    pub is_desktop: bool = false
+}
+
+pub fn ImportLimits.browser() -> ImportLimits { ImportLimits {} }
+pub fn ImportLimits.default() -> ImportLimits { ImportLimits {} }
+
+pub fn ImportLimits.desktop() -> ImportLimits {
+    ImportLimits {
+        max_file_bytes: 2_147_483_648u64,        // 2 GiB
+        max_stream_decode: 536_870_912u64,       // 512 MiB
+        max_total_decode: 4_294_967_296u64,      // 4 GiB
+        max_expand_ratio: 1_024u32,
+        expand_ratio_min_out: 16_777_216u64,
+        max_filter_chain: 8u32,
+        max_objects: 2_000_000u32,
+        max_obj_bytes: 67_108_864u64,
+        max_xref_prev: 128u32,
+        max_pages_import: 5_000u32,
+        max_pages_inspect: 100_000u32,
+        max_nodes: 2_000_000u32,
+        max_path_verbs: 40_000_000u64,
+        max_image_side: 65_536u32,
+        max_image_pixels: 536_870_912u64,
+        max_assets_total: 4_294_967_296u64,
+        max_nest_depth: 64u32,
+        max_form_depth: 24u32,
+        max_type3_depth: 4u32,
+        max_gstate_depth: 128u32,
+        max_mesh_patches: 262_144u32,
+        max_vm_fuel: 200_000_000u64,
+        max_fn_fuel: 4_096u64,
+        max_cmap_entries: 131_072u32,
+        max_repair_scan_bytes: 2_147_483_648u64,
+        is_desktop: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flat, non-recursive PDF object representation (zero recursive Drop/Clone)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PdfRef {
+    pub num: u32
+    pub gen: u16
+}
+
+@derive(Eq, Show)
+pub struct PdfEntry {
+    pub key: str
+    pub val: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PdfStreamInfo {
+    pub data_off: u64
+    pub data_len: u64
+    pub obj_num: u32
+    pub gen: u16
+    pub length_repaired: bool
+}
+
+@derive(Eq, Show)
+pub enum PdfVal {
+    Null
+    Bool(bool)
+    Int(i64)
+    Real(f64)
+    Name(str)
+    Str(Vec<u8>)
+    Array(Vec<u32>)
+    Dict(Vec<PdfEntry>)
+    Ref(PdfRef)
+    Stream {
+        dict: Vec<PdfEntry>,
+        data_off: u64,
+        data_len: u64,
+        obj_num: u32,
+        gen: u16,
+        length_repaired: bool,
+    }
+}
+
+/// Self-contained, flat-arena PDF object tree.
+@derive(Eq, Show)
+pub struct PdfObj {
+    pub nodes: Vec<PdfVal> = []
+    pub root: u32 = 0u32
+}
+
+pub fn PdfObj.null() -> PdfObj {
+    PdfObj { nodes: [.Null], root: 0u32 }
+}
+
+pub fn PdfObj.empty_dict() -> PdfObj {
+    PdfObj { nodes: [.Dict([])], root: 0u32 }
+}
+
+pub fn PdfObj.is_null(o: PdfObj, idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return true }
+    o.nodes[i] is .Null
+}
+
+pub fn PdfObj.is_dict(o: PdfObj, idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return false }
+    o.nodes[i] is .Dict(_) || o.nodes[i] is .Stream { .. }
+}
+
+pub fn PdfObj.is_array(o: PdfObj, idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return false }
+    o.nodes[i] is .Array(_)
+}
+
+pub fn PdfObj.is_stream(o: PdfObj, idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return false }
+    o.nodes[i] is .Stream { .. }
+}
+
+pub fn PdfObj.stream_info(o: PdfObj, idx: u32) -> Option<PdfStreamInfo> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] {
+        .Stream { data_off, data_len, obj_num, gen, length_repaired, .. } => {
+            .Some(PdfStreamInfo { data_off, data_len, obj_num, gen, length_repaired })
+        }
+        _ => .None,
+    }
+}
+
+pub fn PdfObj.get(o: PdfObj, idx: u32, key: str) -> Option<u32> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] {
+        .Dict(es) => {
+            for k in 0u64..es.len() {
+                if es[k].key == key { return .Some(es[k].val) }
+            }
+            .None
+        }
+        .Stream { dict, .. } => {
+            for k in 0u64..dict.len() {
+                if dict[k].key == key { return .Some(dict[k].val) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn PdfObj.has_key(o: PdfObj, idx: u32, key: str) -> bool {
+    o.get(idx, key) is .Some(_)
+}
+
+pub fn PdfObj.dict_len(o: PdfObj, idx: u32) -> u64 {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return 0u64 }
+    match o.nodes[i] {
+        .Dict(es) => es.len(),
+        .Stream { dict, .. } => dict.len(),
+        _ => 0u64,
+    }
+}
+
+pub fn PdfObj.dict_entry(o: PdfObj, idx: u32, pos: u64) -> Option<(str, u32)> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] {
+        .Dict(es) => if pos < es.len() { .Some((es[pos].key.clone(), es[pos].val)) } else { .None },
+        .Stream { dict, .. } => if pos < dict.len() { .Some((dict[pos].key.clone(), dict[pos].val)) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn PdfObj.array_len(o: PdfObj, idx: u32) -> u64 {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return 0u64 }
+    match o.nodes[i] { .Array(a) => a.len(), _ => 0u64 }
+}
+
+pub fn PdfObj.array_at(o: PdfObj, idx: u32, pos: u64) -> Option<u32> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] {
+        .Array(a) => if pos < a.len() { .Some(a[pos]) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn PdfObj.bool_val(o: PdfObj, idx: u32) -> Option<bool> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] { .Bool(b) => .Some(b), _ => .None }
+}
+
+pub fn PdfObj.int_val(o: PdfObj, idx: u32) -> Option<i64> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] { .Int(v) => .Some(v), _ => .None }
+}
+
+pub fn PdfObj.num_val(o: PdfObj, idx: u32) -> Option<f64> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] {
+        .Int(v) => .Some(v.to_f64()),
+        .Real(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn PdfObj.name(o: PdfObj, idx: u32) -> Option<str> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] { .Name(s) => .Some(s.clone()), _ => .None }
+}
+
+pub fn PdfObj.bytes(o: PdfObj, idx: u32) -> Option<Vec<u8>> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] { .Str(b) => .Some(b.clone()), _ => .None }
+}
+
+pub fn PdfObj.ref_val(o: PdfObj, idx: u32) -> Option<PdfRef> {
+    let i = idx.to_u64()
+    if i >= o.nodes.len() { return .None }
+    match o.nodes[i] { .Ref(r) => .Some(r), _ => .None }
+}
+
+pub fn PdfObj.get_bool(o: PdfObj, idx: u32, key: str) -> Option<bool> {
+    let .Some(v) = o.get(idx, key) else { return .None }
+    o.bool_val(v)
+}
+
+pub fn PdfObj.get_int(o: PdfObj, idx: u32, key: str) -> Option<i64> {
+    let .Some(v) = o.get(idx, key) else { return .None }
+    o.int_val(v)
+}
+
+pub fn PdfObj.get_num(o: PdfObj, idx: u32, key: str) -> Option<f64> {
+    let .Some(v) = o.get(idx, key) else { return .None }
+    o.num_val(v)
+}
+
+pub fn PdfObj.get_name(o: PdfObj, idx: u32, key: str) -> Option<str> {
+    let .Some(v) = o.get(idx, key) else { return .None }
+    o.name(v)
+}
+
+pub fn PdfObj.get_bytes(o: PdfObj, idx: u32, key: str) -> Option<Vec<u8>> {
+    let .Some(v) = o.get(idx, key) else { return .None }
+    o.bytes(v)
+}
+
+pub fn PdfObj.get_ref(o: PdfObj, idx: u32, key: str) -> Option<PdfRef> {
+    let .Some(v) = o.get(idx, key) else { return .None }
+    o.ref_val(v)
+}
+
+/// Reads a direct numeric array (up to `max_len` items).
+pub fn PdfObj.num_array(o: PdfObj, idx: u32, max_len: u64) -> Option<Vec<f64>> {
+    if !o.is_array(idx) { return .None }
+    let n = o.array_len(idx)
+    if n > max_len { return .None }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(ci) = o.array_at(idx, i) else { return .None }
+        let .Some(v) = o.num_val(ci) else { return .None }
+        out.push(v)
+    }
+    .Some(move out)
+}
+
+/// Reads a normalized PDF rectangle `[llx lly urx ury]` into `geom.Rect`
+/// (`x = min(x0,x1), y = min(y0,y1), w = |x1-x0|, h = |y1-y0|`).
+pub fn PdfObj.rect_val(o: PdfObj, idx: u32) -> Option<geom.Rect> {
+    if o.array_len(idx) < 4u64 { return .None }
+    let .Some(i0) = o.array_at(idx, 0u64) else { return .None }
+    let .Some(i1) = o.array_at(idx, 1u64) else { return .None }
+    let .Some(i2) = o.array_at(idx, 2u64) else { return .None }
+    let .Some(i3) = o.array_at(idx, 3u64) else { return .None }
+    let .Some(x0) = o.num_val(i0) else { return .None }
+    let .Some(y0) = o.num_val(i1) else { return .None }
+    let .Some(x1) = o.num_val(i2) else { return .None }
+    let .Some(y1) = o.num_val(i3) else { return .None }
+    let ax0 = pdf_safe_coord(x0)
+    let ay0 = pdf_safe_coord(y0)
+    let ax1 = pdf_safe_coord(x1)
+    let ay1 = pdf_safe_coord(y1)
+    let lx = if ax0 < ax1 { ax0 } else { ax1 }
+    let rx = if ax0 < ax1 { ax1 } else { ax0 }
+    let ly = if ay0 < ay1 { ay0 } else { ay1 }
+    let ry = if ay0 < ay1 { ay1 } else { ay0 }
+    .Some(geom.Rect.new(lx, ly, rx - lx, ry - ly))
+}
+
+/// Reads a 6-element PDF matrix `[a b c d e f]` into `geom.Affine`.
+pub fn PdfObj.affine_val(o: PdfObj, idx: u32) -> Option<geom.Affine> {
+    if o.array_len(idx) < 6u64 { return .None }
+    let vals: [f64; 6] = [0.0; 6]
+    for k in 0u64..6u64 {
+        let .Some(ci) = o.array_at(idx, k) else { return .None }
+        let .Some(v) = o.num_val(ci) else { return .None }
+        vals[k] = v
+    }
+    let m = geom.Affine { a: vals[0u64], b: vals[1u64], c: vals[2u64], d: vals[3u64], tx: vals[4u64], ty: vals[5u64] }
+    if !pdf_affine_is_finite(m) { return .None }
+    .Some(pdf_safe_affine(m))
+}
+
+/// Iteratively extracts the subtree rooted at `idx` into a compact `PdfObj`.
+pub fn PdfObj.extract(o: PdfObj, idx: u32) -> PdfObj {
+    if idx.to_u64() >= o.nodes.len() { return PdfObj.null() }
+    if idx == o.root { return o.clone() }
+    // Fast path for scalars.
+    match o.nodes[idx.to_u64()] {
+        .Array(_) | .Dict(_) | .Stream { .. } => {}
+        _ => {
+            return PdfObj { nodes: [o.nodes[idx.to_u64()].clone()], root: 0u32 }
+        }
+    }
+    let out: Vec<PdfVal> = []
+    let remap: Map<u32, u32> = Map.new()
+    let queue: Vec<u32> = [idx]
+    remap.insert(idx, 0u32)
+    out.push(.Null)
+    let qi = 0u64
+    while qi < queue.len() {
+        let src_i = queue[qi]
+        let dst_i = qi
+        qi += 1u64
+        if src_i.to_u64() >= o.nodes.len() { continue }
+        match o.nodes[src_i.to_u64()] {
+            .Array(items) => {
+                let na: Vec<u32> = Vec.with_capacity(items.len())
+                for k in 0u64..items.len() {
+                    let ci = items[k]
+                    let mapped = match remap.lookup(ci) {
+                        .Some(m) => m,
+                        .None => {
+                            let m = out.len().to_u32()
+                            remap.insert(ci, m)
+                            out.push(.Null)
+                            queue.push(ci)
+                            m
+                        }
+                    }
+                    na.push(mapped)
+                }
+                out[dst_i] = .Array(move na)
+            }
+            .Dict(es) => {
+                let nd: Vec<PdfEntry> = Vec.with_capacity(es.len())
+                for k in 0u64..es.len() {
+                    let ci = es[k].val
+                    let mapped = match remap.lookup(ci) {
+                        .Some(m) => m,
+                        .None => {
+                            let m = out.len().to_u32()
+                            remap.insert(ci, m)
+                            out.push(.Null)
+                            queue.push(ci)
+                            m
+                        }
+                    }
+                    nd.push(PdfEntry { key: es[k].key.clone(), val: mapped })
+                }
+                out[dst_i] = .Dict(move nd)
+            }
+            .Stream { dict, data_off, data_len, obj_num, gen, length_repaired } => {
+                let nd: Vec<PdfEntry> = Vec.with_capacity(dict.len())
+                for k in 0u64..dict.len() {
+                    let ci = dict[k].val
+                    let mapped = match remap.lookup(ci) {
+                        .Some(m) => m,
+                        .None => {
+                            let m = out.len().to_u32()
+                            remap.insert(ci, m)
+                            out.push(.Null)
+                            queue.push(ci)
+                            m
+                        }
+                    }
+                    nd.push(PdfEntry { key: dict[k].key.clone(), val: mapped })
+                }
+                out[dst_i] = .Stream { dict: move nd, data_off, data_len, obj_num, gen, length_repaired }
+            }
+            _ => {
+                out[dst_i] = o.nodes[src_i.to_u64()].clone()
+            }
+        }
+    }
+    PdfObj { nodes: move out, root: 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-reference entries & OwnedPdf container
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum XrefEntry {
+    Free { next_free: u32, gen: u16 }
+    Uncompressed { offset: u64, gen: u16 }
+    Compressed { stm_num: u32, index: u32 }
+}
+
+priv struct CachedObjStm {
+    priv stm_num: u32
+    priv first: u64
+    priv entries: Vec<(u32, u64)>
+    priv data: Vec<u8>
+}
+
+/// Clean-room, streaming PDF 1.7/2.0 container backed by `worker_proto.ByteStore`.
+/// Never holds raw passwords; call `wipe()` (or `defer pdf.wipe()`) to zero
+/// derived encryption keys on exit.
+pub struct OwnedPdf {
+    pub reader: worker_proto.PagedReader
+    pub file_len: u64
+    pub header_offset: u64
+    pub version_major: u8
+    pub version_minor: u8
+    pub version: str
+    pub route: PdfOpenRoute
+    pub repaired: bool
+    pub linearized: bool
+    pub xref: Map<u32, XrefEntry>
+    priv sorted_offsets: Vec<u64>
+    pub root_ref: Option<PdfRef>
+    pub info_ref: Option<PdfRef>
+    pub encrypt_ref: Option<PdfRef>
+    pub file_id0: Vec<u8>
+    pub encrypted: bool
+    pub encrypt_revision: u8
+    pub password_required: bool
+    pub auth_role: PdfAuthRole
+    pub perms: PdfPermissions
+    priv crypt: Option<PdfCrypt>
+    pub limits: ImportLimits
+    pub total_decoded: u64
+    pub peak_bytes: u64
+    priv obj_cache: Map<u32, PdfObj>
+    priv objstm_cache: Vec<CachedObjStm>
+    priv objstm_cache_bytes: u64
+    pub issues: Vec<doc.ImportIssue>
+}
+
+pub fn OwnedPdf.wipe(mut pdf: OwnedPdf) {
+    let prev = std.mem.replace(mut pdf.crypt, .None)
+    if prev is .Some(c) {
+        let cc = move c
+        cc.wipe()
+    }
+    pdf.obj_cache.clear()
+    for i in 0u64..pdf.objstm_cache.len() {
+        wipe_vec_u8(mut pdf.objstm_cache[i].data)
+    }
+    pdf.objstm_cache.clear()
+    pdf.objstm_cache_bytes = 0u64
+    pdf.auth_role = .None
+}
+
+priv fn pdf_record_issue(mut pdf: OwnedPdf, sev: doc.IssueSeverity, code: str) {
+    if pdf.issues.len() >= doc.MAX_IMPORT_ISSUES { return }
+    pdf.issues.push(doc.ImportIssue { severity: sev, code: code.clone() })
+}
+
+priv fn pdf_fmt_version(maj: u8, min: u8) -> str {
+    let s = std.text.with_capacity(4u64)
+    std.text.push_u64(mut s, maj.to_u64())
+    std.text.push_byte(mut s, 0x2Eu8)
+    std.text.push_u64(mut s, min.to_u64())
+    s
+}
+
+priv fn pdf_probe_header(mut reader: worker_proto.PagedReader) -> Result<(u64, u8, u8), FormatError> needs { worker_proto.ByteStore } {
+    let take = if reader.file_len < PDF_HEADER_SCAN_BYTES { reader.file_len } else { PDF_HEADER_SCAN_BYTES }
+    if take < 8u64 { return .Err(.InvalidMagic { expected: "%PDF-" }) }
+    let buf = match reader.read_vec_at(0u64, take, PDF_HEADER_SCAN_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { at: 0u64, kind: e }),
+    }
+    let bv = buf.view_of()
+    let lim = bv.len() - 8u64
+    let i = 0u64
+    while i <= lim {
+        if bv[i] == 0x25u8 && bv[i + 1u64] == 0x50u8 && bv[i + 2u64] == 0x44u8
+            && bv[i + 3u64] == 0x46u8 && bv[i + 4u64] == 0x2Du8 {
+            let maj_b = bv[i + 5u64]
+            let dot = bv[i + 6u64]
+            let min_b = bv[i + 7u64]
+            if (maj_b == 0x31u8 || maj_b == 0x32u8) && dot == 0x2Eu8
+                && min_b >= 0x30u8 && min_b <= 0x39u8 {
+                return .Ok((i, maj_b - 0x30u8, min_b - 0x30u8))
+            }
+        }
+        i += 1u64
+    }
+    .Err(.InvalidMagic { expected: "%PDF-" })
+}
+
+priv fn pdf_find_startxref(mut reader: worker_proto.PagedReader) -> Result<u64, FormatError> needs { worker_proto.ByteStore } {
+    let flen = reader.file_len
+    let needle: [u8] = "startxref"
+    let win = PDF_TAIL_SCAN_INIT
+    while true {
+        let take = if flen < win { flen } else { win }
+        let start = flen - take
+        let buf = match reader.read_vec_at(start, take, PDF_TAIL_SCAN_MAX) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(.Io { at: start, kind: e }),
+        }
+        let bv = buf.view_of()
+        if bv.len() >= 9u64 {
+            let i = bv.len() - 9u64
+            while true {
+                if bv[i] == 0x73u8 && rep_match_lit(bv, i, needle) {
+                    let ok_before = i == 0u64 || !pdf_is_regular(bv[i - 1u64])
+                    let after = i + 9u64
+                    let ok_after = after < bv.len() && pdf_is_ws(bv[after])
+                    if ok_before && ok_after {
+                        let lx = PdfLexer.at(bv, after, start, 64u64)
+                        if lx.next_tok() is .Ok(.Int(off)) && off >= 0i64 {
+                            return .Ok(off.to_u64())
+                        }
+                    }
+                }
+                if i == 0u64 { break }
+                i -= 1u64
+            }
+        }
+        if take >= flen || win >= PDF_TAIL_SCAN_MAX { break }
+        win = win * 4u64
+        if win > PDF_TAIL_SCAN_MAX { win = PDF_TAIL_SCAN_MAX }
+    }
+    .Err(.Malformed { at: flen, msg: "missing startxref" })
+}
+
+/// Iterative heapsort of `u64` offsets (zero recursion, O(n log n)).
+priv fn sort_u64_in_place(mut a: Vec<u64>) {
+    let n = a.len()
+    if n < 2u64 { return }
+    // Build max-heap.
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while root * 2u64 + 1u64 < n {
+            let child = root * 2u64 + 1u64
+            let sw = root
+            if a[sw] < a[child] { sw = child }
+            if child + 1u64 < n && a[sw] < a[child + 1u64] { sw = child + 1u64 }
+            if sw == root { break }
+            let tmp = a[root]; a[root] = a[sw]; a[sw] = tmp
+            root = sw
+        }
+    }
+    let end = n - 1u64
+    while end > 0u64 {
+        let tmp = a[end]; a[end] = a[0u64]; a[0u64] = tmp
+        let root = 0u64
+        while root * 2u64 + 1u64 < end {
+            let child = root * 2u64 + 1u64
+            let sw = root
+            if a[sw] < a[child] { sw = child }
+            if child + 1u64 < end && a[sw] < a[child + 1u64] { sw = child + 1u64 }
+            if sw == root { break }
+            let t2 = a[root]; a[root] = a[sw]; a[sw] = t2
+            root = sw
+        }
+        end -= 1u64
+    }
+}
+
+priv fn pdf_next_obj_offset(sorted: [u64], after: u64, file_len: u64) -> u64 {
+    let lo = 0u64
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sorted[mid] <= after { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < sorted.len() { sorted[lo] } else { file_len }
+}
+
+priv fn pdf_read_be_uint(data: [u8], off: u64, width: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..width {
+        if i < 8u64 && off + i < data.len() {
+            v = (v << 8u32) | data[off + i].to_u64()
+        }
+    }
+    v
+}
+
+/// Reads an uncompressed indirect object's `num gen obj <val>` (and detects a
+/// trailing `stream` keyword + exact `data_off`), growing the read window as
+/// needed up to `max_obj_bytes`. Returns `(obj, stream_data_off_opt)`.
+priv fn pdf_parse_indirect_at(
+    mut reader: worker_proto.PagedReader,
+    offset: u64,
+    limits: ImportLimits,
+) -> Result<(u32, u16, PdfObj, Option<u64>), FormatError> needs { worker_proto.ByteStore } {
+    let flen = reader.file_len
+    if offset >= flen {
+        return .Err(.Malformed { at: offset, msg: "object offset past EOF" })
+    }
+    let avail = flen - offset
+    let cap = if avail < limits.max_obj_bytes { avail } else { limits.max_obj_bytes }
+    let win = if cap < 4_096u64 { cap } else { 4_096u64 }
+    while true {
+        let buf = match reader.read_vec_at(offset, win, limits.max_obj_bytes) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(.Io { at: offset, kind: e }),
+        }
+        let bv = buf.view_of()
+        let lx = PdfLexer.at(bv, 0u64, offset, limits.max_obj_bytes)
+        let t1 = lx.next_tok()
+        let t2 = lx.next_tok()
+        let t3 = lx.next_tok()
+        let hdr_ok: Option<(u32, u16)> = match (t1, t2, t3) {
+            (.Ok(.Int(nv)), .Ok(.Int(gv)), .Ok(.Keyword(kw))) => {
+                if kw == "obj" && nv >= 0i64 && nv <= 0xFFFF_FFFFi64 && gv >= 0i64 && gv <= 65535i64 {
+                    .Some((nv.to_u32(), gv.to_u16()))
+                } else {
+                    .None
+                }
+            }
+            _ => .None,
+        }
+        let .Some((onum, ogen)) = hdr_ok else {
+            if win < cap && lx.pos >= bv.len() {
+                win = if win * 2u64 < cap { win * 2u64 } else { cap }
+                continue
+            }
+            return .Err(.Malformed { at: offset, msg: "invalid indirect object header" })
+        }
+        let body_start = lx.pos
+        match parse_pdf_obj_from_slice(bv, body_start, offset, limits.max_nest_depth, PDF_MAX_OBJ_NODES, limits.max_obj_bytes) {
+            .Ok((obj, end_pos)) => {
+                // Ensure we have enough trailing bytes to see `stream\r\n` or `endobj`.
+                if win < cap && bv.len() - end_pos < 16u64 {
+                    win = if win * 2u64 < cap { win * 2u64 } else { cap }
+                    continue
+                }
+                let tlx = PdfLexer.at(bv, end_pos, offset, 64u64)
+                tlx.skip_ws()
+                if win < cap && bv.len() - tlx.pos < 10u64 {
+                    win = if win * 2u64 < cap { win * 2u64 } else { cap }
+                    continue
+                }
+                let s_lit: [u8] = "stream"
+                if obj.is_dict(obj.root) && rep_match_lit(bv, tlx.pos, s_lit) {
+                    let p = tlx.pos + 6u64
+                    // ISO 32000-1 §7.3.8.1: `stream` followed by CRLF or LF (tolerate lone CR / spaces).
+                    while p < bv.len() && (bv[p] == 0x20u8 || bv[p] == 0x09u8) { p += 1u64 }
+                    if p < bv.len() && bv[p] == 0x0Du8 {
+                        if p + 1u64 >= bv.len() && win < cap {
+                            win = if win * 2u64 < cap { win * 2u64 } else { cap }
+                            continue
+                        }
+                        p += 1u64
+                        if p < bv.len() && bv[p] == 0x0Au8 { p += 1u64 }
+                        return .Ok((onum, ogen, move obj, .Some(offset + p)))
+                    } else if p < bv.len() && bv[p] == 0x0Au8 {
+                        p += 1u64
+                        return .Ok((onum, ogen, move obj, .Some(offset + p)))
+                    } else if p >= bv.len() && win < cap {
+                        win = if win * 2u64 < cap { win * 2u64 } else { cap }
+                        continue
+                    }
+                }
+                return .Ok((onum, ogen, move obj, .None))
+            }
+            .Err(e) => {
+                if win < cap && lex_err_needs_more(e, offset + bv.len()) {
+                    win = if win * 2u64 < cap { win * 2u64 } else { cap }
+                    continue
+                }
+                if lex_err_is_eof(e) && cap < avail {
+                    return .Err(.LimitExceeded {
+                        limit: "max_obj_bytes",
+                        observed: avail,
+                        max: limits.max_obj_bytes,
+                        suggest_desktop: !limits.is_desktop,
+                    })
+                }
+                return .Err(e)
+            }
+        }
+    }
+    .Err(.Malformed { at: offset, msg: "unreachable" })
+}
+
+/// Extracts direct (non-indirect) `/Filter` and `/DecodeParms` specs for an
+/// XRef stream (used before the xref table is complete).
+priv fn pdf_direct_filter_specs(obj: PdfObj, idx: u32, max_chain: u32) -> Result<Vec<FilterSpec>, FormatError> {
+    let .Some(fi) = obj.get(idx, "Filter") else { return .Ok([]) }
+    let names: Vec<str> = []
+    if obj.name(fi) is .Some(nm) {
+        names.push(move nm)
+    } else if obj.is_array(fi) {
+        let n = obj.array_len(fi)
+        if n > max_chain.to_u64() {
+            return .Err(.LimitExceeded { limit: "max_filter_chain", observed: n, max: max_chain.to_u64(), suggest_desktop: false })
+        }
+        for i in 0u64..n {
+            let .Some(ci) = obj.array_at(fi, i) else { continue }
+            let .Some(nm) = obj.name(ci) else {
+                return .Err(.Malformed { at: 0u64, msg: "non-name entry in /Filter array" })
+            }
+            names.push(move nm)
+        }
+    } else {
+        return .Err(.Malformed { at: 0u64, msg: "invalid /Filter entry" })
+    }
+    let out: Vec<FilterSpec> = Vec.with_capacity(names.len())
+    let dp_opt = obj.get(idx, "DecodeParms")
+    for i in 0u64..names.len() {
+        let fp = match dp_opt {
+            .None => FilterParams {},
+            .Some(dpi) => {
+                if obj.is_dict(dpi) {
+                    if i == 0u64 { parse_filter_params(obj, dpi) } else { FilterParams {} }
+                } else if obj.is_array(dpi) {
+                    match obj.array_at(dpi, i) {
+                        .Some(pi) => parse_filter_params(obj, pi),
+                        .None => FilterParams {},
+                    }
+                } else {
+                    FilterParams {}
+                }
+            }
+        }
+        out.push(FilterSpec { name: names[i].clone(), params: move fp })
+    }
+    .Ok(move out)
+}
+
+priv fn pdf_insert_xref_if_absent(
+    mut xref: Map<u32, XrefEntry>,
+    mut offsets: Vec<u64>,
+    num: u32,
+    entry: XrefEntry,
+    limits: ImportLimits,
+) -> Result<(), FormatError> {
+    if xref.contains(num) { return .Ok(()) }
+    if xref.len() >= limits.max_objects.to_u64() {
+        return .Err(.LimitExceeded {
+            limit: "max_objects",
+            observed: xref.len() + 1u64,
+            max: limits.max_objects.to_u64(),
+            suggest_desktop: !limits.is_desktop,
+        })
+    }
+    if entry is .Uncompressed { offset, .. } {
+        offsets.push(offset)
+    }
+    xref.insert(num, entry)
+    .Ok(())
+}
+
+priv fn pdf_merge_trailer_first_wins(
+    obj: PdfObj,
+    idx: u32,
+    mut root_ref: Option<PdfRef>,
+    mut info_ref: Option<PdfRef>,
+    mut encrypt_ref: Option<PdfRef>,
+    mut encrypt_direct: Option<PdfObj>,
+    mut file_id0: Vec<u8>,
+) {
+    if root_ref is .None {
+        if obj.get_ref(idx, "Root") is .Some(r) { root_ref = .Some(r) }
+    }
+    if info_ref is .None {
+        if obj.get_ref(idx, "Info") is .Some(r) { info_ref = .Some(r) }
+    }
+    if encrypt_ref is .None && encrypt_direct is .None {
+        if obj.get_ref(idx, "Encrypt") is .Some(r) {
+            encrypt_ref = .Some(r)
+        } else if obj.get(idx, "Encrypt") is .Some(ei) && obj.is_dict(ei) {
+            encrypt_direct = .Some(obj.extract(ei))
+        }
+    }
+    if file_id0.is_empty() {
+        if obj.get(idx, "ID") is .Some(idi) {
+            if obj.array_at(idi, 0u64) is .Some(e0) {
+                if obj.bytes(e0) is .Some(b) { file_id0 = move b }
+            }
+        }
+    }
+}
+
+/// Parses a single classic `xref` table + `trailer` at `off`.
+/// Returns `(prev_opt, xrefstm_opt, trailer_obj)`.
+priv fn pdf_parse_classic_xref(
+    mut reader: worker_proto.PagedReader,
+    off: u64,
+    shift: u64,
+    limits: ImportLimits,
+    mut xref: Map<u32, XrefEntry>,
+    mut offsets: Vec<u64>,
+) -> Result<(Option<u64>, Option<u64>, PdfObj), FormatError> needs { worker_proto.ByteStore } {
+    let flen = reader.file_len
+    if off >= flen { return .Err(.Malformed { at: off, msg: "xref offset past EOF" }) }
+    // Read in growing window up to max_obj_bytes (or 64 MiB for large xref tables).
+    let max_win = if limits.max_obj_bytes < 67_108_864u64 { limits.max_obj_bytes } else { 67_108_864u64 }
+    let avail = flen - off
+    let cap = if avail < max_win { avail } else { max_win }
+    let win = if cap < 16_384u64 { cap } else { 16_384u64 }
+
+    while true {
+        let buf = match reader.read_vec_at(off, win, max_win) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(.Io { at: off, kind: e }),
+        }
+        let bv = buf.view_of()
+        let lx = PdfLexer.at(bv, 0u64, off, 65_536u64)
+        let first = lx.next_tok()?
+        if !(first is .Keyword(kw) && kw == "xref") {
+            return .Err(.Malformed { at: off, msg: "expected 'xref' keyword" })
+        }
+        let staged: Vec<(u32, XrefEntry)> = []
+        let need_more = false
+        let trailer_pos = 0u64
+        let saw_trailer = false
+
+        while true {
+            let t = lx.next_tok()
+            match t {
+                .Ok(.Eof) => { need_more = true; break }
+                .Ok(.Keyword(kw)) => {
+                    if kw == "trailer" {
+                        saw_trailer = true
+                        trailer_pos = lx.pos
+                        break
+                    }
+                    return .Err(.Malformed { at: lx.abs_pos(), msg: "unexpected keyword in xref table" })
+                }
+                .Ok(.Int(start_i)) => {
+                    let tc = lx.next_tok()
+                    let cnt_i = match tc {
+                        .Ok(.Int(c)) => c,
+                        .Ok(.Eof) => { need_more = true; break }
+                        _ => return .Err(.Malformed { at: lx.abs_pos(), msg: "invalid xref subsection count" }),
+                    }
+                    if start_i < 0i64 || cnt_i < 0i64 || start_i > 0xFFFF_FFFFi64 {
+                        return .Err(.Malformed { at: lx.abs_pos(), msg: "negative xref subsection" })
+                    }
+                    let cnt = cnt_i.to_u64()
+                    if cnt > limits.max_objects.to_u64() || staged.len() + cnt > limits.max_objects.to_u64() {
+                        return .Err(.LimitExceeded {
+                            limit: "max_objects",
+                            observed: staged.len() + cnt,
+                            max: limits.max_objects.to_u64(),
+                            suggest_desktop: !limits.is_desktop,
+                        })
+                    }
+                    let start_u = start_i.to_u64()
+                    // Quick check: if remaining bytes < cnt * 18, grow window right away.
+                    if bv.len() - lx.pos < cnt * 18u64 && win < cap {
+                        need_more = true
+                        break
+                    }
+                    for k in 0u64..cnt {
+                        let to = lx.next_tok()
+                        let tg = lx.next_tok()
+                        let tf = lx.next_tok()
+                        match (to, tg, tf) {
+                            (.Ok(.Int(eo)), .Ok(.Int(eg)), .Ok(.Keyword(flag))) => {
+                                let obj_u = start_u + k
+                                if obj_u > 0xFFFF_FFFFu64 { break }
+                                let gen_u: u16 = if eg >= 0i64 && eg <= 65535i64 { eg.to_u16() } else { 0u16 }
+                                if flag == "n" {
+                                    if eo >= 0i64 {
+                                        let raw_o = eo.to_u64()
+                                        let shifted = std.u64.saturating_add(raw_o, shift)
+                                        let adj = if shifted < flen { shifted } else { raw_o }
+                                        staged.push((obj_u.to_u32(), .Uncompressed { offset: adj, gen: gen_u }))
+                                    }
+                                } else if flag == "f" {
+                                    let nf = if eo >= 0i64 && eo <= 0xFFFF_FFFFi64 { eo.to_u32() } else { 0u32 }
+                                    staged.push((obj_u.to_u32(), .Free { next_free: nf, gen: gen_u }))
+                                } else {
+                                    return .Err(.Malformed { at: lx.abs_pos(), msg: "invalid xref entry flag" })
+                                }
+                            }
+                            (.Ok(.Eof), _, _) | (_, .Ok(.Eof), _) | (_, _, .Ok(.Eof)) => {
+                                need_more = true
+                                break
+                            }
+                            _ => return .Err(.Malformed { at: lx.abs_pos(), msg: "malformed xref entry" }),
+                        }
+                    }
+                    if need_more { break }
+                }
+                _ => return .Err(.Malformed { at: lx.abs_pos(), msg: "malformed xref subsection header" }),
+            }
+        }
+
+        if !need_more && saw_trailer {
+            match parse_pdf_obj_from_slice(bv, trailer_pos, off, limits.max_nest_depth, 8_192u64, 65_536u64) {
+                .Ok((tobj, _)) => {
+                    for i in 0u64..staged.len() {
+                        let (num, ent) = staged[i]
+                        pdf_insert_xref_if_absent(mut xref, mut offsets, num, ent, limits)?
+                    }
+                    let prev: Option<u64> = match tobj.get_int(tobj.root, "Prev") {
+                        .Some(p) => if p >= 0i64 { .Some(p.to_u64()) } else { .None },
+                        .None => .None,
+                    }
+                    let xstm: Option<u64> = match tobj.get_int(tobj.root, "XRefStm") {
+                        .Some(p) => if p >= 0i64 { .Some(p.to_u64()) } else { .None },
+                        .None => .None,
+                    }
+                    return .Ok((prev, xstm, move tobj))
+                }
+                .Err(e) => {
+                    if win < cap && lex_err_needs_more(e, off + bv.len()) {
+                        need_more = true
+                    } else {
+                        return .Err(e)
+                    }
+                }
+            }
+        }
+
+        if need_more && win < cap {
+            win = if win * 4u64 < cap { win * 4u64 } else { cap }
+            continue
+        }
+        return .Err(.Malformed { at: off, msg: "truncated xref table or trailer" })
+    }
+    .Err(.Malformed { at: off, msg: "unreachable" })
+}
+
+/// Parses an XRef stream object at `off` (ISO 32000-1 §7.5.8; never encrypted).
+priv fn pdf_parse_xref_stream(
+    mut reader: worker_proto.PagedReader,
+    off: u64,
+    shift: u64,
+    limits: ImportLimits,
+    mut total_decoded: u64,
+    mut xref: Map<u32, XrefEntry>,
+    mut offsets: Vec<u64>,
+) -> Result<(Option<u64>, PdfObj), FormatError> needs { worker_proto.ByteStore } {
+    let (_, _, obj, s_off_opt) = pdf_parse_indirect_at(mut reader, off, limits)?
+    let .Some(data_off) = s_off_opt else {
+        return .Err(.Malformed { at: off, msg: "xref stream missing stream payload" })
+    }
+    if !(obj.get_name(obj.root, "Type") is .Some("XRef")) {
+        return .Err(.Malformed { at: off, msg: "expected /Type /XRef" })
+    }
+    let .Some(size_i) = obj.get_int(obj.root, "Size") else {
+        return .Err(.Malformed { at: off, msg: "xref stream missing /Size" })
+    }
+    if size_i < 0i64 || size_i > 0xFFFF_FFFFi64 {
+        return .Err(.Malformed { at: off, msg: "invalid xref stream /Size" })
+    }
+    let .Some(wi) = obj.get(obj.root, "W") else {
+        return .Err(.Malformed { at: off, msg: "xref stream missing /W" })
+    }
+    if obj.array_len(wi) < 3u64 {
+        return .Err(.Malformed { at: off, msg: "invalid xref stream /W" })
+    }
+    let ws: [u64; 3] = [0u64; 3]
+    for k in 0u64..3u64 {
+        let .Some(ci) = obj.array_at(wi, k) else { return .Err(.Malformed { at: off, msg: "invalid /W" }) }
+        let .Some(wv) = obj.int_val(ci) else { return .Err(.Malformed { at: off, msg: "invalid /W" }) }
+        if wv < 0i64 || wv > 8i64 {
+            return .Err(.Malformed { at: off, msg: "unsupported xref stream /W width" })
+        }
+        ws[k] = wv.to_u64()
+    }
+    let rec_len = ws[0u64] + ws[1u64] + ws[2u64]
+    if rec_len == 0u64 {
+        return .Err(.Malformed { at: off, msg: "zero-width xref stream /W" })
+    }
+    let .Some(len_i) = obj.get_int(obj.root, "Length") else {
+        return .Err(.Malformed { at: off, msg: "xref stream missing /Length" })
+    }
+    if len_i < 0i64 {
+        return .Err(.Malformed { at: off, msg: "negative xref stream /Length" })
+    }
+    let raw_len = len_i.to_u64()
+    if raw_len > limits.max_stream_decode {
+        return .Err(.LimitExceeded { limit: "max_stream_decode", observed: raw_len, max: limits.max_stream_decode, suggest_desktop: !limits.is_desktop })
+    }
+    if data_off > reader.file_len || raw_len > reader.file_len - data_off {
+        return .Err(.Malformed { at: off, msg: "xref stream /Length past EOF" })
+    }
+    let raw = match reader.read_vec_at(data_off, raw_len, limits.max_stream_decode) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { at: data_off, kind: e }),
+    }
+    let specs = pdf_direct_filter_specs(obj, obj.root, limits.max_filter_chain)?
+    let .Bytes(dec) = decode_filter_chain(raw.view_of(), specs.view_of(), limits, mut total_decoded, false)? else {
+        return .Err(.Malformed { at: off, msg: "unexpected passthrough filter on xref stream" })
+    }
+
+    let subs: Vec<(u64, u64)> = []
+    if obj.get(obj.root, "Index") is .Some(ii) && obj.is_array(ii) {
+        let ilen = obj.array_len(ii)
+        if ilen % 2u64 != 0u64 {
+            return .Err(.Malformed { at: off, msg: "odd xref stream /Index length" })
+        }
+        let k = 0u64
+        while k < ilen {
+            let .Some(a) = obj.array_at(ii, k) else { break }
+            let .Some(b) = obj.array_at(ii, k + 1u64) else { break }
+            let .Some(sv) = obj.int_val(a) else { return .Err(.Malformed { at: off, msg: "invalid /Index" }) }
+            let .Some(cv) = obj.int_val(b) else { return .Err(.Malformed { at: off, msg: "invalid /Index" }) }
+            if sv < 0i64 || cv < 0i64 { return .Err(.Malformed { at: off, msg: "negative /Index" }) }
+            subs.push((sv.to_u64(), cv.to_u64()))
+            k += 2u64
+        }
+    } else {
+        subs.push((0u64, size_i.to_u64()))
+    }
+
+    let dv = dec.view_of()
+    let cursor = 0u64
+    let flen = reader.file_len
+    for si in 0u64..subs.len() {
+        let (first, cnt) = subs[si]
+        if cnt > limits.max_objects.to_u64() {
+            return .Err(.LimitExceeded { limit: "max_objects", observed: cnt, max: limits.max_objects.to_u64(), suggest_desktop: !limits.is_desktop })
+        }
+        for k in 0u64..cnt {
+            if cursor + rec_len > dv.len() {
+                return .Err(.Malformed { at: off, msg: "truncated xref stream data" })
+            }
+            let f0 = if ws[0u64] == 0u64 { 1u64 } else { pdf_read_be_uint(dv, cursor, ws[0u64]) }
+            let f1 = pdf_read_be_uint(dv, cursor + ws[0u64], ws[1u64])
+            let f2 = pdf_read_be_uint(dv, cursor + ws[0u64] + ws[1u64], ws[2u64])
+            cursor += rec_len
+            let num_u = first + k
+            if num_u > 0xFFFF_FFFFu64 { continue }
+            let num = num_u.to_u32()
+            if f0 == 0u64 {
+                let nf = if f1 <= 0xFFFF_FFFFu64 { f1.to_u32() } else { 0u32 }
+                let g = if f2 <= 65535u64 { f2.to_u16() } else { 0u16 }
+                pdf_insert_xref_if_absent(mut xref, mut offsets, num, .Free { next_free: nf, gen: g }, limits)?
+            } else if f0 == 1u64 {
+                let shifted = std.u64.saturating_add(f1, shift)
+                let adj = if shifted < flen { shifted } else { f1 }
+                let g = if f2 <= 65535u64 { f2.to_u16() } else { 0u16 }
+                pdf_insert_xref_if_absent(mut xref, mut offsets, num, .Uncompressed { offset: adj, gen: g }, limits)?
+            } else if f0 == 2u64 {
+                if f1 <= 0xFFFF_FFFFu64 && f2 <= 0xFFFF_FFFFu64 {
+                    pdf_insert_xref_if_absent(mut xref, mut offsets, num, .Compressed { stm_num: f1.to_u32(), index: f2.to_u32() }, limits)?
+                }
+            }
+        }
+    }
+    let prev: Option<u64> = match obj.get_int(obj.root, "Prev") {
+        .Some(p) => if p >= 0i64 { .Some(p.to_u64()) } else { .None },
+        .None => .None,
+    }
+    .Ok((prev, move obj))
+}
+
+priv fn pdf_load_xref_chain(
+    mut reader: worker_proto.PagedReader,
+    header_off: u64,
+    limits: ImportLimits,
+    mut total_decoded: u64,
+) -> Result<(Map<u32, XrefEntry>, Vec<u64>, Option<PdfRef>, Option<PdfRef>, Option<PdfRef>, Option<PdfObj>, Vec<u8>), FormatError> needs { worker_proto.ByteStore } {
+    let sx = pdf_find_startxref(mut reader)?
+    let flen = reader.file_len
+    // Determine whether offsets are relative to header_off (shifted) or byte 0.
+    let shift = 0u64
+    if header_off > 0u64 && std.u64.saturating_add(sx, header_off) < flen {
+        let probe_raw: [u8; 4] = [0u8; 4]
+        let raw_is_xref = if std.u64.saturating_add(sx, 4u64) <= flen && reader.read_exact_at(sx, mut probe_raw) is .Ok(()) {
+            (probe_raw[0u64] == 0x78u8 && probe_raw[1u64] == 0x72u8 && probe_raw[2u64] == 0x65u8 && probe_raw[3u64] == 0x66u8)
+                || rep_is_digit(probe_raw[0u64])
+        } else { false }
+        if !raw_is_xref { shift = header_off }
+    }
+
+    let xref: Map<u32, XrefEntry> = Map.new()
+    let offsets: Vec<u64> = []
+    let root_ref: Option<PdfRef> = .None
+    let info_ref: Option<PdfRef> = .None
+    let encrypt_ref: Option<PdfRef> = .None
+    let encrypt_direct: Option<PdfObj> = .None
+    let file_id0: Vec<u8> = []
+
+    let visited: Map<u64, bool> = Map.new()
+    let cur_opt: Option<u64> = .Some(sx)
+    let steps = 0u32
+    while cur_opt is .Some(raw_off) {
+        if steps >= limits.max_xref_prev {
+            return .Err(.LimitExceeded {
+                limit: "max_xref_prev",
+                observed: (steps + 1u32).to_u64(),
+                max: limits.max_xref_prev.to_u64(),
+                suggest_desktop: false,
+            })
+        }
+        steps += 1u32
+        let off = std.u64.saturating_add(raw_off, shift)
+        if visited.contains(off) { break } // cycle in /Prev
+        visited.insert(off, true)
+        if off >= flen {
+            return .Err(.Malformed { at: off, msg: "xref offset out of range" })
+        }
+        let peek_len = if flen - off < 16u64 { flen - off } else { 16u64 }
+        let peek = match reader.read_vec_at(off, peek_len, 16u64) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(.Io { at: off, kind: e }),
+        }
+        let pv = peek.view_of()
+        let pi = 0u64
+        while pi < pv.len() && pdf_is_ws(pv[pi]) { pi += 1u64 }
+        let xref_lit: [u8] = "xref"
+        if rep_match_lit(pv, pi, xref_lit) {
+            let (prev, xstm, tobj) = pdf_parse_classic_xref(mut reader, off + pi, shift, limits, mut xref, mut offsets)?
+            pdf_merge_trailer_first_wins(tobj, tobj.root, mut root_ref, mut info_ref, mut encrypt_ref, mut encrypt_direct, mut file_id0)
+            // Hybrid-reference /XRefStm (ISO 32000-1 §7.5.8.4).
+            if xstm is .Some(xs_raw) {
+                let xs_off = std.u64.saturating_add(xs_raw, shift)
+                if !visited.contains(xs_off) && xs_off < flen {
+                    visited.insert(xs_off, true)
+                    let (_, xobj) = pdf_parse_xref_stream(mut reader, xs_off, shift, limits, mut total_decoded, mut xref, mut offsets)?
+                    pdf_merge_trailer_first_wins(xobj, xobj.root, mut root_ref, mut info_ref, mut encrypt_ref, mut encrypt_direct, mut file_id0)
+                }
+            }
+            cur_opt = prev
+        } else {
+            let (prev, xobj) = pdf_parse_xref_stream(mut reader, off + pi, shift, limits, mut total_decoded, mut xref, mut offsets)?
+            pdf_merge_trailer_first_wins(xobj, xobj.root, mut root_ref, mut info_ref, mut encrypt_ref, mut encrypt_direct, mut file_id0)
+            cur_opt = prev
+        }
+    }
+    if root_ref is .None {
+        return .Err(.Malformed { at: sx, msg: "PDF trailer missing /Root" })
+    }
+    .Ok((move xref, move offsets, root_ref, info_ref, encrypt_ref, move encrypt_direct, move file_id0))
+}
+
+/// Follows an indirect reference chain inside `/Encrypt` without decrypting
+/// (bounded to 8 hops, uncompressed objects only).
+priv fn pdf_load_encrypt_ref(
+    mut pdf: OwnedPdf,
+    start: PdfRef,
+) -> Result<PdfObj, FormatError> needs { worker_proto.ByteStore } {
+    let cur = start
+    let hops = 0u32
+    while hops < 8u32 {
+        hops += 1u32
+        let o = pdf.load_uncompressed_raw(cur.num, false)?
+        if o.ref_val(o.root) is .Some(next_r) {
+            if next_r.num == cur.num { return .Err(.Malformed { at: 0u64, msg: "cyclic /Encrypt reference" }) }
+            cur = next_r
+        } else {
+            return .Ok(move o)
+        }
+    }
+    .Err(.Malformed { at: 0u64, msg: "indirect /Encrypt reference chain too deep" })
+}
+
+/// Resolves indirect `/CF` and `/CF/<name>` dictionaries inside `/Encrypt`
+/// (ISO 32000-1 §7.6.5; never decrypted).
+priv fn pdf_resolve_encrypt_cf(
+    mut pdf: OwnedPdf,
+    eobj: PdfObj,
+    mut ed: PdfEncryptDict,
+) -> Result<(), FormatError> needs { worker_proto.ByteStore } {
+    if ed.version < 4u8 { return .Ok(()) }
+    let .Some(cfi) = eobj.get(eobj.root, "CF") else { return .Ok(()) }
+    let cf_is_ref = eobj.ref_val(cfi) is .Some(_)
+    let cf_obj = match eobj.ref_val(cfi) {
+        .Some(cfr) => pdf_load_encrypt_ref(mut pdf, cfr)?,
+        .None => eobj.extract(cfi),
+    }
+    if !cf_obj.is_dict(cf_obj.root) { return .Ok(()) }
+    let cnt = cf_obj.dict_len(cf_obj.root)
+    if cnt > MAX_CRYPT_FILTERS {
+        return .Err(.LimitExceeded {
+            limit: "max_crypt_filters",
+            observed: cnt,
+            max: MAX_CRYPT_FILTERS,
+            suggest_desktop: false,
+        })
+    }
+    let needs_resolve = cf_is_ref
+    if !needs_resolve {
+        for i in 0u64..cnt {
+            if cf_obj.dict_entry(cf_obj.root, i) is .Some((_, vi)) {
+                if cf_obj.ref_val(vi) is .Some(_) { needs_resolve = true; break }
+            }
+        }
+    }
+    if !needs_resolve { return .Ok(()) }
+    let resolved: Vec<CryptFilterSpec> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        if cf_obj.dict_entry(cf_obj.root, i) is .Some((k, vi)) {
+            if cf_obj.ref_val(vi) is .Some(vr) {
+                let vo = pdf_load_encrypt_ref(mut pdf, vr)?
+                resolved.push(parse_crypt_filter_spec(move k, vo, vo.root, ed.key_len_bytes, ed.version, ed.revision)?)
+            } else {
+                resolved.push(parse_crypt_filter_spec(move k, cf_obj, vi, ed.key_len_bytes, ed.version, ed.revision)?)
+            }
+        }
+    }
+    ed.cf = move resolved
+    .Ok(())
+}
+
+/// Controls permission enforcement and unauthenticated inspection in `OwnedPdf.open`.
+@derive(Copy, Eq, Show)
+pub enum PdfOpenMode {
+    /// Enforce `/P` bits 4 (modify) and 5 (copy) on user-password opens (B-M54).
+    Import
+    /// Allow returning `password_required = true` and skip edit-permission refusal.
+    Inspect
+    /// Require valid password (if encrypted), without enforcing edit permissions.
+    ReadOnly
+}
+
+/// Opens a PDF from `worker_proto.ByteStore` (`file_id`).
+pub fn OwnedPdf.open(
+    file_id: u32,
+    limits: ImportLimits,
+    mut cred: PdfCredential,
+    mut vault: SecretVault,
+    mode: PdfOpenMode,
+) -> Result<OwnedPdf, FormatError> needs { worker_proto.ByteStore } {
+    let enforce_edit_perms = mode is .Import
+    let allow_unauth_inspect = mode is .Inspect
+    let reader = match worker_proto.PagedReader.open(file_id) {
+        .Ok(r) => r,
+        .Err(e) => { cred.wipe(); return .Err(.Io { at: 0u64, kind: e }) }
+    }
+    let file_len = reader.file_len
+    if file_len > limits.max_file_bytes {
+        cred.wipe()
+        return .Err(.LimitExceeded {
+            limit: "max_file_bytes",
+            observed: file_len,
+            max: limits.max_file_bytes,
+            suggest_desktop: !limits.is_desktop && file_len <= ImportLimits.desktop().max_file_bytes,
+        })
+    }
+    let route = select_pdf_open_route(file_len, .None)?
+    let (header_off, maj, min) = match pdf_probe_header(mut reader) {
+        .Ok(h) => h,
+        .Err(e) => { cred.wipe(); return .Err(e) }
+    }
+    let linearized = check_linearized(mut reader, header_off, file_len)
+    let total_decoded = 0u64
+    let repaired = false
+    let issues: Vec<doc.ImportIssue> = []
+
+    let (xref, offsets, root_ref, info_ref, encrypt_ref, encrypt_direct, file_id0) =
+        match pdf_load_xref_chain(mut reader, header_off, limits, mut total_decoded) {
+            .Ok(ok) => ok,
+            .Err(e) => {
+                // B-M46: never fall back to repair on a limit/fuel error!
+                if e.is_limit() {
+                    cred.wipe()
+                    return .Err(e)
+                }
+                route = if file_len > PDF_FAST_PATH_MAX_BYTES { .OwnedLargeFile } else { .OwnedFallback }
+                match repair_xref(mut reader, header_off, limits) {
+                    .Ok(rep) => {
+                        repaired = true
+                        issues.push(doc.ImportIssue { severity: .Warning, code: "pdf.repaired_xref" })
+                        (move rep.xref, move rep.offsets, rep.root_ref, rep.info_ref, rep.encrypt_ref, move rep.encrypt_direct, move rep.file_id0)
+                    }
+                    .Err(re) => {
+                        cred.wipe()
+                        return .Err(re)
+                    }
+                }
+            }
+        }
+
+    sort_u64_in_place(mut offsets)
+
+    let pdf = OwnedPdf {
+        reader: move reader,
+        file_len,
+        header_offset: header_off,
+        version_major: maj,
+        version_minor: min,
+        version: pdf_fmt_version(maj, min),
+        route,
+        repaired,
+        linearized,
+        xref: move xref,
+        sorted_offsets: move offsets,
+        root_ref,
+        info_ref,
+        encrypt_ref,
+        file_id0: move file_id0,
+        encrypted: (encrypt_ref is .Some(_)) || (encrypt_direct is .Some(_)),
+        encrypt_revision: 0u8,
+        password_required: false,
+        auth_role: .None,
+        perms: PdfPermissions.all(),
+        crypt: .None,
+        limits: limits.clone(),
+        total_decoded,
+        peak_bytes: total_decoded,
+        obj_cache: Map.new(),
+        objstm_cache: [],
+        objstm_cache_bytes: 0u64,
+        issues: move issues,
+    }
+
+    // Handle indirect or direct /Encrypt dictionary (never decrypted itself!).
+    let eobj_opt: Option<PdfObj> = if pdf.encrypt_ref is .Some(eref) {
+        match pdf_load_encrypt_ref(mut pdf, eref) {
+            .Ok(o) => .Some(move o),
+            .Err(e) => { cred.wipe(); pdf.wipe(); return .Err(e) }
+        }
+    } else {
+        move encrypt_direct
+    }
+    if eobj_opt is .Some(eobj) {
+        let ed = match parse_encrypt_dict(eobj, eobj.root) {
+            .Ok(d) => d,
+            .Err(e) => { cred.wipe(); pdf.wipe(); return .Err(e) }
+        }
+        if pdf_resolve_encrypt_cf(mut pdf, eobj, mut ed) is .Err(e) {
+            cred.wipe(); pdf.wipe(); return .Err(e)
+        }
+        pdf.encrypt_revision = ed.revision
+        pdf.perms = PdfPermissions.from_raw(ed.perms_raw)
+        if pdf.route is .OwnedDirect { pdf.route = .OwnedFallback }
+        let id0_copy = pdf.file_id0.clone()
+        let auth_res = authenticate_pdf(ed, id0_copy.view_of(), mut cred, mut vault, enforce_edit_perms)
+        match auth_res {
+            .Ok(cr) => {
+                pdf.auth_role = cr.role
+                pdf.perms = cr.perms
+                pdf.crypt = .Some(move cr)
+            }
+            .Err(e) => {
+                if e is .PasswordRequired { .. } && allow_unauth_inspect {
+                    pdf.password_required = true
+                    cred.wipe()
+                    return .Ok(move pdf)
+                }
+                cred.wipe()
+                pdf.wipe()
+                return .Err(e)
+            }
+        }
+    } else {
+        cred.wipe()
+    }
+
+    // ISO 32000-2 §7.5.2: Catalog /Version overrides header version when higher.
+    if pdf.root_ref is .Some(rref) {
+        if pdf.get_obj(rref) is .Ok(cat) {
+            if cat.get_name(cat.root, "Version") is .Some(vs) {
+                if vs.len() == 3u64 && vs.byte(1u64) == 0x2Eu8 {
+                    let b0 = vs.byte(0u64)
+                    let b2 = vs.byte(2u64)
+                    if (b0 == 0x31u8 || b0 == 0x32u8) && b2 >= 0x30u8 && b2 <= 0x39u8 {
+                        let cmaj = b0 - 0x30u8
+                        let cmin = b2 - 0x30u8
+                        if cmaj > pdf.version_major || (cmaj == pdf.version_major && cmin > pdf.version_minor) {
+                            pdf.version_major = cmaj
+                            pdf.version_minor = cmin
+                            pdf.version = pdf_fmt_version(cmaj, cmin)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(move pdf)
+}
+
+/// Non-recursive helper to read a simple indirect integer object (for `/Length`).
+priv fn OwnedPdf.read_indirect_int(mut pdf: OwnedPdf, r: PdfRef) -> Option<i64> needs { worker_proto.ByteStore } {
+    if pdf.obj_cache.lookup(r.num) is .Some(cached) {
+        return cached.int_val(cached.root)
+    }
+    let .Some(.Uncompressed { offset, .. }) = pdf.xref.lookup(r.num) else { return .None }
+    let .Ok((_, _, obj, s_off)) = pdf_parse_indirect_at(mut pdf.reader, offset, pdf.limits) else { return .None }
+    if s_off is .Some(_) { return .None }
+    obj.int_val(obj.root)
+}
+
+/// Loads an uncompressed indirect object without calling `get_obj` (zero recursion).
+priv fn OwnedPdf.load_uncompressed_raw(
+    mut pdf: OwnedPdf,
+    num: u32,
+    decrypt_strings: bool,
+) -> Result<PdfObj, FormatError> needs { worker_proto.ByteStore } {
+    let .Some(ent) = pdf.xref.lookup(num) else { return .Ok(PdfObj.null()) }
+    let (offset, xgen) = match ent {
+        .Uncompressed { offset, gen } => (offset, gen),
+        .Free { .. } => return .Ok(PdfObj.null()),
+        .Compressed { .. } => return .Err(.Malformed { at: 0u64, msg: "expected uncompressed indirect object" }),
+    }
+    let (onum, ogen, obj, s_off_opt) = pdf_parse_indirect_at(mut pdf.reader, offset, pdf.limits)?
+    let use_num = if onum != 0u32 { onum } else { num }
+    let use_gen = if onum == num { ogen } else { xgen }
+
+    if s_off_opt is .Some(data_off) {
+        let len_opt: Option<u64> = match obj.get(obj.root, "Length") {
+            .Some(li) => {
+                if obj.int_val(li) is .Some(lv) && lv >= 0i64 {
+                    .Some(lv.to_u64())
+                } else if obj.ref_val(li) is .Some(lr) && lr.num != num {
+                    match pdf.read_indirect_int(lr) {
+                        .Some(lv) => if lv >= 0i64 { .Some(lv.to_u64()) } else { .None },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        let data_len = 0u64
+        let length_repaired = false
+        let need_repair = true
+        if len_opt is .Some(dl) {
+            if data_off <= pdf.file_len && dl <= pdf.file_len - data_off {
+                // Quick sanity check that `endstream` follows (when repaired or always cheap).
+                let check_off = data_off + dl
+                let check_avail = pdf.file_len - check_off
+                let take = if check_avail < 32u64 { check_avail } else { 32u64 }
+                let ok_end = if pdf.reader.read_vec_at(check_off, take, 32u64) is .Ok(tb) {
+                    let tv = tb.view_of()
+                    let p = 0u64
+                    while p < tv.len() && pdf_is_ws(tv[p]) { p += 1u64 }
+                    let es_lit: [u8] = "endstream"
+                    rep_match_lit(tv, p, es_lit)
+                } else { false }
+                if ok_end {
+                    data_len = dl
+                    need_repair = false
+                }
+            }
+        }
+        if need_repair {
+            let next_off = pdf_next_obj_offset(pdf.sorted_offsets.view_of(), offset, pdf.file_len)
+            let max_scan = std.u64.saturating_add(data_off, pdf.limits.max_stream_decode)
+            let bound = if next_off > data_off && next_off < max_scan { next_off } else { max_scan }
+            data_len = repair_find_endstream(mut pdf.reader, data_off, bound)?
+            length_repaired = true
+            pdf_record_issue(mut pdf, .Warning, "pdf.repaired_stream_length")
+        }
+        let ri = obj.root.to_u64()
+        let prev_val = std.mem.replace(mut obj.nodes[ri], .Null)
+        let dict_entries = match prev_val {
+            .Dict(es) => es,
+            _ => [],
+        }
+        obj.nodes[ri] = .Stream {
+            dict: move dict_entries,
+            data_off,
+            data_len,
+            obj_num: use_num,
+            gen: use_gen,
+            length_repaired,
+        }
+    }
+
+    // Decrypt all strings inside this indirect object (flat loop, never /Encrypt).
+    let is_encrypt_obj = match pdf.encrypt_ref { .Some(er) => er.num == num, .None => false }
+    if decrypt_strings && !is_encrypt_obj {
+        if pdf.crypt is .Some(cr) {
+            for i in 0u64..obj.nodes.len() {
+                if obj.nodes[i] is .Str(_) {
+                    let old = std.mem.replace(mut obj.nodes[i], .Null)
+                    if old is .Str(raw_s) {
+                        let dec_s = cr.decrypt_string(use_num, use_gen, raw_s.view_of())?
+                        obj.nodes[i] = .Str(move dec_s)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(move obj)
+}
+
+/// Reads and decodes a stream using only direct `/Filter` / `/DecodeParms`
+/// (used for `/ObjStm` to keep `get_obj` strictly non-recursive).
+priv fn OwnedPdf.decode_stream_with_specs(
+    mut pdf: OwnedPdf,
+    info: PdfStreamInfo,
+    is_metadata: bool,
+    specs: [FilterSpec],
+    allow_image_passthrough: bool,
+) -> Result<DecodedStream, FormatError> needs { worker_proto.ByteStore } {
+    if info.data_len > pdf.limits.max_stream_decode {
+        return .Err(.LimitExceeded {
+            limit: "max_stream_decode",
+            observed: info.data_len,
+            max: pdf.limits.max_stream_decode,
+            suggest_desktop: !pdf.limits.is_desktop,
+        })
+    }
+    if info.data_off > pdf.file_len || info.data_len > pdf.file_len - info.data_off {
+        return .Err(.Malformed { at: info.data_off, msg: "stream range past EOF" })
+    }
+    let raw = match pdf.reader.read_vec_at(info.data_off, info.data_len, pdf.limits.max_stream_decode) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { at: info.data_off, kind: e }),
+    }
+
+    // Check if the first filter is /Crypt (ISO 32000-1 §7.4.10).
+    let crypt_override: Option<str> = .None
+    let start_idx = 0u64
+    if !specs.is_empty() && canonical_filter_name(specs[0u64].name) == "Crypt" {
+        let cn = specs[0u64].params.crypt_name.clone()
+        crypt_override = .Some(if cn.is_empty() { "Identity" } else { move cn })
+        start_idx = 1u64
+    }
+
+    let payload = if pdf.crypt is .Some(cr) {
+        cr.decrypt_stream(info.obj_num, info.gen, raw.view_of(), crypt_override, is_metadata)?
+    } else {
+        move raw
+    }
+
+    let res = decode_filter_chain(
+        payload.view_of(),
+        specs[start_idx..specs.len()],
+        pdf.limits,
+        mut pdf.total_decoded,
+        allow_image_passthrough,
+    )?
+    if pdf.total_decoded > pdf.peak_bytes { pdf.peak_bytes = pdf.total_decoded }
+    .Ok(move res)
+}
+
+/// Loads (and caches) a compressed object from an `/ObjStm` (ISO 32000-1 §7.5.7).
+priv fn OwnedPdf.load_from_objstm(
+    mut pdf: OwnedPdf,
+    stm_num: u32,
+    index: u32,
+    expected_num: u32,
+) -> Result<PdfObj, FormatError> needs { worker_proto.ByteStore } {
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..pdf.objstm_cache.len() {
+        if pdf.objstm_cache[i].stm_num == stm_num {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot = match slot_opt {
+        .Some(s) => s,
+        .None => {
+            // ISO 32000-1 §7.5.7: an ObjStm itself MUST be uncompressed.
+            let sobj = pdf.load_uncompressed_raw(stm_num, true)?
+            let .Some(info) = sobj.stream_info(sobj.root) else {
+                return .Err(.Malformed { at: 0u64, msg: "ObjStm is not a stream" })
+            }
+            let .Some(n_i) = sobj.get_int(sobj.root, "N") else {
+                return .Err(.Malformed { at: info.data_off, msg: "ObjStm missing /N" })
+            }
+            let .Some(first_i) = sobj.get_int(sobj.root, "First") else {
+                return .Err(.Malformed { at: info.data_off, msg: "ObjStm missing /First" })
+            }
+            if n_i < 0i64 || first_i < 0i64 || n_i.to_u64() > pdf.limits.max_objects.to_u64() {
+                return .Err(.Malformed { at: info.data_off, msg: "invalid ObjStm /N or /First" })
+            }
+            let specs = pdf_direct_filter_specs(sobj, sobj.root, pdf.limits.max_filter_chain)?
+            let .Bytes(data) = pdf.decode_stream_with_specs(info, false, specs.view_of(), false)? else {
+                return .Err(.Malformed { at: info.data_off, msg: "unexpected filter on ObjStm" })
+            }
+            let first = first_i.to_u64()
+            if first > data.len() {
+                return .Err(.Malformed { at: info.data_off, msg: "ObjStm /First past end of stream" })
+            }
+            let count = n_i.to_u64()
+            let entries: Vec<(u32, u64)> = Vec.with_capacity(if count < 65_536u64 { count } else { 65_536u64 })
+            let lx = PdfLexer.at(data.view_of()[0u64..first], 0u64, 0u64, 64u64)
+            for _ in 0u64..count {
+                let tn = lx.next_tok()?
+                let to = lx.next_tok()?
+                match (tn, to) {
+                    (.Int(on), .Int(oo)) => {
+                        if on < 0i64 || on > 0xFFFF_FFFFi64 || oo < 0i64 {
+                            return .Err(.Malformed { at: info.data_off, msg: "invalid ObjStm header pair" })
+                        }
+                        entries.push((on.to_u32(), oo.to_u64()))
+                    }
+                    _ => return .Err(.Malformed { at: info.data_off, msg: "malformed ObjStm header" }),
+                }
+            }
+            let dlen = data.len()
+            // Evict oldest cached ObjStm(s) if over cap.
+            while !pdf.objstm_cache.is_empty()
+                && (pdf.objstm_cache.len() >= PDF_OBJSTM_CACHE_CAP
+                    || pdf.objstm_cache_bytes + dlen > PDF_OBJSTM_CACHE_MAX_BYTES) {
+                let .Some(ev) = pdf.objstm_cache.try_pop() else { break }
+                let ev_len = ev.data.len()
+                pdf.objstm_cache_bytes = if pdf.objstm_cache_bytes >= ev_len { pdf.objstm_cache_bytes - ev_len } else { 0u64 }
+            }
+            let idx = pdf.objstm_cache.len()
+            pdf.objstm_cache_bytes = std.u64.saturating_add(pdf.objstm_cache_bytes, dlen)
+            pdf.objstm_cache.push(CachedObjStm { stm_num, first, entries: move entries, data: move data })
+            idx
+        }
+    }
+
+    let first = pdf.objstm_cache[slot].first
+    let iu = index.to_u64()
+    if iu >= pdf.objstm_cache[slot].entries.len() {
+        return .Err(.Malformed { at: 0u64, msg: "ObjStm index out of range" })
+    }
+    let (hdr_num, rel_off) = pdf.objstm_cache[slot].entries[iu]
+    let use_off = rel_off
+    if hdr_num != expected_num {
+        // Fallback: search header table for expected_num.
+        let found = for i in 0u64..pdf.objstm_cache[slot].entries.len() {
+            let (en, eo) = pdf.objstm_cache[slot].entries[i]
+            if en == expected_num { use_off = eo; break true }
+        } else { false }
+        if !found { return .Ok(PdfObj.null()) }
+    }
+    let abs = std.u64.saturating_add(first, use_off)
+    let dv = pdf.objstm_cache[slot].data.view_of()
+    if abs >= dv.len() {
+        return .Err(.Malformed { at: abs, msg: "ObjStm object offset past stream end" })
+    }
+    // Note: strings inside an ObjStm are NOT individually decrypted (ISO 32000-1 §7.6.1).
+    let (obj, _) = parse_pdf_obj_from_slice(dv, abs, 0u64, pdf.limits.max_nest_depth, PDF_MAX_OBJ_NODES, pdf.limits.max_obj_bytes)?
+    .Ok(move obj)
+}
+
+/// Fetches an indirect object by reference (returns `PdfObj.null()` for free or
+/// unknown object numbers per ISO 32000-1 §7.3.10).
+pub fn OwnedPdf.get_obj(mut pdf: OwnedPdf, r: PdfRef) -> Result<PdfObj, FormatError> needs { worker_proto.ByteStore } {
+    if pdf.obj_cache.lookup(r.num) is .Some(cached) {
+        return .Ok(cached)
+    }
+    let .Some(ent) = pdf.xref.lookup(r.num) else { return .Ok(PdfObj.null()) }
+    let obj = match ent {
+        .Free { .. } => return .Ok(PdfObj.null()),
+        .Uncompressed { .. } => pdf.load_uncompressed_raw(r.num, true)?,
+        .Compressed { stm_num, index } => pdf.load_from_objstm(stm_num, index, r.num)?,
+    }
+    if pdf.obj_cache.len() >= PDF_OBJ_CACHE_CAP {
+        pdf.obj_cache.clear()
+    }
+    if obj.nodes.len() <= 2_048u64 {
+        pdf.obj_cache.insert(r.num, obj.clone())
+    }
+    .Ok(move obj)
+}
+
+/// Iteratively resolves `obj[idx]`, following indirect reference chains up to
+/// `limits.max_nest_depth` with cycle detection. Returns `(resolved, last_ref)`.
+pub fn OwnedPdf.resolve_with_ref(
+    mut pdf: OwnedPdf,
+    obj: PdfObj,
+    idx: u32,
+) -> Result<(PdfObj, Option<PdfRef>), FormatError> needs { worker_proto.ByteStore } {
+    let .Some(first_ref) = obj.ref_val(idx) else {
+        return .Ok((obj.extract(idx), .None))
+    }
+    let cur_ref = first_ref
+    let seen: Vec<u32> = []
+    let steps = 0u32
+    while steps < pdf.limits.max_nest_depth {
+        for i in 0u64..seen.len() {
+            if seen[i] == cur_ref.num {
+                return .Ok((PdfObj.null(), .Some(cur_ref)))
+            }
+        }
+        seen.push(cur_ref.num)
+        let loaded = pdf.get_obj(cur_ref)?
+        if loaded.ref_val(loaded.root) is .Some(next_ref) {
+            cur_ref = next_ref
+            steps += 1u32
+            continue
+        }
+        return .Ok((move loaded, .Some(cur_ref)))
+    }
+    .Err(.LimitExceeded {
+        limit: "max_nest_depth",
+        observed: steps.to_u64() + 1u64,
+        max: pdf.limits.max_nest_depth.to_u64(),
+        suggest_desktop: false,
+    })
+}
+
+/// Iteratively resolves `obj[idx]` to a standalone `PdfObj`.
+pub fn OwnedPdf.resolve(mut pdf: OwnedPdf, obj: PdfObj, idx: u32) -> Result<PdfObj, FormatError> needs { worker_proto.ByteStore } {
+    let (res, _) = pdf.resolve_with_ref(obj, idx)?
+    .Ok(move res)
+}
+
+/// Convenience: resolves a dictionary key if present.
+pub fn OwnedPdf.resolve_key(mut pdf: OwnedPdf, obj: PdfObj, idx: u32, key: str) -> Result<Option<PdfObj>, FormatError> needs { worker_proto.ByteStore } {
+    let .Some(vi) = obj.get(idx, key) else { return .Ok(.None) }
+    let r = pdf.resolve(obj, vi)?
+    if r.is_null(r.root) { return .Ok(.None) }
+    .Ok(.Some(move r))
+}
+
+/// Resolves possibly-indirect `/Filter` and `/DecodeParms` on a stream dict.
+priv fn OwnedPdf.resolve_filter_specs(mut pdf: OwnedPdf, obj: PdfObj, idx: u32) -> Result<Vec<FilterSpec>, FormatError> needs { worker_proto.ByteStore } {
+    let .Some(fobj) = pdf.resolve_key(obj, idx, "Filter")? else { return .Ok([]) }
+    let names: Vec<str> = []
+    if fobj.name(fobj.root) is .Some(nm) {
+        names.push(move nm)
+    } else if fobj.is_array(fobj.root) {
+        let n = fobj.array_len(fobj.root)
+        if n > pdf.limits.max_filter_chain.to_u64() {
+            return .Err(.LimitExceeded {
+                limit: "max_filter_chain",
+                observed: n,
+                max: pdf.limits.max_filter_chain.to_u64(),
+                suggest_desktop: false,
+            })
+        }
+        for i in 0u64..n {
+            let .Some(ci) = fobj.array_at(fobj.root, i) else { continue }
+            let elem = pdf.resolve(fobj, ci)?
+            let .Some(nm) = elem.name(elem.root) else {
+                return .Err(.Malformed { at: 0u64, msg: "non-name entry in /Filter array" })
+            }
+            names.push(move nm)
+        }
+    } else {
+        return .Err(.Malformed { at: 0u64, msg: "invalid /Filter object" })
+    }
+    let dp_opt = pdf.resolve_key(obj, idx, "DecodeParms")?
+    let out: Vec<FilterSpec> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        let fp = match dp_opt {
+            .None => FilterParams {},
+            .Some(dp) => {
+                if dp.is_dict(dp.root) {
+                    if i == 0u64 { parse_filter_params(dp, dp.root) } else { FilterParams {} }
+                } else if dp.is_array(dp.root) {
+                    match dp.array_at(dp.root, i) {
+                        .Some(pi) => {
+                            let pe = pdf.resolve(dp, pi)?
+                            parse_filter_params(pe, pe.root)
+                        }
+                        .None => FilterParams {},
+                    }
+                } else {
+                    FilterParams {}
+                }
+            }
+        }
+        out.push(FilterSpec { name: names[i].clone(), params: move fp })
+    }
+    .Ok(move out)
+}
+
+/// Reads, decrypts, and decodes a PDF stream object into raw bytes.
+pub fn OwnedPdf.read_stream_bytes(mut pdf: OwnedPdf, obj: PdfObj, idx: u32) -> Result<Vec<u8>, FormatError> needs { worker_proto.ByteStore } {
+    let .Some(info) = obj.stream_info(idx) else {
+        return .Err(.Malformed { at: 0u64, msg: "expected PDF stream object" })
+    }
+    let is_meta = obj.get_name(idx, "Type") is .Some("Metadata")
+    let specs = pdf.resolve_filter_specs(obj, idx)?
+    match pdf.decode_stream_with_specs(info, is_meta, specs.view_of(), false)? {
+        .Bytes(b) => .Ok(move b),
+        _ => .Err(.UnsupportedFeature { what: "image-only stream filter" }),
+    }
+}
+
+/// Reads, decrypts, and decodes an Image XObject stream, keeping final
+/// `DCTDecode` and `JPXDecode` payloads as passthrough variants.
+pub fn OwnedPdf.read_stream_for_image(mut pdf: OwnedPdf, obj: PdfObj, idx: u32) -> Result<DecodedStream, FormatError> needs { worker_proto.ByteStore } {
+    let .Some(info) = obj.stream_info(idx) else {
+        return .Err(.Malformed { at: 0u64, msg: "expected PDF image stream object" })
+    }
+    let specs = pdf.resolve_filter_specs(obj, idx)?
+    pdf.decode_stream_with_specs(info, false, specs.view_of(), true)
+}
+
+/// Helper for inline tests: formats a 10-digit zero-padded offset for classic xref.
+priv fn test_push_pad_u64(mut out: Vec<u8>, v: u64, width: u64) {
+    let s = std.text.with_capacity(width)
+    std.text.push_u64(mut s, v)
+    let pad = if s.len() < width { width - s.len() } else { 0u64 }
+    for _ in 0u64..pad { out.push(0x30u8) }
+    vf_push_str_bytes(mut out, s)
+}
+
+/// Helper for inline tests: builds a minimal valid classic-xref PDF from
+/// `1`-based object bodies (each item is the body between `N 0 obj\n` and `\nendobj\n`).
+priv fn test_build_pdf(bodies: [Vec<u8>], root_num: u32, extra_trailer: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    vf_push_str_bytes(mut out, "%PDF-1.7\n")
+    let offs: Vec<u64> = []
+    for i in 0u64..bodies.len() {
+        offs.push(out.len())
+        let hdr = std.text.with_capacity(16u64)
+        std.text.push_u64(mut hdr, i + 1u64)
+        std.text.push(mut hdr, " 0 obj\n")
+        vf_push_str_bytes(mut out, hdr)
+        vf_push_bytes(mut out, bodies[i].view_of())
+        vf_push_str_bytes(mut out, "\nendobj\n")
+    }
+    let xref_off = out.len()
+    let xh = std.text.with_capacity(32u64)
+    std.text.push(mut xh, "xref\n0 ")
+    std.text.push_u64(mut xh, bodies.len() + 1u64)
+    std.text.push(mut xh, "\n0000000000 65535 f \n")
+    vf_push_str_bytes(mut out, xh)
+    for i in 0u64..offs.len() {
+        test_push_pad_u64(mut out, offs[i], 10u64)
+        vf_push_str_bytes(mut out, " 00000 n \n")
+    }
+    let tr = std.text.with_capacity(128u64)
+    std.text.push(mut tr, "trailer\n<< /Size ")
+    std.text.push_u64(mut tr, bodies.len() + 1u64)
+    std.text.push(mut tr, " /Root ")
+    std.text.push_u64(mut tr, root_num.to_u64())
+    std.text.push(mut tr, " 0 R ")
+    std.text.push(mut tr, extra_trailer)
+    std.text.push(mut tr, " >>\nstartxref\n")
+    std.text.push_u64(mut tr, xref_off)
+    std.text.push(mut tr, "\n%%EOF\n")
+    vf_push_str_bytes(mut out, tr)
+    out
+}
+
+test "vecfmt.pdf_container xref table, incremental update, xref stream, ObjStm, and B-M46" {
+    // 1. B-M46 routing decisions.
+    assert select_pdf_open_route(PDF_FAST_PATH_MAX_BYTES + 1u64, .None) is .Ok(.OwnedLargeFile)
+    assert select_pdf_open_route(100u64, .Some(.Malformed { at: 0u64, msg: "x" })) is .Ok(.OwnedFallback)
+    assert select_pdf_open_route(100u64, .Some(.LimitExceeded { limit: "x", observed: 2u64, max: 1u64, suggest_desktop: false })) is .Err(.LimitExceeded { .. })
+
+    // 2. Classic xref + Catalog /Version 2.0 override + incremental update (/Prev).
+    let b1 = vf_copy_bytes("<< /Type /Catalog /Version /2.0 /Pages 2 0 R >>")
+    let b2 = vf_copy_bytes("<< /Type /Pages /Count 0 /Kids [] >>")
+    let b3 = vf_copy_bytes("<< /Val 10 >>")
+    let pdf_bytes = test_build_pdf([b1, b2, b3], 1u32, "")
+    // Find first xref offset (it follows obj 3).
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    assert ms.put_ro(1u32, pdf_bytes.view_of()) is .Ok(())
+    let prev_xref = 0u64
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let .Ok(pr) = worker_proto.PagedReader.open(1u32) else { assert false; return }
+        let .Ok(sx) = pdf_find_startxref(mut pr) else { assert false; return }
+        prev_xref = sx
+    }
+    // Append incremental update replacing object 3 with /Val 42.
+    let o3_new = pdf_bytes.len()
+    vf_push_str_bytes(mut pdf_bytes, "3 0 obj\n<< /Val 42 >>\nendobj\n")
+    let xr2 = pdf_bytes.len()
+    vf_push_str_bytes(mut pdf_bytes, "xref\n3 1\n")
+    test_push_pad_u64(mut pdf_bytes, o3_new, 10u64)
+    vf_push_str_bytes(mut pdf_bytes, " 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Prev ")
+    let ps = std.text.with_capacity(32u64)
+    std.text.push_u64(mut ps, prev_xref)
+    std.text.push(mut ps, " >>\nstartxref\n")
+    std.text.push_u64(mut ps, xr2)
+    std.text.push(mut ps, "\n%%EOF\n")
+    vf_push_str_bytes(mut pdf_bytes, ps)
+    assert ms.put_ro(2u32, pdf_bytes.view_of()) is .Ok(())
+
+    let vault = SecretVault.new()
+    defer vault.wipe()
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let cred = PdfCredential.None
+        let .Ok(p) = OwnedPdf.open(2u32, ImportLimits.browser(), mut cred, mut vault, .Import) else {
+            assert false; return
+        }
+        defer p.wipe()
+        assert !p.repaired
+        assert p.version == "2.0"
+        let .Ok(o3) = p.get_obj(PdfRef { num: 3u32, gen: 0u16 }) else { assert false; return }
+        assert o3.get_int(o3.root, "Val") is .Some(42i64)
+    }
+
+    // 3. XRef stream + LZW-compressed ObjStm!
+    let os_hdr = "1 0 2 37 "
+    let os_body = "<< /Type /Catalog /Pages 2 0 R >>    << /Type /Pages /Count 7 /Kids [] >>"
+    let os_plain: Vec<u8> = []
+    vf_push_str_bytes(mut os_plain, os_hdr)
+    vf_push_str_bytes(mut os_plain, os_body)
+    let .Ok(os_lzw) = codec_io.lzw_encode(os_plain.view_of(), 1u8) else { assert false; return }
+
+    let xp: Vec<u8> = []
+    vf_push_str_bytes(mut xp, "%PDF-1.7\n")
+    let off3 = xp.len()
+    let h3 = std.text.with_capacity(96u64)
+    std.text.push(mut h3, "3 0 obj\n<< /Type /ObjStm /N 2 /First ")
+    std.text.push_u64(mut h3, os_hdr.len())
+    std.text.push(mut h3, " /Filter /LZWDecode /Length ")
+    std.text.push_u64(mut h3, os_lzw.len())
+    std.text.push(mut h3, " >>\nstream\n")
+    vf_push_str_bytes(mut xp, h3)
+    vf_push_bytes(mut xp, os_lzw.view_of())
+    vf_push_str_bytes(mut xp, "\nendstream\nendobj\n")
+
+    // XRef stream (obj 4): /W [1 2 1], /Size 5 (0=free, 1=in 3@0, 2=in 3@1, 3=off3, 4=off4).
+    let off4 = xp.len()
+    let xdata: [u8; 20] = [
+        0u8, 0u8, 0u8, 0xFFu8,
+        2u8, 0u8, 3u8, 0u8,
+        2u8, 0u8, 3u8, 1u8,
+        1u8, ((off3 >> 8u32) & 0xFFu64).to_u8(), (off3 & 0xFFu64).to_u8(), 0u8,
+        1u8, ((off4 >> 8u32) & 0xFFu64).to_u8(), (off4 & 0xFFu64).to_u8(), 0u8,
+    ]
+    vf_push_str_bytes(mut xp, "4 0 obj\n<< /Type /XRef /Size 5 /W [1 2 1] /Root 1 0 R /Length 20 >>\nstream\n")
+    vf_push_bytes(mut xp, xdata)
+    let t4 = std.text.with_capacity(64u64)
+    std.text.push(mut t4, "\nendstream\nendobj\nstartxref\n")
+    std.text.push_u64(mut t4, off4)
+    std.text.push(mut t4, "\n%%EOF\n")
+    vf_push_str_bytes(mut xp, t4)
+    assert ms.put_ro(3u32, xp.view_of()) is .Ok(())
+
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let cred = PdfCredential.None
+        let .Ok(p) = OwnedPdf.open(3u32, ImportLimits.browser(), mut cred, mut vault, .Import) else {
+            assert false; return
+        }
+        defer p.wipe()
+        assert !p.repaired
+        let .Ok(o2) = p.get_obj(PdfRef { num: 2u32, gen: 0u16 }) else { assert false; return }
+        assert o2.get_int(o2.root, "Count") is .Some(7i64)
+    }
+}
+
+test "vecfmt.pdf_container shifted xref stream and classic xref saturate max u64 offsets" {
+    let body: Vec<u8> = []
+    vf_push_str_bytes(mut body, "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 0 /Kids [] >>\nendobj\n")
+    let xoff_rel = body.len()
+    let xdata: [u8; 30] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+        1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0u8,
+    ]
+    let full: Vec<u8> = []
+    vf_push_str_bytes(mut full, "JUNK")
+    vf_push_bytes(mut full, body.view_of())
+    vf_push_str_bytes(mut full, "3 0 obj\n<< /Type /XRef /Size 3 /W [1 8 1] /Root 1 0 R /Length 30 >>\nstream\n")
+    vf_push_bytes(mut full, xdata)
+    vf_push_str_bytes(mut full, "\nendstream\nendobj\nstartxref\n${xoff_rel}\n%%EOF\n")
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    assert ms.put_ro(1u32, full.view_of()) is .Ok(())
+    let vault = SecretVault.new()
+    defer vault.wipe()
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        let cred = PdfCredential.None
+        match OwnedPdf.open(1u32, ImportLimits.browser(), mut cred, mut vault, .Import) {
+            .Ok(p) => {
+                let _ = p.get_obj(PdfRef { num: 1u32, gen: 0u16 })
+                p.wipe()
+            }
+            .Err(_) => {}
+        }
+    }
+    // Also exercise classic xref with max i64 offset and non-zero header shift.
+    let cx: Vec<u8> = []
+    vf_push_str_bytes(mut cx, "JUNK")
+    vf_push_bytes(mut cx, body.view_of())
+    vf_push_str_bytes(mut cx, "xref\n0 2\n0000000000 65535 f \n9223372036854775807 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n${xoff_rel}\n%%EOF\n")
+    let _ = inspect_pdf_bytes(cx.view_of(), ImportLimits.browser())
+}
+
+test "vecfmt.pdf_container FormatError.message formats preflight reasons" {
+    let empty = FormatError.PreflightFailed { errors: [] }
+    assert empty.message() == "PDF preflight failed"
+
+    let root_err = FormatError.PreflightFailed { errors: [
+        doc.ExportIssue { severity: .Error, code: "pdf.unsupported_root", args: ["slice"] },
+    ] }
+    let rm = root_err.message()
+    assert rm.starts_with("PDF preflight failed: ") && rm.contains("slice")
+
+    let font_err = FormatError.PreflightFailed { errors: [
+        doc.ExportIssue { severity: .Error, code: "font.not_embeddable", args: ["DemoVar", "no_subset_instance"] },
+    ] }
+    let fm = font_err.message()
+    assert fm.contains("DemoVar") && fm.contains("forbids subsetting")
+
+    let many = FormatError.PreflightFailed { errors: [
+        doc.ExportIssue { severity: .Error, code: "pdf.output_intent_missing" },
+        doc.ExportIssue { severity: .Error, code: "pdf.font_unembedded", args: ["Alpha"] },
+        doc.ExportIssue { severity: .Error, code: "pdf.image_missing", args: ["h1"] },
+        doc.ExportIssue { severity: .Error, code: "pdf.image_missing", args: ["h2"] },
+        doc.ExportIssue { severity: .Error, code: "pdf.image_missing", args: ["h3"] },
+    ] }
+    let mm = many.message()
+    assert mm.contains("Alpha") && mm.contains("h1") && !mm.contains("h2") && mm.ends_with("(+2 more)")
+
+    let eps_err = FormatError.PreflightFailed { errors: [
+        doc.ExportIssue { severity: .Error, code: "eps.unsupported_root", args: ["adjustment"] },
+    ] }
+    assert eps_err.message().starts_with("EPS export failed: ") && eps_err.message().contains("adjustment")
+
+    let dxf_err = FormatError.PreflightFailed { errors: [
+        doc.ExportIssue { severity: .Error, code: "dxf.unsupported_root" },
+    ] }
+    assert dxf_err.message().starts_with("DXF export failed: ") && dxf_err.message().contains("DXF")
+}

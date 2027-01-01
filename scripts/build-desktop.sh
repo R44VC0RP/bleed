@@ -158,7 +158,7 @@ STAGE_ABS="$(cd "$STAGE_DIR" && pwd)"
 # BSD tar can finish before git writes the final padding and raise SIGPIPE under pipefail.
 archive="$(mktemp "${STAGE_ABS}/.blood-pkgs.XXXXXX")"
 trap 'rm -f "$archive"' EXIT
-git -C "$BLOOD_SRC" archive --format=tar --output="$archive" "$BLOOD_COMMIT" pkg/abi pkg/brotli pkg/verify pkg/gpu pkg/svg pkg/ui
+git -C "$BLOOD_SRC" archive --format=tar --output="$archive" "$BLOOD_COMMIT" pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui
 tar -xf "$archive" -C "$STAGE_DIR"
 rm -f "$archive"
 trap - EXIT

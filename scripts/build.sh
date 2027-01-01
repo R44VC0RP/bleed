@@ -176,7 +176,10 @@ run_wasm_opt() {
   local wasm_opt="$1"
   local path="$2"
   shift 2
-  "$wasm_opt" -O3 \
+  if [ "$#" -eq 0 ]; then
+    set -- -O3
+  fi
+  "$wasm_opt" \
     "$@" \
     --enable-simd \
     --enable-bulk-memory \
@@ -239,7 +242,7 @@ if [ "$DO_WASM" -eq 1 ]; then
 for a in "\$@"; do
   case "\$a" in --version|-v) exec "$REAL_WASM_LD" "\$@" ;; esac
 done
-exec "$REAL_WASM_LD" "\$@" --mllvm=-inline-threshold=-100000 --mllvm=-enable-merge-functions
+exec "$REAL_WASM_LD" "\$@" --mllvm=-inline-threshold=-100000 --mllvm=-enable-merge-functions --mllvm=-hot-cold-split --mllvm=-sink-common-insts --mllvm=-tail-merge-size=1
 EOF
     chmod +x "${WASM_LD_WRAP}.tmp"
     if [ -f "$WASM_LD_WRAP" ] && cmp -s "${WASM_LD_WRAP}.tmp" "$WASM_LD_WRAP"; then
@@ -265,7 +268,15 @@ EOF
       # Keep single-caller inlining off (preserves Brotli locality across
       # monomorphized helpers) while retaining default small-leaf inlining
       # (-aimfs 2, -fimfs 20) to recover hot pixel/math helper calls.
-      EDITOR_WASM_OPT_EXTRA=(
+      EDITOR_WASM_OPT_EXTRA=()
+      if [ "$EDITOR_REORDER" -eq 1 ]; then
+        # Mark std helpers no-inline before -O3 so monomorphized std bodies stay
+        # separate for Brotli while hot photo/geom/render/vector leaves inline.
+        EDITOR_WASM_OPT_EXTRA+=(--no-inline='blood$std.*')
+      fi
+      EDITOR_WASM_OPT_EXTRA+=(
+        -O3
+        --converge
         --one-caller-inline-max-function-size 0
       )
       if [ "$EDITOR_REORDER" -eq 1 ]; then

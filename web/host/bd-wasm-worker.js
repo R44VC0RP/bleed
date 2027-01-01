@@ -78,6 +78,7 @@ export const BDW_FEED = Object.freeze({
   SCRATCH_FAIL: 1,
   GPU_READBACK: 2,
   HOST_BUF: 3,
+  SECRET: 4,
 });
 
 export const PAUSE_REASON = Object.freeze({
@@ -781,15 +782,30 @@ export function createWasmWorkerCore(post, opts = {}) {
     return { env };
   }
 
+  function wipeJobSecret(job) {
+    if (job && job.pendingSecret) {
+      job.pendingSecret.fill(0);
+      job.pendingSecret = null;
+    }
+  }
+
   function feedJob(job, kind, payload) {
-    if (!job || job.finished || !ready || trapped) return false;
+    const isSecret = (kind >>> 0) === BDW_FEED.SECRET;
+    if (!job || job.finished || !ready || trapped) {
+      if (isSecret && payload?.fill) payload.fill(0);
+      return false;
+    }
     const alloc = allocCopy(job.jobId, payload);
+    if (isSecret && payload?.fill) payload.fill(0);
     if (alloc.trapped) return false;
     if (alloc.oom) {
       finishJobErr(job, WORKER_STATUS.OOM, "worker out of memory during bdw_feed");
       return false;
     }
     const r = invokeWasm(job.jobId, () => ex.bdw_feed(handle, job.jobId >>> 0, kind >>> 0, alloc.ptr, alloc.len) >>> 0);
+    if (isSecret && alloc.ptr && alloc.len > 0 && ex?.memory?.buffer) {
+      try { new Uint8Array(ex.memory.buffer, alloc.ptr, alloc.len).fill(0); } catch {}
+    }
     freeCopy(job.jobId, alloc);
     if (!r.ok) return false;
     if (r.value !== 0) {
@@ -1216,30 +1232,40 @@ export function createWasmWorkerCore(post, opts = {}) {
   }
 
   function startSubmittedJob(job, op, flags, payload) {
-    if (job.finished || destroyed) return;
+    if (job.finished || destroyed) { wipeJobSecret(job); return; }
     if (job.cancelRequested) {
+      wipeJobSecret(job);
       finishJobErr(job, WORKER_STATUS.CANCELLED, "cancelled");
       return;
     }
     if (trapped || !ready) {
+      wipeJobSecret(job);
       finishJobErr(job, trapped ? WORKER_STATUS.TRAPPED : WORKER_STATUS.INIT_FAILED,
         trapped ? "worker instance is trapped and cannot be reused" : "worker not initialized");
       return;
     }
     const alloc = allocCopy(job.jobId, payload);
-    if (alloc.trapped) return;
+    if (alloc.trapped) { wipeJobSecret(job); return; }
     if (alloc.oom) {
+      wipeJobSecret(job);
       finishJobErr(job, WORKER_STATUS.OOM, "worker out of memory during bdw_submit");
       return;
     }
     const r = invokeWasm(job.jobId, () => ex.bdw_submit(handle, job.jobId >>> 0, op >>> 0, flags >>> 0, alloc.ptr, alloc.len) >>> 0);
     freeCopy(job.jobId, alloc);
-    if (!r.ok) return;
+    if (!r.ok) { wipeJobSecret(job); return; }
     if (r.value !== 0) {
+      wipeJobSecret(job);
       finishJobErr(job, r.value, job.errPayload || `bdw_submit failed (${r.value})`);
       return;
     }
     job.submitted = true;
+    // Deliver any one-shot secret before the first bdw_step, zeroing both JS and WASM copies.
+    if (job.pendingSecret) {
+      const sec = job.pendingSecret;
+      job.pendingSecret = null;
+      if (!feedJob(job, BDW_FEED.SECRET, sec)) return;
+    }
     job.state = "running";
     if (!runOrder.includes(job.jobId)) {
       if (flags & BDWK_FLAG.HIGH_PRIO) runOrder.unshift(job.jobId);
@@ -1251,15 +1277,21 @@ export function createWasmWorkerCore(post, opts = {}) {
 
   function handleSubmit(frame, msg) {
     const jobId = frame.jobId >>> 0;
+    const pendingSecret = msg?.secret instanceof ArrayBuffer
+      ? new Uint8Array(msg.secret)
+      : (msg?.secret instanceof Uint8Array ? msg.secret : null);
     if (trapped) {
+      if (pendingSecret) pendingSecret.fill(0);
       sendMain(BDWK_KIND.ERR, jobId, WORKER_STATUS.TRAPPED, "worker instance is trapped and cannot be reused", BDWK_FLAG.LAST);
       return;
     }
     if (!ready) {
+      if (pendingSecret) pendingSecret.fill(0);
       sendMain(BDWK_KIND.ERR, jobId, WORKER_STATUS.INIT_FAILED, "worker not initialized", BDWK_FLAG.LAST);
       return;
     }
     if (jobs.has(jobId)) {
+      if (pendingSecret) pendingSecret.fill(0);
       sendMain(BDWK_KIND.ERR, jobId, WORKER_STATUS.BAD_ARG, `duplicate job_id ${jobId}`, BDWK_FLAG.LAST);
       return;
     }
@@ -1279,6 +1311,7 @@ export function createWasmWorkerCore(post, opts = {}) {
       pendingScratchGets: 0,
       donePayload: null,
       errPayload: null,
+      pendingSecret,
     };
     jobs.set(jobId, job);
     const payload = frame.payload.slice();
@@ -1288,12 +1321,14 @@ export function createWasmWorkerCore(post, opts = {}) {
       bindFilesAsync(jobId, fileList).then(
         () => {
           if (gen !== initGen || destroyed || job.finished) {
+            wipeJobSecret(job);
             closeJobWritableFiles(jobId, false);
             return;
           }
           startSubmittedJob(job, frame.op, frame.flags, payload);
         },
         (err) => {
+          wipeJobSecret(job);
           finishJobErr(job, isQuotaError(err) ? WORKER_STATUS.QUOTA : WORKER_STATUS.IO, String(err?.message || err));
         },
       );
@@ -1301,6 +1336,7 @@ export function createWasmWorkerCore(post, opts = {}) {
       try {
         bindFilesSync(jobId, fileList);
       } catch (err) {
+        wipeJobSecret(job);
         finishJobErr(job, WORKER_STATUS.IO, String(err?.message || err));
         return;
       }
@@ -1314,6 +1350,7 @@ export function createWasmWorkerCore(post, opts = {}) {
     if (!job || job.finished) return;
     job.cancelRequested = true;
     if (!job.submitted) {
+      wipeJobSecret(job);
       finishJobErr(job, WORKER_STATUS.CANCELLED, "cancelled");
       return;
     }
@@ -1341,6 +1378,7 @@ export function createWasmWorkerCore(post, opts = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    for (const j of jobs.values()) wipeJobSecret(j);
     initGen++;
     if (detachYield) { detachYield(); detachYield = null; }
     if (yieldCh) {

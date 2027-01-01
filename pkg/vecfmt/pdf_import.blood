@@ -1,0 +1,1272 @@
+/// Public PDF 1.7/2.0 inspect and import entry points over `OwnedPdf` and
+/// `worker_proto.ByteStore` (W5.9).
+///
+/// - Routes `> 512 MiB` and non-limit errors to `OwnedPdf` (B-M46).
+/// - Strictly iterative `/Pages` tree walker with cyclic `/Pages` and cyclic
+///   `/Parent` guards, inheriting `/MediaBox`, `/CropBox`, `/Rotate`, `/Resources`.
+/// - Normalizes `MediaBox`/`CropBox`/`BleedBox`/`TrimBox`/`ArtBox`, `/UserUnit`
+///   (cap `75_000.0`), and `/Rotate` (`0/90/180/270`).
+/// - Strictly ignores (never executes, never opens, never embeds) `/JS`,
+///   `/JavaScript`, `/Launch`, `/OpenAction`, `/AA`, `/URI` auto-exec,
+///   `/RichMedia`, `/EmbeddedFiles`, `/3D`, `/GoToR`, `/GoToE`, `/SubmitForm`,
+///   `/ImportData`, `/Sound`, `/Movie`, `/Rendition`, emitting code-only
+///   `doc.ImportIssue`s.
+/// - Never stores or logs raw passwords; wipes `OwnedPdf` and `PdfCredential`
+///   on every exit path.
+namespace vecfmt
+
+priv const PDF_MAX_USER_UNIT: f64 = 75_000.0
+priv const PDF_FRAME_GRID_GAP: f64 = 40.0
+priv const PDF_MAX_ANNOTS_SCAN: u64 = 4_096u64
+priv const PDF_MAX_CONTENT_STREAMS: u64 = 4_096u64
+
+/// Options for importing a PDF document. Passwords NEVER live here; pass a
+/// `secret_id` (resolved once from `SecretVault`) or a `PdfCredential`.
+@derive(Eq, Show)
+pub struct PdfImportOptions {
+    /// Optional 1-based page range spec (e.g. `"1-5,8"`); empty imports all.
+    pub pages: str = ""
+    pub layout: PageLayoutMode = .Frames
+    pub box_kind: PageBoxKind = .Crop
+    pub text_mode: TextImportMode = .EditableWithOutlineFallback
+    pub units: UnitPolicy = .KeepPoints
+    pub custom_scale: f64 = 1.0
+    pub skip_invisible_text: bool = false
+    pub doc_name: str = "Imported PDF"
+    pub source_name: str = ""
+    pub peer_id: u64 = 1u64
+    pub limits: ImportLimits = ImportLimits {}
+    /// Optional opaque one-shot handle (B-M55); used if `cred` is `.None`.
+    pub secret_id: Option<u32> = .None
+}
+
+@derive(Eq, Show)
+pub struct PageBoxSummary {
+    /// 1-based page number.
+    pub page_number: u32
+    pub boxes: doc.PageBoxes
+    pub rotate: i32
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Eq, Show)
+pub struct VecInspect {
+    pub format: VecFormat
+    pub version: str
+    pub page_count: u32
+    pub encrypted: bool
+    pub password_required: bool
+    pub encrypt_revision: u8
+    pub permissions: PdfPermissions
+    pub repaired: bool
+    pub route: PdfOpenRoute
+    pub has_private_stream: bool
+    pub has_pdf_content: bool
+    pub pages: Vec<PageBoxSummary>
+    pub spot_inks: Vec<str>
+    pub estimated_mem_bytes: u64
+    pub suggest_desktop: bool
+    pub issues: Vec<doc.ImportIssue>
+}
+
+pub struct VecImportResult {
+    pub doc: doc.Doc
+    pub assets: Vec<codec.ImportedAsset>
+    pub fonts: Vec<ImportedFont>
+    pub icc_profiles: Vec<codec.ImportedAsset>
+    pub report: doc.ImportReport
+    pub issues: Vec<doc.ImportIssue>
+    pub node_count: u32
+    pub page_count: u32
+    pub peak_bytes: u64
+    pub repaired: bool
+    pub route: PdfOpenRoute
+    pub auth_role: PdfAuthRole
+    pub suggest_desktop: bool
+}
+
+/// Parses a 1-based page-range spec such as `"1-3, 5, 8-10"` into 0-based
+/// page indices (bounded by `max_pages`). Empty spec selects `0..page_count`.
+pub fn parse_page_spec(spec: str, page_count: u32, max_pages: u32) -> Result<Vec<u32>, FormatError> {
+    let trimmed = std.text.trim(spec)
+    let out: Vec<u32> = []
+    if trimmed.is_empty() {
+        if page_count > max_pages {
+            return .Err(.LimitExceeded {
+                limit: "max_pages_import",
+                observed: page_count.to_u64(),
+                max: max_pages.to_u64(),
+                suggest_desktop: true,
+            })
+        }
+        for i in 0u32..page_count { out.push(i) }
+        return .Ok(move out)
+    }
+    let n = trimmed.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (trimmed.byte(i) == 0x20u8 || trimmed.byte(i) == 0x2Cu8 || trimmed.byte(i) == 0x09u8) { i += 1u64 }
+        if i >= n { break }
+        let a = 0u64
+        let ad = 0u64
+        while i < n && trimmed.byte(i) >= 0x30u8 && trimmed.byte(i) <= 0x39u8 {
+            if ad < 10u64 { a = a * 10u64 + (trimmed.byte(i) - 0x30u8).to_u64() }
+            ad += 1u64; i += 1u64
+        }
+        if ad == 0u64 { return .Err(.Malformed { at: i, msg: "invalid page range specification" }) }
+        while i < n && trimmed.byte(i) == 0x20u8 { i += 1u64 }
+        let b = a
+        if i < n && trimmed.byte(i) == 0x2Du8 {
+            i += 1u64
+            while i < n && trimmed.byte(i) == 0x20u8 { i += 1u64 }
+            b = 0u64
+            let bd = 0u64
+            while i < n && trimmed.byte(i) >= 0x30u8 && trimmed.byte(i) <= 0x39u8 {
+                if bd < 10u64 { b = b * 10u64 + (trimmed.byte(i) - 0x30u8).to_u64() }
+                bd += 1u64; i += 1u64
+            }
+            if bd == 0u64 { b = page_count.to_u64() }
+        }
+        if a == 0u64 || b < a || a > page_count.to_u64() {
+            return .Err(.Malformed { at: i, msg: "page range out of bounds" })
+        }
+        let end = if b > page_count.to_u64() { page_count.to_u64() } else { b }
+        for p in a..=end {
+            if out.len() >= max_pages.to_u64() {
+                return .Err(.LimitExceeded {
+                    limit: "max_pages_import",
+                    observed: out.len() + 1u64,
+                    max: max_pages.to_u64(),
+                    suggest_desktop: true,
+                })
+            }
+            out.push((p - 1u64).to_u32())
+        }
+    }
+    .Ok(move out)
+}
+
+@inline
+priv fn norm_rotate(r: i64) -> i32 {
+    let m = r % 360i64
+    let p = if m < 0i64 { m + 360i64 } else { m }
+    if p == 90i64 { 90i32 } else if p == 180i64 { 180i32 } else if p == 270i64 { 270i32 } else { 0i32 }
+}
+
+@inline
+priv fn clamp_box_to_media(r: geom.Rect, media: geom.Rect) -> geom.Rect {
+    let inter = r.intersect(media)
+    if inter.w <= 0.0 || inter.h <= 0.0 { media } else { inter }
+}
+
+/// Resolves a PDF rectangle entry whose array and/or 4 numeric elements may be
+/// indirect references (ISO 32000-1 §7.9.5).
+priv fn resolve_page_rect(
+    mut pdf: OwnedPdf,
+    o: PdfObj,
+    key: str,
+) -> Result<Option<geom.Rect>, FormatError> needs { worker_proto.ByteStore } {
+    let .Some(ao) = pdf.resolve_key(o, o.root, key)? else { return .Ok(.None) }
+    if ao.rect_val(ao.root) is .Some(r) { return .Ok(.Some(r)) }
+    if ao.array_len(ao.root) < 4u64 { return .Ok(.None) }
+    let vals: [f64; 4] = [0.0; 4]
+    for i in 0u64..4u64 {
+        let .Some(ei) = ao.array_at(ao.root, i) else { return .Ok(.None) }
+        if ao.num_val(ei) is .Some(v) {
+            vals[i] = pdf_safe_coord(v)
+        } else {
+            let eo = pdf.resolve(ao, ei)?
+            let .Some(v) = eo.num_val(eo.root) else { return .Ok(.None) }
+            vals[i] = pdf_safe_coord(v)
+        }
+    }
+    let lx = if vals[0u64] < vals[2u64] { vals[0u64] } else { vals[2u64] }
+    let rx = if vals[0u64] < vals[2u64] { vals[2u64] } else { vals[0u64] }
+    let ly = if vals[1u64] < vals[3u64] { vals[1u64] } else { vals[3u64] }
+    let ry = if vals[1u64] < vals[3u64] { vals[3u64] } else { vals[1u64] }
+    .Ok(.Some(geom.Rect.new(lx, ly, rx - lx, ry - ly)))
+}
+
+@derive(Copy, Eq, Show)
+priv enum PageResRef {
+    None
+    Indirect(PdfRef)
+    Inline(u32)
+}
+
+priv struct InheritedPageAttrs {
+    priv media: Option<geom.Rect>
+    priv crop: Option<geom.Rect>
+    priv rotate: i32
+    priv res: PageResRef
+}
+
+priv struct CollectedPage {
+    priv obj: PdfObj
+    priv boxes: doc.PageBoxes
+    priv rotate: i32
+    priv res: PageResRef
+    priv has_contents: bool
+    priv has_piece_info: bool
+}
+
+priv struct CollectedPages {
+    priv pages: Vec<CollectedPage>
+    priv inline_res: Vec<PdfObj>
+}
+
+priv enum PageWalkNode {
+    Obj(PdfObj)
+    Ref(PdfRef)
+}
+
+priv struct PageWalkItem {
+    priv node: PageWalkNode
+    priv obj_num: u32
+    priv depth: u32
+    priv attrs: InheritedPageAttrs
+}
+
+priv fn pdf_max_page_tree_nodes(limits: ImportLimits) -> u64 {
+    let cap = if limits.is_desktop { 4_000_000u64 } else { 1_000_000u64 }
+    let scaled = std.u64.saturating_mul(limits.max_objects.to_u64(), 64u64)
+    if scaled < cap { scaled } else { cap }
+}
+
+priv fn pdf_max_res_clone_nodes(limits: ImportLimits) -> u64 {
+    let cap = if limits.is_desktop { 16_000_000u64 } else { 4_000_000u64 }
+    let scaled = std.u64.saturating_mul(limits.max_objects.to_u64(), 256u64)
+    if scaled < cap { scaled } else { cap }
+}
+
+/// Resolves a page's deferred `/Resources` handle on demand, bounding total
+/// cloned/loaded resource-tree nodes across an import.
+priv fn resolve_page_resources(
+    mut pdf: OwnedPdf,
+    rr: PageResRef,
+    inline_res: [PdfObj],
+    mut cloned_nodes: u64,
+) -> Result<PdfObj, FormatError> needs { worker_proto.ByteStore } {
+    let max_n = pdf_max_res_clone_nodes(pdf.limits)
+    match rr {
+        .None => .Ok(PdfObj.empty_dict()),
+        .Indirect(r) => {
+            let wrap = PdfObj { nodes: [.Ref(r)], root: 0u32 }
+            let ro = pdf.resolve(wrap, 0u32)?
+            if ro.is_null(ro.root) { return .Ok(PdfObj.empty_dict()) }
+            let next = std.u64.saturating_add(cloned_nodes, ro.nodes.len())
+            if next > max_n {
+                return .Err(.LimitExceeded { limit: "max_pdf_resource_nodes", observed: next, max: max_n, suggest_desktop: !pdf.limits.is_desktop })
+            }
+            cloned_nodes = next
+            .Ok(move ro)
+        }
+        .Inline(idx) => {
+            let i = idx.to_u64()
+            if i >= inline_res.len() { return .Ok(PdfObj.empty_dict()) }
+            let next = std.u64.saturating_add(cloned_nodes, inline_res[i].nodes.len())
+            if next > max_n {
+                return .Err(.LimitExceeded { limit: "max_pdf_resource_nodes", observed: next, max: max_n, suggest_desktop: !pdf.limits.is_desktop })
+            }
+            cloned_nodes = next
+            .Ok(inline_res[i].clone())
+        }
+    }
+}
+
+/// Checks a `/Parent` chain for cycles (bounded, iterative) and emits a warning
+/// if a cycle is present without ever looping.
+priv fn check_parent_cycle(
+    mut pdf: OwnedPdf,
+    start_obj: PdfObj,
+    start_num: u32,
+    mut report: codec.ImportReportBuilder,
+) needs { worker_proto.ByteStore } {
+    if start_num == 0u32 { return }
+    let seen: Vec<u32> = [start_num]
+    let cur = start_obj.get_ref(start_obj.root, "Parent")
+    let steps = 0u32
+    while cur is .Some(pr) && steps < pdf.limits.max_nest_depth {
+        steps += 1u32
+        for i in 0u64..seen.len() {
+            if seen[i] == pr.num {
+                report.push_code(.Warning, "pdf.parent_cycle")
+                return
+            }
+        }
+        seen.push(pr.num)
+        let .Ok(po) = pdf.get_obj(pr) else { return }
+        cur = po.get_ref(po.root, "Parent")
+    }
+}
+
+/// Strictly iterative `/Pages` tree traversal with cyclic `/Pages` and cyclic
+/// `/Parent` guards (ISO 32000-1 §7.7.3).
+priv fn collect_pdf_pages(
+    mut pdf: OwnedPdf,
+    catalog: PdfObj,
+    mut report: codec.ImportReportBuilder,
+    keep_objs: bool,
+) -> Result<CollectedPages, FormatError> needs { worker_proto.ByteStore } {
+    let pages: Vec<CollectedPage> = []
+    let inline_res: Vec<PdfObj> = []
+    let .Some(pi) = catalog.get(catalog.root, "Pages") else {
+        return .Ok(CollectedPages { pages, inline_res })
+    }
+    let (root_p, root_ref) = pdf.resolve_with_ref(catalog, pi)?
+    let root_num = match root_ref { .Some(r) => r.num, .None => 0u32 }
+    let visited: Map<u32, bool> = Map.new()
+    let stack: Vec<PageWalkItem> = [PageWalkItem {
+        node: .Obj(move root_p),
+        obj_num: root_num,
+        depth: 0u32,
+        attrs: InheritedPageAttrs { media: .None, crop: .None, rotate: 0i32, res: .None },
+    }]
+    let max_pages = pdf.limits.max_pages_inspect.to_u64()
+    let max_walk = std.u64.saturating_add(std.u64.saturating_mul(max_pages, 2u64), 1024u64)
+    let max_tree_nodes = pdf_max_page_tree_nodes(pdf.limits)
+    let max_depth = pdf.limits.max_nest_depth
+    let checked_parents = 0u32
+    let walked = 0u64
+    let scanned_kids = 0u64
+    let retained_nodes = 0u64
+
+    while !stack.is_empty() {
+        let .Some(item) = stack.try_pop() else { break }
+        walked += 1u64
+        if walked > max_walk {
+            return .Err(.LimitExceeded { limit: "max_pages_inspect", observed: walked, max: max_pages, suggest_desktop: false })
+        }
+        let depth = item.depth
+        let attrs = item.attrs
+        let item_num = item.obj_num
+        if depth > max_depth {
+            report.push_code(.Warning, codec.IMP_SOURCE_DEPTH_LIMIT)
+            continue
+        }
+        let (o, onum): (PdfObj, u32) = match item.node {
+            .Obj(obj) => (obj, item_num),
+            .Ref(r) => {
+                if visited.contains(r.num) {
+                    report.push_code(.Warning, "pdf.pages_cycle")
+                    continue
+                }
+                let wrap = PdfObj { nodes: [.Ref(r)], root: 0u32 }
+                let (ro, rref) = pdf.resolve_with_ref(wrap, 0u32)?
+                let rn = match rref { .Some(rr) => rr.num, .None => r.num }
+                (ro, rn)
+            }
+        }
+        if onum != 0u32 {
+            if visited.contains(onum) {
+                report.push_code(.Warning, "pdf.pages_cycle")
+                continue
+            }
+            visited.insert(onum, true)
+        }
+        if resolve_page_rect(mut pdf, o, "MediaBox")? is .Some(r) {
+            attrs.media = .Some(r)
+        }
+        if resolve_page_rect(mut pdf, o, "CropBox")? is .Some(r) {
+            attrs.crop = .Some(r)
+        }
+        if o.get_int(o.root, "Rotate") is .Some(rv) {
+            attrs.rotate = norm_rotate(rv)
+        } else if pdf.resolve_key(o, o.root, "Rotate")? is .Some(rvo) {
+            if rvo.int_val(rvo.root) is .Some(rv) { attrs.rotate = norm_rotate(rv) }
+        }
+        if keep_objs {
+            if o.get(o.root, "Resources") is .Some(ri) && !o.is_null(ri) {
+                if o.ref_val(ri) is .Some(rr) {
+                    attrs.res = .Indirect(rr)
+                } else {
+                    let ext = o.extract(ri)
+                    let next_n = std.u64.saturating_add(retained_nodes, ext.nodes.len())
+                    if next_n > max_tree_nodes {
+                        return .Err(.LimitExceeded { limit: "max_pdf_resource_nodes", observed: next_n, max: max_tree_nodes, suggest_desktop: !pdf.limits.is_desktop })
+                    }
+                    retained_nodes = next_n
+                    let ridx = inline_res.len().to_u32()
+                    inline_res.push(move ext)
+                    attrs.res = .Inline(ridx)
+                }
+            }
+        }
+        if checked_parents < 64u32 && onum != 0u32 && o.has_key(o.root, "Parent") {
+            checked_parents += 1u32
+            check_parent_cycle(mut pdf, o, onum, mut report)
+        }
+
+        let ty = match o.get_name(o.root, "Type") { .Some(s) => s, .None => "" }
+        let has_kids = o.has_key(o.root, "Kids")
+        if ty == "Pages" || (ty.is_empty() && has_kids) {
+            if pdf.resolve_key(o, o.root, "Kids")? is .Some(ka) {
+                let klen = ka.array_len(ka.root)
+                scanned_kids = std.u64.saturating_add(scanned_kids, klen)
+                if scanned_kids > max_walk {
+                    return .Err(.LimitExceeded { limit: "max_pages_inspect", observed: scanned_kids, max: max_pages, suggest_desktop: false })
+                }
+                // Push in reverse so leftmost child is visited first (in-order).
+                let k = klen
+                while k > 0u64 {
+                    k -= 1u64
+                    if stack.len() > max_walk {
+                        return .Err(.LimitExceeded { limit: "max_pages_inspect", observed: stack.len(), max: max_pages, suggest_desktop: false })
+                    }
+                    let .Some(ci) = ka.array_at(ka.root, k) else { continue }
+                    let child_attrs = InheritedPageAttrs {
+                        media: attrs.media,
+                        crop: attrs.crop,
+                        rotate: attrs.rotate,
+                        res: attrs.res,
+                    }
+                    if ka.ref_val(ci) is .Some(kr) {
+                        if visited.contains(kr.num) {
+                            report.push_code(.Warning, "pdf.pages_cycle")
+                            continue
+                        }
+                        stack.push(PageWalkItem {
+                            node: .Ref(kr),
+                            obj_num: kr.num,
+                            depth: depth + 1u32,
+                            attrs: child_attrs,
+                        })
+                    } else {
+                        let ko = ka.extract(ci)
+                        let next_n = std.u64.saturating_add(retained_nodes, ko.nodes.len())
+                        if next_n > max_tree_nodes {
+                            return .Err(.LimitExceeded { limit: "max_pdf_resource_nodes", observed: next_n, max: max_tree_nodes, suggest_desktop: !pdf.limits.is_desktop })
+                        }
+                        retained_nodes = next_n
+                        stack.push(PageWalkItem {
+                            node: .Obj(move ko),
+                            obj_num: 0u32,
+                            depth: depth + 1u32,
+                            attrs: child_attrs,
+                        })
+                    }
+                }
+            }
+        } else if ty == "Page" || (!has_kids && (attrs.media is .Some(_) || o.has_key(o.root, "Contents"))) {
+            if pages.len() >= max_pages {
+                return .Err(.LimitExceeded { limit: "max_pages_inspect", observed: pages.len() + 1u64, max: max_pages, suggest_desktop: false })
+            }
+            let media = match attrs.media {
+                .Some(m) => if m.w > 0.0 && m.h > 0.0 { m } else { geom.Rect.new(0.0, 0.0, 612.0, 792.0) },
+                .None => geom.Rect.new(0.0, 0.0, 612.0, 792.0),
+            }
+            let crop = match attrs.crop { .Some(c) => clamp_box_to_media(c, media), .None => media }
+            let bleed: Option<geom.Rect> = match resolve_page_rect(mut pdf, o, "BleedBox")? {
+                .Some(r) => .Some(clamp_box_to_media(r, media)),
+                .None => .None,
+            }
+            let trim: Option<geom.Rect> = match resolve_page_rect(mut pdf, o, "TrimBox")? {
+                .Some(r) => .Some(clamp_box_to_media(r, media)),
+                .None => .None,
+            }
+            let art: Option<geom.Rect> = match resolve_page_rect(mut pdf, o, "ArtBox")? {
+                .Some(r) => .Some(clamp_box_to_media(r, media)),
+                .None => .None,
+            }
+            let uu_raw = match o.get_num(o.root, "UserUnit") {
+                .Some(v) => v,
+                .None => match pdf.resolve_key(o, o.root, "UserUnit")? {
+                    .Some(uuo) => match uuo.num_val(uuo.root) { .Some(v) => v, .None => 1.0 },
+                    .None => 1.0,
+                },
+            }
+            let user_unit = if uu_raw > 0.0 && std.f64.is_finite(uu_raw) {
+                geom.clamp_f64(uu_raw, 1.0e-4, PDF_MAX_USER_UNIT)
+            } else { 1.0 }
+            let boxes = doc.PageBoxes {
+                media,
+                crop: .Some(crop),
+                bleed,
+                trim,
+                art,
+                unit: .Pt,
+                user_unit,
+            }
+            let has_contents = o.has_key(o.root, "Contents")
+            let has_piece_info = has_piece_info_private(o)
+            let stored_obj = if keep_objs {
+                if onum != 0u32 {
+                    let next_n = std.u64.saturating_add(retained_nodes, o.nodes.len())
+                    if next_n > max_tree_nodes {
+                        return .Err(.LimitExceeded { limit: "max_pdf_resource_nodes", observed: next_n, max: max_tree_nodes, suggest_desktop: !pdf.limits.is_desktop })
+                    }
+                    retained_nodes = next_n
+                }
+                move o
+            } else {
+                PdfObj.empty_dict()
+            }
+            pages.push(CollectedPage { obj: move stored_obj, boxes, rotate: attrs.rotate, res: attrs.res, has_contents, has_piece_info })
+        }
+    }
+    .Ok(CollectedPages { pages: move pages, inline_res: move inline_res })
+}
+
+/// Scans a dictionary (Catalog, Page, Action, or Annotation) for dangerous/active
+/// PDF features and emits code-only `ImportIssue`s while strictly ignoring them.
+priv fn scan_blocked_action_dict(obj: PdfObj, idx: u32, mut report: codec.ImportReportBuilder) {
+    if obj.has_key(idx, "JS") || obj.has_key(idx, "JavaScript") {
+        report.push_block(.Skipped, codec.IMP_SECURITY_SCRIPT_BLOCKED, "JavaScript")
+    }
+    if obj.has_key(idx, "OpenAction") {
+        report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, "OpenAction")
+    }
+    if obj.has_key(idx, "AA") {
+        report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, "AA")
+    }
+    if obj.has_key(idx, "Launch") {
+        report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, "Launch")
+    }
+    if obj.has_key(idx, "RichMedia") {
+        report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, "RichMedia")
+    }
+    if obj.has_key(idx, "EmbeddedFiles") {
+        report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, "EmbeddedFiles")
+    }
+    if obj.has_key(idx, "URI") {
+        report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, "URI")
+    }
+    if obj.get_name(idx, "S") is .Some(s) {
+        if s == "JavaScript" {
+            report.push_block(.Skipped, codec.IMP_SECURITY_SCRIPT_BLOCKED, "JavaScript")
+        } else if s == "Launch" || s == "URI" || s == "GoToR" || s == "GoToE"
+            || s == "SubmitForm" || s == "ImportData" || s == "Sound"
+            || s == "Movie" || s == "Rendition" || s == "RichMediaExecute" {
+            report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, s)
+        }
+    }
+    if obj.get_name(idx, "Subtype") is .Some(st) {
+        if st == "RichMedia" || st == "3D" || st == "FileAttachment" || st == "Movie" || st == "Sound" || st == "Screen" {
+            report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, st)
+        }
+    }
+}
+
+priv fn scan_catalog_security(mut pdf: OwnedPdf, catalog: PdfObj, mut report: codec.ImportReportBuilder) needs { worker_proto.ByteStore } {
+    scan_blocked_action_dict(catalog, catalog.root, mut report)
+    if pdf.resolve_key(catalog, catalog.root, "OpenAction") is .Ok(.Some(oa)) {
+        scan_blocked_action_dict(oa, oa.root, mut report)
+    }
+    if pdf.resolve_key(catalog, catalog.root, "Names") is .Ok(.Some(nm)) {
+        if nm.has_key(nm.root, "JavaScript") {
+            report.push_block(.Skipped, codec.IMP_SECURITY_SCRIPT_BLOCKED, "JavaScript")
+        }
+        if nm.has_key(nm.root, "EmbeddedFiles") {
+            report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, "EmbeddedFiles")
+        }
+    }
+    if catalog.has_key(catalog.root, "Collection") {
+        report.push_block(.Skipped, codec.IMP_PDF_ACTION_BLOCKED, "EmbeddedFiles")
+    }
+}
+
+priv fn scan_page_security(mut pdf: OwnedPdf, page_obj: PdfObj, mut report: codec.ImportReportBuilder) needs { worker_proto.ByteStore } {
+    scan_blocked_action_dict(page_obj, page_obj.root, mut report)
+    if pdf.resolve_key(page_obj, page_obj.root, "Annots") is .Ok(.Some(aa)) && aa.is_array(aa.root) {
+        let n = aa.array_len(aa.root)
+        let cap = if n > PDF_MAX_ANNOTS_SCAN { PDF_MAX_ANNOTS_SCAN } else { n }
+        for i in 0u64..cap {
+            let .Some(ci) = aa.array_at(aa.root, i) else { continue }
+            let .Ok(an) = pdf.resolve(aa, ci) else { continue }
+            scan_blocked_action_dict(an, an.root, mut report)
+            if pdf.resolve_key(an, an.root, "A") is .Ok(.Some(act)) {
+                scan_blocked_action_dict(act, act.root, mut report)
+            }
+        }
+    }
+}
+
+priv fn pick_page_box(boxes: doc.PageBoxes, kind: PageBoxKind) -> geom.Rect {
+    let crop = match boxes.crop { .Some(c) => c, .None => boxes.media }
+    match kind {
+        .Media => boxes.media,
+        .Crop => crop,
+        .Bleed => match boxes.bleed { .Some(b) => b, .None => crop },
+        .Trim => match boxes.trim { .Some(t) => t, .None => crop },
+        .Art => match boxes.art { .Some(a) => a, .None => crop },
+    }
+}
+
+priv fn unit_scale_and_doc_unit(policy: UnitPolicy, custom: f64) -> (f64, doc.DocUnit) {
+    match policy {
+        .KeepPoints => (1.0, .Pt),
+        .CssPixels96 => (96.0 / 72.0, .Px),
+        .Millimeters => (25.4 / 72.0, .Mm),
+        .Custom => {
+            let s = if std.f64.is_finite(custom) && custom > 1.0e-6 { geom.clamp_f64(custom, 1.0e-6, 10_000.0) } else { 1.0 }
+            (s, .Pt)
+        }
+    }
+}
+
+/// Computes `(frame_w, frame_h, page_to_bleed)` mapping PDF Y-up user space
+/// inside `b` (rotated clockwise by `rotate` ∈ `{0, 90, 180, 270}`) into
+/// Bleed's Y-down `[0, 0, frame_w, frame_h]`.
+pub fn compute_page_transform(b: geom.Rect, rotate: i32, scale: f64) -> (f64, f64, geom.Affine) {
+    let bw = geom.max_f64(b.w, 1.0)
+    let bh = geom.max_f64(b.h, 1.0)
+    let x0 = b.x; let y0 = b.y
+    let x1 = b.x + bw; let y1 = b.y + bh
+    // Step 1: map (x, y) in Y-up [x0..x1, y0..y1] to rotated Y-down [0..rw, 0..rh].
+    let (rw, rh, m) = if rotate == 90i32 {
+        // 90° CW: top-left of displayed page is (x0, y0) -> (0, 0); +y goes right, +x goes down.
+        (bh, bw, geom.Affine { a: 0.0, b: 1.0, c: 1.0, d: 0.0, tx: -y0, ty: -x0 })
+    } else if rotate == 180i32 {
+        (bw, bh, geom.Affine { a: -1.0, b: 0.0, c: 0.0, d: 1.0, tx: x1, ty: -y0 })
+    } else if rotate == 270i32 {
+        (bh, bw, geom.Affine { a: 0.0, b: -1.0, c: -1.0, d: 0.0, tx: y1, ty: x1 })
+    } else {
+        (bw, bh, geom.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: -x0, ty: y1 })
+    }
+    let xf = pdf_safe_affine(geom.Affine.scale(scale, scale).mul(m))
+    (rw * scale, rh * scale, xf)
+}
+
+priv fn read_page_contents(mut pdf: OwnedPdf, page_obj: PdfObj) -> Result<Vec<u8>, FormatError> needs { worker_proto.ByteStore } {
+    let .Some(co) = pdf.resolve_key(page_obj, page_obj.root, "Contents")? else { return .Ok([]) }
+    if co.is_stream(co.root) {
+        return pdf.read_stream_bytes(co, co.root)
+    }
+    if co.is_array(co.root) {
+        let n = co.array_len(co.root)
+        if n > PDF_MAX_CONTENT_STREAMS {
+            return .Err(.LimitExceeded { limit: "max_content_streams", observed: n, max: PDF_MAX_CONTENT_STREAMS, suggest_desktop: false })
+        }
+        let out: Vec<u8> = []
+        for i in 0u64..n {
+            let .Some(ci) = co.array_at(co.root, i) else { continue }
+            let so = pdf.resolve(co, ci)?
+            if so.is_stream(so.root) {
+                let chunk = pdf.read_stream_bytes(so, so.root)?
+                if out.len() + chunk.len() + 1u64 > pdf.limits.max_stream_decode {
+                    return .Err(.LimitExceeded {
+                        limit: "max_stream_decode",
+                        observed: out.len() + chunk.len() + 1u64,
+                        max: pdf.limits.max_stream_decode,
+                        suggest_desktop: !pdf.limits.is_desktop,
+                    })
+                }
+                if !out.is_empty() { out.push(0x0Au8) } // ISO 32000-1 §7.8.2 separator
+                vf_push_bytes(mut out, chunk.view_of())
+            }
+        }
+        return .Ok(move out)
+    }
+    .Ok([])
+}
+
+priv fn has_piece_info_private(catalog: PdfObj) -> bool {
+    catalog.has_key(catalog.root, "PieceInfo")
+}
+
+/// Inspects a PDF in `worker_proto.ByteStore` without running the content VM.
+pub fn inspect_pdf_store(
+    file_id: u32,
+    limits: ImportLimits,
+    mut cred: PdfCredential,
+    mut vault: SecretVault,
+) -> Result<VecInspect, FormatError> needs { worker_proto.ByteStore } {
+    let pdf = OwnedPdf.open(file_id, limits, mut cred, mut vault, .Inspect)?
+    defer pdf.wipe()
+    let report = codec.ImportReportBuilder.new("pdf", "", pdf.file_len)
+    for i in 0u64..pdf.issues.len() { report.push(pdf.issues[i]) }
+
+    let suggest = !limits.is_desktop && pdf.file_len > 104_857_600u64
+    if pdf.password_required {
+        report.push_code(.Warning, codec.IMP_PDF_PASSWORD_REQUIRED)
+        let rep = report.finish()
+        return .Ok(VecInspect {
+            format: .Pdf,
+            version: pdf.version.clone(),
+            page_count: 0u32,
+            encrypted: true,
+            password_required: true,
+            encrypt_revision: pdf.encrypt_revision,
+            permissions: pdf.perms,
+            repaired: pdf.repaired,
+            route: pdf.route,
+            has_private_stream: false,
+            has_pdf_content: false,
+            pages: [],
+            spot_inks: [],
+            estimated_mem_bytes: std.u64.saturating_mul(pdf.file_len, 3u64),
+            suggest_desktop: suggest,
+            issues: rep.issues,
+        })
+    }
+
+    let .Some(rref) = pdf.root_ref else {
+        return .Err(.Malformed { at: 0u64, msg: "PDF missing /Root catalog" })
+    }
+    let catalog = pdf.get_obj(rref)?
+    scan_catalog_security(mut pdf, catalog, mut report)
+    let has_priv = has_piece_info_private(catalog)
+    let collected_tree = collect_pdf_pages(mut pdf, catalog, mut report, false)?
+    let collected = collected_tree.pages
+    let summaries: Vec<PageBoxSummary> = Vec.with_capacity(collected.len())
+    let has_content = false
+    for i in 0u64..collected.len() {
+        let cp = collected[i]
+        if cp.has_contents { has_content = true }
+        if !has_priv && cp.has_piece_info { has_priv = true }
+        let b = pick_page_box(cp.boxes, .Crop)
+        let (w, h, _) = compute_page_transform(b, cp.rotate, cp.boxes.user_unit)
+        summaries.push(PageBoxSummary {
+            page_number: (i + 1u64).to_u32(),
+            boxes: cp.boxes,
+            rotate: cp.rotate,
+            width: w,
+            height: h,
+        })
+    }
+    let pcnt = summaries.len().to_u32()
+    let est = std.u64.saturating_add(std.u64.saturating_mul(pdf.file_len, 3u64), pdf.total_decoded)
+    let rep = report.finish()
+    .Ok(VecInspect {
+        format: .Pdf,
+        version: pdf.version.clone(),
+        page_count: pcnt,
+        encrypted: pdf.encrypted,
+        password_required: false,
+        encrypt_revision: pdf.encrypt_revision,
+        permissions: pdf.perms,
+        repaired: pdf.repaired,
+        route: pdf.route,
+        has_private_stream: has_priv,
+        has_pdf_content: has_content,
+        pages: move summaries,
+        spot_inks: [],
+        estimated_mem_bytes: est,
+        suggest_desktop: suggest || (!limits.is_desktop && (pcnt > 50u32 || est > 805_306_368u64)),
+        issues: rep.issues,
+    })
+}
+
+/// Imports a PDF from `worker_proto.ByteStore` into a `doc.Doc`.
+pub fn import_pdf_store(
+    file_id: u32,
+    options: PdfImportOptions,
+    mut cred: PdfCredential,
+    mut vault: SecretVault,
+) -> Result<VecImportResult, FormatError> needs { worker_proto.ByteStore } {
+    let opts = options
+    if cred is .None {
+        if opts.secret_id is .Some(sid) {
+            cred = .SecretId(sid)
+        }
+    }
+    let pdf = OwnedPdf.open(file_id, opts.limits, mut cred, mut vault, .Import)?
+    defer pdf.wipe()
+
+    let .Some(rref) = pdf.root_ref else {
+        return .Err(.Malformed { at: 0u64, msg: "PDF missing /Root catalog" })
+    }
+    let catalog = pdf.get_obj(rref)?
+    let ocgs = parse_ocg_table(mut pdf, catalog)?
+    let d = doc.Doc.empty("pdf-import", opts.doc_name, opts.peer_id)
+    let ctx = PdfImportCtx.new(
+        move d, move ocgs, opts.source_name, pdf.file_len,
+        opts.limits, opts.text_mode, opts.skip_invisible_text,
+    )
+    scan_catalog_security(mut pdf, catalog, mut ctx.report)
+
+    let (u_scale, doc_unit) = unit_scale_and_doc_unit(opts.units, opts.custom_scale)
+    ctx.doc_ext.setup.unit = doc_unit
+
+    // Optional /OutputIntents metadata (first entry).
+    if pdf.resolve_key(catalog, catalog.root, "OutputIntents") is .Ok(.Some(oia)) && oia.array_len(oia.root) > 0u64 {
+        if oia.array_at(oia.root, 0u64) is .Some(i0) {
+            if pdf.resolve(oia, i0) is .Ok(oi) {
+                let sub = match oi.get_name(oi.root, "S") { .Some(s) => s, .None => "GTS_PDFX" }
+                let cid = match oi.get_bytes(oi.root, "OutputConditionIdentifier") { .Some(b) => pdf_decode_text_string(b.view_of()), .None => "" }
+                let cond = match oi.get_bytes(oi.root, "OutputCondition") { .Some(b) => pdf_decode_text_string(b.view_of()), .None => "" }
+                let reg = match oi.get_bytes(oi.root, "RegistryName") { .Some(b) => pdf_decode_text_string(b.view_of()), .None => "" }
+                let info = match oi.get_bytes(oi.root, "Info") { .Some(b) => pdf_decode_text_string(b.view_of()), .None => "" }
+                ctx.doc_ext.setup.output_intent = .Some(doc.OutputIntent {
+                    subtype: sub, condition_id: cid, condition: cond, registry_name: reg, info,
+                })
+            }
+        }
+    }
+
+    let collected_tree = collect_pdf_pages(mut pdf, catalog, mut ctx.report, true)?
+    let all_pages = collected_tree.pages
+    let inline_res = collected_tree.inline_res
+    let cloned_res_nodes = 0u64
+    let total_pages = all_pages.len().to_u32()
+    let selected: Vec<u32> = if opts.layout is .Single && opts.pages.is_empty() {
+        let sv: Vec<u32> = []
+        if total_pages > 0u32 { sv.push(0u32) }
+        sv
+    } else {
+        match parse_page_spec(opts.pages, total_pages, opts.limits.max_pages_import) {
+            .Ok(v) => v,
+            .Err(.LimitExceeded { limit, observed, max, .. }) => {
+                return .Err(.LimitExceeded { limit, observed, max, suggest_desktop: !opts.limits.is_desktop })
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    let shared_page_id = if !(opts.layout is .Pages) || selected.is_empty() {
+        ctx.doc.add_page("Page 1")
+    } else {
+        geom.NodeId.none()
+    }
+
+    let sel_n = selected.len()
+    let cols = if sel_n <= 1u64 { 1u64 } else {
+        let sq = std.f64.ceil(std.f64.sqrt(sel_n.to_f64())).to_u64()
+        if sq == 0u64 { 1u64 } else { sq }
+    }
+    let grid_x: f64 = 0.0
+    let grid_y: f64 = 0.0
+    let row_max_h: f64 = 0.0
+
+    for si in 0u64..sel_n {
+        let pidx = selected[si].to_u64()
+        if pidx >= all_pages.len() { continue }
+        let cp = all_pages[pidx]
+        scan_page_security(mut pdf, cp.obj, mut ctx.report)
+
+        let chosen = pick_page_box(cp.boxes, opts.box_kind)
+        let eff_scale = u_scale * cp.boxes.user_unit
+        let (fw, fh, page_xf) = compute_page_transform(chosen, cp.rotate, eff_scale)
+
+        let pname = std.text.with_capacity(16u64)
+        std.text.push(mut pname, "Page ")
+        std.text.push_u64(mut pname, pidx + 1u64)
+
+        let (host_page, fx, fy): (geom.NodeId, f64, f64) = if opts.layout is .Pages {
+            (ctx.doc.add_page(pname.clone()), 0.0, 0.0)
+        } else {
+            if si > 0u64 && si % cols == 0u64 {
+                grid_x = 0.0
+                grid_y = grid_y + row_max_h + PDF_FRAME_GRID_GAP
+                row_max_h = 0.0
+            }
+            let px = grid_x; let py = grid_y
+            grid_x = grid_x + fw + PDF_FRAME_GRID_GAP
+            if fh > row_max_h { row_max_h = fh }
+            (shared_page_id, px, py)
+        }
+
+        let pb = cp.boxes
+        pb.unit = doc_unit
+        let fid = ctx.doc.alloc_id()
+        let frame_node = doc.Node {
+            id: fid,
+            kind: .Frame,
+            name: pname,
+            x: fx,
+            y: fy,
+            w: geom.max_f64(fw, 1.0),
+            h: geom.max_f64(fh, 1.0),
+            clip_content: true,
+            blend: .Normal,
+            fills: [doc.Paint.solid(geom.Color.white())],
+            ext: .Some(std.Box.new(doc.NodeExt { page_boxes: .Some(std.Box.new(pb)) })),
+        }
+        let page_frame = ctx_add_node(mut ctx, host_page, move frame_node)?
+        let content = read_page_contents(mut pdf, cp.obj)?
+        if !content.is_empty() {
+            let pbox = geom.Rect.new(0.0, 0.0, fw, fh)
+            let page_res = resolve_page_resources(mut pdf, cp.res, inline_res.view_of(), mut cloned_res_nodes)?
+            run_pdf_page_vm(mut pdf, mut ctx, move content, move page_res, page_frame, pbox, page_xf)?
+        }
+        ctx.report.add_ok(1u32)
+    }
+
+    // Merge issues from color & font tables and any late container repairs.
+    for i in 0u64..ctx.colors.issues.len() { ctx.report.push(ctx.colors.issues[i]) }
+    for i in 0u64..ctx.fonts.issues.len() { ctx.report.push(ctx.fonts.issues[i]) }
+    for i in 0u64..pdf.issues.len() { ctx.report.push(pdf.issues[i]) }
+
+    // Populate spot inks & spot swatches in DocExt.
+    for i in 0u64..ctx.colors.spot_inks.len() {
+        let ink = ctx.colors.spot_inks[i].clone()
+        let sw_id = ctx.doc.alloc_id()
+        ctx.doc_ext.swatches.push(doc.Swatch {
+            id: sw_id,
+            name: ink.name.clone(),
+            kind: .Spot,
+            color: ink.alternate,
+            spot_ink_id: ink.id,
+        })
+        ctx.doc_ext.spot_inks.push(move ink)
+    }
+
+    let report = ctx.report.finish()
+    let issues = report.issues.clone()
+    ctx.doc_ext.import_notes = issues.clone()
+    if !ctx.doc_ext.is_default() {
+        ctx.doc.ext = .Some(std.Box.new(move ctx.doc_ext))
+    }
+    ctx.doc.recompute_all_transforms()
+
+    let peak = std.u64.saturating_add(pdf.peak_bytes, ctx.assets_bytes)
+    let suggest = !opts.limits.is_desktop && (pdf.file_len > 104_857_600u64 || sel_n > 50u64)
+    .Ok(VecImportResult {
+        doc: move ctx.doc,
+        assets: move ctx.assets,
+        fonts: move ctx.fonts.imported,
+        icc_profiles: move ctx.colors.icc_profiles,
+        report: move report,
+        issues: move issues,
+        node_count: ctx.node_count,
+        page_count: sel_n.to_u32(),
+        peak_bytes: peak,
+        repaired: pdf.repaired,
+        route: pdf.route,
+        auth_role: pdf.auth_role,
+        suggest_desktop: suggest,
+    })
+}
+
+/// Convenience wrapper: inspects an in-memory PDF byte slice.
+pub fn inspect_pdf_bytes(data: [u8], limits: ImportLimits) -> Result<VecInspect, FormatError> {
+    if data.len() > limits.max_file_bytes {
+        return .Err(.LimitExceeded {
+            limit: "max_file_bytes",
+            observed: data.len(),
+            max: limits.max_file_bytes,
+            suggest_desktop: !limits.is_desktop && data.len() <= ImportLimits.desktop().max_file_bytes,
+        })
+    }
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    if ms.put_ro(1u32, data) is .Err(e) { return .Err(.Io { at: 0u64, kind: e }) }
+    let vault = SecretVault.new()
+    defer vault.wipe()
+    let cred = PdfCredential.None
+    let out: Result<VecInspect, FormatError> = .Err(.WorkerFault { msg: "uninitialized" })
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        out = inspect_pdf_store(1u32, limits, mut cred, mut vault)
+    }
+    out
+}
+
+/// Convenience wrapper: imports an in-memory PDF byte slice with credentials.
+pub fn import_pdf_bytes_with_cred(
+    data: [u8],
+    options: PdfImportOptions,
+    mut cred: PdfCredential,
+    mut vault: SecretVault,
+) -> Result<VecImportResult, FormatError> {
+    if data.len() > options.limits.max_file_bytes {
+        cred.wipe()
+        return .Err(.LimitExceeded {
+            limit: "max_file_bytes",
+            observed: data.len(),
+            max: options.limits.max_file_bytes,
+            suggest_desktop: !options.limits.is_desktop && data.len() <= ImportLimits.desktop().max_file_bytes,
+        })
+    }
+    let ms = worker_proto.MemByteStore.new()
+    defer { let _ = ms.close() }
+    if ms.put_ro(1u32, data) is .Err(e) { cred.wipe(); return .Err(.Io { at: 0u64, kind: e }) }
+    let out: Result<VecImportResult, FormatError> = .Err(.WorkerFault { msg: "uninitialized" })
+    provide { worker_proto.MemByteStoreLayer(ms) } {
+        out = import_pdf_store(1u32, options, mut cred, mut vault)
+    }
+    out
+}
+
+/// Convenience wrapper: imports an unencrypted (or empty-user-password) PDF slice.
+pub fn import_pdf_bytes(data: [u8], options: PdfImportOptions) -> Result<VecImportResult, FormatError> {
+    let vault = SecretVault.new()
+    defer vault.wipe()
+    let cred = PdfCredential.None
+    import_pdf_bytes_with_cred(data, options, mut cred, mut vault)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests (including sparse >512 MiB ByteStore, security, crypt, fuzz)
+// ---------------------------------------------------------------------------
+
+priv struct SparsePdfData {
+    priv total_len: u64
+    priv head: Vec<u8>
+    priv tail: Vec<u8>
+}
+
+/// Read-only sparse `ByteStore` serving `head` at `0`, ASCII spaces in the
+/// middle, and `tail` at `total_len - tail.len()` (tests `> 512 MiB` in ~0 RAM).
+priv layer SparsePdfLayer(handle: u64): worker_proto.ByteStore {
+    fn size(_file_id: u32) -> Result<u64, worker_proto.IoErr> {
+        let .Some(s) = std.hot.try_box_take<SparsePdfData>(handle) else { return .Err(.BadFd) }
+        let n = s.total_len
+        let _ = std.hot.try_box_put<SparsePdfData>(handle, move s)
+        .Ok(n)
+    }
+    fn read_at(_file_id: u32, offset: u64, mut dst: [u8]) -> Result<u64, worker_proto.IoErr> {
+        let .Some(s) = std.hot.try_box_take<SparsePdfData>(handle) else { return .Err(.BadFd) }
+        if offset >= s.total_len {
+            let _ = std.hot.try_box_put<SparsePdfData>(handle, move s)
+            return .Ok(0u64)
+        }
+        let rem = s.total_len - offset
+        let take = if dst.len() < rem { dst.len() } else { rem }
+        let tail_start = s.total_len - s.tail.len()
+        for i in 0u64..take {
+            let pos = offset + i
+            dst[i] = if pos < s.head.len() {
+                s.head[pos]
+            } else if pos >= tail_start {
+                s.tail[pos - tail_start]
+            } else {
+                0x20u8
+            }
+        }
+        let _ = std.hot.try_box_put<SparsePdfData>(handle, move s)
+        .Ok(take)
+    }
+    fn write_at(_file_id: u32, _offset: u64, _src: [u8]) -> Result<u64, worker_proto.IoErr> { .Err(.Io) }
+    fn truncate(_file_id: u32, _len: u64) -> Result<(), worker_proto.IoErr> { .Err(.Io) }
+    fn flush(_file_id: u32) -> Result<(), worker_proto.IoErr> { .Ok(()) }
+    fn is_writable(_file_id: u32) -> Result<bool, worker_proto.IoErr> { .Ok(false) }
+}
+
+test "vecfmt.pdf_import boxes, rotate, cyclic /Pages+/Parent, active content ignored, >512 MiB, and fuzz" {
+    // 1. Page boxes (Media/Crop/Bleed/Trim), Rotate=90, and blocked active content.
+    let cs = "BT /F1 12 Tf 10 20 Td (Hello Bleed) Tj ET"
+    let cs_b: Vec<u8> = []
+    let h = std.text.with_capacity(64u64)
+    std.text.push(mut h, "<< /Length "); std.text.push_u64(mut h, cs.len()); std.text.push(mut h, " >>\nstream\n")
+    vf_push_str_bytes(mut cs_b, h); vf_push_str_bytes(mut cs_b, cs); vf_push_str_bytes(mut cs_b, "\nendstream")
+
+    let pdf_sec = test_build_pdf([
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /JavaScript /JS (app.alert(1)) >> /AA << /O << /S /Launch >> >> /Names << /JavaScript << >> /EmbeddedFiles << >> >> >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
+        vf_copy_bytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /CropBox [10 10 190 90] /BleedBox [5 5 195 95] /TrimBox [20 20 180 80] /Rotate 90 /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> /Annots [ << /Subtype /Link /A << /S /URI /URI (https://example.com) >> >> << /Subtype /RichMedia >> << /Subtype /Link /A << /S /Launch >> >> ] /Contents 4 0 R >>"),
+        cs_b,
+    ], 1u32, "")
+
+    let opts = PdfImportOptions { box_kind: .Trim }
+    let .Ok(res) = import_pdf_bytes(pdf_sec.view_of(), opts) else { assert false; return }
+    assert res.page_count == 1u32
+    // TrimBox is 160x60; Rotate=90 swaps to 60x160!
+    let found_frame = false
+    let found_text = false
+    for i in 0u64..res.doc.nodes.len() {
+        let n = res.doc.nodes[i]
+        if n.kind is .Frame && n.name == "Page 1" {
+            found_frame = true
+            assert geom.approx_eq(n.w, 60.0, 1.0e-5) && geom.approx_eq(n.h, 160.0, 1.0e-5)
+            assert n.ext is .Some(ne) && ne.view().page_boxes is .Some(_)
+        }
+        if n.kind is .Text {
+            if n.text is .Some(td) && td.content == "Hello Bleed" { found_text = true }
+        }
+    }
+    assert found_frame && found_text
+    // Verify code-only issues for blocked JS/OpenAction/AA/Launch/URI/RichMedia/EmbeddedFiles.
+    let saw_js = false; let saw_oa = false; let saw_launch = false; let saw_rm = false; let saw_ef = false; let saw_uri = false
+    for i in 0u64..res.issues.len() {
+        let iss = res.issues[i]
+        assert codec.is_valid_issue_code(iss.code)
+        if iss.code == codec.IMP_SECURITY_SCRIPT_BLOCKED { saw_js = true }
+        if iss.block_tag == "OpenAction" { saw_oa = true }
+        if iss.block_tag == "Launch" { saw_launch = true }
+        if iss.block_tag == "RichMedia" { saw_rm = true }
+        if iss.block_tag == "EmbeddedFiles" { saw_ef = true }
+        if iss.block_tag == "URI" { saw_uri = true }
+    }
+    assert saw_js && saw_oa && saw_launch && saw_rm && saw_ef && saw_uri
+
+    // 2. Cyclic /Pages and cyclic /Parent terminate cleanly with warnings.
+    let pdf_cyc = test_build_pdf([
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Parent 2 0 R /Count 2 /Kids [2 0 R 3 0 R] >>"),
+        vf_copy_bytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"),
+    ], 1u32, "")
+    let .Ok(rcyc) = import_pdf_bytes(pdf_cyc.view_of(), PdfImportOptions {}) else { assert false; return }
+    assert rcyc.page_count == 1u32
+    let saw_pc = false; let saw_parc = false
+    for i in 0u64..rcyc.issues.len() {
+        if rcyc.issues[i].code == "pdf.pages_cycle" { saw_pc = true }
+        if rcyc.issues[i].code == "pdf.parent_cycle" { saw_parc = true }
+    }
+    assert saw_pc && saw_parc
+
+    // 3. Encrypted R=4 end-to-end PDF import via secret_id + /P bit 4 refusal.
+    let id0: [u8] = "0123456789abcdef"
+    let iv: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    let p_no_mod = (-4i32.to_u32() & ~PDF_PERM_MODIFY).to_i32()
+    let (ed, cr) = build_standard_encrypt_r24(4u8, "usr-pw", "own-pw", p_no_mod, id0, true, .AesV2)
+    let .Ok(enc_cs) = cr.encrypt_bytes(.AesV2, 4u32, 0u16, iv, "0 0 50 50 re f") else { assert false; return }
+    cr.wipe()
+    let enc_sbody: Vec<u8> = []
+    let eh = std.text.with_capacity(64u64)
+    std.text.push(mut eh, "<< /Length "); std.text.push_u64(mut eh, enc_cs.len()); std.text.push(mut eh, " >>\nstream\n")
+    vf_push_str_bytes(mut enc_sbody, eh); vf_push_bytes(mut enc_sbody, enc_cs.view_of()); vf_push_str_bytes(mut enc_sbody, "\nendstream")
+    let ed_str = std.text.with_capacity(256u64)
+    std.text.push(mut ed_str, "<< /Filter /Standard /V 4 /R 4 /Length 128 /P ")
+    std.text.push_i64(mut ed_str, p_no_mod.to_i64())
+    std.text.push(mut ed_str, " /O <"); std.text.push(mut ed_str, pdf_hex_encode(ed.o.view_of()))
+    std.text.push(mut ed_str, "> /U <"); std.text.push(mut ed_str, pdf_hex_encode(ed.u.view_of()))
+    std.text.push(mut ed_str, "> /CF << /StdCF << /CFM /AESV2 /Length 16 >> >> /StmF /StdCF /StrF /StdCF >>")
+    let tr_extra = std.text.with_capacity(96u64)
+    std.text.push(mut tr_extra, "/Encrypt 5 0 R /ID [<")
+    std.text.push(mut tr_extra, pdf_hex_encode(id0))
+    std.text.push(mut tr_extra, "> <")
+    std.text.push(mut tr_extra, pdf_hex_encode(id0))
+    std.text.push(mut tr_extra, ">]")
+    let pdf_enc = test_build_pdf([
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
+        vf_copy_bytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>"),
+        enc_sbody,
+        vf_copy_bytes(ed_str),
+    ], 1u32, tr_extra)
+    let vault = SecretVault.new()
+    defer vault.wipe()
+    assert vault.insert(77u32, vf_copy_bytes("usr-pw"))
+    let cu = PdfCredential.None
+    assert import_pdf_bytes_with_cred(pdf_enc.view_of(), PdfImportOptions { secret_id: .Some(77u32) }, mut cu, mut vault)
+        is .Err(.PermissionDenied { missing_modify: true, .. })
+    assert vault.insert(78u32, vf_copy_bytes("own-pw"))
+    let co = PdfCredential.None
+    let .Ok(renc) = import_pdf_bytes_with_cred(pdf_enc.view_of(), PdfImportOptions { secret_id: .Some(78u32) }, mut co, mut vault) else {
+        assert false; return
+    }
+    assert renc.auth_role is .Owner && renc.node_count >= 2u32
+
+    // 4. > 512 MiB (600 MiB) sparse ByteStore routed to OwnedPdf (.OwnedLargeFile, B-M46).
+    let head: Vec<u8> = []
+    vf_push_str_bytes(mut head, "%PDF-1.7\n")
+    let o1 = head.len(); vf_push_str_bytes(mut head, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = head.len(); vf_push_str_bytes(mut head, "2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n")
+    let o3 = head.len(); vf_push_str_bytes(mut head, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n")
+    let total_len: u64 = 629_145_600u64 // 600 MiB > 512 MiB!
+    let tail_prefix: Vec<u8> = []
+    vf_push_str_bytes(mut tail_prefix, "xref\n0 4\n0000000000 65535 f \n")
+    test_push_pad_u64(mut tail_prefix, o1, 10u64); vf_push_str_bytes(mut tail_prefix, " 00000 n \n")
+    test_push_pad_u64(mut tail_prefix, o2, 10u64); vf_push_str_bytes(mut tail_prefix, " 00000 n \n")
+    test_push_pad_u64(mut tail_prefix, o3, 10u64); vf_push_str_bytes(mut tail_prefix, " 00000 n \n")
+    vf_push_str_bytes(mut tail_prefix, "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n")
+    // Offset is 9 digits (629145xxx) + "\n%%EOF\n" (7 bytes) = 16 bytes.
+    let xref_off = total_len - (tail_prefix.len() + 16u64)
+    let tail = tail_prefix
+    let xs = std.text.with_capacity(16u64)
+    std.text.push_u64(mut xs, xref_off)
+    std.text.push(mut xs, "\n%%EOF\n")
+    vf_push_str_bytes(mut tail, xs)
+    assert total_len - tail.len() == xref_off
+
+    let sh = std.hot.box_new<SparsePdfData>(SparsePdfData { total_len, head: move head, tail: move tail })
+    defer { let _ = std.hot.try_box_take<SparsePdfData>(sh) }
+    provide { SparsePdfLayer(sh) } {
+        // Browser limits (256 MiB) refuse with suggest_desktop = true!
+        let cb = PdfCredential.None
+        assert import_pdf_store(1u32, PdfImportOptions { limits: ImportLimits.browser() }, mut cb, mut vault)
+            is .Err(.LimitExceeded { suggest_desktop: true, .. })
+        // Desktop limits (2 GiB) succeed and route to OwnedLargeFile!
+        let cd = PdfCredential.None
+        let .Ok(rl) = import_pdf_store(1u32, PdfImportOptions { limits: ImportLimits.desktop() }, mut cd, mut vault) else {
+            assert false; return
+        }
+        assert rl.route is .OwnedLargeFile && !rl.repaired && rl.page_count == 1u32
+    }
+
+    // 5. Deterministic truncation & byte-mutation fuzz (must never trap!).
+    let fz_opts = PdfImportOptions {
+        limits: ImportLimits {
+            max_stream_decode: 65_536u64,
+            max_total_decode: 262_144u64,
+            max_vm_fuel: 2_000u64,
+            max_nodes: 256u32,
+            max_objects: 256u32,
+        },
+    }
+    let slen = pdf_sec.len()
+    let step = if slen > 32u64 { slen / 32u64 } else { 1u64 }
+    let cut = 0u64
+    while cut < slen {
+        let _ = import_pdf_bytes(pdf_sec.view_of()[0u64..cut], fz_opts)
+        cut += step
+    }
+    let rng = 0x9E37_79B9_7F4A_7C15u64
+    for _ in 0u32..48u32 {
+        let mutated = pdf_sec.clone()
+        for _ in 0u32..4u32 {
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let idx = (rng >> 33u32) % mutated.len()
+            let val = ((rng >> 16u32) & 0xFFu64).to_u8()
+            mutated[idx] = val
+        }
+        let _ = import_pdf_bytes(mutated.view_of(), fz_opts)
+    }
+}
+
+test "vecfmt.pdf_import shares inherited page resources and bounds resource cloning" {
+    let rb = std.bytes.Bytes.new()
+    rb.push_str("<< /ExtGState << ")
+    for i in 0u64..400u64 { rb.push_str("/G$i << /CA 1 >> ") }
+    rb.push_str(">> >>")
+    let res_body = std.bytes.Bytes.into_vec(move rb)
+
+    let kb = std.bytes.Bytes.new()
+    kb.push_str("<< /Type /Pages /Count 20 /Resources 3 0 R /Kids [")
+    for i in 0u64..20u64 {
+        let on = 5u64 + i
+        kb.push_str("$on 0 R ")
+    }
+    kb.push_str("] >>")
+    let objs: Vec<Vec<u8>> = [
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R >>"),
+        std.bytes.Bytes.into_vec(move kb),
+        move res_body,
+        vf_copy_bytes("<< /Length 6 >>\nstream\n/G0 gs\nendstream"),
+    ]
+    for _ in 0u64..20u64 {
+        objs.push(vf_copy_bytes("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>"))
+    }
+    let pdf_b = test_build_pdf(objs.view_of(), 1u32, "")
+
+    // Inspect does not resolve or clone inherited /Resources at all, even under a tight max_objects.
+    let tight = ImportLimits { max_objects: 32u32, max_pages_import: 20u32 }
+    let .Ok(ins) = inspect_pdf_bytes(pdf_b.view_of(), tight) else { assert false; return }
+    assert ins.page_count == 20u32
+
+    // Importing 1 page stays under 32 * 256 = 8192 cloned resource nodes (~802 nodes).
+    let one = PdfImportOptions { pages: "1", limits: ImportLimits { max_objects: 32u32, max_pages_import: 20u32 } }
+    assert import_pdf_bytes(pdf_b.view_of(), one) is .Ok(_)
+
+    // Importing all 20 pages (~16,040 cloned resource nodes) exceeds 32 * 256 = 8192 cleanly.
+    let all = PdfImportOptions { limits: ImportLimits { max_objects: 32u32, max_pages_import: 20u32 } }
+    assert import_pdf_bytes(pdf_b.view_of(), all) is .Err(.LimitExceeded { .. })
+
+    // Inline /Resources on /Pages is stored once and shared across direct and indirect kids.
+    let inl_objs: Vec<Vec<u8>> = [
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 2 /Resources << /ExtGState << /G0 << /CA 0.5 >> >> >> /Kids [<< /Type /Page /MediaBox [0 0 50 50] /Contents 3 0 R >> << /Type /Page /MediaBox [0 0 50 50] /Contents 3 0 R >>] >>"),
+        vf_copy_bytes("<< /Length 22 >>\nstream\n/G0 gs 0 0 10 10 re f\n\nendstream"),
+    ]
+    let inl_pdf = test_build_pdf(inl_objs.view_of(), 1u32, "")
+    let .Ok(ir) = import_pdf_bytes(inl_pdf.view_of(), PdfImportOptions {}) else { assert false; return }
+    assert ir.page_count == 2u32
+
+    // Shared /Kids arrays count scanned entries toward max_walk.
+    let sk = std.bytes.Bytes.new()
+    sk.push_str("[")
+    for _ in 0u64..400u64 { sk.push_str("2 0 R ") }
+    sk.push_str("]")
+    let sk_objs: Vec<Vec<u8>> = [
+        vf_copy_bytes("<< /Type /Catalog /Pages 2 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 0 /Kids [4 0 R 5 0 R 6 0 R 7 0 R] >>"),
+        std.bytes.Bytes.into_vec(move sk),
+        vf_copy_bytes("<< /Type /Pages /Count 0 /Kids 3 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 0 /Kids 3 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 0 /Kids 3 0 R >>"),
+        vf_copy_bytes("<< /Type /Pages /Count 0 /Kids 3 0 R >>"),
+    ]
+    let sk_pdf = test_build_pdf(sk_objs.view_of(), 1u32, "")
+    assert inspect_pdf_bytes(sk_pdf.view_of(), ImportLimits { max_pages_inspect: 10u32 }) is .Err(.LimitExceeded { limit: "max_pages_inspect", .. })
+}

@@ -148,6 +148,10 @@ COPY pkg/codec_io/package.blood pkg/codec_io/package.blood
 COPY pkg/codec_psd/package.blood pkg/codec_psd/package.blood
 COPY pkg/codec_presets/package.blood pkg/codec_presets/package.blood
 COPY pkg/codec_raster/package.blood pkg/codec_raster/package.blood
+COPY pkg/sfnt/package.blood pkg/sfnt/package.blood
+COPY pkg/trace/package.blood pkg/trace/package.blood
+COPY pkg/prepress/package.blood pkg/prepress/package.blood
+COPY pkg/vecfmt/package.blood pkg/vecfmt/package.blood
 COPY pkg/raster/package.blood pkg/raster/package.blood
 COPY pkg/agent/package.blood pkg/agent/package.blood
 COPY apps/site_build/package.blood apps/site_build/package.blood
@@ -160,6 +164,7 @@ COPY apps/workers/raw/package.blood apps/workers/raw/package.blood
 COPY apps/workers/codecs_core/package.blood apps/workers/codecs_core/package.blood
 COPY apps/workers/codecs/package.blood apps/workers/codecs/package.blood
 COPY apps/workers/catalog/package.blood apps/workers/catalog/package.blood
+COPY apps/workers/vector_core/package.blood apps/workers/vector_core/package.blood
 COPY apps/workers/vector/package.blood apps/workers/vector/package.blood
 COPY apps/workers/ml/package.blood apps/workers/ml/package.blood
 
@@ -178,7 +183,7 @@ RUN set -eu; \
       --release --opt 2 -o target/site_build; \
     printf '%s\n' '#!/bin/sh' \
       'for a in "$@"; do case "$a" in --version|-v) exec wasm-ld "$@" ;; esac; done' \
-      'exec wasm-ld "$@" --mllvm=-inline-threshold=-100000 --mllvm=-enable-merge-functions' \
+      'exec wasm-ld "$@" --mllvm=-inline-threshold=-100000 --mllvm=-enable-merge-functions --mllvm=-hot-cold-split --mllvm=-sink-common-insts --mllvm=-tail-merge-size=1' \
       > /src/target/wasm-ld-editor; \
     chmod +x /src/target/wasm-ld-editor; \
     BLOOD_KEEP_SYMS=1 BLOOD_WASM_LD=/src/target/wasm-ld-editor \
@@ -186,7 +191,10 @@ RUN set -eu; \
       --emit cdylib --target wasm32-unknown-unknown \
       --release --opt z --strip-blame --lto full -o target/editor.wasm; \
     rm -f /src/target/wasm-ld-editor; \
-    wasm-opt -O3 \
+    wasm-opt \
+      --no-inline='blood$std.*' \
+      -O3 \
+      --converge \
       --one-caller-inline-max-function-size 0 \
       --reorder-functions-by-name \
       --strip-debug \
