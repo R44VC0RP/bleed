@@ -1257,7 +1257,12 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       }
       location.href = `mailto:?subject=${encodeURIComponent("Open Bleed on desktop")}&body=${encodeURIComponent(url)}`;
     },
-    "hash.set": (m) => { try { history.replaceState(null, "", location.pathname + location.search + (m.hash || "")); } catch {} },
+    "hash.set": (m) => {
+      // Only room creation supplies these fields. Never persist the key or infer ownership from a URL.
+      try { if (m.ownerDoc && m.room) localStorage.setItem("bd-owner-room:" + m.ownerDoc, m.room); } catch {}
+      try { history.replaceState(null, "", location.pathname + location.search + (m.hash || "")); } catch {}
+    },
+    "room.forget": (m) => { try { localStorage.removeItem("bd-owner-room:" + m.id); } catch {} },
     "url.set_doc": (m) => { try { if (!m.id) return; const u = new URL(location.href); u.pathname = "/app"; u.searchParams.delete("sample"); u.searchParams.delete("new"); u.searchParams.delete("view"); u.searchParams.set("doc", String(m.id)); const next = u.pathname + u.search + u.hash; if (next !== location.pathname + location.search + location.hash) history.replaceState(null, "", next); } catch {} },
     "url.open": (m) => {
       try {
@@ -1587,8 +1592,15 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   };
 
   const origin = location.origin || "";
+  const roomBinding = () => {
+    if (!location.hash.startsWith("#room=")) return {};
+    const ids = new URLSearchParams(location.search).getAll("doc");
+    if (ids.length !== 1 || !ids[0]) return {};
+    try { return { ownerDoc: ids[0], ownerRoom: localStorage.getItem("bd-owner-room:" + ids[0]) || "" }; }
+    catch { return {}; }
+  };
   const init = {
-    search: location.search || "", hash: location.hash || "", peerHex: await peerP, origin,
+    search: location.search || "", hash: location.hash || "", ...roomBinding(), peerHex: await peerP, origin,
     wsOrigin: origin.replace(/^http/, "ws"), winW: win.innerWidth, winH: win.innerHeight,
     dpr: win.devicePixelRatio || 1, theme: doc.documentElement.dataset.theme || "dark",
     reducedMotion: !!win.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
@@ -1811,7 +1823,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   on(root, "focusin", onTip(true)); on(root, "focusout", onTip(false));
   on(win, "resize", () => syncResize(false));
   on(win, "focus", () => sendExt({ op: "win.focus" }));
-  on(win, "hashchange", () => sendExt({ op: "hash.change", hash: location.hash || "" }));
+  on(win, "hashchange", () => sendExt({ op: "hash.change", hash: location.hash || "", ...roomBinding() }));
   on(win, "paste", (e) => {
     const cd = !text.isTextEditFocused() && !isEditable(e.target) && e.clipboardData;
     if (!cd) return;
