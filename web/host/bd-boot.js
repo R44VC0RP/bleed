@@ -453,51 +453,65 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   }
 
   async function sendFiles(files, sx = 0, sy = 0, mods = 0) {
+    const list = [];
+    for (const item of files || []) { if (item) list.push(item); }
+    if (!list.length || destroyed) return;
     let probed = 0;
     let handleCount = 0;
-    for (const item of files || []) {
-      if (!item || destroyed) continue;
-      const isDir = item.kind === "directory";
-      const f = item.file || (typeof item.slice === "function" ? item : null);
-      const itemName = f?.name || item.name || item.handle?.name || "";
-      const itemSize = isDir ? 0 : Math.max(0, Number(f?.size ?? item.size ?? 0) || 0);
-      const useHandle = isDir || !f || itemSize > INLINE_READ_LIMIT || WORKER_ROUTED_EXT_RE.test(itemName);
-      if (useHandle) {
-        const doProbe = !isDir && probed < 64;
-        if (doProbe) probed++;
-        await sendFileHandleEntry(item, sx, sy, doProbe).then(() => { handleCount++; }).catch((err) => reportFileError(err, "Could not open dropped item"));
-        continue;
+    let inlineOpen = false;
+    try {
+      for (const item of list) {
+        if (destroyed) break;
+        const isDir = item.kind === "directory";
+        const f = item.file || (typeof item.slice === "function" ? item : null);
+        const itemName = f?.name || item.name || item.handle?.name || "";
+        const itemSize = isDir ? 0 : Math.max(0, Number(f?.size ?? item.size ?? 0) || 0);
+        const useHandle = isDir || !f || itemSize > INLINE_READ_LIMIT || WORKER_ROUTED_EXT_RE.test(itemName);
+        if (useHandle) {
+          const doProbe = !isDir && probed < 64;
+          if (doProbe) probed++;
+          await sendFileHandleEntry(item, sx, sy, doProbe).then(() => { handleCount++; }).catch((err) => reportFileError(err, "Could not open dropped item"));
+          continue;
+        }
+        const name = f.name || item.name || "file";
+        const nb = te.encode(name), mb = te.encode(f.type || item.mime || "");
+        const size = Math.max(0, Number(f.size) || 0);
+        const headBytes = 13 + nb.length + mb.length;
+        if (nb.length > 65535 || mb.length > 65535 || size > LEGACY_INLINE_FILE_MAX_BYTES || headBytes + size > LEGACY_MAX_IN_BYTES) {
+          reportFileError(new RangeError(`file exceeds inline limit (${size} bytes)`), `Could not open ${name}: exceeds 256 MiB browser limit`);
+          continue;
+        }
+        let bytes;
+        try {
+          bytes = new Uint8Array(await f.arrayBuffer());
+        } catch (err) {
+          reportFileError(err, `Could not read ${name}`);
+          continue;
+        }
+        if (bytes.byteLength > LEGACY_INLINE_FILE_MAX_BYTES || headBytes + bytes.byteLength > LEGACY_MAX_IN_BYTES) {
+          reportFileError(new RangeError(`file exceeds inline limit (${bytes.byteLength} bytes)`), `Could not open ${name}: exceeds 256 MiB browser limit`);
+          continue;
+        }
+        if (needsWorkerRasterDecode(bytes)) {
+          const doProbe = probed < 64;
+          if (doProbe) probed++;
+          await sendFileHandleEntry(item, sx, sy, doProbe).then(() => { handleCount++; }).catch((err) => reportFileError(err, "Could not open dropped item"));
+          continue;
+        }
+        if (!inlineOpen && !app?.retired) {
+          inlineOpen = true;
+          sendExt({ op: "drop.begin", sx, sy, mods: mods >>> 0, count: list.length });
+        }
+        sendBin(packTag(9, 12 + nb.length + mb.length, (dv, out) => {
+          dv.setFloat32(1, sx, true); dv.setFloat32(5, sy, true);
+          dv.setUint16(9, nb.length, true); dv.setUint16(11, mb.length, true);
+          out.set(nb, 13); out.set(mb, 13 + nb.length);
+        }, bytes));
       }
-      const name = f.name || item.name || "file";
-      const nb = te.encode(name), mb = te.encode(f.type || item.mime || "");
-      const size = Math.max(0, Number(f.size) || 0);
-      const headBytes = 13 + nb.length + mb.length;
-      if (nb.length > 65535 || mb.length > 65535 || size > LEGACY_INLINE_FILE_MAX_BYTES || headBytes + size > LEGACY_MAX_IN_BYTES) {
-        reportFileError(new RangeError(`file exceeds inline limit (${size} bytes)`), `Could not open ${name}: exceeds 256 MiB browser limit`);
-        continue;
+    } finally {
+      if (inlineOpen && !destroyed && !app?.retired) {
+        sendExt({ op: "drop.end" });
       }
-      let bytes;
-      try {
-        bytes = new Uint8Array(await f.arrayBuffer());
-      } catch (err) {
-        reportFileError(err, `Could not read ${name}`);
-        continue;
-      }
-      if (bytes.byteLength > LEGACY_INLINE_FILE_MAX_BYTES || headBytes + bytes.byteLength > LEGACY_MAX_IN_BYTES) {
-        reportFileError(new RangeError(`file exceeds inline limit (${bytes.byteLength} bytes)`), `Could not open ${name}: exceeds 256 MiB browser limit`);
-        continue;
-      }
-      if (needsWorkerRasterDecode(bytes)) {
-        const doProbe = probed < 64;
-        if (doProbe) probed++;
-        await sendFileHandleEntry(item, sx, sy, doProbe).then(() => { handleCount++; }).catch((err) => reportFileError(err, "Could not open dropped item"));
-        continue;
-      }
-      sendBin(packTag(9, 12 + nb.length + mb.length, (dv, out) => {
-        dv.setFloat32(1, sx, true); dv.setFloat32(5, sy, true);
-        dv.setUint16(9, nb.length, true); dv.setUint16(11, mb.length, true);
-        out.set(nb, 13); out.set(mb, 13 + nb.length);
-      }, bytes));
     }
     if (handleCount > 0 && !destroyed && !app?.retired) {
       sendExt({ op: "drop.batch", sx, sy, mods: mods >>> 0, count: handleCount });
