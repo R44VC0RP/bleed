@@ -10,11 +10,25 @@ LOG_FILE="$ROOT/.blood/server.log"
 
 mkdir -p "$ROOT/.blood"
 
+# Stops the recorded server. The pid may have been reused since the file was
+# written, so only signal a process that still runs this server command.
+stop_server() {
+  [ -f "$PID_FILE" ] || return 0
+  local pid cmd
+  pid="$(cat "$PID_FILE")"
+  rm -f "$PID_FILE"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+  cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null || true)"
+  case "$cmd" in
+    *" serve --host 127.0.0.1 --port "*" --dist "*)
+      kill "$pid" 2>/dev/null || true
+      sleep 0.3
+      ;;
+  esac
+}
+
 if [ "${1:-}" = "stop" ]; then
-  if [ -f "$PID_FILE" ]; then
-    kill "$(cat "$PID_FILE")" 2>/dev/null || true
-    rm -f "$PID_FILE"
-  fi
+  stop_server
   echo "stopped"
   exit 0
 fi
@@ -24,10 +38,7 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
-if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-  kill "$(cat "$PID_FILE")" 2>/dev/null || true
-  sleep 0.3
-fi
+stop_server
 
 nohup "$BIN" serve --host 127.0.0.1 --port "$PORT" --dist "$DIST" >"$LOG_FILE" 2>&1 </dev/null &
 echo $! > "$PID_FILE"
