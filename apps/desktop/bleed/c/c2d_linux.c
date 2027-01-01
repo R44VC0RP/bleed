@@ -11,6 +11,7 @@
 #include <cairo/cairo.h>
 #include <fontconfig/fontconfig.h>
 #include <pango/pangocairo.h>
+#include <pango/pangofc-fontmap.h>
 #include <errno.h>
 #include <sys/mman.h>
 #include <math.h>
@@ -65,6 +66,22 @@ typedef struct BdC2d {
 
 static pthread_mutex_t g_fc_mu = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint g_fc_gen = 1u;
+static _Thread_local uint32_t tl_fm_gen = 1u;
+
+// pango_cairo_font_map_get_default() is per thread, and pango_font_map_changed()
+// does not clear PangoFc's cached fontsets; refresh each thread's own font map
+// when g_fc_gen advances so newly registered fonts replace cached fallbacks.
+static void sync_font_map(uint32_t gen) {
+    if (tl_fm_gen == gen) return;
+    PangoFontMap *fm = pango_cairo_font_map_get_default();
+    if (!fm) return;
+    if (PANGO_IS_FC_FONT_MAP(fm)) {
+        pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(fm));
+    } else {
+        pango_font_map_changed(fm);
+    }
+    tl_fm_gen = gen;
+}
 
 static void state_default(C2dState *st) {
     memset(st, 0, sizeof(*st));
@@ -603,6 +620,7 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
     uint32_t gen = atomic_load_explicit(&g_fc_gen, memory_order_acquire);
     if (!s->lay || s->lay_gen != gen) {
         if (s->lay) g_object_unref(s->lay);
+        sync_font_map(gen);
         s->lay = pango_cairo_create_layout(s->cr);
         configure_text(pango_layout_get_context(s->lay));
         pango_layout_set_single_paragraph_mode(s->lay, TRUE);
@@ -681,6 +699,7 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
     if (!tl_pc || !tl_lay || tl_gen != gen) {
         if (tl_lay) { g_object_unref(tl_lay); tl_lay = NULL; }
         if (tl_pc) { g_object_unref(tl_pc); tl_pc = NULL; }
+        sync_font_map(gen);
         PangoFontMap *fm = pango_cairo_font_map_get_default();
         tl_pc = pango_font_map_create_context(fm);
         configure_text(tl_pc);
@@ -755,8 +774,8 @@ uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len,
     FcConfig *cfg = FcConfigGetCurrent();
     FcBool ok = cfg ? FcConfigAppFontAddFile(cfg, (const FcChar8 *)path) : FcFalse;
     if (ok) {
-        pango_font_map_changed(pango_cairo_font_map_get_default());
-        atomic_fetch_add_explicit(&g_fc_gen, 1u, memory_order_release);
+        uint32_t gen = atomic_fetch_add_explicit(&g_fc_gen, 1u, memory_order_release) + 1u;
+        sync_font_map(gen);
     } else {
         close(fd);
     }
@@ -775,8 +794,8 @@ uint32_t bd_c2d_register_font_file(const uint8_t *alias, size_t alias_len,
     FcConfig *cfg = FcConfigGetCurrent();
     FcBool ok = cfg ? FcConfigAppFontAddFile(cfg, (const FcChar8 *)cpath) : FcFalse;
     if (ok) {
-        pango_font_map_changed(pango_cairo_font_map_get_default());
-        atomic_fetch_add_explicit(&g_fc_gen, 1u, memory_order_release);
+        uint32_t gen = atomic_fetch_add_explicit(&g_fc_gen, 1u, memory_order_release) + 1u;
+        sync_font_map(gen);
     }
     pthread_mutex_unlock(&g_fc_mu);
     return ok ? 1u : 0u;
