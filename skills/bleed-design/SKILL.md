@@ -175,6 +175,15 @@ Valid `align`: `"inside" | "center" | "outside"`. Use `style.add_fill` to stack 
    - Apply: `{ "cmd": "shader.set", "params": { "id": "<node_id>", "shader": "paper_texture", "params": { "roughness": 0.4, "contrast": 0.3 }, "append": false } }`. (For smooth organic mottling with `noise_field`, set `contours: 0, speed: 0` — the default draws topographic contour lines.)
    - Custom WGSL: `{ "cmd": "shader.set_code", "params": { "id": "<node_id>", "code": "<wgsl>", "params": {} } }`.
 
+### Tokens, modes, and components
+- **Define tokens:** `token.create_collection { "name": "Theme", "modes": ["Light", "Dark"] }`, then `token.set { "collection": "Theme", "name": "bg/surface", "kind": "color", "values": { "Light": "#FFFFFF", "Dark": "#111111" } }`. Kinds are `color`, `number`, `string`, and `bool`; `alias_of` points one token at another. Group many `token.set` calls in one `batch.run`.
+- **Import or export them in one call:** `import.dtcg { "json": { ... } }` reads W3C design tokens and `export.dtcg` writes them back with every mode. `export.css_vars` writes CSS custom properties.
+- **Bind while building:** pass `{ "token": "bg/surface" }` instead of a value for `fill`, `stroke`, `color`, `radius`, `pad`, `gap`, `w`, `h`, `opacity`, `size`, `weight`, and other bindable keys in `node.create_tree`, `node.create`, and `node.update`. For existing layers use `token.bind { "id", "prop", "token" }`.
+- **Editing a bound property:** a plain color replaces a color binding. A plain number or string keeps the binding and returns a `warnings` entry, because the token's value comes back on the next token or mode change. Call `token.unbind { "id", "prop" }` first.
+- **Modes:** `token.set_mode { "collection": "Theme", "mode": "Dark", "node_id"? }` switches the document or one frame. `render.modes { "id", "collection": "Theme", "modes"? }` renders one image with a tile per mode.
+- **Components:** `component.create { "id" }`, `component.combine_variants { "ids", "name" }`, and `component.instantiate { "component_id", "parent"?, "x", "y" }` (or `kind: "instance"` with `component_id` inside `node.create_tree`). `component.set_prop { "id", "key": "Variant", "value" }` switches an instance to another variant, and `component.get { "id" }` lists its properties.
+- `import.html` turns `var(--x)` into fixed values, so use `node.create_tree` when layers must stay bound.
+
 ---
 
 ## 5. Masking, Rotoing & Compositing Playbook
