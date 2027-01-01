@@ -67,6 +67,10 @@ const PK_SPEC = [
   [1, 192, "Mesh3dUniforms", [ts("u_albedo"), ts("u_bump")], 0, 1],                                  // 22: PK_MESH3D
 ];
 
+// These shaders branch on the first word of their uniform block. Compiled whole, they can stall or
+// crash the Direct3D shader compiler, so each value gets its own program with that word fixed.
+const VARIANT_KINDS = new Set([7, 8, 16, 20]); // PK_BLEND, PK_FX, PK_BLEND_EX, PK_CMYK_BLEND
+const VARIANT_RE = /(uint \w+ = )u_\w+\.(?:mode|kind);/;
 // Fixed operand byte lengths (after the 1-byte opcode); -1 = variable, -2 = unknown.
 const OP_FIXED = [
   -2,
@@ -969,6 +973,35 @@ export async function createWebGl2Rhi(
     finally { if (up) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); }
   }
 
+  function releasePipe(rec) {
+    if (rec.variants) for (const pr of rec.variants.values()) releaseProg(pr);
+    else releaseProg(rec.pr);
+  }
+
+  function startVariant(rec, key) {
+    let pr = rec.variants.get(key);
+    if (!pr) {
+      pr = startProg(rec.id, rec.kind, rec.spec, rec.vertSrc, rec.fragSrc.replace(VARIANT_RE, `$1${key}u;`));
+      rec.variants.set(key, pr);
+    }
+    return pr;
+  }
+
+  function readKey(uboU8, off) {
+    if (!uboU8 || off + 4 > uboU8.byteLength) return 0;
+    return (uboU8[off] | (uboU8[off + 1] << 8) | (uboU8[off + 2] << 16) | (uboU8[off + 3] << 24)) >>> 0;
+  }
+
+  function useVariant(rec, key) {
+    const pr = startVariant(rec, key);
+    if (!pr.linked && !finishProg(pr)) {
+      const msg = pr.err;
+      queueMicrotask(() => { if (!destroyed && pipeGen.get(rec.id) === rec.gen) safe(() => onShaderError?.(rec.id, msg)); });
+    }
+    rec.pr = pr.ok ? pr : null;
+    if (rec.pr && activeProg !== pr.prog) { gl.useProgram(pr.prog); activeProg = pr.prog; }
+    return rec.pr;
+  }
   function releaseProg(pr) {
     if (!pr || --pr.refs > 0) return;
     if (pr.key && progCache.get(pr.key) === pr) progCache.delete(pr.key);
@@ -1030,7 +1063,7 @@ export async function createWebGl2Rhi(
     spec[3].forEach((s, i) => { const l = gl.getUniformLocation(prog, s.name); if (l !== null) gl.uniform1i(l, 3 + i); });
     pr.uFirstInst = gl.getUniformLocation(prog, "u_first_inst");
     pr.uYFlip = gl.getUniformLocation(prog, "u_y_flip");
-    if (curPipe) { gl.useProgram(curPipe.pr.prog); activeProg = curPipe.pr.prog; } else activeProg = prog;
+    if (curPipe?.pr) { gl.useProgram(curPipe.pr.prog); activeProg = curPipe.pr.prog; } else activeProg = prog;
     pr.ok = true;
     return true;
   }
@@ -1042,7 +1075,7 @@ export async function createWebGl2Rhi(
 
   function installPipe(pipeId, kind, blend, target, spec, pr) {
     const old = pipes.get(pipeId);
-    if (old) { if (curPipe === old) curPipe = null; releaseProg(old.pr); }
+    if (old) { if (curPipe === old) curPipe = null; releasePipe(old); }
     const out = { pr, kind, blend, target, spec };
     pipes.set(pipeId, out);
     return out;
@@ -1066,12 +1099,18 @@ export async function createWebGl2Rhi(
     return out;
   }
 
-  function kickUsedInRest(cmdsU8, dv, pos, end, rem) {
+  function kickUsedInRest(cmdsU8, dv, pos, end, rem, uboU8, id) {
+    let rec = pipes.get(id);
     for (let j = 0; j < rem && pos < end; j++) {
       const op = cmdsU8[pos++];
       const next = skipOp(cmdsU8, dv, op, pos, end);
       if (next < 0) break;
-      if (op === 15) kickPending(dv.getUint32(pos, true));
+      if (op === 15) {
+        const pid = dv.getUint32(pos, true);
+        kickPending(pid);
+        rec = pipes.get(pid);
+      } else if (op === 11 || op === 12 || op === 43) rec = null;
+      else if ((op === 16 || op === 42) && rec?.variants) startVariant(rec, readKey(uboU8, dv.getUint32(pos + 4, true)));
       pos = next;
     }
   }
@@ -1112,7 +1151,11 @@ export async function createWebGl2Rhi(
     if (prevPend) { if (prevPend.pr) releaseProg(prevPend.pr); pendingPipes.delete(pipeId); }
     if (!isAsync) {
       const old = pipes.get(pipeId);
-      if (old) { if (curPipe === old) curPipe = null; releaseProg(old.pr); pipes.delete(pipeId); }
+      if (old) { if (curPipe === old) curPipe = null; releasePipe(old); pipes.delete(pipeId); }
+      if (pipeId < 100 && VARIANT_KINDS.has(kind) && VARIANT_RE.test(fragSrc)) {
+        pipes.set(pipeId, { pr: null, kind, blend, target, spec, id: pipeId, gen, vertSrc, fragSrc, variants: new Map() });
+        return;
+      }
       pendingPipes.set(pipeId, { kind, blend, target, spec, vertSrc, fragSrc, gen, pr: null });
       return;
     }
@@ -1360,7 +1403,7 @@ export async function createWebGl2Rhi(
           const rec = pipes.get(id);
           if (!rec) break;
           if (curPipe === rec) curPipe = null;
-          releaseProg(rec.pr); pipes.delete(id);
+          releasePipe(rec); pipes.delete(id);
           break;
         }
         case 4: {
@@ -1471,14 +1514,15 @@ export async function createWebGl2Rhi(
         case 15: { // RHI_SET_PIPELINE
           if (!has(8)) { trunc(op); break loop; }
           const id = u32(), fb = u32();
-          if (parExt && !kickedBatch && pendingPipes.size && (pendingPipes.has(id) || pendingPipes.has(fb))) {
+          if (parExt && !kickedBatch && ((pendingPipes.size && (pendingPipes.has(id) || pendingPipes.has(fb))) || pipes.get(id)?.variants)) {
             kickedBatch = true;
             kickPending(id);
-            kickUsedInRest(cmdsU8, dv, p, end, opCnt - i - 1);
+            kickUsedInRest(cmdsU8, dv, p, end, opCnt - i - 1, uboU8, id);
           }
           curPipe = ensurePipe(id) || ensurePipe(fb) || null;
           if (!curPipe) break;
-          if (activeProg !== curPipe.pr.prog) { gl.useProgram(curPipe.pr.prog); activeProg = curPipe.pr.prog; }
+          if (curPipe.variants) curPipe.pr = null;
+          else if (activeProg !== curPipe.pr.prog) { gl.useProgram(curPipe.pr.prog); activeProg = curPipe.pr.prog; }
           const wb = curPipe.blend === 1, wv = curPipe.spec[4] ? trisVao : emptyVao;
           const wd = !!(curPipe.spec[5] && passHasDepth);
           if (wb !== curBlend) { wb ? gl.enable(gl.BLEND) : gl.disable(gl.BLEND); curBlend = wb; }
@@ -1494,7 +1538,8 @@ export async function createWebGl2Rhi(
           const spec = curPipe.spec;
           if (spec[0] && fOff !== lastFOff) { bindUboSlot(0, fOff, UBO_FRAME, uboU8); lastFOff = fOff; }
           if (spec[1] > 0) bindUboSlot(1, dOff, dLen >= spec[1] ? dLen : spec[1], uboU8);
-          const pr = curPipe.pr;
+          const pr = curPipe.variants ? useVariant(curPipe, readKey(uboU8, dOff)) : curPipe.pr;
+          if (!pr) break;
           if (pr.uYFlip !== null && pr.lastYFlip !== yf) { gl.uniform1f(pr.uYFlip, yf); pr.lastYFlip = yf; }
           const slots = spec[3];
           for (let k = 0; k < slots.length; k++) {
@@ -1506,13 +1551,13 @@ export async function createWebGl2Rhi(
         case 17: {
           if (!has(16)) { trunc(op); break loop; }
           const vc = u32(), ic = u32(), fv = u32(), fi = u32();
-          if (inPass && curPipe) { setFirstInst(fi); gl.drawArraysInstanced(gl.TRIANGLES, fv, vc, ic); }
+          if (inPass && curPipe?.pr) { setFirstInst(fi); gl.drawArraysInstanced(gl.TRIANGLES, fv, vc, ic); }
           break;
         }
         case 18: {
           if (!has(20)) { trunc(op); break loop; }
           const ic = u32(), inst = u32(), fi = u32(), bv = dv.getInt32(p, true); p += 4; const fInst = u32();
-          if (!inPass || !curPipe) break;
+          if (!inPass || !curPipe?.pr) break;
           const nbv = bv > 0 ? bv : 0;
           if (nbv !== curBaseVert) setTrisAttrs(nbv);
           setFirstInst(fInst);
@@ -1846,7 +1891,8 @@ export async function createWebGl2Rhi(
           const spec = curPipe.spec;
           if (spec[0] && fOff !== lastFOff) { bindUboSlot(0, fOff, UBO_FRAME, uboU8); lastFOff = fOff; }
           if (spec[1] > 0) bindUboSlot(1, dOff, dLen >= spec[1] ? dLen : spec[1], uboU8);
-          const pr = curPipe.pr;
+          const pr = curPipe.variants ? useVariant(curPipe, readKey(uboU8, dOff)) : curPipe.pr;
+          if (!pr) break;
           if (pr.uYFlip !== null && pr.lastYFlip !== yf) { gl.uniform1f(pr.uYFlip, yf); pr.lastYFlip = yf; }
           const slots = spec[3];
           for (let k = 0; k < slots.length; k++) {
@@ -1949,7 +1995,7 @@ export async function createWebGl2Rhi(
       for (const b of deferredBufs) gl.deleteBuffer(b);
       if (scratchReadFbo) gl.deleteFramebuffer(scratchReadFbo);
       if (mrtFbo) gl.deleteFramebuffer(mrtFbo);
-      for (const r of pipes.values()) releaseProg(r.pr);
+      for (const r of pipes.values()) releasePipe(r);
       for (const r of pendingPipes.values()) if (r.pr) releaseProg(r.pr);
       for (const dt of dataTex) if (dt.tex) gl.deleteTexture(dt.tex);
       for (const s of samplers) gl.deleteSampler(s);
