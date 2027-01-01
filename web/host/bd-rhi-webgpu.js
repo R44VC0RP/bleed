@@ -369,6 +369,7 @@ async function encodeBlob(rgba, w, h, mime, quality, cs) {
   const c2d = (opts && safe(() => c.getContext("2d", opts))) || c.getContext("2d");
   if (!c2d) throw new Error("bd-rhi-webgpu: 2D context unavailable for export");
   c2d.putImageData((opts && safe(() => new ImageData(rgba, w, h, opts))) || new ImageData(rgba, w, h), 0, 0);
+  if (mime === "image/jpeg") { c2d.globalCompositeOperation = "destination-over"; c2d.fillStyle = "#fff"; c2d.fillRect(0, 0, w, h); }
   if (typeof c.convertToBlob === "function") return c.convertToBlob({ type: mime, quality });
   return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error(`export failed (${mime})`))), mime, quality));
 }
