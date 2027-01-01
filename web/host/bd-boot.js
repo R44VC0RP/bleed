@@ -1241,6 +1241,12 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const extOps = {
     frame: (m) => scheduleFrame(!!m.force),
     theme: (m) => { const t = m.dark ? "dark" : "light"; doc.documentElement.dataset.theme = t; try { localStorage.setItem("bd-theme", t); } catch {} },
+    "peer.set": (m) => {
+      try {
+        if (typeof m.name === "string" && m.name.trim()) localStorage.setItem("bd-peer-name", m.name.trim().slice(0, 80));
+        if (Number.isInteger(m.color) && m.color >= 0 && m.color < 8) localStorage.setItem("bd-peer-color", String(m.color));
+      } catch {}
+    },
     "desktop_hint.dismiss": () => { doc.documentElement.dataset.desktopHint = "off"; try { localStorage.setItem("bd-desktop-hint", "1"); } catch {} },
     "link.share": async () => {
       // Share only public sample/view links or explicit #s=/#room= links; never local ?doc= or pairing/drop secrets.
@@ -1623,8 +1629,22 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     try { return { ownerDoc: ids[0], ownerRoom: localStorage.getItem("bd-owner-room:" + ids[0]) || "" }; }
     catch { return {}; }
   };
+  const peerPrefs = () => {
+    const out = {};
+    try {
+      const n = (localStorage.getItem("bd-peer-name") || "").trim();
+      if (n) out.peerName = n.slice(0, 80);
+      let c = localStorage.getItem("bd-peer-color");
+      if (c === null || !/^[0-7]$/.test(c)) {
+        c = String(crypto.getRandomValues(new Uint8Array(1))[0] & 7);
+        localStorage.setItem("bd-peer-color", c);
+      }
+      out.peerColor = Number(c);
+    } catch {}
+    return out;
+  };
   const init = {
-    search: location.search || "", hash: location.hash || "", ...roomBinding(), peerHex: await peerP, origin,
+    search: location.search || "", hash: location.hash || "", ...roomBinding(), ...peerPrefs(), peerHex: await peerP, origin,
     wsOrigin: origin.replace(/^http/, "ws"), winW: win.innerWidth, winH: win.innerHeight,
     dpr: win.devicePixelRatio || 1, theme: doc.documentElement.dataset.theme || "dark",
     reducedMotion: !!win.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
