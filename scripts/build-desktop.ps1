@@ -154,6 +154,7 @@ $patches = @(
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-cursor.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-open-urls.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-dawn-cache.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-xlib-surface.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-startup.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-linux-trackpad.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-a11y-roles.patch'),
@@ -191,6 +192,9 @@ if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\mac\shell_m
 }
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\wgpu_linux.c') -SimpleMatch 'bd_dawn_fill_cache_desc')) {
     throw 'build-desktop: UI dawn-cache patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\wgpu_linux.c') -SimpleMatch 'xlib_display_for_dawn')) {
+    throw 'build-desktop: UI xlib-surface patch was skipped'
 }
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\win\d3d12_win.c') -SimpleMatch 'flush_pending_uploads')) {
     throw 'build-desktop: UI startup patch was skipped'

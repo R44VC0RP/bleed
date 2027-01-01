@@ -164,7 +164,7 @@ rm -f "$archive"
 trap - EXIT
 # Prevent git from walking up into the enclosing repo (which causes git apply to
 # skip paths that do not start with the stage subdirectory prefix).
-for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch pkg-ui-dawn-cache.patch pkg-ui-startup.patch pkg-ui-linux-trackpad.patch pkg-ui-a11y-roles.patch pkg-ui-pen.patch; do
+for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch pkg-ui-dawn-cache.patch pkg-ui-xlib-surface.patch pkg-ui-startup.patch pkg-ui-linux-trackpad.patch pkg-ui-a11y-roles.patch pkg-ui-pen.patch; do
     GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "${ROOT}/apps/desktop/patches/${patch_name}"
 done
 grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
@@ -193,6 +193,10 @@ grep -q "blood_mac_next_open_path" "${STAGE_ABS}/pkg/ui/mac/shell_mac.m" || {
 }
 grep -q "bd_dawn_fill_cache_desc" "${STAGE_ABS}/pkg/ui/linux/wgpu_linux.c" || {
     echo "error: pkg-ui-dawn-cache.patch did not apply cleanly" >&2
+    exit 1
+}
+grep -q "xlib_display_for_dawn" "${STAGE_ABS}/pkg/ui/linux/wgpu_linux.c" || {
+    echo "error: pkg-ui-xlib-surface.patch did not apply cleanly" >&2
     exit 1
 }
 grep -q "flush_pending_uploads" "${STAGE_ABS}/pkg/ui/win/d3d12_win.c" || {
