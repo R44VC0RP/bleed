@@ -1229,10 +1229,20 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
             CGContextSetRGBFillColor(s->ctx, st->fill[0], st->fill[1], st->fill[2], st->fill[3]);
             CGContextSetTextDrawingMode(s->ctx, kCGTextFill);
             CTLineDraw(line, s->ctx);
-        } else {
-            CGContextSetTextDrawingMode(s->ctx, kCGTextClip);
+        } else if (st->grad) {
+            // CTLineDraw saves and restores the graphics state internally, dropping kCGTextClip.
+            // Mask the gradient with the drawn glyphs inside a transparency layer so the outer
+            // alpha, blend mode, and shadow apply to the masked glyphs as a whole. The inner
+            // layer keeps pixels outside a non-nested radial cone or degenerate gradient clear.
+            CGContextBeginTransparencyLayer(s->ctx, NULL);
+            CGContextSetRGBFillColor(s->ctx, 0.0, 0.0, 0.0, 1.0);
+            CGContextSetTextDrawingMode(s->ctx, kCGTextFill);
             CTLineDraw(line, s->ctx);
+            CGContextSetBlendMode(s->ctx, kCGBlendModeSourceIn);
+            CGContextBeginTransparencyLayer(s->ctx, NULL);
             draw_gradient(s->ctx, st);
+            CGContextEndTransparencyLayer(s->ctx);
+            CGContextEndTransparencyLayer(s->ctx);
         }
         CGContextRestoreGState(s->ctx);
         CFRelease(line);
