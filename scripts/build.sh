@@ -33,7 +33,7 @@ Targets (default: all four):
   --server-only   Build target/blood-design
 
 Profiles:
-  --release       Optimized build: --release --opt z (editor.wasm) / 2/3 + wasm-opt -O3 (default)
+  --release       Optimized build: --release --opt z --lto full (editor.wasm) / 2/3 + wasm-opt -O3 (default)
   --dev           Fast build: --opt 1 --lto off (thin for WASM), skips wasm-opt
 
 Other:
@@ -93,7 +93,7 @@ if [ "$MODE" = "dev" ]; then
   WASM_OPT_ARGS=(--opt 1 --lto thin)
 else
   OPT_ARGS=(--release --opt 2)
-  WASM_OPT_ARGS=(--release --opt z)
+  WASM_OPT_ARGS=(--release --opt z --strip-blame --lto full)
 fi
 
 # Blood requires BLOOD_CC's basename to match clang* for WASM LTO builds.
@@ -108,6 +108,18 @@ resolve_wasm_cc() {
     echo /opt/homebrew/opt/llvm@22/bin/clang
   else
     command -v clang
+  fi
+}
+
+resolve_wasm_ld() {
+  if [ -n "${BLOOD_WASM_LD:-}" ]; then
+    echo "$BLOOD_WASM_LD"
+    return
+  fi
+  if [ -x /opt/homebrew/opt/lld@22/bin/wasm-ld ]; then
+    echo /opt/homebrew/opt/lld@22/bin/wasm-ld
+  else
+    command -v wasm-ld
   fi
 }
 
@@ -163,7 +175,9 @@ trap cleanup EXIT
 run_wasm_opt() {
   local wasm_opt="$1"
   local path="$2"
+  shift 2
   "$wasm_opt" -O3 \
+    "$@" \
     --enable-simd \
     --enable-bulk-memory \
     --enable-mutable-globals \
@@ -197,8 +211,46 @@ fi
 
 if [ "$DO_WASM" -eq 1 ]; then
   echo "==> [wasm] building target/editor.wasm ($MODE)"
+  # Keep the WASM name section at link time only when wasm-opt can sort
+  # functions by name (grouping per-package and monomorphized bodies for Brotli)
+  # and strip it right back out. BLOOD_KEEP_SYMS=1 works alongside --strip-blame.
+  EDITOR_REORDER=0
+  if [ "$MODE" = "release" ] && [ -n "$WASM_OPT" ]; then
+    # Avoid `| grep -q` under `set -o pipefail` (SIGPIPE 141 makes it return false).
+    case "$("$WASM_OPT" --help 2>&1 || true)" in
+      *--reorder-functions-by-name*) EDITOR_REORDER=1 ;;
+    esac
+  fi
+  EDITOR_ENV=(BLOOD_CC="$WASM_CC")
+  if [ "$EDITOR_REORDER" -eq 1 ]; then
+    EDITOR_ENV+=(BLOOD_KEEP_SYMS=1)
+  fi
+  if [ "$MODE" = "release" ]; then
+    # Full LTO propagates nocapture/readonly across shards (eliminating dead
+    # string-literal drops), merges all per-shard @.site_anon records into one,
+    # and eliminates dead returns/args; suppress LLVM's LTO inliner (including
+    # single-caller LastCallToStaticBonus) and enable MergeFunctions so
+    # monomorphized helpers stay separate and deduplicated for Brotli.
+    # Basename must start with wasm-ld- for Blood's linker detection.
+    REAL_WASM_LD="$(resolve_wasm_ld)"
+    WASM_LD_WRAP="$ROOT/target/wasm-ld-editor"
+    cat > "${WASM_LD_WRAP}.tmp" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+  case "\$a" in --version|-v) exec "$REAL_WASM_LD" "\$@" ;; esac
+done
+exec "$REAL_WASM_LD" "\$@" --mllvm=-inline-threshold=-100000 --mllvm=-enable-merge-functions
+EOF
+    chmod +x "${WASM_LD_WRAP}.tmp"
+    if [ -f "$WASM_LD_WRAP" ] && cmp -s "${WASM_LD_WRAP}.tmp" "$WASM_LD_WRAP"; then
+      rm -f "${WASM_LD_WRAP}.tmp"
+    else
+      mv -f "${WASM_LD_WRAP}.tmp" "$WASM_LD_WRAP"
+    fi
+    EDITOR_ENV+=(BLOOD_WASM_LD="$WASM_LD_WRAP" BD_BUILD_TIMEOUT="${BD_BUILD_TIMEOUT:-1200}")
+  fi
   t0="$(now_ms)"
-  BLOOD_CC="$WASM_CC" ./scripts/b ${B_ARGS[@]+"${B_ARGS[@]}"} build editor.root \
+  env "${EDITOR_ENV[@]}" ./scripts/b ${B_ARGS[@]+"${B_ARGS[@]}"} build editor.root \
     --emit cdylib \
     --target wasm32-unknown-unknown \
     "${WASM_OPT_ARGS[@]}" \
@@ -210,9 +262,18 @@ if [ "$DO_WASM" -eq 1 ]; then
     if [ -n "$WASM_OPT" ]; then
       echo "==> [wasm] optimizing target/editor.wasm with $WASM_OPT"
       t0="$(now_ms)"
-      run_wasm_opt "$WASM_OPT" target/editor.wasm
+      # Keep single-caller inlining off (preserves Brotli locality across
+      # monomorphized helpers) while retaining default small-leaf inlining
+      # (-aimfs 2, -fimfs 20) to recover hot pixel/math helper calls.
+      EDITOR_WASM_OPT_EXTRA=(
+        --one-caller-inline-max-function-size 0
+      )
+      if [ "$EDITOR_REORDER" -eq 1 ]; then
+        EDITOR_WASM_OPT_EXTRA+=(--reorder-functions-by-name --strip-debug --strip-target-features)
+      fi
+      run_wasm_opt "$WASM_OPT" target/editor.wasm "${EDITOR_WASM_OPT_EXTRA[@]}"
       t1="$(now_ms)"
-      add_row "  wasm-opt -O3" "$(fmt_bytes "$(file_bytes target/editor.wasm)")" "$((t1 - t0))"
+      add_row "  wasm-opt -O3 (no-1call)" "$(fmt_bytes "$(file_bytes target/editor.wasm)")" "$((t1 - t0))"
     else
       echo "==> [wasm] wasm-opt not installed; skipping post-link optimization"
     fi

@@ -2,6 +2,7 @@
 # Both stages use ubuntu:24.04 so the runtime glibc (2.39) matches the builder.
 # Note: anomalyco/blood is public; no GitHub credentials are required.
 ARG BLOOD_VERSION=0.0.25
+ARG BINARYEN_VERSION=version_133
 # Pinned ZhengPeng7/BiRefNet_lite (MIT) checkpoint (main @ 2ae66b9b0d60c56f52edeb37328a1fa5e425bfcc).
 ARG BIREFNET_LITE_REV=2ae66b9b0d60c56f52edeb37328a1fa5e425bfcc
 ARG BIREFNET_LITE_SHA256=4417d89795250e698c3cb0ae8df15743810065f646f48a694fdfa7ca052d0815
@@ -31,6 +32,7 @@ RUN printf '%s  %s\n' "12f0572c9adc41ac8e2d908cbe358ffa8e03157a3d638572227ea6808
 
 FROM ubuntu:24.04 AS builder
 ARG BLOOD_VERSION
+ARG BINARYEN_VERSION
 ARG TARGETARCH
 # Set --build-arg BLOOD_CPU=generic when targeting older arm64 CPUs without Armv8.2 dotprod.
 ARG BLOOD_CPU=""
@@ -45,7 +47,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       clang \
       lld \
       binutils \
-      binaryen \
       brotli \
       gzip \
       xz-utils \
@@ -78,7 +79,35 @@ RUN set -eu; \
     rm -rf "${tmp}"; \
     /opt/blood/blood --version
 
-ENV PATH="/opt/blood:${PATH}" \
+# Install SHA-256-pinned static Binaryen (Ubuntu 24.04 apt ships v108, which lacks
+# --reorder-functions-by-name; official Linux tarballs are statically linked).
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) \
+        bin_arch="x86_64"; \
+        bin_sha256="2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"; \
+        ;; \
+      arm64) \
+        bin_arch="aarch64"; \
+        bin_sha256="89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8"; \
+        ;; \
+      *) \
+        echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; \
+        exit 1; \
+        ;; \
+    esac; \
+    archive="binaryen-${BINARYEN_VERSION}-${bin_arch}-linux.tar.gz"; \
+    url="https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/${archive}"; \
+    tmp="$(mktemp -d)"; \
+    curl -fsSL "${url}" -o "${tmp}/${archive}"; \
+    printf '%s  %s\n' "${bin_sha256}" "${tmp}/${archive}" | sha256sum -c -; \
+    mkdir -p /opt/binaryen; \
+    tar -xzf "${tmp}/${archive}" -C /opt/binaryen --strip-components=1; \
+    test -x /opt/binaryen/bin/wasm-opt; \
+    rm -rf "${tmp}"; \
+    /opt/binaryen/bin/wasm-opt --version
+
+ENV PATH="/opt/blood:/opt/binaryen/bin:${PATH}" \
     BLOOD_TOOLCHAIN=local \
     BLOOD_CC=clang \
     BLOOD_WASM_LD=wasm-ld \
@@ -147,10 +176,21 @@ RUN set -eu; \
     mkdir -p target /out; \
     blood --db /tmp/blood-store --frozen build site_build.main \
       --release --opt 2 -o target/site_build; \
-    blood --db /tmp/blood-store --frozen build editor.root \
+    printf '%s\n' '#!/bin/sh' \
+      'for a in "$@"; do case "$a" in --version|-v) exec wasm-ld "$@" ;; esac; done' \
+      'exec wasm-ld "$@" --mllvm=-inline-threshold=-100000 --mllvm=-enable-merge-functions' \
+      > /src/target/wasm-ld-editor; \
+    chmod +x /src/target/wasm-ld-editor; \
+    BLOOD_KEEP_SYMS=1 BLOOD_WASM_LD=/src/target/wasm-ld-editor \
+      blood --db /tmp/blood-store --frozen build editor.root \
       --emit cdylib --target wasm32-unknown-unknown \
-      --release --opt z -o target/editor.wasm; \
+      --release --opt z --strip-blame --lto full -o target/editor.wasm; \
+    rm -f /src/target/wasm-ld-editor; \
     wasm-opt -O3 \
+      --one-caller-inline-max-function-size 0 \
+      --reorder-functions-by-name \
+      --strip-debug \
+      --strip-target-features \
       --enable-simd \
       --enable-bulk-memory \
       --enable-mutable-globals \
