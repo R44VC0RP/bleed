@@ -413,7 +413,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
               queueMicrotask(() => {
                 if (!n.isConnected) return;
                 n.focus({ preventScroll: true });
-                if (n.tagName === "INPUT" && n.type !== "search" && typeof n.select === "function") n.select();
+                if (n.tagName === "INPUT" && typeof n.select === "function") n.select();
               });
             }
           }
