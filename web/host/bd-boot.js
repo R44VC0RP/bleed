@@ -149,7 +149,13 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const u8At = (p, l) => new Uint8Array(memoryRef.memory.buffer, p >>> 0, Number(l));
   const strAt = (p, l) => (Number(l) ? td.decode(u8At(p, l)) : "");
   const on = (el, ev, fn, o) => { el.addEventListener(ev, fn, o); cleanups.push(() => el.removeEventListener(ev, fn, o)); };
-  const withWasm = (fn) => { inWasm = true; try { return fn(); } finally { inWasm = false; } };
+  const withWasm = (fn) => {
+    inWasm = true;
+    try { return fn(); } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) app?.retire(err);
+      throw err;
+    } finally { inWasm = false; }
+  };
 
   let telemId = 0, memGrowFailed = false, quotaExceeded = false, gpuLost = false, persistedStorage = false;
   let scratchBytes = 0, scratchKind = (win.isSecureContext && navigator.storage?.getDirectory && typeof Worker !== "undefined")
@@ -162,6 +168,8 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (tickId) { win.clearInterval(tickId); tickId = 0; }
     if (telemId) { win.clearInterval(telemId); telemId = 0; }
     if (rafId) { win.cancelAnimationFrame(rafId); rafId = 0; }
+    // Nothing can answer on these sockets now, so end their sessions instead of letting calls time out.
+    net.destroy();
   }
 
   function flushIn() {
@@ -1661,6 +1669,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
         if (err?.code === "WASM_RETIRED" || app?.retired) onWasmRetired();
         console.error("Bleed WASM:", err?.message || err);
       },
+      onTrap: onWasmRetired,
       onAfterApply: afterApply,
       onClipboardError: () => sendExt({ op: "clip.err" }),
     });
