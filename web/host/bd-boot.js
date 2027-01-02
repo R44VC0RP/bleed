@@ -1402,6 +1402,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     }
   }
 
+  let ownClip = null;
   const extOps = {
     frame: (m) => scheduleFrame(!!m.force),
     theme: (m) => { const t = m.dark ? "dark" : "light"; doc.documentElement.dataset.theme = t; try { localStorage.setItem("bd-theme", t); } catch {} },
@@ -1601,7 +1602,9 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       });
     }, "download.text": (m) => storage.download(m.name, m.text, m.mime),
     "clip.rich": (m) => {
-      const items = {}, cp = navigator.clipboard, fail = () => queueMicrotask(() => sendExt({ op: "clip.err" }));
+      const own = (m.html || "").includes("data-bd-clip=") ? (ownClip = { text: m.text || "", fresh: true, failed: false }) : null;
+      if (!own && ownClip) ownClip.fresh = ownClip.failed = false;
+      const items = {}, cp = navigator.clipboard, fail = () => { if (own) own.failed = true; queueMicrotask(() => sendExt({ op: "clip.err" })); };
       const fb = () => {
         if (typeof cp?.writeText !== "function") return fail();
         try { Promise.resolve(cp.writeText(m.text || m.svg || "")).catch(fail); } catch { fail(); }
@@ -1610,6 +1613,32 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       if (cp?.write && typeof ClipboardItem === "function" && Object.keys(items).length) {
         try { Promise.resolve(cp.write([new ClipboardItem(items)])).catch(fb); } catch { fb(); }
       } else fb();
+    },
+    "clip.read": (m) => {
+      const cp = navigator.clipboard, own = m.own ? ownClip : null;
+      const done = (text = "", html = "", denied = false) => sendExt({ op: "paste", menu: true, text, html, denied });
+      // Nothing else can have been copied while this window kept focus, so skip the permission prompt.
+      if (own && (own.fresh || own.failed)) return done();
+      if (typeof cp?.read !== "function") return done("", "", true);
+      const norm = (s) => s.replace(/\r\n?/g, "\n").trim();
+      (async () => {
+        let items;
+        try { items = await cp.read(); } catch { return done("", "", true); }
+        const get = async (t) => { const it = items.find((i) => i.types.includes(t)); return it ? it.getType(t) : null; };
+        const str = async (t) => { const b = await get(t); return b ? b.text() : ""; };
+        const text = await str("text/plain"), html = await str("text/html");
+        // Some browsers strip the layer data from the markup they hand back.
+        if (own && own.text && norm(text) === norm(own.text)) { own.fresh = true; return done(); }
+        if (!html.includes("data-bd-clip=")) {
+          const files = [];
+          for (const it of items) {
+            const t = it.types.find((x) => x.startsWith("image/") && x !== "image/svg+xml");
+            if (t) files.push(new File([await it.getType(t)], `image.${t.slice(6).replace(/[^a-z0-9]/g, "")}`, { type: t }));
+          }
+          if (files.length) { return sendFiles(files).catch((err) => reportFileError(err, "Could not read pasted file")); }
+        }
+        done(text || (html ? "" : await str("image/svg+xml")), html);
+      })().catch(() => done("", "", true));
     },
     "img.ensure": (m) => void img.ensure(m.hash, m.url || ""), "img.decode": (m) => img.decode(m), "img.cancel": (m) => img.cancel(m.reqIds), "img.clear": () => img.clear(),
     "img.rgba": (m) => img.readRgba(m.reqId, m.hash, m.url || "", m.maxDim || 8192, Boolean(m.toSrgb)),
@@ -1810,7 +1839,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       const meta = exportMeta.get(reqId) || { mode: "wasm" };
       exportMeta.delete(reqId);
       if (meta.mode === "download") { storage.download(meta.name || "export.png", blob, mime); return sendExt({ op: "export.done", reqId }); }
-      if (meta.mode === "clip") { let ok = false; try { if (navigator.clipboard?.write && typeof ClipboardItem === "function") { await navigator.clipboard.write([new ClipboardItem({ [mime]: blob })]); ok = true; } } catch {} return sendExt({ op: "export.done", reqId, ok }); }
+      if (meta.mode === "clip") { let ok = false; if (ownClip) ownClip.fresh = ownClip.failed = false; try { if (navigator.clipboard?.write && typeof ClipboardItem === "function") { await navigator.clipboard.write([new ClipboardItem({ [mime]: blob })]); ok = true; } } catch {} return sendExt({ op: "export.done", reqId, ok }); }
       if (meta.mode === "rgba") {
         try {
           const bmp = await createImageBitmap(blob, { premultiplyAlpha: "premultiply" });
@@ -2104,6 +2133,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   on(root, "focusin", onTip(true)); on(root, "focusout", onTip(false));
   on(win, "resize", () => syncResize(false));
   on(win, "focus", () => sendExt({ op: "win.focus" }));
+  on(win, "blur", () => { if (ownClip) ownClip.fresh = false; });
   on(win, "hashchange", () => sendExt({ op: "hash.change", hash: location.hash || "", ...roomBinding() }));
   on(win, "paste", (e) => {
     const cd = !text.isTextEditFocused() && !isEditable(e.target) && e.clipboardData;
