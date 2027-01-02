@@ -213,6 +213,8 @@ priv const HI_EXP_DL_WAIT_IMG: u32 = 14u32
 priv const HI_PSD_MAX_LAYERS: u64 = 8_192u64
 priv const HI_PSD_MAX_INFLIGHT: u32 = 16u32
 priv const HI_PSD_MAX_LAYER_BYTES: u64 = 134_217_728u64
+priv const HI_PSD_MAX_CPU_LAYER_BYTES: u64 = 33_554_432u64
+priv const HI_PSD_MAX_CPU_LAYERS: u64 = 128u64
 priv const HI_PSD_MAX_GPU_DIM: u32 = 4096u32
 priv const HI_PSD_TIMEOUT_MS: u64 = 20_000u64
 priv const HI_SHADER_VALIDATE_TIMEOUT_MS: u64 = 10_000u64
@@ -7526,7 +7528,6 @@ priv fn hi_try_intercept_host_rpc(
     skip_shader: bool,
     mut cmds: web.Cmds<Msg>,
 ) -> Option<str> needs { BdHost } {
-    if !rt.gpu_ready { return .None }
     let .Ok(ed) = (try std.json.Doc.parse(env_json)) else { return .None }
     let root = ed.root()
     if !root.is_object() { return .None }
@@ -7608,17 +7609,24 @@ priv fn hi_try_intercept_host_rpc(
             agent_sid: asid.clone(),
             doc_gen: rt.app.doc_gen,
         }
-        if hi_start_psd_export(mut rt, move pj, mut cmds) {
+        let (deferred, sync_body) = hi_start_psd_export_ex(mut rt, move pj, mut cmds)
+        if deferred {
             if !asid.is_empty() { rt.sessions.record_call(asid, cmd, rt.app.now_ms) }
             rt.last_agent_auth_sid = asid
             rt.last_agent_seg_req = jid
             hi_sync_agent_ui(mut rt)
             return .Some("{\"__bd_pending_req\":$jid}")
         }
+        if sync_body is .Some(body) {
+            if !asid.is_empty() { rt.sessions.record_call(asid, cmd, rt.app.now_ms) }
+            rt.last_agent_auth_sid = asid
+            hi_sync_agent_ui(mut rt)
+            return .Some(move body)
+        }
         return .None
     }
 
-    if cmd == "shader.set_code" && !skip_shader && rt.app.backend_tag == "webgpu" {
+    if cmd == "shader.set_code" && rt.gpu_ready && !skip_shader && rt.app.backend_tag == "webgpu" {
         if dry_run || !scope.allows(.Edit) { return .None }
         let .Some(code) = agent.parse_shader_set_code_params(rt.app.d, params_raw) else {
             return .None
@@ -10480,18 +10488,7 @@ priv fn hi_page_of_node(d: doc.Doc, id: geom.NodeId, fallback: geom.NodeId) -> g
 }
 
 priv fn hi_psd_filename(d: doc.Doc, root_id: geom.NodeId) -> str {
-    let raw_name = if d.idx_of(root_id) is .Some(ri) {
-        if d.nodes[ri].kind is .Page {
-            if d.name.is_empty() { "design" } else { d.name.clone() }
-        } else if !d.nodes[ri].name.is_empty() {
-            d.nodes[ri].name.clone()
-        } else {
-            "export"
-        }
-    } else {
-        "export"
-    }
-    "${codec.slugify(raw_name)}.psd"
+    agent.psd_export_filename(d, root_id)
 }
 
 priv fn hi_psd_fit_dim(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
@@ -10503,13 +10500,19 @@ priv fn hi_psd_fit_dim(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     (nw, nh)
 }
 
-priv fn hi_finish_psd_job(mut rt: EditorRuntime, move pj: PendingPsd, mut cmds: web.Cmds<Msg>) needs { BdHost } {
+/// Completes a PSD export job. Returns `.Some(reply_json)` only for synchronous unbound RPC jobs
+/// (`pj.kind == 0`); downloads and deferred agent jobs emit directly through `cmds`.
+priv fn hi_finish_psd_job(mut rt: EditorRuntime, move pj: PendingPsd, mut cmds: web.Cmds<Msg>) -> Option<str> needs { BdHost } {
+    hi_refresh_now(mut rt)
+    hi_finish_psd_job_at_now(mut rt, move pj, mut cmds)
+}
+
+priv fn hi_finish_psd_job_at_now(mut rt: EditorRuntime, move pj: PendingPsd, mut cmds: web.Cmds<Msg>) -> Option<str> needs { BdHost } {
     let job_id = pj.job_id
     rt.pending_exports.retain({ pe => !((pe.kind == HI_EXP_PSD_COMP || pe.kind == HI_EXP_PSD_LAYER) && pe.ws_id == job_id) })
-    hi_refresh_now(mut rt)
     if !hi_deferred_agent_ok(rt, pj.doc_gen, pj.kind, pj.agent_sid, .Read) {
         hi_send_revoked_reply(mut rt, pj.kind, pj.job_id, pj.ws_id, pj.ws_req_id_raw, pj.rpc_kind, pj.rpc_id_raw, mut cmds)
-        return
+        return .None
     }
 
     let comp_rgba = pj.comp_rgba
@@ -10519,14 +10522,68 @@ priv fn hi_finish_psd_job(mut rt: EditorRuntime, move pj: PendingPsd, mut cmds: 
     if pj.reuse_comp_as_root_layer && cw > 0u32 && ch > 0u32 && !comp_rgba.is_empty() {
         layers.push(codec.PsdLayerRgba { id: pj.root_id, w: cw, h: ch, rgba: comp_rgba.clone() })
     }
-    // CPU raster fallback when GPU was unavailable or lost before any readback arrived.
-    if comp_rgba.is_empty() && layers.is_empty() {
+    let had_gpu_layers = !layers.is_empty()
+    let unqueued = if pj.queued_layers.len() > pj.queued_pos { (pj.queued_layers.len() - pj.queued_pos).to_u32() } else { 0u32 }
+    let skipped = pj.skipped_layers + pj.remaining_layers + unqueued
+    let had_missing = !rt.gpu_ready || skipped > 0u32 || (pj.reuse_comp_as_root_layer && !had_gpu_layers)
+    let missing_names: Vec<str> = []
+    let cpu_text_names: Vec<str> = []
+    // CPU raster fallback when GPU was unavailable or left leaf layers / the composite missing.
+    if had_missing || (comp_rgba.is_empty() && !had_gpu_layers) {
         if codec.psd_export_bounds(rt.app.d, pj.root_id, pj.opts) is .Ok(eb) {
-            if eb.canvas_w <= HI_PSD_MAX_GPU_DIM && eb.canvas_h <= HI_PSD_MAX_GPU_DIM {
-                let empty_imgs: Map<str, raster.DecodedImage> = Map.new()
-                hi_w4_sync_cmyk_lut(mut rt, mut cmds)
-                let (cl_g, cl_v) = hi_w4_cmyk_lut_clone(rt)
-                let ropts = raster.RenderOpts { scale: eb.scale, max_dim: HI_PSD_MAX_GPU_DIM, luts: hi_w4_collect_doc_luts(rt, rt.app.d), cmyk_lut_grid: cl_g, cmyk_lut: move cl_v }
+            let empty_imgs: Map<str, raster.DecodedImage> = Map.new()
+            let empty_fonts = raster.FontTable.new()
+            hi_w4_sync_cmyk_lut(mut rt, mut cmds)
+            let (cl_g, cl_v) = hi_w4_cmyk_lut_clone(rt)
+            let doc_luts = hi_w4_collect_doc_luts(rt, rt.app.d)
+            if had_missing {
+                let all_targets = codec.psd_collect_raster_targets(rt.app.d, pj.root_id, pj.opts, HI_PSD_MAX_LAYERS, 0xffff_ffff_ffff_ffffu64, HI_PSD_MAX_GPU_DIM)
+                if !rt.app.photo.surfaces_v2.is_empty() {
+                    hi_append_psd_v2_targets(rt.app.d, rt.app.photo, pj.root_id, eb.scale, HI_PSD_MAX_GPU_DIM, mut all_targets)
+                }
+                let cpu_used: u64 = 0u64
+                let cpu_count: u64 = 0u64
+                // Render text layers first within the CPU fallback budget.
+                for pass in 0u32..2u32 {
+                    for ti in 0u64..all_targets.len() {
+                        let (nid, rw, rh) = all_targets[ti]
+                        let have = for li in 0u64..layers.len() {
+                            if layers[li].id == nid { break true }
+                        } else { false }
+                        if have { continue }
+                        let .Some(ni) = rt.app.d.idx_of(nid) else { continue }
+                        if rt.app.d.nodes[ni].deleted { continue }
+                        let is_text = rt.app.d.nodes[ni].kind is .Text
+                        if (pass == 0u32) != is_text { continue }
+                        let lname = agent.psd_node_label(rt.app.d.nodes[ni])
+                        let sz = std.u64.saturating_mul(std.u64.saturating_mul(rw.to_u64(), rh.to_u64()), 4u64)
+                        if rt.app.d.nodes[ni].has_image_fill()
+                            || cpu_count >= HI_PSD_MAX_CPU_LAYERS
+                            || cpu_used >= HI_PSD_MAX_CPU_LAYER_BYTES
+                            || sz > HI_PSD_MAX_CPU_LAYER_BYTES - cpu_used
+                        {
+                            missing_names.push(move lname)
+                            continue
+                        }
+                        let lopts = raster.RenderOpts { scale: eb.scale, max_dim: HI_PSD_MAX_GPU_DIM, luts: doc_luts.clone(), cmyk_lut_grid: cl_g, cmyk_lut: cl_v.clone() }
+                        if raster.render_layer_unattenuated(mut rt.app.d, nid, rt.app.photo, empty_imgs, lopts, empty_fonts) is .Some((ro, bake_fop))
+                            && ro.w > 0u32 && ro.h > 0u32 && ro.rgba.len() == ro.w.to_u64() * ro.h.to_u64() * 4u64
+                        {
+                            if is_text && rt.app.d.nodes[ni].text is .Some(td) && raster.text_has_unsupported_glyphs(td, empty_fonts) {
+                                cpu_text_names.push(move lname)
+                            }
+                            cpu_used = std.u64.saturating_add(cpu_used, sz)
+                            cpu_count += 1u64
+                            layers.push(codec.PsdLayerRgba { id: nid, w: ro.w, h: ro.h, rgba: move ro.rgba, baked_fill_opacity: bake_fop })
+                        } else {
+                            missing_names.push(move lname)
+                        }
+                    }
+                }
+                skipped = missing_names.len().to_u32()
+            }
+            if comp_rgba.is_empty() && !had_gpu_layers && eb.canvas_w <= HI_PSD_MAX_GPU_DIM && eb.canvas_h <= HI_PSD_MAX_GPU_DIM {
+                let ropts = raster.RenderOpts { scale: eb.scale, max_dim: HI_PSD_MAX_GPU_DIM, luts: move doc_luts, cmyk_lut_grid: cl_g, cmyk_lut: move cl_v }
                 let ro = if eb.is_page {
                     let wr = geom.Rect.new(eb.origin_x, eb.origin_y, eb.raw_w, eb.raw_h)
                     raster.render_rect(rt.app.d, pj.root_id, wr, rt.app.photo, empty_imgs, ropts)
@@ -10539,17 +10596,22 @@ priv fn hi_finish_psd_job(mut rt: EditorRuntime, move pj: PendingPsd, mut cmds: 
             }
         }
     }
+    let warnings: Vec<str> = []
+    if !cpu_text_names.is_empty() { warnings.push(agent.psd_warn_cpu_text(cpu_text_names.view_of())) }
+    if !missing_names.is_empty() { warnings.push(agent.psd_warn_missing_pixels(missing_names.view_of())) }
 
     let filename = if !pj.filename.is_empty() { pj.filename.clone() } else { hi_psd_filename(rt.app.d, pj.root_id) }
     match codec.export_psd_with_rgba(rt.app.d, pj.root_id, rt.app.photo, comp_rgba.view_of(), cw, ch, layers.view_of(), pj.opts) {
         .Ok(bytes) => {
             if pj.kind == HI_EXP_DOWNLOAD {
                 hi_emit_download_bin(mut cmds, filename, "image/vnd.adobe.photoshop", bytes.view_of())
-                let unqueued = if pj.queued_layers.len() > pj.queued_pos { (pj.queued_layers.len() - pj.queued_pos).to_u32() } else { 0u32 }
-                let skipped = pj.skipped_layers + pj.remaining_layers + unqueued
                 let sf = pj.skipped_fills
                 if skipped == 0u32 && sf == 0u32 {
-                    rt.app.push_toast("Exported $filename", .Success)
+                    if !cpu_text_names.is_empty() {
+                        rt.app.push_toast("Exported $filename. Some text may have missing or unshaped glyphs.", .Warning)
+                    } else {
+                        rt.app.push_toast("Exported $filename", .Success)
+                    }
                 } else if skipped > 0u32 && sf > 0u32 {
                     let lw = if skipped == 1u32 { "1 layer" } else { "$skipped layers" }
                     let fw = if sf == 1u32 { "1 frame fill" } else { "$sf frame fills" }
@@ -10562,29 +10624,31 @@ priv fn hi_finish_psd_job(mut rt: EditorRuntime, move pj: PendingPsd, mut cmds: 
                     rt.app.push_toast("Exported $filename. $fw kept only in the merged preview.", .Warning)
                 }
                 rt.app.chrome_dirty = true
-                return
+                return .None
             }
             let est_b64 = ((bytes.len() + 2u64) / 3u64) * 4u64
-            if pj.kind == HI_EXP_AGENT_WS && est_b64 + filename.len() + pj.ws_req_id_raw.len() + 1024u64 > HI_MAX_AGENT_WS_REPLY_BYTES {
+            let warn_est: u64 = 0u64
+            for wi in 0u64..warnings.len() { warn_est = std.u64.saturating_add(warn_est, warnings[wi].len() * 2u64 + 16u64) }
+            if pj.kind == HI_EXP_AGENT_WS && est_b64 + filename.len() + warn_est + pj.ws_req_id_raw.len() + 1024u64 > HI_MAX_AGENT_WS_REPLY_BYTES {
                 hi_send_agent_ws_too_large(mut rt, mut cmds, pj.ws_id, pj.ws_req_id_raw, pj.rpc_kind == "mcp", pj.rpc_id_raw)
-                return
+                return .None
             }
-            let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
-            let out = std.bytes.Bytes.with_capacity(b64.len() + filename.len() + 128u64)
-            out.push_str("{\"filename\":"); doc.push_json_str(mut out, filename)
-            out.push_str(",\"mime\":\"image/vnd.adobe.photoshop\",\"bytes\":"); out.push_u64(bytes.len())
-            out.push_str(",\"psd_base64\":"); doc.push_json_str(mut out, b64)
-            out.push_byte('}')
-            let body = hi_fmt_seg_ok(pj.rpc_kind, pj.rpc_id_raw, std.bytes.Bytes.into_str_lossy(move out), 0u64, rt.app.d.rev)
+            let res_json = agent.format_psd_export_result(filename, bytes.view_of(), warnings.view_of())
+            let body = hi_fmt_seg_ok(pj.rpc_kind, pj.rpc_id_raw, res_json, 0u64, rt.app.d.rev)
+            if pj.kind == 0u32 { return .Some(move body) }
             hi_send_deferred_reply(mut rt, pj.kind, pj.job_id, pj.ws_id, pj.ws_req_id_raw, body, mut cmds)
+            .None
         }
         .Err(e) => {
             if pj.kind == HI_EXP_DOWNLOAD {
                 rt.app.push_toast("PSD export failed: $e", .Danger)
                 rt.app.chrome_dirty = true
+                .None
             } else {
                 let body = hi_fmt_seg_err(pj.rpc_kind, pj.rpc_id_raw, "refused", "PSD export failed: $e")
+                if pj.kind == 0u32 { return .Some(move body) }
                 hi_send_deferred_reply(mut rt, pj.kind, pj.job_id, pj.ws_id, pj.ws_req_id_raw, body, mut cmds)
+                .None
             }
         }
     }
@@ -10708,7 +10772,7 @@ priv fn hi_maybe_finish_psd(mut rt: EditorRuntime, job_id: u32, force: bool, mut
     }
     if idx is .Some(i) {
         let .Ok(pj) = try rt.app.pending_psd.swap_remove(i) else { return }
-        hi_finish_psd_job(mut rt, move pj, mut cmds)
+        let _ = hi_finish_psd_job(mut rt, move pj, mut cmds)
     }
 }
 
@@ -10849,13 +10913,17 @@ priv fn hi_append_psd_v2_targets(
 /// `HI_PSD_MAX_INFLIGHT` readbacks at a time (without mutating the live document).
 /// Returns `true` when deferred asynchronously.
 pub fn hi_start_psd_export(mut rt: EditorRuntime, move job: PendingPsd, mut cmds: web.Cmds<Msg>) -> bool needs { BdHost } {
+    hi_start_psd_export_ex(mut rt, move job, mut cmds).0
+}
+
+priv fn hi_start_psd_export_ex(mut rt: EditorRuntime, move job: PendingPsd, mut cmds: web.Cmds<Msg>) -> (bool, Option<str>) needs { BdHost } {
     let pj = move job
     hi_refresh_now(mut rt)
     let now = rt.app.now_ms
     if pj.doc_gen == 0u64 { pj.doc_gen = rt.app.doc_gen }
     if !hi_deferred_agent_ok(rt, pj.doc_gen, pj.kind, pj.agent_sid, .Read) {
         hi_send_revoked_reply(mut rt, pj.kind, pj.job_id, pj.ws_id, pj.ws_req_id_raw, pj.rpc_kind, pj.rpc_id_raw, mut cmds)
-        return false
+        return (false, .None)
     }
     if pj.created_ms == 0u64 { pj.created_ms = now }
     pj.last_progress_ms = now
@@ -10882,7 +10950,7 @@ pub fn hi_start_psd_export(mut rt: EditorRuntime, move job: PendingPsd, mut cmds
                 rt.app.pending_psd.push(move pj)
                 hi_emit_frame(mut cmds, false)
                 hi_sync_timer(mut rt, mut cmds)
-                return true
+                return (true, .None)
             }
 
             let crid = hi_next_req(mut rt)
@@ -10924,6 +10992,7 @@ pub fn hi_start_psd_export(mut rt: EditorRuntime, move job: PendingPsd, mut cmds
                     let rn = rt.app.d.nodes[ni]
                     if rn.opacity >= 0.999f32 && rn.fill_opacity >= 0.999f32
                         && (rn.blend is .Normal || rn.blend is .PassThrough) && !rn.clipped_to_below
+                        && std.f64.abs(geom.finite_or(rn.rotation, 0.0)) <= 0.01
                     {
                         pj.reuse_comp_as_root_layer = true
                         targets.clear()
@@ -10936,8 +11005,7 @@ pub fn hi_start_psd_export(mut rt: EditorRuntime, move job: PendingPsd, mut cmds
             pj.queued_pos = 0u64
         }
     } else {
-        let all_targets = codec.psd_collect_raster_targets(rt.app.d, pj.root_id, pj.opts, HI_PSD_MAX_LAYERS, 0xffff_ffff_ffff_ffffu64, HI_PSD_MAX_GPU_DIM)
-        pj.skipped_layers = all_targets.len().to_u32()
+        return (false, hi_finish_psd_job(mut rt, move pj, mut cmds))
     }
 
     rt.app.pending_psd.push(move pj)
@@ -10947,15 +11015,12 @@ pub fn hi_start_psd_export(mut rt: EditorRuntime, move job: PendingPsd, mut cmds
             && rt.app.pending_psd[pi].remaining_layers == 0u32
             && rt.app.pending_psd[pi].queued_pos >= rt.app.pending_psd[pi].queued_layers.len()
         if done {
-            let .Ok(done_pj) = try rt.app.pending_psd.swap_remove(pi) else { return false }
-            if done_pj.kind != 0u32 {
-                hi_finish_psd_job(mut rt, move done_pj, mut cmds)
-            }
-            return false
+            let .Ok(done_pj) = try rt.app.pending_psd.swap_remove(pi) else { return (false, .None) }
+            return (false, hi_finish_psd_job(mut rt, move done_pj, mut cmds))
         }
     }
     hi_sync_timer(mut rt, mut cmds)
-    true
+    (true, .None)
 }
 
 // ---------------------------------------------------------------------------
@@ -23208,5 +23273,90 @@ test "editor: hi_fail_io_job shows a failed job card or toast once, never both" 
         hi_push_io_job(mut rt, 306u32, "c.tif", "Decoding image", 0u64)
         let _ = hi_w4_finish_raster_open(mut rt, PendingWorkerJob { job_id: 306u32, mod_id: 0u8, kind: .RasterOpen, name: "c.tif", agent_job_id: "aj1" }, [], mut reqs, mut cmds)
         assert rt.app.io.jobs.is_empty() && rt.app.toasts.is_empty()
+    }
+}
+
+test "editor.psd_cpu_fallback: renders missing text layers un-attenuated and reports warnings when GPU is unavailable" {
+    let rt = EditorRuntime { app: App.new(1u64, doc.Doc.new("psd1", "P", 1u64)) }
+    assert !rt.gpu_ready
+    let page = rt.app.d.pages[0u64]
+    let fn_n = doc.Node.new(rt.app.d.alloc_id(), .Frame, "Card")
+    fn_n.w = 200.0; fn_n.h = 100.0
+    fn_n.fills.push(doc.Paint.solid(geom.Color.white()))
+    let fid = rt.app.d.add_node(page, move fn_n)
+
+    let ln = doc.Node.new(rt.app.d.alloc_id(), .Text, "Latin")
+    ln.x = 8.0; ln.y = 8.0; ln.w = 160.0; ln.h = 32.0; ln.opacity = 0.5f32
+    ln.fills.push(doc.Paint.solid(geom.Color.black()))
+    ln.text = .Some(doc.TextData { content: "Hello", style: doc.TextStyle { font_size: 20.0 } })
+    let lid = rt.app.d.add_node(fid, move ln)
+
+    if rt.app.doc_gen == 0u64 { rt.app.doc_gen = 1u64 }
+    let dgen = rt.app.doc_gen
+    provide { BdHost } {
+        let cmds = web.Cmds.new<Msg>()
+        // 1. Latin-only frame with !gpu_ready renders text pixels synchronously with no warnings.
+        let pj1 = PendingPsd { job_id: 1u32, kind: 0u32, rpc_kind: "rpc", rpc_id_raw: "1", root_id: fid, filename: "card.psd", doc_gen: dgen }
+        let .Some(rep1) = hi_finish_psd_job_at_now(mut rt, move pj1, mut cmds) else { assert false; return }
+        assert rep1.contains("\"ok\":true") && !rep1.contains("\"warnings\"")
+        let .Some(li) = rt.app.d.idx_of(lid) else { assert false; return }
+        assert rt.app.d.nodes[li].opacity == 0.5f32
+        let .Ok(jd1) = (try std.json.Doc.parse(rep1)) else { assert false; return }
+        let .Some(res1) = jd1.root().get("result") else { assert false; return }
+        let b64_1: [u8] = hi_j_str(res1, "psd_base64")
+        let .Ok(raw1) = (try std.enc.base64_decode_vec(b64_1, .Standard)) else { assert false; return }
+        let dst = photo.PhotoStore.new()
+        let .Ok(imp1) = codec.import_psd(raw1.view_of(), "card.psd", 2u64, mut dst) else { assert false; return }
+        let max_a: u8 = 0u8
+        let found_latin = false
+        for i in 0u64..imp1.doc.nodes.len() {
+            let nd = imp1.doc.nodes[i]
+            if nd.name == "Latin" && nd.pixel is .Some(pr) {
+                found_latin = true
+                assert nd.opacity > 0.48f32 && nd.opacity < 0.52f32
+                if dst.surface_idx(pr.surface_id) is .Some(si) {
+                    let s = dst.surfaces[si]
+                    for y in 0u32..s.height {
+                        for x in 0u32..s.width {
+                            let (_, _, _, a) = s.get_px(dst.arena, x.to_i32(), y.to_i32())
+                            if a > max_a { max_a = a }
+                        }
+                    }
+                }
+            }
+        }
+        assert found_latin && max_a > 200u8
+        dst.release_all()
+
+        // 2. Arabic text + download toast, then + un-decoded image fill -> warnings name both, not Latin.
+        let an = doc.Node.new(rt.app.d.alloc_id(), .Text, "Arabic")
+        an.x = 8.0; an.y = 48.0; an.w = 160.0; an.h = 32.0
+        an.fills.push(doc.Paint.solid(geom.Color.black()))
+        an.text = .Some(doc.TextData { content: "تجربة", style: doc.TextStyle { font_size: 20.0 } })
+        let _ = rt.app.d.add_node(fid, move an)
+        rt.app.toasts.clear()
+        let pjd = PendingPsd { job_id: 2u32, kind: HI_EXP_DOWNLOAD, root_id: fid, filename: "card.psd", doc_gen: dgen }
+        assert hi_finish_psd_job_at_now(mut rt, move pjd, mut cmds) is .None
+        assert rt.app.toasts.len() == 1u64 && rt.app.toasts[0u64].text.contains("missing or unshaped")
+
+        let pn = doc.Node.new(rt.app.d.alloc_id(), .Rect, "Photo")
+        pn.x = 170.0; pn.y = 8.0; pn.w = 20.0; pn.h = 20.0
+        pn.fills.push(doc.Paint { kind: .Image, asset_hash: "deadbeef", visible: true, opacity: 1.0f32 })
+        let _ = rt.app.d.add_node(fid, move pn)
+        let pj2 = PendingPsd { job_id: 3u32, kind: 0u32, rpc_kind: "rpc", rpc_id_raw: "2", root_id: fid, filename: "card.psd", doc_gen: dgen }
+        let .Some(rep2) = hi_finish_psd_job_at_now(mut rt, move pj2, mut cmds) else { assert false; return }
+        assert rep2.contains("\"ok\":true") && rep2.contains("\"warnings\"")
+        assert rep2.contains("'Arabic'") && rep2.contains("'Photo'") && !rep2.contains("'Latin'")
+
+        // 3. Partial GPU failure (gpu_ready=true, composite present, layer skipped) also fills text on CPU.
+        rt.gpu_ready = true
+        let comp = Vec.zeroed_u8(4u64)
+        let pj3 = PendingPsd {
+            job_id: 99u32, kind: 0u32, rpc_kind: "rpc", rpc_id_raw: "3",
+            root_id: fid, filename: "card.psd", skipped_layers: 1u32,
+            comp_w: 1u32, comp_h: 1u32, comp_rgba: move comp, doc_gen: dgen,
+        }
+        let .Some(rep3) = hi_finish_psd_job_at_now(mut rt, move pj3, mut cmds) else { assert false; return }
+        assert rep3.contains("\"ok\":true") && rep3.contains("\"warnings\"") && rep3.contains("'Arabic'") && rep3.contains("'Photo'") && !rep3.contains("'Latin'")
     }
 }
