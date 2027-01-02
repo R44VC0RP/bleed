@@ -1382,12 +1382,173 @@ priv fn cc_precheck_exec_paths(gate: CcGate, cmd: str, r: std.json.DocNode) -> R
     .Ok(())
 }
 
+priv fn cc_load_host_cfg(h: u64) -> Option<worker_catalog_host.HostConfig> {
+    let .Some(c) = std.hot.try_box_take<worker_catalog_host.HostConfig>(h) else { return .None }
+    let cp = c.clone()
+    let _ = std.hot.try_box_put<worker_catalog_host.HostConfig>(h, move c)
+    .Some(move cp)
+}
+
+/// Windows atomic publish for `CliCatalogHost` via `win_publish` (`NtSetInformationFile`),
+/// because `fs_guard.write_atomic_at` returns `.Unsupported` on Windows in Blood 0.0.25.
+priv fn cc_win_write_atomic_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    bytes: [u8],
+    allow_overwrite: bool,
+) -> Result<(), catalog.CatError> needs { std.os.Libc, std.sys.Fs, std.sys.Random, WinApi } {
+    if worker_catalog_host.is_rules_json_name(leaf) {
+        return .Err(catalog.cat_err(.PathRefused, "refusing rules.json"))
+    }
+    match fs_guard.stat_nofollow_at(parent, leaf) {
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink { return .Err(catalog.cat_err(.PathRefused, "refusing symlink target")) }
+            if !(st.kind is .File) { return .Err(catalog.cat_err(.InvalidInput, "target is not a regular file")) }
+            if st.nlink > 1u64 { return .Err(catalog.cat_err(.PathRefused, "refusing hard-linked target")) }
+            if !allow_overwrite { return .Err(catalog.cat_err(.Conflict, "destination already exists")) }
+        },
+        .Ok(.None) => {},
+        .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "stat target")),
+    }
+    let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else {
+        return .Err(catalog.cat_err(.Io, "random bytes unavailable for atomic temp file"))
+    }
+    let tmp = ".bleed-${std.enc.hex_str(rand.view_of())}.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(fd) = (try parent.open_at_bytes(tmp, flags, fs_guard.MODE_FILE_DEFAULT)) else {
+        return .Err(catalog.cat_err(.Io, "failed to create temp file"))
+    }
+    let published = false
+    defer { if !published { let _ = try parent.unlink_at(tmp, 0i32) } }
+    let ok = (try std.os.write_all(fd, bytes)) is .Ok(_) && (try std.os.sync_ordered(fd)) is .Ok(_)
+    defer std.os.close_quiet(move fd)
+    if !ok { return .Err(catalog.cat_err(.Io, "failed to write temp file")) }
+    let rc = win_publish(parent, fd, leaf, allow_overwrite)
+    if rc == 0i32 {
+        published = true
+        return .Ok(())
+    }
+    if rc == std.os.EEXIST {
+        return .Err(catalog.cat_err(.Conflict, "destination already exists"))
+    }
+    .Err(catalog.cat_err(.Io, "atomic replace failed"))
+}
+
+/// `NativeCatalogHost` plus Windows `win_publish` atomic writes for copy, sidecar, and export.
+priv layer CliCatalogHost(cfg_h: u64): catalog.CatalogHost needs { std.os.Libc, std.sys.Fs, std.sys.Random, WinApi } {
+    fn list_folder(dir_path: str, _handle_id: u64, recursive: bool, max_files: u64) -> Result<Vec<catalog.HostFileEntry>, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if dir_path.is_empty() { return .Err(catalog.cat_err(.InvalidInput, "native host requires a directory path")) }
+        worker_catalog_host.list_folder_guarded(cfg, dir_path, recursive, max_files)
+    }
+    fn stat_source(src: catalog.HostSourceRef) -> Result<Option<catalog.HostFileEntry>, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.stat_source_guarded(cfg, src)
+    }
+    fn read_source(src: catalog.HostSourceRef, offset: u64, max_bytes: u64) -> Result<Vec<u8>, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.read_source_guarded(cfg, src, offset, max_bytes)
+    }
+    fn copy_source(src: catalog.HostSourceRef, dest_dir: str, rel_path: str) -> Result<catalog.HostFileEntry, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if !(std.os.target() is .Windows) {
+            return worker_catalog_host.copy_source_guarded(cfg, src, dest_dir, rel_path)
+        }
+        let src_norm = match worker_catalog_host.check_file_path(cfg, src.path, false, true, "copy source") {
+            .Ok(p) => p, .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+        }
+        let dst_root = match worker_catalog_host.check_dir_path(cfg, dest_dir, true, true, "dest_dir") {
+            .Ok(p) => p, .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+        }
+        let (clean, _, leaf) = catalog.validate_relink_rel_path(rel_path)?
+        if worker_catalog_host.is_rules_json_name(leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+        let data = match fs_guard.read_file_nofollow(src_norm, cfg.max_copy_bytes) {
+            .Ok(v) => v, .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "read copy source")),
+        }
+        let (dfd, dst_leaf) = match fs_guard.open_rel_parent(dst_root, clean, true, fs_guard.MODE_DIR_DEFAULT) {
+            .Ok((d, dl)) => (move d, dl), .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "open copy dir")),
+        }
+        defer std.os.DirFd.close_quiet(move dfd)
+        cc_win_write_atomic_at(dfd, dst_leaf, data.view_of(), false)?
+        .Ok(catalog.HostFileEntry {
+            rel_path: clean.clone(), name: leaf, abs_path: std.path.join(dst_root, clean),
+            size_bytes: .Some(data.len()), mtime_ms: cfg.now_ms,
+        })
+    }
+    fn write_sidecar(dir_path: str, original_leaf: str, sidecar_leaf: str, bytes: [u8], conflict: str) -> Result<catalog.SidecarDiskInfo, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if !(std.os.target() is .Windows) {
+            return worker_catalog_host.write_sidecar_guarded(cfg, dir_path, original_leaf, sidecar_leaf, bytes, conflict)
+        }
+        catalog.validate_sidecar_target(original_leaf, sidecar_leaf)?
+        if worker_catalog_host.is_rules_json_name(sidecar_leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+        let dir_norm = match worker_catalog_host.check_dir_path(cfg, dir_path, true, false, "sidecar dir") {
+            .Ok(p) => p, .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+        }
+        let dfd = match fs_guard.open_root_strict(dir_norm, false, fs_guard.MODE_DIR_PRIVATE) {
+            .Ok(d) => move d, .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "open sidecar dir")),
+        }
+        defer std.os.DirFd.close_quiet(move dfd)
+        let wants_ow = conflict == "overwrite"
+        if wants_ow && !worker_catalog_host.can_overwrite_path(cfg, dir_norm, sidecar_leaf) {
+            return .Err(catalog.cat_err(.PathRefused, "forbidden_overwrite: a session may only overwrite sidecar files it created"))
+        }
+        cc_win_write_atomic_at(dfd, sidecar_leaf, bytes, wants_ow)?
+        let (mt, md) = match fs_guard.stat_nofollow_at(dfd, sidecar_leaf) {
+            .Ok(.Some(st)) => (st.modified.ns / 1_000_000i64, (st.mode & 0o777u16).to_u32()),
+            _ => (cfg.now_ms, fs_guard.MODE_FILE_DEFAULT),
+        }
+        .Ok(catalog.SidecarDiskInfo {
+            exists: true, name: sidecar_leaf.clone(), mtime_ms: mt,
+            size_bytes: bytes.len(), mode: md, sha256: .Some(catalog.sha256_vec(bytes)),
+        })
+    }
+    fn write_export(out_dir: str, _handle_id: u64, leaf: str, bytes: [u8], allow_overwrite: bool) -> Result<u64, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if !(std.os.target() is .Windows) {
+            return worker_catalog_host.write_export_guarded(cfg, out_dir, leaf, bytes, allow_overwrite)
+        }
+        if path_safe.validate_leaf(leaf) is .Err(e) {
+            return .Err(catalog.cat_err(.PathRefused, "invalid export filename: ${e.message()}"))
+        }
+        if worker_catalog_host.is_rules_json_name(leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+        let dir_norm = match worker_catalog_host.check_dir_path(cfg, out_dir, true, true, "out_dir") {
+            .Ok(p) => p, .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+        }
+        let dfd = match fs_guard.open_root_strict(dir_norm, false, fs_guard.MODE_DIR_DEFAULT) {
+            .Ok(d) => move d, .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "open out_dir")),
+        }
+        defer std.os.DirFd.close_quiet(move dfd)
+        if allow_overwrite && !worker_catalog_host.can_overwrite_path(cfg, dir_norm, leaf) {
+            return .Err(catalog.cat_err(.PathRefused, "forbidden_overwrite: a session may only overwrite files it created"))
+        }
+        cc_win_write_atomic_at(dfd, leaf, bytes, allow_overwrite)?
+        .Ok(bytes.len())
+    }
+    fn decode_preview(src: catalog.HostSourceRef, max_edge: u32, want_thumb: bool, want_dhash: bool) -> Result<catalog.HostDecodedImage, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.decode_preview_guarded(cfg, src, max_edge, want_thumb, want_dhash)
+    }
+    fn render_export(req: catalog.HostRenderRequest) -> Result<catalog.HostRenderResult, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.render_export_guarded(cfg, req)
+    }
+    fn decode_offline_proxy(src: catalog.HostSourceRef, is_raw: bool, max_edge: u32, _codec: catalog.ProxyCodec) -> Result<catalog.HostLinearProxy, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.decode_offline_proxy_guarded(cfg, src, is_raw, max_edge)
+    }
+    fn auto_tone(req: catalog.HostAutoToneRequest) -> Result<str, catalog.CatError> {
+        let .Some(cfg) = cc_load_host_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.auto_tone_guarded(cfg, req)
+    }
+}
+
 priv fn cc_run_service_cmd(
     a: CliCatalogArgs,
     gate: CcGate,
     cmd: str,
     params_json: str,
-) -> CliCatalogOutput needs { std.os.Libc, std.sys.Fs } {
+) -> CliCatalogOutput needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.Unsafe, WinApi } {
     let canon = cmd.trim()
     if canon.is_empty() {
         return cc_fail(2i32, "invalid_args", "exec requires <cmd>", true)
@@ -1445,7 +1606,7 @@ priv fn cc_run_service_cmd(
         defer { let _ = std.hot.try_box_drop<worker_catalog_host.HostConfig>(gh) }
         let svc = catalog.CatalogService.new(scfg)
         let pol = cc_service_policy(gate, false)
-        let res = provide { worker_catalog_host.NativeCatalogHost(gh) } { svc.exec(canon, eff, pol) }
+        let res = provide { CliCatalogHost(gh) } { svc.exec(canon, eff, pol) }
         catalog.CatalogService.close(move svc)
         return match res {
             .Ok(o) => CliCatalogOutput { exit_code: if cc_json_is_explicit_false_ok(o.json) { 1i32 } else { 0i32 }, stdout: "${o.json}\n", stderr: "" },
@@ -1483,7 +1644,7 @@ priv fn cc_run_service_cmd(
     defer { let _ = std.hot.try_box_drop<worker_catalog_host.HostConfig>(gh) }
     let svc = catalog.CatalogService.from_catalog(move c, scfg)
     let pol = cc_service_policy(gate, opened_ro || is_ro_call)
-    let res = provide { worker_catalog_host.NativeCatalogHost(gh) } { svc.exec(canon, eff, pol) }
+    let res = provide { CliCatalogHost(gh) } { svc.exec(canon, eff, pol) }
     catalog.CatalogService.close(move svc)
     match res {
         .Ok(o) => CliCatalogOutput { exit_code: if cc_json_is_explicit_false_ok(o.json) { 1i32 } else { 0i32 }, stdout: "${o.json}\n", stderr: "" },
@@ -1492,7 +1653,7 @@ priv fn cc_run_service_cmd(
 }
 
 priv fn cc_exec_import(a: CliCatalogArgs, gate: CcGate) -> CliCatalogOutput
-    needs { std.os.Libc, std.sys.Fs }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.Unsafe, WinApi }
 {
     let targets = a.import_paths.clone()
     if targets.is_empty() && !a.src_path.is_empty() { targets.push(a.src_path.clone()) }
@@ -1563,7 +1724,7 @@ priv fn cc_exec_import(a: CliCatalogArgs, gate: CcGate) -> CliCatalogOutput
 /// Process-level entry point called from `apps/server/main.blood` for `bleed --catalog ...`.
 /// Expands `@file` / `-` (stdin) for `exec <cmd> [json]` and stamps wall-clock `now_ms`.
 priv fn run_cli_catalog_entry(raw_args: [str]) -> u8
-    needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, WinApi }
+    needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.Unsafe, WinApi }
 {
     let args: Vec<str> = Vec.with_capacity(raw_args.len())
     for i in 0u64..raw_args.len() { args.push(raw_args[i].clone()) }
@@ -1608,7 +1769,7 @@ priv fn run_cli_catalog_entry(raw_args: [str]) -> u8
 priv fn run_cli_catalog(
     args: [str],
     config: CliCatalogConfig = CliCatalogConfig {},
-) -> CliCatalogOutput needs { std.os.Libc, std.sys.Fs } {
+) -> CliCatalogOutput needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.Unsafe, WinApi } {
     let want_json_hint = config.json || cc_has_flag(args, "--json")
     let a = match parse_cli_catalog_args(args) {
         .Ok(v) => v,
@@ -1836,7 +1997,7 @@ priv fn run_cli_catalog(
             defer { let _ = std.hot.try_box_drop<worker_catalog_host.HostConfig>(gh) }
             let svc = catalog.CatalogService.from_catalog(move c, scfg)
             let pol = cc_service_policy(gate, opened_ro || !do_apply)
-            let sres = provide { worker_catalog_host.NativeCatalogHost(gh) } {
+            let sres = provide { CliCatalogHost(gh) } {
                 svc.exec("catalog.relink", std.text.from_utf8_lossy(jb.view_of()), pol)
             }
             catalog.CatalogService.close(move svc)
@@ -2236,7 +2397,7 @@ priv fn run_cli_catalog(
 // ---------------------------------------------------------------------------
 
 test "server.cli_catalog: init/info/query/search/verify/dedup/bundle/batch-undo/sidecar, roots, grant, redaction" {
-    provide { std.sys.SystemFs, std.os.Libc } {
+    provide { WinApi, std.sys.SystemFs, std.os.Libc, std.sys.Random.Live, std.Unsafe } {
         let .Ok(base) = (try std.os.temp_dir("/tmp", "bleed_clicat_test")) else { assert false; return }
         defer { let _ = try std.sys.Fs.remove_tree(base) }
         let db = std.path.join(base, "lib.db")
