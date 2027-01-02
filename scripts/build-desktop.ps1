@@ -162,7 +162,8 @@ $patches = @(
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-a11y-roles.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-pen.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-max-images.patch'),
-    (Join-Path $Root 'apps\desktop\patches\pkg-ui-file-drop.patch')
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-file-drop.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-win-touch.patch')
 )
 $stageAbs = [System.IO.Path]::GetFullPath($StageDir)
 $prevCeil = $env:GIT_CEILING_DIRECTORIES
@@ -218,6 +219,9 @@ if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\win\d3d12_w
 }
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\mac\shell_mac.m') -SimpleMatch 'registerForDraggedTypes')) {
     throw 'build-desktop: UI file-drop patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\win\shell_win.c') -SimpleMatch 'win_touch_message')) {
+    throw 'build-desktop: UI win-touch patch was skipped'
 }
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)
