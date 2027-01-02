@@ -44,6 +44,7 @@ typedef struct C2dState {
     double           letter_spacing;
     char             families[256];
     char             features[128];
+    char             axes[BD_C2D_AXES_CAP];
     float            font_size;
     uint32_t         font_weight;
     uint32_t         font_flags;
@@ -554,7 +555,14 @@ static void configure_text(PangoContext *ctx) {
     cairo_font_options_destroy(options);
 }
 
-static PangoFontDescription *make_pango_desc(const char *families, float size_px, uint32_t weight, uint32_t flags) {
+static void copy_axes(char *dst, const uint8_t *axes, size_t axes_len) {
+    size_t n = axes ? (axes_len < BD_C2D_AXES_CAP - 1 ? axes_len : BD_C2D_AXES_CAP - 1) : 0;
+    if (n) memcpy(dst, axes, n);
+    dst[n] = '\0';
+}
+
+static PangoFontDescription *make_pango_desc(const char *families, float size_px, uint32_t weight, uint32_t flags,
+                                             const char *axes) {
     char list[300];
     size_t j = 0;
     for (size_t i = 0; families && families[i] && j + 2 < sizeof(list); i++) {
@@ -568,6 +576,7 @@ static PangoFontDescription *make_pango_desc(const char *families, float size_px
     pango_font_description_set_variant(d, (flags & BD_C2D_FONT_SMALL_CAPS) ? PANGO_VARIANT_SMALL_CAPS : PANGO_VARIANT_NORMAL);
     double sz = (isfinite(size_px) && size_px > 0.25f) ? size_px : 12.0;
     pango_font_description_set_absolute_size(d, sz * PANGO_SCALE);
+    if (axes && axes[0]) pango_font_description_set_variations(d, axes);
     return d;
 }
 
@@ -589,7 +598,8 @@ static void apply_pango_attrs(PangoLayout *lay, double letter_spacing, const cha
 
 void bd_c2d_set_font(uint64_t hs, const uint8_t *families, size_t fam_len,
                      float size_px, uint32_t weight, uint32_t flags,
-                     const uint8_t *features, size_t feat_len) {
+                     const uint8_t *features, size_t feat_len,
+                     const uint8_t *axes, size_t axes_len) {
     if (!hs) return;
     C2dState *st = &P(BdC2d *, hs)->stack[P(BdC2d *, hs)->top];
     size_t fn = fam_len < sizeof(st->families) - 1 ? fam_len : sizeof(st->families) - 1;
@@ -601,6 +611,7 @@ void bd_c2d_set_font(uint64_t hs, const uint8_t *families, size_t fam_len,
         memcpy(st->features, features, tn);
         st->features[tn] = '\0';
     }
+    copy_axes(st->axes, axes, axes_len);
 }
 void bd_c2d_set_font_features(uint64_t hs, const uint8_t *features, size_t feat_len) {
     if (!hs) return;
@@ -630,7 +641,7 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
         configure_text(pango_layout_get_context(s->lay));
     }
     PangoLayout *lay = s->lay;
-    PangoFontDescription *desc = make_pango_desc(st->families, st->font_size, st->font_weight, st->font_flags);
+    PangoFontDescription *desc = make_pango_desc(st->families, st->font_size, st->font_weight, st->font_flags, st->axes);
     pango_layout_set_font_description(lay, desc);
     apply_pango_attrs(lay, st->letter_spacing, st->features);
     pango_layout_set_text(lay, (const char *)text, (int)len);
@@ -667,10 +678,12 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
 uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
                             float size_px, uint32_t weight, uint32_t flags,
                             const uint8_t *features, size_t feat_len,
+                            const uint8_t *axes, size_t axes_len,
                             const uint8_t *text, size_t text_len,
                             float letter_spacing, uint8_t *out, size_t out_len) {
     if (!out || out_len < 12) return 0u;
-    char fam[256], feat[128];
+    char fam[256], feat[128], var[BD_C2D_AXES_CAP];
+    copy_axes(var, axes, axes_len);
     size_t fn = fam_len < sizeof(fam) - 1 ? fam_len : sizeof(fam) - 1;
     if (families && fn) memcpy(fam, families, fn);
     fam[fn] = '\0';
@@ -688,6 +701,7 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
         float    ascent;
         float    descent;
         char     fam[256];
+        char     var[BD_C2D_AXES_CAP];
     } MetricsSlot;
     enum { kMetricsSlots = 128 };
     static _Thread_local PangoContext *tl_pc = NULL;
@@ -708,7 +722,7 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
         tl_gen = gen;
     }
 
-    PangoFontDescription *desc = make_pango_desc(fam, size_px, weight, flags);
+    PangoFontDescription *desc = make_pango_desc(fam, size_px, weight, flags, var);
     uint32_t size_bits = 0u;
     memcpy(&size_bits, &size_px, sizeof(size_bits));
     uint32_t h = 2166136261u;
@@ -716,11 +730,12 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
     h = (h ^ size_bits) * 16777619u;
     h = (h ^ weight) * 16777619u;
     h = (h ^ flags) * 16777619u;
+    for (size_t i = 0; var[i]; i++) { h ^= (uint8_t)var[i]; h *= 16777619u; }
     MetricsSlot *slot = &tl_mc[h & (kMetricsSlots - 1u)];
     float ascent = 0.0f, descent = 0.0f;
     if (slot->gen == gen && slot->size_bits == size_bits &&
         slot->weight == weight && slot->flags == flags &&
-        strcmp(slot->fam, fam) == 0) {
+        strcmp(slot->fam, fam) == 0 && strcmp(slot->var, var) == 0) {
         ascent = slot->ascent;
         descent = slot->descent;
     } else {
@@ -735,6 +750,7 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
         slot->ascent = ascent;
         slot->descent = descent;
         memcpy(slot->fam, fam, fn + 1u);
+        strcpy(slot->var, var);
     }
 
     float width = 0.0f;

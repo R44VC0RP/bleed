@@ -66,6 +66,7 @@ struct FmtCacheSlot {
     uint32_t weight = 0;
     uint32_t flags = 0;
     std::string families;
+    std::string axes;
     ComPtr<IDWriteTextFormat> fmt;
 };
 constexpr size_t kFmtCacheSlots = 64;
@@ -147,6 +148,7 @@ struct State {
     float letter_spacing = 0.0f;
     std::string families = "Segoe UI";
     std::string features;
+    std::string axes;
     float font_size = 10.0f;
     uint32_t font_weight = 400u;
     uint32_t font_flags = 0u;
@@ -392,7 +394,50 @@ struct BdC2d {
     }
 };
 
-ComPtr<IDWriteTextFormat> make_text_format(const std::string &families, float size_px, uint32_t weight, uint32_t flags) {
+// Applies explicit axis values over the ones `fmt` was created with. Only axes
+// the matched face can vary are passed on, so a static face keeps its weight.
+// Needs DirectWrite's variable-font interfaces; older systems keep the plain format.
+void apply_var_axes(IDWriteTextFormat *fmt, const std::string &axes) {
+    if (axes.empty()) return;
+    ComPtr<IDWriteTextFormat3> fmt3;
+    if (FAILED(fmt->QueryInterface(IID_PPV_ARGS(&fmt3)))) return;
+    ComPtr<IDWriteFontCollection> col;
+    if (FAILED(fmt->GetFontCollection(&col)) || !col) return;
+    std::wstring name(fmt->GetFontFamilyNameLength() + 1, L'\0');
+    if (FAILED(fmt->GetFontFamilyName(name.data(), static_cast<UINT32>(name.size())))) return;
+    UINT32 idx = 0; BOOL exists = FALSE;
+    if (FAILED(col->FindFamilyName(name.c_str(), &idx, &exists)) || !exists) return;
+    ComPtr<IDWriteFontFamily> fam;
+    ComPtr<IDWriteFont> font;
+    ComPtr<IDWriteFontFace> face;
+    ComPtr<IDWriteFontFace5> face5;
+    ComPtr<IDWriteFontResource> res;
+    if (FAILED(col->GetFontFamily(idx, &fam)) ||
+        FAILED(fam->GetFirstMatchingFont(fmt->GetFontWeight(), fmt->GetFontStretch(), fmt->GetFontStyle(), &font)) ||
+        FAILED(font->CreateFontFace(&face)) || FAILED(face.As(&face5)) || !face5->HasVariations() ||
+        FAILED(face5->GetFontResource(&res))) return;
+    std::vector<DWRITE_FONT_AXIS_RANGE> ranges(res->GetFontAxisCount());
+    if (ranges.empty() || FAILED(res->GetFontAxisRanges(ranges.data(), static_cast<UINT32>(ranges.size())))) return;
+
+    std::vector<DWRITE_FONT_AXIS_VALUE> vals;
+    const uint8_t *src = reinterpret_cast<const uint8_t *>(axes.data());
+    size_t pos = 0;
+    uint32_t tag = 0;
+    double val = 0.0;
+    for (int n = 0; n < BD_C2D_MAX_AXES && bd_c2d_next_axis(src, axes.size(), &pos, &tag, &val); n++) {
+        DWRITE_FONT_AXIS_TAG t = DWRITE_MAKE_FONT_AXIS_TAG((tag >> 24) & 0xff, (tag >> 16) & 0xff, (tag >> 8) & 0xff, tag & 0xff);
+        for (const DWRITE_FONT_AXIS_RANGE &r : ranges) {
+            if (r.axisTag != t || r.maxValue <= r.minValue) continue;
+            vals.push_back(DWRITE_FONT_AXIS_VALUE{ t, std::clamp(static_cast<FLOAT>(val), r.minValue, r.maxValue) });
+            if (t == DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE) (void)fmt3->SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_NONE);
+            break;
+        }
+    }
+    if (!vals.empty()) (void)fmt3->SetFontAxisValues(vals.data(), static_cast<UINT32>(vals.size()));
+}
+
+ComPtr<IDWriteTextFormat> make_text_format(const std::string &families, float size_px, uint32_t weight, uint32_t flags,
+                                           const std::string &axes) {
     if (!ensure_factories()) return nullptr;
     uint32_t gen = g_font_gen.load(std::memory_order_acquire);
     uint32_t size_bits = 0;
@@ -402,12 +447,13 @@ ComPtr<IDWriteTextFormat> make_text_format(const std::string &families, float si
     hv = (hv ^ size_bits) * 16777619u;
     hv = (hv ^ weight) * 16777619u;
     hv = (hv ^ flags) * 16777619u;
+    for (unsigned char ch : axes) { hv ^= ch; hv *= 16777619u; }
     size_t slot_ix = hv & (kFmtCacheSlots - 1u);
     {
         std::lock_guard<std::mutex> lk(g_mu);
         FmtCacheSlot &cs = g_fmt_cache[slot_ix];
         if (cs.fmt && cs.gen == gen && cs.size_bits == size_bits &&
-            cs.weight == weight && cs.flags == flags && cs.families == families) {
+            cs.weight == weight && cs.flags == flags && cs.families == families && cs.axes == axes) {
             return cs.fmt;
         }
     }
@@ -448,6 +494,7 @@ ComPtr<IDWriteTextFormat> make_text_format(const std::string &families, float si
     (void)g_dw->CreateTextFormat(chosen.c_str(), chosen_col, dw, ds, DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &fmt);
     if (fmt) {
         fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        apply_var_axes(fmt.Get(), axes);
         std::lock_guard<std::mutex> lk(g_mu);
         FmtCacheSlot &cs = g_fmt_cache[slot_ix];
         cs.gen = gen;
@@ -455,6 +502,7 @@ ComPtr<IDWriteTextFormat> make_text_format(const std::string &families, float si
         cs.weight = weight;
         cs.flags = flags;
         cs.families = families;
+        cs.axes = axes;
         cs.fmt = fmt;
     }
     return fmt;
@@ -827,11 +875,12 @@ void bd_c2d_draw_surface(uint64_t hdst, uint64_t hsrc, float dx, float dy, float
         dst->rt->DrawBitmap(b.Get(), D2D1::RectF(dx, dy, dx + dw, dy + dh), dst->st().alpha);
     });
 }
-void bd_c2d_set_font(uint64_t hs, const uint8_t *families, size_t fam_len, float size_px, uint32_t weight, uint32_t flags, const uint8_t *features, size_t feat_len) {
+void bd_c2d_set_font(uint64_t hs, const uint8_t *families, size_t fam_len, float size_px, uint32_t weight, uint32_t flags, const uint8_t *features, size_t feat_len, const uint8_t *axes, size_t axes_len) {
     auto *s = S(hs); if (!s) return;
     s->st().families.assign(families ? reinterpret_cast<const char *>(families) : "", fam_len);
     s->st().font_size = size_px; s->st().font_weight = weight; s->st().font_flags = flags;
     if (features && feat_len > 0) s->st().features.assign(reinterpret_cast<const char *>(features), feat_len);
+    s->st().axes.assign(axes ? reinterpret_cast<const char *>(axes) : "", axes ? axes_len : 0);
 }
 void bd_c2d_set_font_features(uint64_t hs, const uint8_t *features, size_t feat_len) {
     auto *s = S(hs); if (!s) return;
@@ -843,7 +892,7 @@ void bd_c2d_set_letter_spacing(uint64_t hs, float px) { if (auto *s = S(hs)) if 
 
 void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, float y, uint32_t is_stroke) {
     auto *s = S(hs); if (!s || !s->rt || !text || len == 0) return;
-    auto fmt = make_text_format(s->st().families, s->st().font_size, s->st().font_weight, s->st().font_flags);
+    auto fmt = make_text_format(s->st().families, s->st().font_size, s->st().font_weight, s->st().font_flags, s->st().axes);
     if (!fmt) return;
     auto ws = utf8_to_wide(text, len);
     auto lay = make_layout(fmt.Get(), ws, s->st().letter_spacing, s->st().features);
@@ -865,12 +914,14 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
 }
 
 uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len, float size_px, uint32_t weight, uint32_t flags,
-                            const uint8_t *features, size_t feat_len, const uint8_t *text, size_t text_len,
+                            const uint8_t *features, size_t feat_len, const uint8_t *axes, size_t axes_len,
+                            const uint8_t *text, size_t text_len,
                             float letter_spacing, uint8_t *out, size_t out_len) {
     if (!out || out_len < 12) return 0u;
     std::string fam(families ? reinterpret_cast<const char *>(families) : "", fam_len);
     std::string feat(features ? reinterpret_cast<const char *>(features) : "", feat_len);
-    auto fmt = make_text_format(fam, size_px, weight, flags);
+    auto fmt = make_text_format(fam, size_px, weight, flags,
+                                std::string(axes ? reinterpret_cast<const char *>(axes) : "", axes ? axes_len : 0));
     if (!fmt) return 0u;
     std::wstring ws = (text && text_len > 0) ? utf8_to_wide(text, text_len) : L"M";
     auto lay = make_layout(fmt.Get(), ws, std::isfinite(letter_spacing) ? letter_spacing : 0.0f, feat);

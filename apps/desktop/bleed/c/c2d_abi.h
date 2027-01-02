@@ -138,9 +138,54 @@ void bd_c2d_draw_surface(uint64_t dst, uint64_t src, float dx, float dy, float d
 // `families` is a NUL-free, newline-separated list of candidate family names in
 // priority order (e.g. "Inter Variable\nInter\nsans-serif").
 // `features` is a comma-separated list of "tag=val" pairs (e.g. "tnum=1,liga=0").
+// `axes` is a comma-separated list of variable-font "tag=val" pairs with
+// case-sensitive tags (e.g. "wdth=75,slnt=-7.5"). They win over `weight` and the
+// automatic optical size, and axes the font lacks are ignored. `axes` belongs to
+// the font: bd_c2d_set_font replaces it and bd_c2d_set_font_features keeps it.
+#define BD_C2D_MAX_AXES 32
+// Room for BD_C2D_MAX_AXES pairs of at most 16 bytes each, plus a NUL.
+#define BD_C2D_AXES_CAP 528
+
+// Reads the next "tag=val" pair of `axes` from `*pos`. The tag is packed with
+// its first byte highest. Returns 0 at the end.
+static inline int bd_c2d_next_axis(const uint8_t *axes, size_t len, size_t *pos, uint32_t *tag, double *val) {
+    while (axes && *pos < len) {
+        size_t i = *pos, end = i;
+        while (end < len && axes[end] != ',') end++;
+        *pos = end < len ? end + 1 : end;
+        if (end - i < 6 || axes[i + 4] != '=') continue;
+        uint32_t t = 0;
+        for (size_t k = 0; k < 4; k++) t = (t << 8) | axes[i + k];
+        i += 5;
+        int neg = axes[i] == '-';
+        if (neg) i++;
+        double v = 0.0, scale = 1.0;
+        int digits = 0, dot = 0, ok = 1;
+        for (; i < end; i++) {
+            uint8_t c = axes[i];
+            if (c >= '0' && c <= '9') {
+                digits++;
+                if (dot) { scale *= 0.1; v += (c - '0') * scale; }
+                else v = v * 10.0 + (c - '0');
+            } else if (c == '.' && !dot) {
+                dot = 1;
+            } else {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok || !digits) continue;
+        *tag = t;
+        *val = neg ? -v : v;
+        return 1;
+    }
+    return 0;
+}
+
 void bd_c2d_set_font(uint64_t s, const uint8_t *families, size_t fam_len,
                      float size_px, uint32_t weight, uint32_t flags,
-                     const uint8_t *features, size_t feat_len);
+                     const uint8_t *features, size_t feat_len,
+                     const uint8_t *axes, size_t axes_len);
 void bd_c2d_set_font_features(uint64_t s, const uint8_t *features, size_t feat_len);
 void bd_c2d_set_text_align(uint64_t s, uint32_t align);
 void bd_c2d_set_text_baseline(uint64_t s, uint32_t baseline);
@@ -152,6 +197,7 @@ void bd_c2d_draw_text(uint64_t s, const uint8_t *text, size_t len, float x, floa
 uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
                             float size_px, uint32_t weight, uint32_t flags,
                             const uint8_t *features, size_t feat_len,
+                            const uint8_t *axes, size_t axes_len,
                             const uint8_t *text, size_t text_len,
                             float letter_spacing, uint8_t *out, size_t out_len);
 

@@ -42,6 +42,8 @@ typedef struct RegFont {
 typedef struct FontCacheEntry {
     uint64_t  hash;
     char      key[320];
+    char      axes[BD_C2D_AXES_CAP];
+    size_t    axes_len;
     CTFontRef font;
 } FontCacheEntry;
 
@@ -255,10 +257,47 @@ static CTFontRef try_system_family(const char *fam, size_t len, CGFloat size_px,
     return f;
 }
 
+// Applies explicit axis values over the ones `font` was resolved with. Takes
+// ownership of `font` and returns a retained font.
+static CTFontRef apply_var_axes(CTFontRef font, CGFloat size_px, const uint8_t *axes, size_t axes_len) {
+    if (!font || !axes || axes_len == 0) return font;
+    NSArray *have = CFBridgingRelease(CTFontCopyVariationAxes(font));
+    if (have.count == 0) return font;
+    NSDictionary *cur = CFBridgingRelease(CTFontCopyVariation(font));
+    NSMutableDictionary *vars = cur ? [cur mutableCopy] : [NSMutableDictionary dictionary];
+    BOOL changed = NO;
+    size_t pos = 0;
+    uint32_t tag = 0;
+    double val = 0.0;
+    for (int n = 0; n < BD_C2D_MAX_AXES && bd_c2d_next_axis(axes, axes_len, &pos, &tag, &val); n++) {
+        for (NSDictionary *ax in have) {
+            NSNumber *idn = ax[(__bridge id)kCTFontVariationAxisIdentifierKey];
+            if (!idn || (uint32_t)idn.intValue != tag) continue;
+            NSNumber *mnn = ax[(__bridge id)kCTFontVariationAxisMinimumValueKey];
+            NSNumber *mxn = ax[(__bridge id)kCTFontVariationAxisMaximumValueKey];
+            if (mnn && val < mnn.doubleValue) val = mnn.doubleValue;
+            if (mxn && val > mxn.doubleValue) val = mxn.doubleValue;
+            vars[idn] = @(val);
+            changed = YES;
+            break;
+        }
+    }
+    if (!changed) return font;
+    NSDictionary *attrs = @{ (__bridge id)kCTFontVariationAttribute: vars };
+    CTFontDescriptorRef d = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attrs);
+    if (!d) return font;
+    CTFontRef f = CTFontCreateCopyWithAttributes(font, size_px, NULL, d);
+    CFRelease(d);
+    if (!f) return font;
+    CFRelease(font);
+    return f;
+}
+
 // Returns a retained CTFontRef.
 static CTFontRef resolve_font(const uint8_t *families, size_t fam_len,
                               float size_px, uint32_t weight, uint32_t flags,
-                              const uint8_t *features, size_t feat_len) {
+                              const uint8_t *features, size_t feat_len,
+                              const uint8_t *axes, size_t axes_len) {
     CGFloat sz = (isfinite(size_px) && size_px > 0.25f) ? (CGFloat)size_px : 12.0;
     if (weight < 100) weight = 400;
     if (weight > 900) weight = 900;
@@ -271,7 +310,10 @@ static CTFontRef resolve_font(const uint8_t *families, size_t fam_len,
                       (int)(fam_len > 180 ? 180 : fam_len), families ? (const char *)families : "",
                       (int)(feat_len > 80 ? 80 : feat_len), features ? (const char *)features : "");
     size_t klen = kn > 0 ? ((size_t)kn < sizeof(key) - 1 ? (size_t)kn : sizeof(key) - 1) : 0;
+    if (!axes) axes_len = 0;
+    if (axes_len > BD_C2D_AXES_CAP - 1) axes_len = BD_C2D_AXES_CAP - 1;
     uint64_t h = fnv1a(key, klen);
+    if (axes_len > 0) h = (h ^ fnv1a(axes, axes_len)) | 1uLL;
     size_t slot = (size_t)(h % BD_C2D_FONT_CACHE);
 
     pthread_mutex_lock(&g_font_mu);
@@ -283,7 +325,8 @@ static CTFontRef resolve_font(const uint8_t *families, size_t fam_len,
         g_font_cache_gen = g_reg_gen;
     }
     if (g_font_cache[slot].font && g_font_cache[slot].hash == h &&
-        strcmp(g_font_cache[slot].key, key) == 0) {
+        strcmp(g_font_cache[slot].key, key) == 0 && g_font_cache[slot].axes_len == axes_len &&
+        (axes_len == 0 || memcmp(g_font_cache[slot].axes, axes, axes_len) == 0)) {
         CTFontRef hit = (CTFontRef)CFRetain(g_font_cache[slot].font);
         pthread_mutex_unlock(&g_font_mu);
         return hit;
@@ -329,12 +372,15 @@ static CTFontRef resolve_font(const uint8_t *families, size_t fam_len,
         if (!found) {
             found = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, sz, NULL);
         }
+        found = apply_var_axes(found, sz, axes, axes_len);
     }
 
     if (found) {
         if (g_font_cache[slot].font) CFRelease(g_font_cache[slot].font);
         g_font_cache[slot].hash = h;
         memcpy(g_font_cache[slot].key, key, klen + 1);
+        if (axes_len > 0) memcpy(g_font_cache[slot].axes, axes, axes_len);
+        g_font_cache[slot].axes_len = axes_len;
         g_font_cache[slot].font = (CTFontRef)CFRetain(found);
     }
     pthread_mutex_unlock(&g_font_mu);
@@ -501,6 +547,8 @@ typedef struct C2dState {
     size_t            fam_len;
     char              features[128];
     size_t            feat_len;
+    char              axes[BD_C2D_AXES_CAP];
+    size_t            axes_len;
     float             font_size;
     uint32_t          font_weight;
     uint32_t          font_flags;
@@ -550,7 +598,8 @@ static CTFontRef state_font(C2dState *st) {
     if (!st->font) {
         st->font = resolve_font((const uint8_t *)st->families, st->fam_len,
                                 st->font_size, st->font_weight, st->font_flags,
-                                (const uint8_t *)st->features, st->feat_len);
+                                (const uint8_t *)st->features, st->feat_len,
+                                (const uint8_t *)st->axes, st->axes_len);
     }
     return st->font;
 }
@@ -1128,7 +1177,8 @@ void bd_c2d_draw_surface(uint64_t hdst, uint64_t hsrc, float dx, float dy, float
 
 void bd_c2d_set_font(uint64_t hs, const uint8_t *families, size_t fam_len,
                      float size_px, uint32_t weight, uint32_t flags,
-                     const uint8_t *features, size_t feat_len) {
+                     const uint8_t *features, size_t feat_len,
+                     const uint8_t *axes, size_t axes_len) {
     BdC2d *s = P(BdC2d *, hs);
     if (!s) return;
     C2dState *st = &s->stack[s->top];
@@ -1145,6 +1195,9 @@ void bd_c2d_set_font(uint64_t hs, const uint8_t *families, size_t fam_len,
         st->features[tn] = '\0';
         st->feat_len = tn;
     }
+    size_t an = axes ? (axes_len < sizeof(st->axes) - 1 ? axes_len : sizeof(st->axes) - 1) : 0;
+    if (an > 0) memcpy(st->axes, axes, an);
+    st->axes_len = an;
     if (st->font) { CFRelease(st->font); st->font = NULL; }
 }
 
@@ -1252,10 +1305,11 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
 uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
                             float size_px, uint32_t weight, uint32_t flags,
                             const uint8_t *features, size_t feat_len,
+                            const uint8_t *axes, size_t axes_len,
                             const uint8_t *text, size_t text_len,
                             float letter_spacing, uint8_t *out, size_t out_len) {
     if (!out || out_len < 12) return 0u;
-    CTFontRef font = resolve_font(families, fam_len, size_px, weight, flags, features, feat_len);
+    CTFontRef font = resolve_font(families, fam_len, size_px, weight, flags, features, feat_len, axes, axes_len);
     if (!font) return 0u;
     float ascent = (float)CTFontGetAscent(font);
     float descent = (float)CTFontGetDescent(font);
