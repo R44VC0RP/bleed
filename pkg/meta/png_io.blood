@@ -1,0 +1,620 @@
+/// Lossless, export-only PNG metadata reader and splicer (W3C PNG 3rd Ed.).
+///
+/// - Uses `std.hash.crc32` / `std.hash.crc32_from` (IEEE 802.3, `C-m11`) for
+///   strict CRC validation on every chunk and CRC generation on written chunks.
+/// - Handles `eXIf` (raw TIFF header, NO `Exif\0\0` prefix, at most one chunk,
+///   placed after `IHDR`/`PLTE` and before first `IDAT`), `iTXt` XMP
+///   (`PNG_XMP_KEYWORD`), `tEXt`/`zTXt` (bounded zlib inflate via `codec_io`),
+///   legacy `Raw profile type *` detection & stripping, `caBX` (C2PA), and `iCCP`.
+/// - Keeps `IHDR`, `PLTE`, `IDAT`, `IEND` ordering and all image bytes
+///   bit-identical. Guarantees zero orphan GPS bytes on strip.
+///
+/// Strictly iterative (zero call-stack recursion) and pure (`caps: []`).
+namespace meta
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+pub const PNG_SIG: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+/// PNG specification maximum chunk data length (`2^31 - 1`).
+pub const PNG_MAX_CHUNK_LEN: u64 = 0x7FFF_FFFFu64
+/// Mandatory §1.9 / XMP Part 3 wire keyword for PNG `iTXt` XMP packets.
+pub const PNG_XMP_KEYWORD: str = "XML:com.adobe.xmp"
+
+pub const ISSUE_PNG_LEGACY_PROFILE: str = "meta.png_legacy_profile"
+pub const ISSUE_PNG_DUPLICATE_EXIF: str = "meta.png_duplicate_exif"
+
+// ============================================================================
+// Data model
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum PngTextKind {
+    Text
+    Ztxt
+    Itxt
+}
+
+@derive(Eq, Show)
+pub struct PngTextEntry {
+    pub kind: PngTextKind
+    pub keyword: str
+    pub lang: str = ""
+    pub translated: str = ""
+    pub value: str = ""
+    pub compressed: bool = false
+    pub is_legacy_profile: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct PngChunkInfo {
+    pub chunk_type: [u8; 4]
+    pub start: u64
+    pub data_start: u64
+    pub data_len: u64
+    pub end: u64
+    pub crc: u32
+}
+
+@inline
+priv fn pn_is_type(t: [u8; 4], a: u8, b: u8, c: u8, d: u8) -> bool {
+    t[0u64] == a && t[1u64] == b && t[2u64] == c && t[3u64] == d
+}
+
+@inline
+priv fn pn_is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Computes the IEEE 802.3 PNG chunk CRC-32 over `chunk_type || payload` using
+/// `std.hash.crc32` and `std.hash.crc32_from` (`C-m11`).
+@inline
+pub fn png_chunk_crc(chunk_type: [u8; 4], payload: [u8]) -> u32 {
+    let c = std.hash.crc32(chunk_type[0u64..4u64])
+    std.hash.crc32_from(c, payload)
+}
+
+/// Appends one framed PNG chunk (`len:u32 BE`, `type[4]`, `payload`, `crc:u32 BE`).
+pub fn write_png_chunk(mut out: Vec<u8>, chunk_type: [u8; 4], payload: [u8]) -> Result<(), Error> {
+    if payload.len() > PNG_MAX_CHUNK_LEN {
+        return .Err(meta_err_limit(.TooLarge, 0u64, PNG_MAX_CHUNK_LEN, "PNG chunk exceeds 2^31-1 bytes"))
+    }
+    let crc = png_chunk_crc(chunk_type, payload)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(chunk_type[0u64..4u64])
+    out.push_bytes(payload)
+    out.push_u32_be(crc)
+    .Ok(())
+}
+
+/// Scans and strictly validates all chunks, lengths, ordering, and IEEE CRC-32
+/// checksums of a PNG stream.
+pub fn scan_png_chunks(
+    data: [u8],
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<PngChunkInfo>, Error> {
+    let n = data.len()
+    if n > limits.max_container_bytes {
+        return .Err(meta_err_limit(.TooLarge, 0u64, limits.max_container_bytes, "PNG exceeds container limit"))
+    }
+    if n < 8u64 {
+        return .Err(meta_err(.Truncated, 0u64, "PNG shorter than signature"))
+    }
+    if !std.bytes.eq(data[0u64..8u64], PNG_SIG[0u64..8u64]) {
+        return .Err(meta_err(.Malformed, 0u64, "invalid PNG signature"))
+    }
+    let chunks: Vec<PngChunkInfo> = []
+    let pos = 8u64
+    let seen_ihdr = false
+    let seen_plte = false
+    let seen_idat = false
+    let ended_idat = false
+    let seen_iend = false
+
+    while pos < n {
+        if seen_iend {
+            return .Err(meta_err(.Malformed, pos, "trailing bytes after PNG IEND"))
+        }
+        if n - pos < 12u64 {
+            return .Err(meta_err(.Truncated, pos, "truncated PNG chunk header"))
+        }
+        if chunks.len() >= limits.max_container_chunks {
+            return .Err(meta_err_limit(.NodeLimit, pos, limits.max_container_chunks, "too many PNG chunks"))
+        }
+        let dlen = std.bytes.load_u32_be(data, pos).to_u64()
+        if dlen > PNG_MAX_CHUNK_LEN {
+            return .Err(meta_err_limit(.Malformed, pos, PNG_MAX_CHUNK_LEN, "PNG chunk length exceeds 2^31-1"))
+        }
+        let ctype: [u8; 4] = [data[pos + 4u64], data[pos + 5u64], data[pos + 6u64], data[pos + 7u64]]
+        if !pn_is_alpha(ctype[0u64]) || !pn_is_alpha(ctype[1u64]) || !pn_is_alpha(ctype[2u64]) || !pn_is_alpha(ctype[3u64]) {
+            return .Err(meta_err(.Malformed, pos + 4u64, "invalid PNG chunk type"))
+        }
+        let dstart = pos + 8u64
+        let .Some(dend) = codec_io.checked_add_u64(dstart, dlen) else {
+            return .Err(meta_err(.TooLarge, pos, "PNG chunk length overflow"))
+        }
+        let .Some(cend) = codec_io.checked_add_u64(dend, 4u64) else {
+            return .Err(meta_err(.TooLarge, pos, "PNG chunk end overflow"))
+        }
+        if cend > n {
+            return .Err(meta_err(.Truncated, pos, "truncated PNG chunk payload or CRC"))
+        }
+        let want_crc = std.bytes.load_u32_be(data, dend)
+        let got_crc = std.hash.crc32(data[pos + 4u64..dend])
+        if got_crc != want_crc {
+            return .Err(meta_err(.ChecksumMismatch, dend, "PNG chunk CRC-32 mismatch"))
+        }
+
+        if pn_is_type(ctype, 'I', 'H', 'D', 'R') {
+            if seen_ihdr || !chunks.is_empty() || dlen != 13u64 {
+                return .Err(meta_err(.Malformed, pos, "invalid or misplaced PNG IHDR"))
+            }
+            seen_ihdr = true
+        } else if !seen_ihdr {
+            return .Err(meta_err(.Malformed, pos, "PNG chunk before IHDR"))
+        } else if pn_is_type(ctype, 'P', 'L', 'T', 'E') {
+            if seen_plte || seen_idat {
+                return .Err(meta_err(.Malformed, pos, "duplicate or misplaced PNG PLTE"))
+            }
+            seen_plte = true
+        } else if pn_is_type(ctype, 'I', 'D', 'A', 'T') {
+            if ended_idat {
+                return .Err(meta_err(.Malformed, pos, "non-contiguous PNG IDAT chunks"))
+            }
+            seen_idat = true
+        } else {
+            if seen_idat { ended_idat = true }
+            if pn_is_type(ctype, 'I', 'E', 'N', 'D') {
+                if dlen != 0u64 {
+                    return .Err(meta_err(.Malformed, pos, "PNG IEND must have length 0"))
+                }
+                seen_iend = true
+            }
+        }
+
+        chunks.push(PngChunkInfo {
+            chunk_type: ctype, start: pos, data_start: dstart, data_len: dlen, end: cend, crc: want_crc,
+        })
+        pos = cend
+    }
+    if !seen_ihdr || !seen_iend {
+        return .Err(meta_err(.Truncated, n, "PNG missing IHDR or IEND"))
+    }
+    .Ok(move chunks)
+}
+
+priv fn pn_find_nul(b: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < b.len() {
+        if b[i] == 0u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pn_is_legacy_profile_kw(kw: str) -> bool {
+    starts_with_ascii_ci(kw, "Raw profile type ")
+}
+
+priv fn pn_is_gps_or_loc_kw(kw: str, strip_gps: bool, strip_loc: bool) -> bool {
+    if strip_gps {
+        if starts_with_ascii_ci(kw, "gps") || starts_with_ascii_ci(kw, "exif:gps")
+            || std.text.eq_ignore_ascii_case(kw, "latitude")
+            || std.text.eq_ignore_ascii_case(kw, "longitude")
+            || std.text.eq_ignore_ascii_case(kw, "altitude")
+        {
+            return true
+        }
+    }
+    if strip_loc {
+        if std.text.eq_ignore_ascii_case(kw, "location")
+            || std.text.eq_ignore_ascii_case(kw, "city")
+            || std.text.eq_ignore_ascii_case(kw, "state")
+            || std.text.eq_ignore_ascii_case(kw, "country")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pn_inflate_text(src: [u8], max_out: u64, limits: MetaLimits, at: u64) -> Result<Vec<u8>, Error> {
+    let opts = codec_io.ZlibDecodeOptions {
+        format: .Zlib,
+        max_out,
+        max_blocks: limits.max_zlib_blocks,
+        max_ratio: 256u32,
+        ratio_min_out: 65_536u64,
+    }
+    match codec_io.zlib_inflate_bounded(src, opts) {
+        .Ok((buf, _)) => .Ok(move buf),
+        .Err(e) => .Err(error_from_zlib(e, at)),
+    }
+}
+
+priv fn pn_chunk_keyword(payload: [u8]) -> Option<str> {
+    let .Some(nul) = pn_find_nul(payload, 0u64) else { return .None }
+    if nul == 0u64 || nul > 79u64 { return .None }
+    .Some(decode_latin1(payload[0u64..nul]))
+}
+
+/// Reads raw metadata blocks (`eXIf`, `iTXt` XMP, `tEXt`/`zTXt`, `caBX`, `iCCP`)
+/// from a validated PNG stream.
+pub fn read_png_meta(
+    data: [u8],
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<RawContainerMeta, Error> {
+    let chunks = scan_png_chunks(data, limits)?
+    let out = RawContainerMeta { container: .Png }
+
+    for i in 0u64..chunks.len() {
+        let c = chunks[i]
+        let p = data[c.data_start..c.data_start + c.data_len]
+        if pn_is_type(c.chunk_type, 'e', 'X', 'I', 'f') {
+            if c.data_len > limits.max_exif_bytes {
+                return .Err(meta_err_limit(.TooLarge, c.start, limits.max_exif_bytes, "PNG eXIf exceeds limit"))
+            }
+            if out.exif is .Some(_) {
+                push_issue(mut out.issues, limits.max_issues, .Warning, ISSUE_PNG_DUPLICATE_EXIF, "eXIf", "duplicate eXIf ignored")
+            } else {
+                let pfx = exif_prefix_len(p)
+                out.exif = .Some(copy_slice_vec(p[pfx..p.len()]))
+            }
+        } else if pn_is_type(c.chunk_type, 'i', 'C', 'C', 'P') {
+            out.icc_present = true
+            out.icc_bytes_len = c.data_len
+        } else if pn_is_type(c.chunk_type, 'c', 'a', 'B', 'X') {
+            out.c2pa.present = true
+            out.c2pa.segment_count += 1u32
+            out.c2pa.total_bytes += c.data_len
+            out.c2pa.carrier = "png:caBX"
+        } else if pn_is_type(c.chunk_type, 'i', 'T', 'X', 't') {
+            let .Some(k_end) = pn_find_nul(p, 0u64) else {
+                return .Err(meta_err(.Malformed, c.data_start, "PNG iTXt missing keyword NUL"))
+            }
+            if k_end == 0u64 || k_end > 79u64 || k_end + 3u64 > p.len() {
+                return .Err(meta_err(.Malformed, c.data_start, "invalid PNG iTXt header"))
+            }
+            let kw = decode_latin1(p[0u64..k_end])
+            let comp_flag = p[k_end + 1u64]
+            let comp_method = p[k_end + 2u64]
+            if comp_flag > 1u8 || (comp_flag == 1u8 && comp_method != 0u8) {
+                return .Err(meta_err(.Unsupported, c.data_start + k_end + 1u64, "unsupported PNG iTXt compression"))
+            }
+            let .Some(l_end) = pn_find_nul(p, k_end + 3u64) else {
+                return .Err(meta_err(.Malformed, c.data_start, "PNG iTXt missing language NUL"))
+            }
+            let .Some(t_end) = pn_find_nul(p, l_end + 1u64) else {
+                return .Err(meta_err(.Malformed, c.data_start, "PNG iTXt missing translated keyword NUL"))
+            }
+            let body = p[t_end + 1u64..p.len()]
+            let is_xmp = kw == PNG_XMP_KEYWORD
+            let cap = if is_xmp { limits.max_xmp_bytes } else { limits.max_text_chunk_bytes }
+            let raw_txt = if comp_flag == 1u8 {
+                pn_inflate_text(body, cap, limits, c.data_start)?
+            } else {
+                if body.len() > cap {
+                    return .Err(meta_err_limit(.TooLarge, c.data_start, cap, "PNG iTXt exceeds limit"))
+                }
+                copy_slice_vec(body)
+            }
+            if is_xmp {
+                if out.xmp is .None { out.xmp = .Some(move raw_txt) }
+            } else {
+                let is_leg = pn_is_legacy_profile_kw(kw)
+                if is_leg {
+                    out.has_legacy_png_profile = true
+                    push_issue(mut out.issues, limits.max_issues, .Info, ISSUE_PNG_LEGACY_PROFILE, kw, "legacy raw profile chunk")
+                }
+                let lang = std.text.from_utf8_lossy(p[k_end + 3u64..l_end])
+                let tr = std.text.from_utf8_lossy(p[l_end + 1u64..t_end])
+                let val = std.text.from_utf8_lossy(raw_txt.view_of())
+                out.png_texts.push(PngTextEntry {
+                    kind: .Itxt, keyword: move kw, lang: move lang, translated: move tr,
+                    value: move val, compressed: comp_flag == 1u8, is_legacy_profile: is_leg,
+                })
+            }
+        } else if pn_is_type(c.chunk_type, 't', 'E', 'X', 't') {
+            let .Some(k_end) = pn_find_nul(p, 0u64) else {
+                return .Err(meta_err(.Malformed, c.data_start, "PNG tEXt missing keyword NUL"))
+            }
+            if k_end == 0u64 || k_end > 79u64 {
+                return .Err(meta_err(.Malformed, c.data_start, "invalid PNG tEXt keyword length"))
+            }
+            let kw = decode_latin1(p[0u64..k_end])
+            let body = p[k_end + 1u64..p.len()]
+            if body.len() > limits.max_text_chunk_bytes {
+                return .Err(meta_err_limit(.TooLarge, c.data_start, limits.max_text_chunk_bytes, "PNG tEXt exceeds limit"))
+            }
+            let is_leg = pn_is_legacy_profile_kw(kw)
+            if is_leg {
+                out.has_legacy_png_profile = true
+                push_issue(mut out.issues, limits.max_issues, .Info, ISSUE_PNG_LEGACY_PROFILE, kw, "legacy raw profile chunk")
+            }
+            out.png_texts.push(PngTextEntry {
+                kind: .Text, keyword: move kw, value: decode_latin1(body),
+                compressed: false, is_legacy_profile: is_leg,
+            })
+        } else if pn_is_type(c.chunk_type, 'z', 'T', 'X', 't') {
+            let .Some(k_end) = pn_find_nul(p, 0u64) else {
+                return .Err(meta_err(.Malformed, c.data_start, "PNG zTXt missing keyword NUL"))
+            }
+            if k_end == 0u64 || k_end > 79u64 || k_end + 2u64 > p.len() {
+                return .Err(meta_err(.Malformed, c.data_start, "invalid PNG zTXt header"))
+            }
+            if p[k_end + 1u64] != 0u8 {
+                return .Err(meta_err(.Unsupported, c.data_start + k_end + 1u64, "unsupported PNG zTXt compression"))
+            }
+            let kw = decode_latin1(p[0u64..k_end])
+            let inflated = pn_inflate_text(p[k_end + 2u64..p.len()], limits.max_text_chunk_bytes, limits, c.data_start)?
+            let is_leg = pn_is_legacy_profile_kw(kw)
+            if is_leg {
+                out.has_legacy_png_profile = true
+                push_issue(mut out.issues, limits.max_issues, .Info, ISSUE_PNG_LEGACY_PROFILE, kw, "legacy raw profile chunk")
+            }
+            out.png_texts.push(PngTextEntry {
+                kind: .Ztxt, keyword: move kw, value: decode_latin1(inflated.view_of()),
+                compressed: true, is_legacy_profile: is_leg,
+            })
+        }
+    }
+    if out.c2pa.present {
+        push_issue(mut out.issues, limits.max_issues, .Info, ISSUE_C2PA_PRESENT, "caBX", "C2PA/JUMBF chunk present")
+    }
+    .Ok(move out)
+}
+
+priv fn pn_keep_text_chunk(payload: [u8], policy: MetaExportPolicy, kind: [u8; 4]) -> bool {
+    let .Some(kw) = pn_chunk_keyword(payload) else { return false }
+    if kw == PNG_XMP_KEYWORD { return false } // always replaced by new XMP
+    if policy.preset is .None { return false }
+    if pn_is_legacy_profile_kw(kw) {
+        if policy.strip_gps || policy.strip_iptc_location || policy.strip_serials
+            || policy.strip_makernote || policy.strip_paths || !(policy.preset is .All)
+        {
+            return false
+        }
+    }
+    if policy.preset is .CopyrightOnly | .CopyrightAndContact {
+        return std.text.eq_ignore_ascii_case(kw, "Copyright") || std.text.eq_ignore_ascii_case(kw, "Author")
+    }
+    if policy.strip_paths {
+        if std.text.eq_ignore_ascii_case(kw, "Creation Time") || std.text.eq_ignore_ascii_case(kw, "Software") {
+            // Only plain text can be checked for a path; compressed values are dropped.
+            let .Some(nul) = pn_find_nul(payload, 0u64) else { return false }
+            let at = nul + 1u64
+            if pn_is_type(kind, 'z', 'T', 'X', 't') { return false }
+            if pn_is_type(kind, 'i', 'T', 'X', 't') {
+                if at + 2u64 > payload.len() || payload[at] != 0u8 { return false }
+                let .Some(l1) = pn_find_nul(payload, at + 2u64) else { return false }
+                let .Some(l2) = pn_find_nul(payload, l1 + 1u64) else { return false }
+                at = l2 + 1u64
+            }
+            return !mw_is_local_path_value(std.text.from_utf8_lossy(payload[at..payload.len()]))
+        }
+        return std.text.eq_ignore_ascii_case(kw, "Title")
+            || std.text.eq_ignore_ascii_case(kw, "Author")
+            || std.text.eq_ignore_ascii_case(kw, "Description")
+            || std.text.eq_ignore_ascii_case(kw, "Copyright")
+            || std.text.eq_ignore_ascii_case(kw, "Disclaimer")
+            || std.text.eq_ignore_ascii_case(kw, "Warning")
+    }
+    if pn_is_gps_or_loc_kw(kw, policy.strip_gps, policy.strip_iptc_location) {
+        return false
+    }
+    true
+}
+
+priv fn pn_emit_new_meta(
+    mut out: Vec<u8>,
+    exif: Option<Vec<u8>>,
+    xmp: Option<Vec<u8>>,
+) -> Result<(), Error> {
+    if exif is .Some(eb) && !eb.is_empty() {
+        let pfx = exif_prefix_len(eb.view_of())
+        let raw = eb.view_of()[pfx..eb.len()]
+        if !raw.is_empty() {
+            write_png_chunk(mut out, ['e', 'X', 'I', 'f'], raw)?
+        }
+    }
+    if xmp is .Some(xb) && !xb.is_empty() {
+        let pay = std.Vec.with_capacity_u8(PNG_XMP_KEYWORD.len() + 5u64 + xb.len())
+        pay.push_str(PNG_XMP_KEYWORD)
+        // keyword NUL, comp_flag=0, comp_method=0, empty lang NUL, empty translated NUL
+        pay.push_byte(0u8); pay.push_byte(0u8); pay.push_byte(0u8); pay.push_byte(0u8); pay.push_byte(0u8)
+        pay.push_bytes(xb.view_of())
+        write_png_chunk(mut out, ['i', 'T', 'X', 't'], pay.view_of())?
+    }
+    .Ok(())
+}
+
+/// Returns `true` for critical PNG chunks and known rendering/color/APNG ancillary chunks.
+priv fn pn_is_structural_chunk(t: [u8; 4]) -> bool {
+    if (t[0u64] & 0x20u8) == 0u8 { return true }
+    pn_is_type(t, 't', 'R', 'N', 'S') || pn_is_type(t, 'c', 'H', 'R', 'M')
+        || pn_is_type(t, 'g', 'A', 'M', 'A') || pn_is_type(t, 's', 'B', 'I', 'T')
+        || pn_is_type(t, 's', 'R', 'G', 'B') || pn_is_type(t, 'c', 'I', 'C', 'P')
+        || pn_is_type(t, 'm', 'D', 'C', 'V') || pn_is_type(t, 'c', 'L', 'L', 'I')
+        || pn_is_type(t, 'b', 'K', 'G', 'D') || pn_is_type(t, 'h', 'I', 'S', 'T')
+        || pn_is_type(t, 'p', 'H', 'Y', 's') || pn_is_type(t, 'a', 'c', 'T', 'L')
+        || pn_is_type(t, 'f', 'c', 'T', 'L') || pn_is_type(t, 'f', 'd', 'A', 'T')
+}
+
+/// Losslessly splices `eXIf` and `iTXt` XMP into a PNG before the first `IDAT`,
+/// keeping `IHDR`/`PLTE`/`IDAT`/`IEND` and all image bytes bit-identical.
+pub fn splice_png_raw(
+    data: [u8],
+    exif: Option<Vec<u8>>,
+    xmp: Option<Vec<u8>>,
+    policy: MetaExportPolicy,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let chunks = scan_png_chunks(data, limits)?
+    let out = std.Vec.with_capacity_u8(data.len() + 256u64)
+    out.push_bytes(PNG_SIG[0u64..8u64])
+    let inserted = false
+    let keep_c2pa = !policy.strips_c2pa()
+    let drop_time = policy.preset is .CopyrightOnly | .CopyrightAndContact | .None
+
+    for i in 0u64..chunks.len() {
+        let c = chunks[i]
+        let t = c.chunk_type
+        if !inserted && (pn_is_type(t, 'I', 'D', 'A', 'T') || pn_is_type(t, 'I', 'E', 'N', 'D')) {
+            pn_emit_new_meta(mut out, exif, xmp)?
+            inserted = true
+        }
+        if pn_is_type(t, 'e', 'X', 'I', 'f') { continue }
+        if pn_is_type(t, 'c', 'a', 'B', 'X') {
+            if keep_c2pa { out.push_bytes(data[c.start..c.end]) }
+            continue
+        }
+        if pn_is_type(t, 'i', 'C', 'C', 'P') {
+            if policy.keep_icc { out.push_bytes(data[c.start..c.end]) }
+            continue
+        }
+        if pn_is_type(t, 't', 'I', 'M', 'E') {
+            if !drop_time { out.push_bytes(data[c.start..c.end]) }
+            continue
+        }
+        if pn_is_type(t, 'i', 'T', 'X', 't') || pn_is_type(t, 't', 'E', 'X', 't') || pn_is_type(t, 'z', 'T', 'X', 't') {
+            if pn_keep_text_chunk(data[c.data_start..c.data_start + c.data_len], policy, t) {
+                out.push_bytes(data[c.start..c.end])
+            }
+            continue
+        }
+        if jp_is_stripping_policy(policy) && !pn_is_structural_chunk(t) {
+            continue
+        }
+        out.push_bytes(data[c.start..c.end])
+    }
+    .Ok(move out)
+}
+
+/// Filters `meta` per `policy` and splices it into an exported copy of `data`.
+pub fn splice_png_meta(
+    data: [u8],
+    meta: PhotoMeta,
+    policy: MetaExportPolicy,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let prep = prepare_export_payloads(meta, policy, limits)?
+    splice_png_raw(data, prep.exif, prep.xmp, policy, limits)
+}
+
+/// Strips/filters existing metadata in a PNG according to `policy` (export-only).
+pub fn strip_png_meta(
+    data: [u8],
+    policy: MetaExportPolicy,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let raw = read_png_meta(data, limits)?
+    let prep = filter_raw_meta_for_export(raw, policy, limits)?
+    splice_png_raw(data, prep.exif, prep.xmp, policy, limits)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "meta.png_io: std.hash.crc32, eXIf/iTXt/tEXt/zTXt/caBX, ordering & 0-orphan GPS" {
+    let p: Vec<u8> = []
+    p.push_bytes(PNG_SIG[0u64..8u64])
+    // IHDR (1x1, 8-bit indexed)
+    let ihdr: [u8; 13] = [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 3u8, 0u8, 0u8, 0u8]
+    assert write_png_chunk(mut p, ['I', 'H', 'D', 'R'], ihdr[0u64..13u64]) is .Ok(_)
+    let plte: [u8; 3] = [0x11u8, 0x22u8, 0x33u8]
+    assert write_png_chunk(mut p, ['P', 'L', 'T', 'E'], plte[0u64..3u64]) is .Ok(_)
+    let cabx: [u8] = "PNG_C2PA_MANIFEST"
+    assert write_png_chunk(mut p, ['c', 'a', 'B', 'X'], cabx) is .Ok(_)
+    // Legacy Raw profile type exif tEXt (must be stripped on privacy export!)
+    let leg: Vec<u8> = []
+    leg.push_str("Raw profile type exif"); leg.push_byte(0u8); leg.push_str("LEGACY_GPS_HEX")
+    assert write_png_chunk(mut p, ['t', 'E', 'X', 't'], leg.view_of()) is .Ok(_)
+    // Benign Author tEXt
+    let auth: Vec<u8> = []
+    auth.push_str("Author"); auth.push_byte(0u8); auth.push_str("Ada")
+    assert write_png_chunk(mut p, ['t', 'E', 'X', 't'], auth.view_of()) is .Ok(_)
+    // Compressed zTXt
+    let zenc = codec_io.ZlibStreamEncoder.new()
+    let zcomp: Vec<u8> = []
+    let zmsg: [u8] = "Compressed note"
+    assert zenc.push(zmsg, mut zcomp) is .Ok(_)
+    assert zenc.finish(mut zcomp) is .Ok(_)
+    let zpay: Vec<u8> = []
+    zpay.push_str("Comment"); zpay.push_byte(0u8); zpay.push_byte(0u8); zpay.push_bytes(zcomp.view_of())
+    assert write_png_chunk(mut p, ['z', 'T', 'X', 't'], zpay.view_of()) is .Ok(_)
+    // IDAT + IEND
+    let idat: [u8; 6] = [0x78u8, 0x9Cu8, 0x63u8, 0x00u8, 0x00u8, 0x01u8]
+    assert write_png_chunk(mut p, ['I', 'D', 'A', 'T'], idat[0u64..6u64]) is .Ok(_)
+    let empty: [u8] = ""
+    assert write_png_chunk(mut p, ['I', 'E', 'N', 'D'], empty) is .Ok(_)
+
+    // Known IEEE CRC-32 check for IEND (0xAE426082).
+    assert png_chunk_crc(['I', 'E', 'N', 'D'], empty) == 0xAE42_6082u32
+
+    // Bad CRC rejected.
+    let bad = p.clone()
+    bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 1u8
+    let .Err(ce) = scan_png_chunks(bad.view_of()) else { assert false; return }
+    assert ce.kind is .ChecksumMismatch
+
+    // Splice EXIF (with stray Exif\0\0 prefix -> must be stripped in eXIf!) + XMP with GPS.
+    let ex = ExifData {
+        make: "BleedPNG",
+        gps: .Some(GpsData { latitude: .Some(51.5074), longitude: .Some(-0.1278), area_information: "PNG_GPS_SECRET" }),
+    }
+    let .Ok(eb) = encode_exif(ex, ExifEncodeOptions { include_exif_prefix: true }) else { assert false; return }
+    let xd = XmpDoc.new()
+    xd.set_text(NS_EXIF, "exif", "GPSLatitude", "51,30.444N")
+    xd.set_lang_default(NS_DC, "dc", "rights", "2026 Ada")
+    let .Ok(xb) = write_xmp(xd) else { assert false; return }
+
+    let .Ok(sp) = splice_png_raw(p.view_of(), .Some(eb), .Some(xb), MetaExportPolicy.from_preset(.All)) else {
+        assert false; return
+    }
+    let .Ok(rm) = read_png_meta(sp.view_of()) else { assert false; return }
+    assert rm.c2pa.present && rm.c2pa.carrier == "png:caBX"
+    assert rm.has_legacy_png_profile
+    assert rm.png_texts.len() == 3u64
+    let .Some(re) = rm.exif else { assert false; return }
+    assert !has_exif_prefix(re.view_of())
+    // Verify eXIf in raw file has NO Exif\0\0 prefix and sits between PLTE and IDAT.
+    let .Ok(sc) = scan_png_chunks(sp.view_of()) else { assert false; return }
+    let idx_plte = 999u64
+    let idx_exif = 999u64
+    let idx_idat = 999u64
+    for i in 0u64..sc.len() {
+        let t = sc[i].chunk_type
+        if pn_is_type(t, 'P', 'L', 'T', 'E') { idx_plte = i }
+        if pn_is_type(t, 'e', 'X', 'I', 'f') {
+            idx_exif = i
+            assert !has_exif_prefix(sp.view_of()[sc[i].data_start..sc[i].data_start + sc[i].data_len])
+        }
+        if pn_is_type(t, 'I', 'D', 'A', 'T') {
+            idx_idat = i
+            assert std.bytes.eq(sp.view_of()[sc[i].data_start..sc[i].data_start + sc[i].data_len], idat[0u64..6u64])
+        }
+    }
+    assert idx_plte < idx_exif && idx_exif < idx_idat
+
+    // Strip with AllExceptLocation -> 0 orphan GPS bytes, legacy profile & caBX dropped, IDAT intact.
+    let .Ok(clean) = strip_png_meta(sp.view_of(), MetaExportPolicy.from_preset(.AllExceptLocation)) else {
+        assert false; return
+    }
+    let n1: [u8] = "PNG_GPS_SECRET"
+    let n2: [u8] = "51,30.444N"
+    let n3: [u8] = "LEGACY_GPS_HEX"
+    assert !bytes_contains_subslice(clean.view_of(), n1)
+    assert !bytes_contains_subslice(clean.view_of(), n2)
+    assert !bytes_contains_subslice(clean.view_of(), n3)
+    assert !bytes_contains_subslice(clean.view_of(), cabx)
+    let .Ok(cm) = read_png_meta(clean.view_of()) else { assert false; return }
+    assert !cm.c2pa.present && !cm.has_legacy_png_profile
+    assert cm.png_texts.len() == 2u64 // Author + Comment preserved
+    let .Ok(clean_sp) = strip_png_meta(sp.view_of(), MetaExportPolicy { preset: .AllExceptLocation, strip_paths: true }) else {
+        assert false; return
+    }
+    let .Ok(cm_sp) = read_png_meta(clean_sp.view_of()) else { assert false; return }
+    assert cm_sp.png_texts.len() == 1u64 && cm_sp.png_texts[0u64].keyword == "Author"
+}

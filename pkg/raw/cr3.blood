@@ -1,0 +1,946 @@
+/// Clean-room Canon CR3 (ISOBMFF) container parser and preview-first decoder.
+///
+/// Provenance (see `pkg/raw/PROVENANCE.md`, C-M1 / C-M2):
+/// - ISO/IEC 14496-12 (ISO Base Media File Format): `ftyp`, `moov`, `uuid`,
+///   `trak`/`mdia`/`minf`/`stbl` (`stsd`, `stsz`, `stco`, `co64`), `mdat`,
+///   `free`, `skip`, 32-bit and 64-bit `largesize` boxes.
+/// - TIFF 6.0 / CIPA DC-008 (Exif) for `CMT1` (IFD0), `CMT2` (EXIF),
+///   `CMT3` (MakerNote TIFF span, header-validated only), and `CMT4` (GPS).
+/// - Factual wire identifiers (`crx ` brand, Canon meta/preview UUIDs, `CNCV`,
+///   `CCTP`, `CTBO`, `CMT1..4`, `THMB`, `PRVW`, `CRAW`, `CMP1`) matching
+///   `pkg/raw/probe.blood`. Zero code from any GPL-3.0 parser.
+/// - Delegates `CRAW` sensor payloads to `crx.blood`, where CRX decoding is
+///   **strictly gated OFF by default** (`CRX_DECODE_DEFAULT == false`) per
+///   `US9942569B2` (returns embedded JPEG preview + crisp `CrxDisabled` or
+///   `GatedByPolicy` status; never reads or decodes CRX entropy bytes).
+///
+/// Strictly iterative (zero recursion), bounded box depth & count, checked
+/// `u64` arithmetic, `caps: []`.
+namespace raw
+
+priv const C3_MAX_BOXES: u32 = 512u32
+priv const C3_MAX_DEPTH: u32 = 8u32
+priv const C3_MAX_TRACKS: u64 = 16u64
+priv const C3_MAX_CTBO: u64 = 64u64
+priv const C3_MAX_CMT_BYTES: u64 = 262_144u64
+priv const C3_MAX_STSD_BYTES: u64 = 4_096u64
+priv const C3_MAX_CNCV_BYTES: u64 = 256u64
+priv const C3_MAX_CTBO_BYTES: u64 = 2_048u64
+
+/// One record from a CR3 `CTBO` (offset-table) box.
+@derive(Copy, Eq, Show)
+pub struct Cr3CtboEntry {
+    pub index: u32
+    pub offset: u64
+    pub len: u64
+}
+
+/// Summary of one ISOBMFF `trak` inside a CR3 `moov` box.
+@derive(Copy, Eq, Show)
+pub struct Cr3Track {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub depth: u16 = 0u16
+    pub is_craw: bool = false
+    pub is_jpeg_entry: bool = false
+    pub is_jpeg_payload: bool = false
+    pub has_cmp1: bool = false
+    pub cmp1_version: u16 = 0u16
+    pub cmp1_len: u32 = 0u32
+    pub sample_size: u64 = 0u64
+    pub chunk_offset: u64 = 0u64
+}
+
+/// Parsed, validated CR3 ISOBMFF container metadata (no CRX payload decoded).
+@derive(Eq)
+pub struct Cr3Doc {
+    pub file_len: u64
+    pub cncv: str = ""
+    pub has_cctp: bool = false
+    pub cctp_span: Option<ByteRange> = .None
+    pub ctbo: Vec<Cr3CtboEntry> = []
+    pub cmt_spans: [Option<ByteRange>; 4] = [.None, .None, .None, .None]
+    pub mdat_span: Option<ByteRange> = .None
+    pub tracks: Vec<Cr3Track> = []
+    pub primary_craw_idx: Option<u32> = .None
+    pub crx_header: Option<CrxHeaderInfo> = .None
+    pub has_hdr_pq_preview: bool = false
+    pub meta: RawMeta
+    pub previews: Vec<PreviewSpan> = []
+    pub warnings: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct C3Frame {
+    pos: u64
+    end: u64
+    depth: u32
+    in_meta_uuid: bool
+    in_prvw_uuid: bool
+    in_trak: bool
+}
+
+priv fn c3_validate_ftyp(head: [u8], file_len: u64) -> Result<(), Error> {
+    if head.len() < 16u64 {
+        return .Err(raw_err(.Truncated, 0u64, "truncated CR3 ftyp header"))
+    }
+    let sz = std.bytes.load_u32_be(head, 0u64).to_u64()
+    if !vr_eq4(head, 4u64, 'f', 't', 'y', 'p') {
+        return .Err(raw_err(.UnsupportedFormat, 0u64, "missing ISOBMFF ftyp box in CR3"))
+    }
+    if sz < 16u64 || sz > file_len {
+        return .Err(raw_err(.Malformed, 0u64, "invalid CR3 ftyp box size"))
+    }
+    if vr_eq4(head, 8u64, 'c', 'r', 'x', ' ') { return .Ok(()) }
+    let lim = if sz < head.len() { sz } else { head.len() }
+    let p: u64 = 16u64
+    while p + 4u64 <= lim {
+        if vr_eq4(head, p, 'c', 'r', 'x', ' ') { return .Ok(()) }
+        p += 4u64
+    }
+    .Err(raw_err(.UnsupportedFormat, 8u64, "CR3 ftyp does not declare 'crx ' brand"))
+}
+
+priv fn c3_parse_box_hdr(hv: [u8], pos: u64, parent_end: u64) -> Result<(u64, u64), Error> {
+    if hv.len() < 8u64 {
+        return .Err(raw_err(.Truncated, pos, "truncated ISOBMFF box header"))
+    }
+    let sz32 = std.bytes.load_u32_be(hv, 0u64).to_u64()
+    let hdr_len: u64 = 8u64
+    let bsize: u64 = if sz32 == 1u64 {
+        if hv.len() < 16u64 {
+            return .Err(raw_err(.Truncated, pos, "truncated ISOBMFF 64-bit largesize"))
+        }
+        hdr_len = 16u64
+        std.bytes.load_u64_be(hv, 8u64)
+    } else if sz32 == 0u64 {
+        parent_end - pos
+    } else {
+        sz32
+    }
+    if bsize < hdr_len {
+        return .Err(raw_err(.Malformed, pos, "ISOBMFF box size smaller than header"))
+    }
+    let bend = checked_add(pos, bsize)?
+    if bend > parent_end {
+        return .Err(raw_err(.Truncated, pos, "ISOBMFF box extends past parent"))
+    }
+    .Ok((hdr_len, bend))
+}
+
+priv fn c3_parse_cmt(mut meta: RawMeta, kind: u8, data: [u8], limits: RawLimits) {
+    if data.len() < 8u64 { return }
+    let tlim = make_tiff_limits(limits, false)
+    tlim.follow_sub_ifds = false
+    tlim.follow_exif = false
+    tlim.follow_gps = false
+    let .Ok(tdoc) = tiff_ifd.parse_slice(data, tlim) else { return }
+    if tdoc.ifds.is_empty() { return }
+    let ord = tdoc.header.order
+    let ifd = tdoc.ifds[0u64]
+    if kind == 1u8 {
+        if ifd.find(TAG_MAKE) is .Some(e) {
+            if read_entry_slice(e, data, 256u64) is .Ok(b) { meta.make = decode_nul_str(b.view_of(), 256u64) }
+        }
+        if ifd.find(TAG_MODEL) is .Some(e) {
+            if read_entry_slice(e, data, 256u64) is .Ok(b) { meta.model = decode_nul_str(b.view_of(), 256u64) }
+        }
+        if ifd.find(TAG_SOFTWARE) is .Some(e) {
+            if read_entry_slice(e, data, 256u64) is .Ok(b) { meta.software = decode_nul_str(b.view_of(), 256u64) }
+        }
+        if ifd.find(TAG_COPYRIGHT) is .Some(e) {
+            if read_entry_slice(e, data, 256u64) is .Ok(b) { meta.copyright = decode_nul_str(b.view_of(), 256u64) }
+        }
+        if ifd.find(TAG_ORIENTATION) is .Some(e) {
+            if tdoc.read_u64(data, e) is .Ok(ov) { meta.orientation = sanitize_orientation(ov) }
+        }
+        if ifd.find(TAG_IMAGE_WIDTH) is .Some(e) {
+            if tdoc.read_u64(data, e) is .Ok(w) {
+                if w > 0u64 && w <= 0xFFFF_FFFFu64 && meta.full_w == 0u32 { meta.full_w = w.to_u32() }
+            }
+        }
+        if ifd.find(TAG_IMAGE_LENGTH) is .Some(e) {
+            if tdoc.read_u64(data, e) is .Ok(h) {
+                if h > 0u64 && h <= 0xFFFF_FFFFu64 && meta.full_h == 0u32 { meta.full_h = h.to_u32() }
+            }
+        }
+    } else if kind == 2u8 {
+        for i in 0u64..ifd.entries.len() {
+            let e = ifd.entries[i]
+            if e.byte_len <= 256u64 {
+                if read_entry_slice(e, data, 256u64) is .Ok(b) {
+                    apply_exif_tag(mut meta.exif, mut meta.lens_model, ord, e, b.view_of())
+                }
+            }
+        }
+    } else if kind == 4u8 {
+        pr_fill_gps_from_slice(mut meta.exif, ord, ifd, data)
+    }
+}
+
+priv fn c3_parse_ctbo(data: [u8], file_len: u64, mut out: Vec<Cr3CtboEntry>) {
+    // CTBO payload: u32 count followed by 20-byte records (u32 idx, u64 off, u64 len).
+    if data.len() < 4u64 { return }
+    let cnt = std.bytes.load_u32_be(data, 0u64).to_u64()
+    let n = if cnt < C3_MAX_CTBO { cnt } else { C3_MAX_CTBO }
+    for i in 0u64..n {
+        let p = 4u64 + i * 20u64
+        if p + 20u64 > data.len() { return }
+        let idx = std.bytes.load_u32_be(data, p)
+        let off = std.bytes.load_u64_be(data, p + 4u64)
+        let len = std.bytes.load_u64_be(data, p + 12u64)
+        if off <= file_len && len <= file_len - off {
+            out.push(Cr3CtboEntry { index: idx, offset: off, len })
+        }
+    }
+}
+
+priv fn c3_parse_stsd(sv: [u8], mut tk: Cr3Track, mut cmp1_out: Vec<u8>) {
+    // FullBox (4) + entry_count (4) + VisualSampleEntry (8B hdr + 78B body -> w@+32, h@+34, depth@+82).
+    if sv.len() < 44u64 { return }
+    let cnt = std.bytes.load_u32_be(sv, 4u64)
+    if cnt == 0u32 { return }
+    let esz = std.bytes.load_u32_be(sv, 8u64).to_u64()
+    let is_craw = vr_eq4(sv, 12u64, 'C', 'R', 'A', 'W')
+    let is_jpeg = vr_eq4(sv, 12u64, 'j', 'p', 'e', 'g')
+    if !is_craw && !is_jpeg { return }
+    tk.is_craw = is_craw
+    tk.is_jpeg_entry = is_jpeg
+    tk.width = std.bytes.load_u16_be(sv, 40u64).to_u32()
+    tk.height = std.bytes.load_u16_be(sv, 42u64).to_u32()
+    if sv.len() >= 92u64 {
+        tk.depth = std.bytes.load_u16_be(sv, 90u64)
+    }
+    // Scan bounded child boxes inside `CRAW` (after the 86-byte ISO 14496-12
+    // VisualSampleEntry, or after optional vendor fields) for a `CMP1` box.
+    if is_craw && esz >= 94u64 {
+        let eend = if 8u64 + esz <= sv.len() { 8u64 + esz } else { sv.len() }
+        let p: u64 = 94u64
+        while p + 8u64 <= eend {
+            if vr_eq4(sv, p + 4u64, 'C', 'M', 'P', '1') {
+                let csz = std.bytes.load_u32_be(sv, p).to_u64()
+                if csz >= 8u64 && csz <= eend - p {
+                    let plen = csz - 8u64
+                    tk.has_cmp1 = plen >= 2u64
+                    tk.cmp1_len = plen.to_u32()
+                    if plen >= 2u64 {
+                        tk.cmp1_version = std.bytes.load_u16_be(sv, p + 8u64)
+                    }
+                    cmp1_out = vr_copy_slice(sv, p + 8u64, plen)
+                    return
+                }
+            }
+            p += 2u64
+        }
+    }
+}
+
+priv fn c3_parse_prvw(pv: [u8], pstart: u64, plen: u64, file_len: u64, orient: u8, mut previews: Vec<PreviewSpan>, mut has_hdr_pq: bool) {
+    if pv.len() < 18u64 || plen < 18u64 { return }
+    let ver = pv[0u64]
+    if ver == 1u8 {
+        has_hdr_pq = true
+        return
+    }
+    if ver != 0u8 { return }
+    let pw = std.bytes.load_u16_be(pv, 6u64).to_u32()
+    let ph = std.bytes.load_u16_be(pv, 8u64).to_u32()
+    let jsz = std.bytes.load_u32_be(pv, 12u64).to_u64()
+    if jsz >= 2u64 && jsz <= plen - 16u64 && pv[16u64] == 0xFFu8 && pv[17u64] == JPEG_SOI {
+        push_preview_unique(mut previews, PreviewSpan {
+            offset: pstart + 16u64, len: jsz, width: pw, height: ph,
+            kind: .Jpeg, orientation: orient,
+        }, file_len)
+    }
+}
+
+priv fn c3_parse_thmb(tv: [u8], pstart: u64, plen: u64, file_len: u64, orient: u8, mut previews: Vec<PreviewSpan>, mut has_hdr_pq: bool) {
+    if tv.len() < 18u64 || plen < 18u64 { return }
+    let ver = tv[0u64]
+    if ver == 1u8 {
+        has_hdr_pq = true
+        return
+    }
+    if ver != 0u8 { return }
+    let tw = std.bytes.load_u16_be(tv, 4u64).to_u32()
+    let th = std.bytes.load_u16_be(tv, 6u64).to_u32()
+    let jsz = std.bytes.load_u32_be(tv, 8u64).to_u64()
+    if jsz >= 2u64 && jsz <= plen - 16u64 && tv[16u64] == 0xFFu8 && tv[17u64] == JPEG_SOI {
+        push_preview_unique(mut previews, PreviewSpan {
+            offset: pstart + 16u64, len: jsz, width: tw, height: th,
+            kind: .Jpeg, orientation: orient,
+        }, file_len)
+    }
+}
+
+priv fn c3_is_container(hv: [u8]) -> bool {
+    vr_eq4(hv, 4u64, 'm', 'o', 'o', 'v')
+        || vr_eq4(hv, 4u64, 't', 'r', 'a', 'k')
+        || vr_eq4(hv, 4u64, 'm', 'd', 'i', 'a')
+        || vr_eq4(hv, 4u64, 'm', 'i', 'n', 'f')
+        || vr_eq4(hv, 4u64, 's', 't', 'b', 'l')
+}
+
+priv fn c3_finalize_doc(
+    move d: Cr3Doc,
+    cmp1_blobs: [Vec<u8>],
+    mdats: [ByteRange],
+    saw_moov: bool,
+    limits: RawLimits,
+) -> Result<Cr3Doc, Error> {
+    if !saw_moov {
+        return .Err(raw_err(.Malformed, 0u64, "CR3 container missing moov box"))
+    }
+    let best_craw_idx: Option<u32> = .None
+    let best_craw_area: u64 = 0u64
+    for i in 0u64..d.tracks.len() {
+        let tk = d.tracks[i]
+        if !tk.is_craw && !tk.is_jpeg_entry { continue }
+        if tk.sample_size > 0u64 {
+            let _ = vr_check_span(tk.chunk_offset, tk.sample_size, d.file_len, "CR3 track sample extends past EOF")?
+        }
+        if tk.is_jpeg_payload && tk.sample_size >= 4u64 {
+            push_preview_unique(mut d.previews, PreviewSpan {
+                offset: tk.chunk_offset, len: tk.sample_size,
+                width: tk.width, height: tk.height, kind: .Jpeg, orientation: d.meta.orientation,
+            }, d.file_len)
+            continue
+        }
+        if tk.is_craw {
+            let area = std.u64.saturating_mul(tk.width.to_u64(), tk.height.to_u64())
+            if (best_craw_idx is .None) || area > best_craw_area {
+                best_craw_area = area
+                best_craw_idx = .Some(i.to_u32())
+            }
+        }
+    }
+    if best_craw_idx is .Some(ci) {
+        let tk = d.tracks[ci.to_u64()]
+        let cmp1_v = if ci.to_u64() < cmp1_blobs.len() { cmp1_blobs[ci.to_u64()].view_of() } else { [] }
+        let pay = ByteRange { offset: tk.chunk_offset, len: tk.sample_size }
+        let match_mdat: Option<ByteRange> = d.mdat_span
+        if pay.len > 0u64 {
+            let pend = checked_add(pay.offset, pay.len)?
+            for mi in 0u64..mdats.len() {
+                let ms = mdats[mi]
+                if pay.offset >= ms.offset && pend <= ms.offset + ms.len {
+                    match_mdat = .Some(ms)
+                    d.mdat_span = .Some(ms)
+                    break
+                }
+            }
+        }
+        let info = inspect_crx_header(tk.width, tk.height, tk.depth, cmp1_v, pay, d.file_len, match_mdat, limits)?
+        if tk.width > 0u32 && tk.height > 0u32 {
+            d.meta.full_w = tk.width
+            d.meta.full_h = tk.height
+        }
+        d.primary_craw_idx = .Some(ci)
+        d.crx_header = .Some(info)
+    } else if d.meta.full_w == 0u32 && d.meta.exif.pixel_x_dim > 0u32 {
+        d.meta.full_w = d.meta.exif.pixel_x_dim
+        d.meta.full_h = d.meta.exif.pixel_y_dim
+    }
+    if d.meta.full_w > limits.max_dim || d.meta.full_h > limits.max_dim {
+        return .Err(raw_err(.LimitExceeded, 0u64, "CR3 dimensions exceed max_dim"))
+    }
+    if d.meta.full_w > 0u32 && d.meta.full_h > 0u32 {
+        let px = checked_mul(d.meta.full_w.to_u64(), d.meta.full_h.to_u64())?
+        if px > limits.max_pixels {
+            return .Err(raw_err(.LimitExceeded, 0u64, "CR3 dimensions exceed max_pixels"))
+        }
+        d.meta.active_area = [0u32, 0u32, d.meta.full_h, d.meta.full_w]
+        d.meta.default_crop = [0.0, 0.0, d.meta.full_w.to_f64(), d.meta.full_h.to_f64()]
+    }
+    for i in 0u64..d.previews.len() {
+        let sp = d.previews[i]
+        d.previews[i] = PreviewSpan {
+            offset: sp.offset, len: sp.len, width: sp.width, height: sp.height,
+            kind: sp.kind, orientation: d.meta.orientation,
+        }
+    }
+    sort_previews(mut d.previews)
+    d.meta.previews = d.previews.clone()
+    .Ok(move d)
+}
+
+priv fn c3_new_doc(file_len: u64) -> Cr3Doc {
+    let meta = RawMeta.empty()
+    meta.format = .Cr3
+    meta.make = "Canon"
+    meta.planes = 1u8
+    meta.bits = 14u8
+    meta.cfa = CfaPattern.rggb()
+    meta.photometric = PHOTO_CFA
+    meta.decode_supported = false
+    Cr3Doc { file_len, meta: move meta }
+}
+
+/// Opens and validates a Canon CR3 ISOBMFF container from an in-memory `[u8]` slice.
+pub fn open_cr3_slice(
+    data: [u8],
+    limits: RawLimits = RawLimits.default(),
+) -> Result<Cr3Doc, Error> {
+    let file_len = data.len()
+    let fhead = if file_len < 64u64 { file_len } else { 64u64 }
+    c3_validate_ftyp(data[0u64..fhead], file_len)?
+
+    let d = c3_new_doc(file_len)
+    let stack: Vec<C3Frame> = [C3Frame {
+        pos: 0u64, end: file_len, depth: 0u32,
+        in_meta_uuid: false, in_prvw_uuid: false, in_trak: false,
+    }]
+    let cur_trak = Cr3Track {}
+    let cur_cmp1: Vec<u8> = []
+    let cmp1_blobs: Vec<Vec<u8>> = []
+    let mdats: Vec<ByteRange> = []
+    let have_trak = false
+    let saw_moov = false
+    let boxes: u32 = 0u32
+
+    while !stack.is_empty() {
+        let top_i = stack.len() - 1u64
+        let fr = stack[top_i]
+        if fr.pos == fr.end {
+            if fr.in_trak && fr.depth == 2u32 && have_trak {
+                if d.tracks.len() < C3_MAX_TRACKS {
+                    d.tracks.push(cur_trak)
+                    cmp1_blobs.push(move cur_cmp1)
+                }
+                cur_trak = Cr3Track {}
+                cur_cmp1 = []
+                have_trak = false
+            }
+            if (try stack.pop()) is .Err(_) { break }
+            continue
+        }
+        if fr.end - fr.pos < 8u64 {
+            return .Err(raw_err(.Truncated, fr.pos, "trailing truncated ISOBMFF box header"))
+        }
+        boxes += 1u32
+        if boxes > C3_MAX_BOXES {
+            return .Err(raw_err(.LimitExceeded, fr.pos, "CR3 ISOBMFF box count exceeds limit"))
+        }
+        let avail = if fr.end - fr.pos < 32u64 { fr.end - fr.pos } else { 32u64 }
+        let hv = data[fr.pos..fr.pos + avail]
+        let (hdr_len, bend) = c3_parse_box_hdr(hv, fr.pos, fr.end)?
+        let pstart = fr.pos + hdr_len
+        let plen = bend - pstart
+        stack[top_i] = C3Frame {
+            pos: bend, end: fr.end, depth: fr.depth,
+            in_meta_uuid: fr.in_meta_uuid, in_prvw_uuid: fr.in_prvw_uuid, in_trak: fr.in_trak,
+        }
+
+        if vr_eq4(hv, 4u64, 'm', 'd', 'a', 't') {
+            let ms = ByteRange { offset: pstart, len: plen }
+            if d.mdat_span is .None { d.mdat_span = .Some(ms) }
+            if mdats.len() < 16u64 { mdats.push(ms) }
+            continue
+        }
+        if vr_eq4(hv, 4u64, 'f', 't', 'y', 'p') || vr_eq4(hv, 4u64, 'f', 'r', 'e', 'e') || vr_eq4(hv, 4u64, 's', 'k', 'i', 'p') {
+            continue
+        }
+        if vr_eq4(hv, 4u64, 'u', 'u', 'i', 'd') {
+            if plen < 16u64 { return .Err(raw_err(.Malformed, fr.pos, "CR3 uuid box shorter than 16 bytes")) }
+            let uv = data[pstart..pstart + 16u64]
+            if pr_eq_uuid(uv, 0u64, PR_UUID_CR3_META) {
+                if fr.depth + 1u32 >= C3_MAX_DEPTH {
+                    return .Err(raw_err(.LimitExceeded, fr.pos, "CR3 ISOBMFF box depth exceeded"))
+                }
+                stack.push(C3Frame {
+                    pos: pstart + 16u64, end: bend, depth: fr.depth + 1u32,
+                    in_meta_uuid: true, in_prvw_uuid: false, in_trak: false,
+                })
+            } else if pr_eq_uuid(uv, 0u64, PR_UUID_CR3_PRVW) && plen >= 24u64 {
+                if fr.depth + 1u32 >= C3_MAX_DEPTH {
+                    return .Err(raw_err(.LimitExceeded, fr.pos, "CR3 ISOBMFF box depth exceeded"))
+                }
+                let child_pos = if vr_eq4(data, pstart + 20u64, 'P', 'R', 'V', 'W') {
+                    pstart + 16u64
+                } else {
+                    pstart + 24u64
+                }
+                if child_pos < bend {
+                    stack.push(C3Frame {
+                        pos: child_pos, end: bend, depth: fr.depth + 1u32,
+                        in_meta_uuid: false, in_prvw_uuid: true, in_trak: false,
+                    })
+                }
+            }
+            continue
+        }
+        if c3_is_container(hv) {
+            if fr.depth + 1u32 >= C3_MAX_DEPTH {
+                return .Err(raw_err(.LimitExceeded, fr.pos, "CR3 ISOBMFF box depth exceeded"))
+            }
+            if vr_eq4(hv, 4u64, 'm', 'o', 'o', 'v') { saw_moov = true }
+            let is_trak = vr_eq4(hv, 4u64, 't', 'r', 'a', 'k')
+            if is_trak && fr.depth == 1u32 {
+                cur_trak = Cr3Track {}
+                cur_cmp1 = []
+                have_trak = true
+            }
+            stack.push(C3Frame {
+                pos: pstart, end: bend, depth: fr.depth + 1u32,
+                in_meta_uuid: false, in_prvw_uuid: false, in_trak: fr.in_trak || is_trak,
+            })
+            continue
+        }
+        if fr.in_prvw_uuid && vr_eq4(hv, 4u64, 'P', 'R', 'V', 'W') && plen >= 18u64 {
+            c3_parse_prvw(data[pstart..pstart + 18u64], pstart, plen, file_len, d.meta.orientation, mut d.previews, mut d.has_hdr_pq_preview)
+            continue
+        }
+        if fr.in_meta_uuid {
+            if vr_eq4(hv, 4u64, 'C', 'N', 'C', 'V') {
+                let take = if plen < C3_MAX_CNCV_BYTES { plen } else { C3_MAX_CNCV_BYTES }
+                d.cncv = decode_nul_str(data[pstart..pstart + take], take)
+            } else if vr_eq4(hv, 4u64, 'C', 'C', 'T', 'P') {
+                d.has_cctp = true
+                d.cctp_span = .Some(ByteRange { offset: pstart, len: plen })
+            } else if vr_eq4(hv, 4u64, 'C', 'T', 'B', 'O') && plen <= C3_MAX_CTBO_BYTES {
+                c3_parse_ctbo(data[pstart..bend], file_len, mut d.ctbo)
+            } else if vr_eq4(hv, 4u64, 'T', 'H', 'M', 'B') && plen >= 18u64 {
+                c3_parse_thmb(data[pstart..pstart + 18u64], pstart, plen, file_len, d.meta.orientation, mut d.previews, mut d.has_hdr_pq_preview)
+            } else if vr_eq4(hv, 4u64, 'C', 'M', 'T', '1') {
+                d.cmt_spans[0u64] = .Some(ByteRange { offset: pstart, len: plen })
+                if plen <= C3_MAX_CMT_BYTES { c3_parse_cmt(mut d.meta, 1u8, data[pstart..bend], limits) }
+            } else if vr_eq4(hv, 4u64, 'C', 'M', 'T', '2') {
+                d.cmt_spans[1u64] = .Some(ByteRange { offset: pstart, len: plen })
+                if plen <= C3_MAX_CMT_BYTES { c3_parse_cmt(mut d.meta, 2u8, data[pstart..bend], limits) }
+            } else if vr_eq4(hv, 4u64, 'C', 'M', 'T', '3') {
+                d.cmt_spans[2u64] = .Some(ByteRange { offset: pstart, len: plen })
+            } else if vr_eq4(hv, 4u64, 'C', 'M', 'T', '4') {
+                d.cmt_spans[3u64] = .Some(ByteRange { offset: pstart, len: plen })
+                if plen <= C3_MAX_CMT_BYTES { c3_parse_cmt(mut d.meta, 4u8, data[pstart..bend], limits) }
+            }
+            continue
+        }
+        if fr.in_trak && have_trak {
+            if vr_eq4(hv, 4u64, 's', 't', 's', 'd') && plen >= 44u64 {
+                let take = if plen < C3_MAX_STSD_BYTES { plen } else { C3_MAX_STSD_BYTES }
+                c3_parse_stsd(data[pstart..pstart + take], mut cur_trak, mut cur_cmp1)
+            } else if vr_eq4(hv, 4u64, 's', 't', 's', 'z') && plen >= 12u64 {
+                let ssz = std.bytes.load_u32_be(data, pstart + 4u64).to_u64()
+                let scnt = std.bytes.load_u32_be(data, pstart + 8u64)
+                if ssz > 0u64 {
+                    cur_trak.sample_size = ssz
+                } else if scnt >= 1u32 && plen >= 16u64 {
+                    cur_trak.sample_size = std.bytes.load_u32_be(data, pstart + 12u64).to_u64()
+                }
+            } else if vr_eq4(hv, 4u64, 'c', 'o', '6', '4') && plen >= 16u64 {
+                if std.bytes.load_u32_be(data, pstart + 4u64) >= 1u32 {
+                    cur_trak.chunk_offset = std.bytes.load_u64_be(data, pstart + 8u64)
+                }
+            } else if vr_eq4(hv, 4u64, 's', 't', 'c', 'o') && plen >= 12u64 {
+                if std.bytes.load_u32_be(data, pstart + 4u64) >= 1u32 {
+                    cur_trak.chunk_offset = std.bytes.load_u32_be(data, pstart + 8u64).to_u64()
+                }
+            }
+        }
+    }
+    // Check 2-byte JPEG SOI on visual tracks (Track 1 is typically full-res JPEG).
+    for i in 0u64..d.tracks.len() {
+        let tk = d.tracks[i]
+        if (tk.is_craw || tk.is_jpeg_entry) && tk.sample_size >= 4u64 {
+            let _ = vr_check_span(tk.chunk_offset, tk.sample_size, file_len, "CR3 track sample extends past EOF")?
+            if data[tk.chunk_offset] == 0xFFu8 && data[tk.chunk_offset + 1u64] == JPEG_SOI {
+                tk.is_jpeg_payload = true
+                d.tracks[i] = tk
+            }
+        }
+    }
+    c3_finalize_doc(move d, cmp1_blobs.view_of(), mdats.view_of(), saw_moov, limits)
+}
+
+/// Opens and validates a Canon CR3 ISOBMFF container through `worker_proto.ByteStore`
+/// without reading `mdat` CRX sensor payloads.
+pub fn open_cr3_store(
+    file_id: u32,
+    limits: RawLimits = RawLimits.default(),
+) -> Result<Cr3Doc, Error> needs { worker_proto.ByteStore } {
+    let file_len = vr_store_size(file_id)?
+    if file_len < 16u64 { return .Err(raw_err(.Truncated, 0u64, "truncated CR3 ftyp header")) }
+    let fhead = if file_len < 64u64 { file_len } else { 64u64 }
+    let hb0 = vr_read_store_vec(file_id, file_len, 0u64, fhead, 64u64, "CR3 ftyp")?
+    c3_validate_ftyp(hb0.view_of(), file_len)?
+
+    let d = c3_new_doc(file_len)
+    let stack: Vec<C3Frame> = [C3Frame {
+        pos: 0u64, end: file_len, depth: 0u32,
+        in_meta_uuid: false, in_prvw_uuid: false, in_trak: false,
+    }]
+    let cur_trak = Cr3Track {}
+    let cur_cmp1: Vec<u8> = []
+    let cmp1_blobs: Vec<Vec<u8>> = []
+    let mdats: Vec<ByteRange> = []
+    let have_trak = false
+    let saw_moov = false
+    let boxes: u32 = 0u32
+
+    while !stack.is_empty() {
+        let top_i = stack.len() - 1u64
+        let fr = stack[top_i]
+        if fr.pos == fr.end {
+            if fr.in_trak && fr.depth == 2u32 && have_trak {
+                if d.tracks.len() < C3_MAX_TRACKS {
+                    d.tracks.push(cur_trak)
+                    cmp1_blobs.push(move cur_cmp1)
+                }
+                cur_trak = Cr3Track {}
+                cur_cmp1 = []
+                have_trak = false
+            }
+            if (try stack.pop()) is .Err(_) { break }
+            continue
+        }
+        if fr.end - fr.pos < 8u64 {
+            return .Err(raw_err(.Truncated, fr.pos, "trailing truncated ISOBMFF box header"))
+        }
+        boxes += 1u32
+        if boxes > C3_MAX_BOXES {
+            return .Err(raw_err(.LimitExceeded, fr.pos, "CR3 ISOBMFF box count exceeds limit"))
+        }
+        let avail = if fr.end - fr.pos < 32u64 { fr.end - fr.pos } else { 32u64 }
+        let hb = vr_read_store_vec(file_id, file_len, fr.pos, avail, 32u64, "CR3 box header")?
+        let hv = hb.view_of()
+        let (hdr_len, bend) = c3_parse_box_hdr(hv, fr.pos, fr.end)?
+        let pstart = fr.pos + hdr_len
+        let plen = bend - pstart
+        stack[top_i] = C3Frame {
+            pos: bend, end: fr.end, depth: fr.depth,
+            in_meta_uuid: fr.in_meta_uuid, in_prvw_uuid: fr.in_prvw_uuid, in_trak: fr.in_trak,
+        }
+
+        if vr_eq4(hv, 4u64, 'm', 'd', 'a', 't') {
+            let ms = ByteRange { offset: pstart, len: plen }
+            if d.mdat_span is .None { d.mdat_span = .Some(ms) }
+            if mdats.len() < 16u64 { mdats.push(ms) }
+            continue
+        }
+        if vr_eq4(hv, 4u64, 'f', 't', 'y', 'p') || vr_eq4(hv, 4u64, 'f', 'r', 'e', 'e') || vr_eq4(hv, 4u64, 's', 'k', 'i', 'p') {
+            continue
+        }
+        if vr_eq4(hv, 4u64, 'u', 'u', 'i', 'd') {
+            if plen < 16u64 { return .Err(raw_err(.Malformed, fr.pos, "CR3 uuid box shorter than 16 bytes")) }
+            let ub = vr_read_store_vec(file_id, file_len, pstart, 16u64, 16u64, "CR3 uuid")?
+            let uv = ub.view_of()
+            if pr_eq_uuid(uv, 0u64, PR_UUID_CR3_META) {
+                if fr.depth + 1u32 >= C3_MAX_DEPTH {
+                    return .Err(raw_err(.LimitExceeded, fr.pos, "CR3 ISOBMFF box depth exceeded"))
+                }
+                stack.push(C3Frame {
+                    pos: pstart + 16u64, end: bend, depth: fr.depth + 1u32,
+                    in_meta_uuid: true, in_prvw_uuid: false, in_trak: false,
+                })
+            } else if pr_eq_uuid(uv, 0u64, PR_UUID_CR3_PRVW) && plen >= 24u64 {
+                if fr.depth + 1u32 >= C3_MAX_DEPTH {
+                    return .Err(raw_err(.LimitExceeded, fr.pos, "CR3 ISOBMFF box depth exceeded"))
+                }
+                let ph = vr_read_store_vec(file_id, file_len, pstart + 16u64, 8u64, 8u64, "CR3 PRVW prefix")?
+                let child_pos = if vr_eq4(ph.view_of(), 4u64, 'P', 'R', 'V', 'W') {
+                    pstart + 16u64
+                } else {
+                    pstart + 24u64
+                }
+                if child_pos < bend {
+                    stack.push(C3Frame {
+                        pos: child_pos, end: bend, depth: fr.depth + 1u32,
+                        in_meta_uuid: false, in_prvw_uuid: true, in_trak: false,
+                    })
+                }
+            }
+            continue
+        }
+        if c3_is_container(hv) {
+            if fr.depth + 1u32 >= C3_MAX_DEPTH {
+                return .Err(raw_err(.LimitExceeded, fr.pos, "CR3 ISOBMFF box depth exceeded"))
+            }
+            if vr_eq4(hv, 4u64, 'm', 'o', 'o', 'v') { saw_moov = true }
+            let is_trak = vr_eq4(hv, 4u64, 't', 'r', 'a', 'k')
+            if is_trak && fr.depth == 1u32 {
+                cur_trak = Cr3Track {}
+                cur_cmp1 = []
+                have_trak = true
+            }
+            stack.push(C3Frame {
+                pos: pstart, end: bend, depth: fr.depth + 1u32,
+                in_meta_uuid: false, in_prvw_uuid: false, in_trak: fr.in_trak || is_trak,
+            })
+            continue
+        }
+        if fr.in_prvw_uuid && vr_eq4(hv, 4u64, 'P', 'R', 'V', 'W') && plen >= 18u64 {
+            let pb = vr_read_store_vec(file_id, file_len, pstart, 18u64, 18u64, "CR3 PRVW")?
+            c3_parse_prvw(pb.view_of(), pstart, plen, file_len, d.meta.orientation, mut d.previews, mut d.has_hdr_pq_preview)
+            continue
+        }
+        if fr.in_meta_uuid {
+            if vr_eq4(hv, 4u64, 'C', 'N', 'C', 'V') {
+                let take = if plen < C3_MAX_CNCV_BYTES { plen } else { C3_MAX_CNCV_BYTES }
+                let cb = vr_read_store_vec(file_id, file_len, pstart, take, C3_MAX_CNCV_BYTES, "CR3 CNCV")?
+                d.cncv = decode_nul_str(cb.view_of(), take)
+            } else if vr_eq4(hv, 4u64, 'C', 'C', 'T', 'P') {
+                d.has_cctp = true
+                d.cctp_span = .Some(ByteRange { offset: pstart, len: plen })
+            } else if vr_eq4(hv, 4u64, 'C', 'T', 'B', 'O') && plen <= C3_MAX_CTBO_BYTES {
+                let cb = vr_read_store_vec(file_id, file_len, pstart, plen, C3_MAX_CTBO_BYTES, "CR3 CTBO")?
+                c3_parse_ctbo(cb.view_of(), file_len, mut d.ctbo)
+            } else if vr_eq4(hv, 4u64, 'T', 'H', 'M', 'B') && plen >= 18u64 {
+                let tb = vr_read_store_vec(file_id, file_len, pstart, 18u64, 18u64, "CR3 THMB")?
+                c3_parse_thmb(tb.view_of(), pstart, plen, file_len, d.meta.orientation, mut d.previews, mut d.has_hdr_pq_preview)
+            } else if vr_eq4(hv, 4u64, 'C', 'M', 'T', '1') {
+                d.cmt_spans[0u64] = .Some(ByteRange { offset: pstart, len: plen })
+                if plen <= C3_MAX_CMT_BYTES {
+                    let cb = vr_read_store_vec(file_id, file_len, pstart, plen, C3_MAX_CMT_BYTES, "CR3 CMT1")?
+                    c3_parse_cmt(mut d.meta, 1u8, cb.view_of(), limits)
+                }
+            } else if vr_eq4(hv, 4u64, 'C', 'M', 'T', '2') {
+                d.cmt_spans[1u64] = .Some(ByteRange { offset: pstart, len: plen })
+                if plen <= C3_MAX_CMT_BYTES {
+                    let cb = vr_read_store_vec(file_id, file_len, pstart, plen, C3_MAX_CMT_BYTES, "CR3 CMT2")?
+                    c3_parse_cmt(mut d.meta, 2u8, cb.view_of(), limits)
+                }
+            } else if vr_eq4(hv, 4u64, 'C', 'M', 'T', '3') {
+                d.cmt_spans[2u64] = .Some(ByteRange { offset: pstart, len: plen })
+            } else if vr_eq4(hv, 4u64, 'C', 'M', 'T', '4') {
+                d.cmt_spans[3u64] = .Some(ByteRange { offset: pstart, len: plen })
+                if plen <= C3_MAX_CMT_BYTES {
+                    let cb = vr_read_store_vec(file_id, file_len, pstart, plen, C3_MAX_CMT_BYTES, "CR3 CMT4")?
+                    c3_parse_cmt(mut d.meta, 4u8, cb.view_of(), limits)
+                }
+            }
+            continue
+        }
+        if fr.in_trak && have_trak {
+            if vr_eq4(hv, 4u64, 's', 't', 's', 'd') && plen >= 44u64 {
+                let take = if plen < C3_MAX_STSD_BYTES { plen } else { C3_MAX_STSD_BYTES }
+                let sb = vr_read_store_vec(file_id, file_len, pstart, take, C3_MAX_STSD_BYTES, "CR3 stsd")?
+                c3_parse_stsd(sb.view_of(), mut cur_trak, mut cur_cmp1)
+            } else if vr_eq4(hv, 4u64, 's', 't', 's', 'z') && plen >= 12u64 {
+                let take = if plen < 16u64 { plen } else { 16u64 }
+                let sb = vr_read_store_vec(file_id, file_len, pstart, take, 16u64, "CR3 stsz")?
+                let sv = sb.view_of()
+                let ssz = std.bytes.load_u32_be(sv, 4u64).to_u64()
+                let scnt = std.bytes.load_u32_be(sv, 8u64)
+                if ssz > 0u64 {
+                    cur_trak.sample_size = ssz
+                } else if scnt >= 1u32 && sv.len() >= 16u64 {
+                    cur_trak.sample_size = std.bytes.load_u32_be(sv, 12u64).to_u64()
+                }
+            } else if vr_eq4(hv, 4u64, 'c', 'o', '6', '4') && plen >= 16u64 {
+                let sb = vr_read_store_vec(file_id, file_len, pstart, 16u64, 16u64, "CR3 co64")?
+                if std.bytes.load_u32_be(sb.view_of(), 4u64) >= 1u32 {
+                    cur_trak.chunk_offset = std.bytes.load_u64_be(sb.view_of(), 8u64)
+                }
+            } else if vr_eq4(hv, 4u64, 's', 't', 'c', 'o') && plen >= 12u64 {
+                let sb = vr_read_store_vec(file_id, file_len, pstart, 12u64, 12u64, "CR3 stco")?
+                if std.bytes.load_u32_be(sb.view_of(), 4u64) >= 1u32 {
+                    cur_trak.chunk_offset = std.bytes.load_u32_be(sb.view_of(), 8u64).to_u64()
+                }
+            }
+        }
+    }
+    for i in 0u64..d.tracks.len() {
+        let tk = d.tracks[i]
+        if (tk.is_craw || tk.is_jpeg_entry) && tk.sample_size >= 4u64 {
+            let _ = vr_check_span(tk.chunk_offset, tk.sample_size, file_len, "CR3 track sample extends past EOF")?
+            let soi = vr_read_store_vec(file_id, file_len, tk.chunk_offset, 2u64, 2u64, "CR3 track SOI")?
+            if soi[0u64] == 0xFFu8 && soi[1u64] == JPEG_SOI {
+                tk.is_jpeg_payload = true
+                d.tracks[i] = tk
+            }
+        }
+    }
+    c3_finalize_doc(move d, cmp1_blobs.view_of(), mdats.view_of(), saw_moov, limits)
+}
+
+priv fn c3_finish_decode(move d: Cr3Doc, options: DecodeOptions) -> VendorRawResult {
+    let hdr = d.crx_header ?? CrxHeaderInfo { width: d.meta.full_w, height: d.meta.full_h }
+    gate_crx_payload(hdr, move d.meta, move d.previews, move d.warnings, options, d.has_hdr_pq_preview)
+}
+
+/// Parses a Canon CR3 file from `[u8]` and delegates its `CRAW` payload to
+/// `crx.blood` (CRX gated OFF by default -> embedded JPEG preview).
+pub fn decode_cr3_slice(
+    data: [u8],
+    options: DecodeOptions = DecodeOptions.default(),
+) -> Result<VendorRawResult, Error> {
+    let d = open_cr3_slice(data, options.limits)?
+    .Ok(c3_finish_decode(move d, options))
+}
+
+/// Parses a Canon CR3 file through `worker_proto.ByteStore` without reading
+/// `mdat` CRX sensor bytes, returning the gated `PreviewOnly` result.
+pub fn decode_cr3_store(
+    file_id: u32,
+    options: DecodeOptions = DecodeOptions.default(),
+) -> Result<VendorRawResult, Error> needs { worker_proto.ByteStore } {
+    let d = open_cr3_store(file_id, options.limits)?
+    .Ok(c3_finish_decode(move d, options))
+}
+
+priv fn c3_test_trak(w: u16, h: u16, off: u32, sz: u32, with_cmp1: bool) -> Vec<u8> {
+    let craw_body = zeroed_u8(78u64) // 86B VisualSampleEntry minus 8B box hdr
+    craw_body[24u64] = (w >> 8u16).to_u8(); craw_body[25u64] = (w & 0xFFu16).to_u8()
+    craw_body[26u64] = (h >> 8u16).to_u8(); craw_body[27u64] = (h & 0xFFu16).to_u8()
+    craw_body[74u64] = 0u8; craw_body[75u64] = 24u8
+    if with_cmp1 {
+        let cmp1_b: [u8; 4] = [0x02u8, 0x00u8, 0x00u8, 0x3Cu8]
+        pr_test_push_box(mut craw_body, "CMP1", cmp1_b)
+    }
+    let stsd_b: Vec<u8> = []
+    stsd_b.push_u32_be(0u32); stsd_b.push_u32_be(1u32)
+    pr_test_push_box(mut stsd_b, "CRAW", craw_body.view_of())
+    let stsz_b: Vec<u8> = []
+    stsz_b.push_u32_be(0u32); stsz_b.push_u32_be(sz); stsz_b.push_u32_be(1u32)
+    let stco_b: Vec<u8> = []
+    stco_b.push_u32_be(0u32); stco_b.push_u32_be(1u32); stco_b.push_u32_be(off)
+    let stbl_b: Vec<u8> = []
+    pr_test_push_box(mut stbl_b, "stsd", stsd_b.view_of())
+    pr_test_push_box(mut stbl_b, "stsz", stsz_b.view_of())
+    pr_test_push_box(mut stbl_b, "stco", stco_b.view_of())
+    let minf_b: Vec<u8> = []; pr_test_push_box(mut minf_b, "stbl", stbl_b.view_of())
+    let mdia_b: Vec<u8> = []; pr_test_push_box(mut mdia_b, "minf", minf_b.view_of())
+    let trak_b: Vec<u8> = []; pr_test_push_box(mut trak_b, "mdia", mdia_b.view_of())
+    trak_b
+}
+
+test "raw.cr3 ISOBMFF CMT1..4, CNCV/CCTP/CTBO, PRVW/THMB, CRX off-default, and box bombs" {
+    assert !CRX_DECODE_DEFAULT
+    let ftyp_b: Vec<u8> = []
+    ftyp_b.push_str("crx "); ftyp_b.push_u32_be(0u32); ftyp_b.push_str("crx "); ftyp_b.push_str("isom")
+
+    // CMT1 minimal TIFF with Make/Model/Orientation=8.
+    let cmt1: Vec<u8> = []
+    cmt1.push_byte('I'); cmt1.push_byte('I'); cmt1.push_u16_le(0x002Au16); cmt1.push_u32_le(8u32)
+    let ct1: Vec<VrTestTag> = [
+        vr_test_ascii(TAG_MAKE, "Canon"),
+        vr_test_ascii(TAG_MODEL, "Canon EOS R5"),
+        vr_test_u16(TAG_ORIENTATION, 8u16, false),
+    ]
+    let _ = vr_test_write_ifd(mut cmt1, ct1.view_of(), 0u32, false)
+
+    // CMT2 minimal EXIF TIFF with ISO=400.
+    let cmt2: Vec<u8> = []
+    cmt2.push_byte('I'); cmt2.push_byte('I'); cmt2.push_u16_le(0x002Au16); cmt2.push_u32_le(8u32)
+    let ct2: Vec<VrTestTag> = [vr_test_u16(TAG_ISO_SPEED, 400u16, false)]
+    let _ = vr_test_write_ifd(mut cmt2, ct2.view_of(), 0u32, false)
+
+    let thmb_jpg = pr_test_min_jpeg(160u16, 120u16)
+    let prvw_jpg = pr_test_min_jpeg(1620u16, 1080u16)
+    let full_jpg = pr_test_min_jpeg(6000u16, 4000u16)
+    let crx_fake = zeroed_u8(65_536u64)
+
+    // Meta UUID box.
+    let mu: Vec<u8> = []
+    for i in 0u64..16u64 { mu.push_byte(PR_UUID_CR3_META[i]) }
+    let cncv_b: Vec<u8> = []; cncv_b.push_str("CanonCRM-0001"); cncv_b.push_byte(0u8)
+    pr_test_push_box(mut mu, "CNCV", cncv_b.view_of())
+    pr_test_push_box(mut mu, "CCTP", [0u8, 0u8, 0u8, 1u8])
+    let ctbo_b: Vec<u8> = []
+    ctbo_b.push_u32_be(1u32); ctbo_b.push_u32_be(1u32)
+    ctbo_b.push_u32_be(0u32); ctbo_b.push_u32_be(0u32)
+    ctbo_b.push_u32_be(0u32); ctbo_b.push_u32_be(24u32)
+    pr_test_push_box(mut mu, "CTBO", ctbo_b.view_of())
+    pr_test_push_box(mut mu, "CMT1", cmt1.view_of())
+    pr_test_push_box(mut mu, "CMT2", cmt2.view_of())
+    pr_test_push_box(mut mu, "CMT3", [0x49u8, 0x49u8, 0x2Au8, 0x00u8])
+    let thmb_b: Vec<u8> = []
+    thmb_b.push_u32_be(0u32); thmb_b.push_u16_be(160u16); thmb_b.push_u16_be(120u16)
+    thmb_b.push_u32_be(thmb_jpg.len().to_u32()); thmb_b.push_u32_be(0u32)
+    for i in 0u64..thmb_jpg.len() { thmb_b.push_byte(thmb_jpg[i]) }
+    pr_test_push_box(mut mu, "THMB", thmb_b.view_of())
+
+    // PRVW UUID with 8-byte prefix (matching real Canon CR3s).
+    let pu: Vec<u8> = []
+    for i in 0u64..16u64 { pu.push_byte(PR_UUID_CR3_PRVW[i]) }
+    pu.push_u32_be(0u32); pu.push_u32_be(1u32)
+    let prvw_b: Vec<u8> = []
+    prvw_b.push_u32_be(0u32); prvw_b.push_u16_be(1u16); prvw_b.push_u16_be(1620u16); prvw_b.push_u16_be(1080u16)
+    prvw_b.push_u16_be(1u16); prvw_b.push_u32_be(prvw_jpg.len().to_u32())
+    for i in 0u64..prvw_jpg.len() { prvw_b.push_byte(prvw_jpg[i]) }
+    pr_test_push_box(mut pu, "PRVW", prvw_b.view_of())
+
+    // Measure prefix size with placeholder offsets, then rebuild with exact mdat offsets.
+    let tk1_p = c3_test_trak(6000u16, 4000u16, 0u32, full_jpg.len().to_u32(), false)
+    let tk2_p = c3_test_trak(6000u16, 4000u16, 0u32, crx_fake.len().to_u32(), true)
+    let moov_len = 8u64 + (8u64 + mu.len()) + (8u64 + tk1_p.len()) + (8u64 + tk2_p.len())
+    let mdat_data_off = (8u64 + ftyp_b.len()) + moov_len + (8u64 + pu.len()) + 8u64
+    let tk1 = c3_test_trak(6000u16, 4000u16, mdat_data_off.to_u32(), full_jpg.len().to_u32(), false)
+    let tk2 = c3_test_trak(6000u16, 4000u16, (mdat_data_off + full_jpg.len()).to_u32(), crx_fake.len().to_u32(), true)
+
+    let moov_b: Vec<u8> = []
+    pr_test_push_box(mut moov_b, "uuid", mu.view_of())
+    pr_test_push_box(mut moov_b, "trak", tk1.view_of())
+    pr_test_push_box(mut moov_b, "trak", tk2.view_of())
+
+    let mdat_b: Vec<u8> = []
+    for i in 0u64..full_jpg.len() { mdat_b.push_byte(full_jpg[i]) }
+    for i in 0u64..crx_fake.len() { mdat_b.push_byte(crx_fake[i]) }
+
+    let cr3: Vec<u8> = []
+    pr_test_push_box(mut cr3, "ftyp", ftyp_b.view_of())
+    pr_test_push_box(mut cr3, "moov", moov_b.view_of())
+    pr_test_push_box(mut cr3, "uuid", pu.view_of())
+    pr_test_push_box(mut cr3, "mdat", mdat_b.view_of())
+
+    let .Ok(doc3) = open_cr3_slice(cr3.view_of()) else { assert false; return }
+    assert doc3.cncv == "CanonCRM-0001" && doc3.has_cctp && doc3.ctbo.len() == 1u64
+    assert doc3.cmt_spans[0u64] is .Some(_) && doc3.cmt_spans[1u64] is .Some(_) && doc3.cmt_spans[2u64] is .Some(_)
+    assert doc3.meta.model == "Canon EOS R5" && doc3.meta.orientation == 8u8 && doc3.meta.exif.iso == 400u32
+    assert doc3.previews.len() == 3u64
+    let .Some(ch) = doc3.crx_header else { assert false; return }
+    assert ch.has_cmp1 && ch.cmp1_version == 0x0200u16 && ch.in_mdat
+
+    // Default decode -> PreviewOnly(.CrxDisabled) returning full-res Track 1 JPEG.
+    let .Ok(.PreviewOnly(po)) = decode_cr3_slice(cr3.view_of()) else { assert false; return }
+    assert po.reason == .CrxDisabled
+    assert po.preview == .Some(ByteRange { offset: mdat_data_off, len: full_jpg.len() })
+
+    // Even with enable_crx = true -> PreviewOnly(.GatedByPolicy), zero CRX decode.
+    let .Ok(.PreviewOnly(po_on)) = decode_cr3_slice(cr3.view_of(), DecodeOptions { enable_crx: true }) else {
+        assert false; return
+    }
+    assert po_on.reason == .GatedByPolicy && po_on.preview == po.preview
+
+    // ByteStore does NOT read the 64 KiB CRX payload in mdat.
+    let store = worker_proto.MemByteStore.new()
+    assert store.put_ro(1u32, cr3.view_of()) is .Ok(())
+    let sr = provide { worker_proto.MemByteStoreLayer(store) } { decode_cr3_store(1u32) }
+    let .Ok(.PreviewOnly(pos)) = sr else { assert false; return }
+    assert pos.reason == .CrxDisabled && pos.preview == po.preview
+    assert store.stats().bytes_read < 8_192u64
+    let _ = store.close()
+
+    // Malformed / depth-bomb / size-overflow / count-bomb ISOBMFF -> Err (0 traps).
+    let bad_sz: Vec<u8> = []
+    pr_test_push_box(mut bad_sz, "ftyp", ftyp_b.view_of())
+    bad_sz.push_u32_be(4u32); bad_sz.push_str("moov") // size < 8
+    assert decode_cr3_slice(bad_sz.view_of()) is .Err(_)
+
+    let bad_l64: Vec<u8> = []
+    pr_test_push_box(mut bad_l64, "ftyp", ftyp_b.view_of())
+    bad_l64.push_u32_be(1u32); bad_l64.push_str("moov")
+    bad_l64.push_u32_be(0xFFFF_FFFFu32); bad_l64.push_u32_be(0xFFFF_FFFFu32)
+    assert decode_cr3_slice(bad_l64.view_of()) is .Err(_)
+
+    // Nested depth bomb (12 nested moov boxes > C3_MAX_DEPTH).
+    let inner: Vec<u8> = []
+    for _ in 0u64..12u64 {
+        let next: Vec<u8> = []
+        pr_test_push_box(mut next, "moov", inner.view_of())
+        inner = move next
+    }
+    let deep: Vec<u8> = []
+    pr_test_push_box(mut deep, "ftyp", ftyp_b.view_of())
+    for i in 0u64..inner.len() { deep.push_byte(inner[i]) }
+    assert decode_cr3_slice(deep.view_of()) is .Err(_)
+
+    // Box-count bomb (600 empty free boxes > C3_MAX_BOXES).
+    let many: Vec<u8> = []
+    pr_test_push_box(mut many, "ftyp", ftyp_b.view_of())
+    for _ in 0u64..600u64 { pr_test_push_box(mut many, "free", []) }
+    assert decode_cr3_slice(many.view_of()) is .Err(_)
+
+    // Truncated CR3 -> Err.
+    assert decode_cr3_slice(cr3.view_of()[0u64..cr3.len() - 10u64]) is .Err(_)
+}

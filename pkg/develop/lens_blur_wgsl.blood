@@ -1,0 +1,496 @@
+/// Depth-based single-plane Lens Blur (`D15` / `C12`) WGSL compute shaders,
+/// shared aperture/CoC math, and `std140` UBO packer.
+///
+/// Implements a clean-room 2-layer (near foreground / far background) tiled
+/// gather-as-scatter filter (Wadhwa et al., SIGGRAPH 2018) with all 5 canonical
+/// `doc.BokehShape` apertures (`Circle`, `Bubble`, `Blade5`, `Ring`, `CatEye`),
+/// 4-value focal range `[z0, z1, z2, z3] = [near_fade, near_full, far_full, far_fade]`,
+/// specular highlight boost, optical-vignetting cat-eye clipping, and depth
+/// sampled strictly in the **pre-warp** uncropped sensor `[0, 1]^2` frame (C-M9)
+/// via `out_to_sensor` + optional lens distortion.
+///
+/// Both kernels use explicit op-38 layout `CK_IMG`, `UBO_LENS_BLUR` (160 B),
+/// `@workgroup_size(16, 16, 1)`, bounded deterministic Vogel-disk taps
+/// (`16..=128`), manual bilinear `textureLoad` (exact CPU/GPU parity), zero
+/// read-write storage textures, and `bitcast<u32>` NaN/Inf sanitization.
+namespace develop
+
+pub const UBO_LENS_BLUR: u32 = 160u32
+pub const LENS_BLUR_TILE_PX: u32 = 16u32
+pub const LENS_BLUR_MIN_TAPS: u32 = 16u32
+pub const LENS_BLUR_MAX_TAPS: u32 = 128u32
+pub const LENS_BLUR_PREVIEW_TAPS: u32 = 48u32
+pub const LENS_BLUR_EXPORT_TAPS: u32 = 96u32
+pub const LENS_BLUR_MAX_RADIUS_PX: f32 = 32.0f32
+pub const LENS_BLUR_GOLDEN_ANGLE: f64 = 2.399963229728653
+
+pub const LB_FLAG_HAS_TILE_COC: u32 = 1u32 << 0u32
+pub const LB_FLAG_HAS_DIST: u32 = 1u32 << 1u32
+pub const LB_FLAG_FISHEYE: u32 = 1u32 << 2u32
+/// When set, `t_depth` is already in output coordinates (skips `out_to_sensor`).
+pub const LB_FLAG_DEPTH_IN_OUT_FRAME: u32 = 1u32 << 3u32
+
+/// Options for packing `LensBlurUbo` (40 B, `Copy`-safe).
+@derive(Copy, Eq, Show)
+pub struct LensBlurPackOptions {
+    pub tile_ox: u32 = 0u32
+    pub tile_oy: u32 = 0u32
+    pub full_w: u32 = 0u32
+    pub full_h: u32 = 0u32
+    pub tap_count: u32 = 48u32
+    /// Explicit max CoC radius in pixels when `> 0`; `0` uses `lens_blur_max_radius`.
+    pub max_radius_override: f32 = 0.0f32
+    pub has_tile_coc: bool = false
+    pub depth_in_out_frame: bool = false
+}
+
+/// Computes the scale-invariant maximum CoC radius in pixels for `blur_amount` (`0..100`).
+@inline
+pub fn lens_blur_max_radius(amount_ui: f32, short_edge: u32) -> f32 {
+    let amt = clamp01_f32(sanitize_f32(amount_ui) * 0.01f32)
+    if amt <= 1.0e-5f32 || short_edge == 0u32 { return 0.0f32 }
+    clamp_f32_safe(amt * 0.03f32 * short_edge.to_f32(), 0.0f32, LENS_BLUR_MAX_RADIUS_PX)
+}
+
+/// Normalizes and monotonically orders a 4-value focal range `[z0, z1, z2, z3]` in `[0, 1]`.
+pub fn normalize_focal_range(r: [f32; 4]) -> [f32; 4] {
+    let a = clamp01_f32(sanitize_f32(r[0]))
+    let b = clamp01_f32(sanitize_f32_or(r[1], a))
+    let c = clamp01_f32(sanitize_f32_or(r[2], b))
+    let d = clamp01_f32(sanitize_f32_or(r[3], c))
+    let z1 = std.f32.min(b, c)
+    let z2 = std.f32.max(b, c)
+    let z0 = std.f32.min(a, z1)
+    let z3 = std.f32.max(d, z2)
+    [z0, z1, z2, z3]
+}
+
+/// Signed circle-of-confusion radius in pixels (`< 0` near foreground, `0` sharp
+/// focal band `[z1, z2]`, `> 0` far background). Exact match to WGSL `signed_coc`.
+@inline
+pub fn lens_blur_signed_coc(depth: f32, fr: [f32; 4], max_r: f32) -> f32 {
+    let z = clamp01_f32(sanitize_f32(depth))
+    let mr = clamp_f32_safe(sanitize_f32(max_r), 0.0f32, LENS_BLUR_MAX_RADIUS_PX)
+    if mr <= 1.0e-5f32 { return 0.0f32 }
+    if z < fr[1] {
+        let span = fr[1] - fr[0]
+        let t = if span <= 1.0e-5f32 { 1.0f32 } else { clamp01_f32((fr[1] - z) / span) }
+        return -t * mr
+    }
+    if z > fr[2] {
+        let span = fr[3] - fr[2]
+        let t = if span <= 1.0e-5f32 { 1.0f32 } else { clamp01_f32((z - fr[2]) / span) }
+        return t * mr
+    }
+    0.0f32
+}
+
+/// Evaluates the bokeh aperture weight at unit-disk offset `(ox, oy)` for one of
+/// the 5 `doc.BokehShape`s, plus radial optical-vignetting cat-eye clipping at
+/// normalized screen offset `(ndc_x, ndc_y)` in `[-1, 1]^2`. Exact match to WGSL.
+pub fn bokeh_aperture_weight(
+    ox: f64,
+    oy: f64,
+    shape: doc.BokehShape,
+    ndc_x: f64,
+    ndc_y: f64,
+    cat_eye_01: f64,
+) -> f64 {
+    let r = std.f64.hypot(ox, oy)
+    if r > 1.0 { return 0.0 }
+    let disk = 1.0 - smoothstep_f64(0.88, 1.0, r)
+    let w = match shape {
+        .Circle => disk,
+        .Bubble => disk * (0.45 + 1.35 * smoothstep_f64(0.55, 0.92, r)),
+        .Blade5 => {
+            let sector = 1.2566370614359172 // TAU / 5
+            let half_s = 0.6283185307179586 // PI / 5
+            let ang = std.f64.atan2(oy, ox) + 1.5707963267948966
+            let a = std.f64.rem_euclid(ang, sector) - half_s
+            let r_poly = r * std.f64.cos(a) / std.f64.cos(half_s)
+            1.0 - smoothstep_f64(0.86, 0.98, r_poly)
+        },
+        .Ring => disk * smoothstep_f64(0.42, 0.56, r),
+        .CatEye => disk,
+    }
+    let ce_base = clamp01_f64(sanitize_f64(cat_eye_01))
+    let ce = if shape is .CatEye { std.f64.max(ce_base, 0.65) } else { ce_base }
+    if ce <= 1.0e-5 { return w }
+    let nr = std.f64.hypot(ndc_x, ndc_y)
+    if nr <= 1.0e-4 { return w }
+    let shift = clamp_f64_safe(ce * 0.65 * std.f64.min(nr, 1.4), 0.0, 0.85)
+    let sx = ox + (ndc_x / nr) * shift
+    let sr = std.f64.hypot(sx, oy + (ndc_y / nr) * shift)
+    w * (1.0 - smoothstep_f64(0.86, 1.0, sr))
+}
+
+/// Returns `true` when `D15` (`LensBlur`) is enabled and has non-zero amount.
+@inline
+pub fn needs_lens_blur(s: doc.DevelopSettings) -> bool {
+    s.is_section_enabled(.LensBlur) && s.blur_enabled && sanitize_f32(s.blur_amount) > 1.0e-4f32
+}
+
+/// Packs the 160-byte `std140` `LensBlurUbo` (10 `vec4`s).
+pub fn pack_lens_blur_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32,
+    h: u32,
+    s: doc.DevelopSettings,
+    tf: CoordTransform,
+    dist: LensDistortion = LensDistortion {},
+    options: LensBlurPackOptions = LensBlurPackOptions {},
+) {
+    let fw = if options.full_w == 0u32 { std.num.max(w, 1u32) } else { options.full_w }
+    let fh = if options.full_h == 0u32 { std.num.max(h, 1u32) } else { options.full_h }
+    let short_e = if fw < fh { fw } else { fh }
+    let on = needs_lens_blur(s)
+    let max_r = if !on {
+        0.0f32
+    } else if sanitize_f32(options.max_radius_override) > 0.0f32 {
+        clamp_f32_safe(sanitize_f32(options.max_radius_override), 0.0f32, LENS_BLUR_MAX_RADIUS_PX)
+    } else {
+        lens_blur_max_radius(s.blur_amount, short_e)
+    }
+    let taps = if options.tap_count < LENS_BLUR_MIN_TAPS {
+        LENS_BLUR_MIN_TAPS
+    } else if options.tap_count > LENS_BLUR_MAX_TAPS {
+        LENS_BLUR_MAX_TAPS
+    } else {
+        options.tap_count
+    }
+    let has_dist = !dist.is_identity() && !options.depth_in_out_frame
+    let flags = (if options.has_tile_coc { LB_FLAG_HAS_TILE_COC } else { 0u32 })
+        | (if has_dist { LB_FLAG_HAS_DIST } else { 0u32 })
+        | (if has_dist && dist.fisheye { LB_FLAG_FISHEYE } else { 0u32 })
+        | (if options.depth_in_out_frame { LB_FLAG_DEPTH_IN_OUT_FRAME } else { 0u32 })
+    let fr = normalize_focal_range(s.blur_range)
+    let boost = if on { clamp01_f32(sanitize_f32(s.blur_boost) * 0.01f32) } else { 0.0f32 }
+    let cat_eye = if on { clamp01_f32(sanitize_f32(s.blur_cat_eye) * 0.01f32) } else { 0.0f32 }
+
+    push_vec4u(mut b, w, h, s.blur_shape.to_u8().to_u32(), taps)
+    push_vec4u(mut b, flags, options.tile_ox, options.tile_oy, 0u32)
+    push_vec4f(mut b, fw.to_f32(), fh.to_f32(), max_r, boost)
+    push_vec4f(mut b, fr[0], fr[1], fr[2], fr[3])
+    push_vec4f(mut b, cat_eye,
+        clamp_f64_safe(sanitize_f64_or(dist.fx, 1.0), 0.05, 100.0).to_f32(),
+        clamp_f64_safe(sanitize_f64_or(dist.fy, 1.0), 0.05, 100.0).to_f32(),
+        dist.p2.to_f32())
+    push_mat3_rows(mut b, if mat3_is_finite(tf.out_to_sensor) { tf.out_to_sensor } else { MAT3_ID_F64 })
+    push_vec4f(mut b, dist.k1.to_f32(), dist.k2.to_f32(), dist.k3.to_f32(), dist.p1.to_f32())
+    push_vec4f(mut b, sanitize_f64_or(dist.cx, 0.5).to_f32(), sanitize_f64_or(dist.cy, 0.5).to_f32(), 0.0f32, 0.0f32)
+}
+
+priv const WGSL_LB_COMMON: str = r#"
+struct LensBlurUbo {
+  dims: vec4u,   // (w, h, shape, tap_count)
+  cfg: vec4u,    // (flags, tile_ox, tile_oy, _pad)
+  size_p: vec4f, // (full_w, full_h, max_r, boost)
+  fr: vec4f,     // (z0, z1, z2, z3)
+  opt: vec4f,    // (cat_eye, fx, fy, p2)
+  h0: vec4f,
+  h1: vec4f,
+  h2: vec4f,
+  dist_k: vec4f, // (k1, k2, k3, p1)
+  dist_c: vec4f, // (cx, cy, _pad, _pad)
+}
+
+const LB_GOLDEN_ANGLE: f32 = 2.399963229728653;
+
+// Returns (bilinear_depth, min_2x2_depth) so background taps straddling a
+// sharp foreground silhouette reject foreground color bleed with zero extra loads.
+fn lb_sample_depth2(tex: texture_2d<f32>, uv: vec2f) -> vec2f {
+  let td = vec2i(textureDimensions(tex));
+  if (td.x <= 0 || td.y <= 0) { return vec2f(0.5, 0.5); }
+  let sp = clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(td) - vec2f(0.5);
+  let b = vec2i(floor(sp));
+  let f = sp - vec2f(b);
+  let v00 = clamp(san_f32(textureLoad(tex, clamp_coord(b, td), 0).r), 0.0, 1.0);
+  let v10 = clamp(san_f32(textureLoad(tex, clamp_coord(b + vec2i(1, 0), td), 0).r), 0.0, 1.0);
+  let v01 = clamp(san_f32(textureLoad(tex, clamp_coord(b + vec2i(0, 1), td), 0).r), 0.0, 1.0);
+  let v11 = clamp(san_f32(textureLoad(tex, clamp_coord(b + vec2i(1, 1), td), 0).r), 0.0, 1.0);
+  let bil = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+  let mn = min(min(v00, v10), min(v01, v11));
+  return vec2f(clamp(bil, 0.0, 1.0), mn);
+}
+
+fn lb_sample_bilinear_r(tex: texture_2d<f32>, uv: vec2f) -> f32 {
+  return lb_sample_depth2(tex, uv).x;
+}
+
+fn lb_sample_bilinear_rgb(tex: texture_2d<f32>, px: vec2f, dims: vec2i) -> vec3f {
+  let b = vec2i(floor(px));
+  let f = px - vec2f(b);
+  let c00 = san_v3(textureLoad(tex, clamp_coord(b, dims), 0).rgb);
+  let c10 = san_v3(textureLoad(tex, clamp_coord(b + vec2i(1, 0), dims), 0).rgb);
+  let c01 = san_v3(textureLoad(tex, clamp_coord(b + vec2i(0, 1), dims), 0).rgb);
+  let c11 = san_v3(textureLoad(tex, clamp_coord(b + vec2i(1, 1), dims), 0).rgb);
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+fn lb_depth_uv(u: LensBlurUbo, gpx: vec2f) -> vec2f {
+  let full = max(u.size_p.xy, vec2f(1.0));
+  let out_uv = (gpx + vec2f(0.5)) / full;
+  let flags = u.cfg.x;
+  if ((flags & 8u) != 0u) { return out_uv; }
+  let hp = mul_rows(u.h0, u.h1, u.h2, vec3f(out_uv, 1.0));
+  if (abs(hp.z) < 1e-6 || is_bad_f32(hp.z)) { return clamp(out_uv, vec2f(0.0), vec2f(1.0)); }
+  var uv = hp.xy / hp.z;
+  if ((flags & 2u) != 0u) {
+    let f = max(u.opt.yz, vec2f(0.05));
+    let c = u.dist_c.xy;
+    let xy = (uv - c) / f;
+    let r2 = clamp(dot(xy, xy), 0.0, 16.0);
+    var d = xy;
+    if ((flags & 4u) != 0u) {
+      let r = sqrt(r2);
+      if (r > 1e-6) {
+        let th = atan(r);
+        let th2 = th * th;
+        let rd = th * (1.0 + u.dist_k.x * th2 + u.dist_k.y * th2 * th2);
+        d = xy * (rd / r);
+      }
+    } else {
+      let r4 = r2 * r2;
+      let rad = 1.0 + u.dist_k.x * r2 + u.dist_k.y * r4 + u.dist_k.z * r4 * r2;
+      let p1 = u.dist_k.w;
+      let p2 = u.opt.w;
+      d = vec2f(
+        xy.x * rad + 2.0 * p1 * xy.x * xy.y + p2 * (r2 + 2.0 * xy.x * xy.x),
+        xy.y * rad + p1 * (r2 + 2.0 * xy.y * xy.y) + 2.0 * p2 * xy.x * xy.y
+      );
+    }
+    uv = c + d * f;
+  }
+  return clamp(uv, vec2f(0.0), vec2f(1.0));
+}
+
+fn lb_signed_coc(z: f32, fr: vec4f, max_r: f32) -> f32 {
+  if (max_r <= 1e-5) { return 0.0; }
+  if (z < fr.y) {
+    let span = fr.y - fr.x;
+    let t = select(clamp((fr.y - z) / max(span, 1e-5), 0.0, 1.0), 1.0, span <= 1e-5);
+    return -t * max_r;
+  }
+  if (z > fr.z) {
+    let span = fr.w - fr.z;
+    let t = select(clamp((z - fr.z) / max(span, 1e-5), 0.0, 1.0), 1.0, span <= 1e-5);
+    return t * max_r;
+  }
+  return 0.0;
+}
+
+fn lb_aperture(off: vec2f, shape: u32, ndc: vec2f, cat_eye_in: f32) -> f32 {
+  let r = length(off);
+  if (r > 1.0) { return 0.0; }
+  let disk = 1.0 - safe_smoothstep(0.88, 1.0, r);
+  var w = disk;
+  if (shape == 1u) {
+    w = disk * (0.45 + 1.35 * safe_smoothstep(0.55, 0.92, r));
+  } else if (shape == 2u) {
+    let sector = 1.25663706;
+    let half_s = 0.62831853;
+    let ang = atan2(off.y, off.x) + 1.57079633;
+    let a = emod(ang, sector) - half_s;
+    let r_poly = r * cos(a) / cos(half_s);
+    w = 1.0 - safe_smoothstep(0.86, 0.98, r_poly);
+  } else if (shape == 3u) {
+    w = disk * safe_smoothstep(0.42, 0.56, r);
+  }
+  let ce = select(clamp(cat_eye_in, 0.0, 1.0), max(clamp(cat_eye_in, 0.0, 1.0), 0.65), shape == 4u);
+  if (ce <= 1e-5) { return w; }
+  let nr = length(ndc);
+  if (nr <= 1e-4) { return w; }
+  let shift = clamp(ce * 0.65 * min(nr, 1.4), 0.0, 0.85);
+  let sr = length(off + (ndc / nr) * shift);
+  return w * (1.0 - safe_smoothstep(0.86, 1.0, sr));
+}
+"#
+
+priv const WGSL_LENS_BLUR_TILE_COC: str = r#"
+// C12a: 16x16 tile CoC bounds (max_abs_coc, max_near_coc, min_z, max_z).
+@group(0) @binding(0) var<uniform> u: LensBlurUbo;
+@group(0) @binding(2) var t_depth: texture_2d<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let tw = (u.dims.x + 15u) / 16u;
+  let th = (u.dims.y + 15u) / 16u;
+  if (gid.x >= tw || gid.y >= th) { return; }
+  let max_r = clamp(san_f32(u.size_p.z), 0.0, 32.0);
+  let x0 = gid.x * 16u;
+  let y0 = gid.y * 16u;
+  let x1 = min(x0 + 16u, u.dims.x);
+  let y1 = min(y0 + 16u, u.dims.y);
+  var mx_abs = 0.0;
+  var mx_near = 0.0;
+  var mn_z = 1.0;
+  var mx_z = 0.0;
+  for (var y = y0; y < y1; y++) {
+    for (var x = x0; x < x1; x++) {
+      let gpx = vec2f(f32(x + u.cfg.y), f32(y + u.cfg.z));
+      let z = lb_sample_bilinear_r(t_depth, lb_depth_uv(u, gpx));
+      let coc = lb_signed_coc(z, u.fr, max_r);
+      mx_abs = max(mx_abs, abs(coc));
+      mx_near = max(mx_near, max(-coc, 0.0));
+      mn_z = min(mn_z, z);
+      mx_z = max(mx_z, z);
+    }
+  }
+  textureStore(t_dst, vec2i(i32(gid.x), i32(gid.y)), san_f16_v4(vec4f(mx_abs, mx_near, mn_z, mx_z)));
+}
+"#
+
+priv const WGSL_LENS_BLUR_GATHER: str = r#"
+// C12b: 2-layer (near/far) bleed-free Vogel-disk bokeh gather (CK_IMG).
+@group(0) @binding(0) var<uniform> u: LensBlurUbo;
+@group(0) @binding(1) var t_src: texture_2d<f32>;
+@group(0) @binding(2) var t_depth: texture_2d<f32>;
+@group(0) @binding(3) var t_tile_coc: texture_2d<f32>;
+@group(0) @binding(7) var t_dst: texture_storage_2d<rgba16float, write>;
+
+fn lb_boost(rgb: vec3f, boost: f32, abs_coc: f32, max_r: f32) -> vec3f {
+  if (boost <= 1e-5) { return rgb; }
+  let y = max(dot(rgb, ROMM_LUMA), 0.0);
+  let ex = max(y - 0.8, 0.0);
+  let cf = clamp(abs_coc / max(max_r, 1.0), 0.0, 1.0);
+  let g = 1.0 + min(boost * 4.0 * ex * ex, 16.0) * cf;
+  return rgb * g;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.dims.x || gid.y >= u.dims.y) { return; }
+  let dims = vec2i(i32(max(u.dims.x, 1u)), i32(max(u.dims.y, 1u)));
+  let p = vec2i(i32(gid.x), i32(gid.y));
+  let src0 = san_v4(textureLoad(t_src, p, 0));
+  let a0 = clamp(src0.a, 0.0, 1.0);
+  let max_r = clamp(san_f32(u.size_p.z), 0.0, 32.0);
+  if (max_r <= 0.25) {
+    textureStore(t_dst, p, san_f16_v4(vec4f(src0.rgb, a0)));
+    return;
+  }
+
+  let tile_off = vec2f(f32(u.cfg.y), f32(u.cfg.z));
+  let pf = vec2f(f32(gid.x), f32(gid.y));
+  let gpx0 = pf + tile_off;
+  let full = max(u.size_p.xy, vec2f(1.0));
+  let ndc = ((gpx0 + vec2f(0.5)) / full) * 2.0 - vec2f(1.0);
+
+  let z0 = lb_sample_bilinear_r(t_depth, lb_depth_uv(u, gpx0));
+  let coc0 = lb_signed_coc(z0, u.fr, max_r);
+
+  var r_near = max_r;
+  if ((u.cfg.x & 1u) != 0u) {
+    let td = vec2i(textureDimensions(t_tile_coc));
+    let tp = vec2i(i32(gid.x >> 4u), i32(gid.y >> 4u));
+    let tr = max(1, i32(ceil(max_r / 16.0)));
+    var mn_near = 0.0;
+    for (var ty = -tr; ty <= tr; ty++) {
+      for (var tx = -tr; tx <= tr; tx++) {
+        let tv = san_v4(textureLoad(t_tile_coc, clamp_coord(tp + vec2i(tx, ty), td), 0));
+        mn_near = max(mn_near, tv.y);
+      }
+    }
+    r_near = min(mn_near, max_r);
+  }
+
+  if (abs(coc0) <= 0.25 && r_near <= 0.25) {
+    textureStore(t_dst, p, san_f16_v4(vec4f(src0.rgb, a0)));
+    return;
+  }
+
+  let shape = min(u.dims.z, 4u);
+  let taps = clamp(u.dims.w, 16u, 128u);
+  let inv_n = 1.0 / f32(taps);
+  let boost = clamp(san_f32(u.size_p.w), 0.0, 1.0);
+  let cat_eye = clamp(san_f32(u.opt.x), 0.0, 1.0);
+
+  // Far / background layer: sharp foreground strictly excluded (no bleed).
+  var bg_rgb = src0.rgb;
+  if (coc0 > 0.25) {
+    let r_bg = coc0;
+    var bg_acc = vec3f(0.0);
+    var bg_w = 0.0;
+    for (var i = 0u; i < taps; i++) {
+      let fi = f32(i);
+      let rr = sqrt((fi + 0.5) * inv_n);
+      let th = fi * LB_GOLDEN_ANGLE;
+      let off = vec2f(cos(th), sin(th)) * rr;
+      let ap = lb_aperture(off, shape, ndc, cat_eye);
+      if (ap <= 1e-5) { continue; }
+      let qp = pf + off * r_bg;
+      let zs = lb_sample_depth2(t_depth, lb_depth_uv(u, clamp(qp + tile_off, vec2f(0.0), full - vec2f(1.0)))).y;
+      let cocs = lb_signed_coc(zs, u.fr, max_r);
+      let dist = rr * r_bg;
+      var dw = 0.0;
+      if (zs >= z0 - 0.01) {
+        dw = 1.0;
+      } else if (cocs > 0.25) {
+        dw = safe_smoothstep(0.0, max(r_bg * 0.25, 0.5), cocs - dist * 0.5);
+      }
+      let w = ap * dw;
+      if (w > 1e-5) {
+        let cs = lb_sample_bilinear_rgb(t_src, qp, dims);
+        bg_acc += lb_boost(cs, boost, max(cocs, 0.0), max_r) * w;
+        bg_w += w;
+      }
+    }
+    if (bg_w > 1e-5) {
+      let blend_bg = safe_smoothstep(0.25, 1.0, coc0);
+      bg_rgb = mix(src0.rgb, bg_acc / bg_w, blend_bg);
+    }
+  }
+
+  // Near / foreground layer: blurred foreground scatters cleanly over background.
+  var out_rgb = bg_rgb;
+  if (r_near > 0.25) {
+    var fg_acc = vec3f(0.0);
+    var fg_w = 0.0;
+    var fg_cov = 0.0;
+    var ap_sum = 0.0;
+    for (var i = 0u; i < taps; i++) {
+      let fi = f32(i);
+      let rr = sqrt((fi + 0.5) * inv_n);
+      let th = fi * LB_GOLDEN_ANGLE;
+      let off = vec2f(cos(th), sin(th)) * rr;
+      ap_sum += lb_aperture(off, shape, ndc, cat_eye);
+      let qp = pf + off * r_near;
+      let zs = lb_sample_bilinear_r(t_depth, lb_depth_uv(u, clamp(qp + tile_off, vec2f(0.0), full - vec2f(1.0))));
+      let cocs = lb_signed_coc(zs, u.fr, max_r);
+      if (cocs >= -0.25) { continue; }
+      let rn = -cocs;
+      let dist = rr * r_near;
+      if (dist > rn) { continue; }
+      let u_off = (off * r_near) / max(rn, 0.25);
+      let ap = lb_aperture(u_off, shape, ndc, cat_eye);
+      if (ap <= 1e-5) { continue; }
+      let area_w = min((r_near * r_near) / max(rn * rn, 0.25), 4.0);
+      let w = ap * area_w;
+      let cs = lb_sample_bilinear_rgb(t_src, qp, dims);
+      fg_acc += lb_boost(cs, boost, rn, max_r) * w;
+      fg_w += w;
+      fg_cov += w;
+    }
+    if (fg_w > 1e-5) {
+      let fg_rgb = fg_acc / fg_w;
+      var fg_a = clamp(fg_cov / max(ap_sum, 1e-4), 0.0, 1.0);
+      if (coc0 < -0.25) {
+        fg_a = max(fg_a, safe_smoothstep(0.25, 1.0, -coc0));
+      }
+      out_rgb = mix(bg_rgb, fg_rgb, fg_a);
+    }
+  }
+
+  textureStore(t_dst, p, san_f16_v4(vec4f(out_rgb, a0)));
+}
+"#
+
+/// Assembles the WGSL source for a Lens Blur kernel.
+pub fn lens_blur_wgsl(k: ExtKernelKind) -> str {
+    match k {
+        .LensBlurTileCoc => wgsl_join([WGSL_COMMON, WGSL_LB_COMMON, WGSL_LENS_BLUR_TILE_COC]),
+        .LensBlurGather => wgsl_join([WGSL_COMMON, WGSL_LB_COMMON, WGSL_LENS_BLUR_GATHER]),
+        _ => "",
+    }
+}

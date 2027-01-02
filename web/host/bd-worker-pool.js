@@ -97,6 +97,9 @@ export const MODULE_SPECS = Object.freeze({
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 500;
 export const DEFAULT_HANG_TIMEOUT_MS = 15_000;
+// Develop, demosaic, RAW open, and preview ops run a whole photo in one step.
+export const LONG_OP_HANG_TIMEOUT_MS = 300_000;
+const isLongOp = (op) => (op >= 0x0001_0101 && op <= 0x0001_0106) || op === 0x0002_0101 || op === 0x0002_0102;
 export const DEFAULT_HARD_CANCEL_TIMEOUT_MS = 2_000;
 export const DEFAULT_IDLE_EVICT_MS = 60_000;
 export const DEFAULT_IDLE_EVICT_BYTES = 128 * 1024 * 1024;
@@ -1016,7 +1019,7 @@ export function createWorkerPool(opts = {}) {
                 message: "worker did not stop after hard cancel",
               }), t);
             }
-          } else if (!slot.paused && t - slot.lastHeartbeatAt >= hangTimeoutMs) {
+          } else if (!slot.paused && t - slot.lastHeartbeatAt >= (isLongOp(slot.job.op) ? Math.max(hangTimeoutMs, LONG_OP_HANG_TIMEOUT_MS) : hangTimeoutMs)) {
             // Never false-kill while slot.paused === true.
             handleSlotCrash(slot, WORKER_STATUS.TIMEOUT, JSON.stringify({
               kind: WORKER_STATUS.TIMEOUT,

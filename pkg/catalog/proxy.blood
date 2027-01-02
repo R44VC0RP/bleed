@@ -1,0 +1,1379 @@
+/// Explicit offline previews (`.bdp`, `PreviewTier.OfflinePreview2560`) in
+/// linear `ROMM RGB`:
+/// - `ProxyCodec.Log12` (`BdpLog12`): 12-bit log2-encoded 16-stop range
+///   `[2^-12, 2^+4]` (code `0` = exact `0.0`), reversible 12-bit chroma
+///   decorrelation (`G`, `R-G mod 4096`, `B-G mod 4096`), per-row horizontal
+///   delta predictor, tight 2-samples-per-3-bytes packing, and optional
+///   `std.compress.zstd`.
+/// - `ProxyCodec.F16` (`BdpF16`): IEEE-754 binary16 via `codec_io.f32_to_f16` /
+///   `codec_io.f16_to_f32`, byte-shuffled high/low planes, per-row horizontal
+///   byte delta predictor, and optional `std.compress.zstd`.
+///
+/// Offline previews are built strictly on explicit caller request (never
+/// silently). Originals are never opened or modified. Both codecs enforce
+/// bounded dimensions/bytes, header CRC-32 + payload SHA-256 integrity, and
+/// zero `NaN`/`Inf` in encoded or decoded samples and header matrices.
+namespace catalog
+
+// ---------------------------------------------------------------------------
+// Constants & wire layout (128-byte fixed LE header)
+// ---------------------------------------------------------------------------
+
+/// Fixed `.bdp` header length in bytes.
+pub const PROXY_HDR_BYTES: u64 = 128u64
+/// Canonical default long edge for offline previews (2560 px).
+pub const PROXY_DEFAULT_LONG_EDGE: u32 = 2560u32
+/// Default maximum width or height accepted for an offline preview.
+pub const PROXY_DEFAULT_MAX_DIM: u32 = 4096u32
+/// Hard maximum width or height accepted for an offline preview.
+pub const PROXY_HARD_MAX_DIM: u32 = 8192u32
+/// Hard maximum pixel count (16 MP).
+pub const PROXY_HARD_MAX_PIXELS: u64 = 16_777_216u64
+/// Hard maximum encoded or unpacked `.bdp` byte length (128 MiB).
+pub const PROXY_HARD_MAX_BYTES: u64 = 134_217_728u64
+/// Canonical manifest filename inside a proxy directory.
+pub const PROXY_MANIFEST_LEAF: str = "manifest.bdpm"
+/// Hard maximum manifest size (64 MiB).
+pub const PROXY_MAX_MANIFEST_BYTES: u64 = 67_108_864u64
+/// Hard maximum entries in a proxy manifest.
+pub const PROXY_MAX_MANIFEST_ENTRIES: u64 = 500_000u64
+
+/// Minimum positive linear value represented by `Log12` (`2^-12`).
+pub const PROXY_LOG12_MIN_EV: f64 = -12.0
+/// Maximum linear value represented by `Log12` (`2^+4 = 16.0`).
+pub const PROXY_LOG12_MAX_EV: f64 = 4.0
+/// Maximum finite IEEE-754 binary16 value.
+pub const PROXY_F16_MAX_FINITE: f32 = 65504.0f32
+
+priv const PX_MAGIC: u32 = 0x3150_4442u32      // "BDP1"
+priv const PX_MAN_MAGIC: u32 = 0x4D50_4442u32  // "BDPM"
+priv const PX_VERSION: u16 = 1u16
+priv const PX_FLAG_ZSTD: u8 = 1u8
+priv const PX_CS_LINEAR_ROMM: u8 = 0u8
+priv const PX_LOG12_MIN_LIN: f64 = 0.000244140625 // 2^-12
+priv const PX_LOG12_MAX_LIN: f64 = 16.0           // 2^+4
+priv const PX_LOG12_SPAN_EV: f64 = 16.0
+priv const PX_LOG12_STEPS: f64 = 4094.0           // codes 1..=4095
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Offline preview pixel encoding.
+@derive(Copy, Eq, Show)
+pub enum ProxyCodec {
+    Log12
+    F16
+}
+
+pub fn ProxyCodec.to_u8(c: ProxyCodec) -> u8 {
+    match c {
+        .Log12 => 2u8,
+        .F16 => 3u8,
+    }
+}
+
+pub fn ProxyCodec.from_u8(v: u8) -> Option<ProxyCodec> {
+    match v {
+        2u8 => .Some(.Log12),
+        3u8 => .Some(.F16),
+        _ => .None,
+    }
+}
+
+pub fn ProxyCodec.to_preview_format(c: ProxyCodec) -> PreviewFormat {
+    match c {
+        .Log12 => .BdpLog12,
+        .F16 => .BdpF16,
+    }
+}
+
+pub fn ProxyCodec.tag(c: ProxyCodec) -> str {
+    match c {
+        .Log12 => "bdp_log12",
+        .F16 => "bdp_f16",
+    }
+}
+
+/// How `encode_proxy` handles `NaN`, `±Inf`, and `f16`-overflowing samples.
+@derive(Copy, Eq, Show)
+pub enum ProxyNonFinitePolicy {
+    /// Fail closed with `CatErrorKind.InvalidInput` on any `NaN` or `±Inf`
+    /// (and on `|v| > 65504` when encoding `F16`).
+    Reject
+    /// Map `NaN -> 0.0`, `-Inf -> 0.0`, `+Inf -> codec max`, and clamp finite
+    /// `F16` overflows to `±65504.0`.
+    Clamp
+}
+
+/// Photo availability combining original-file presence and offline preview state.
+@derive(Copy, Eq, Show)
+pub enum ProxyAvailability {
+    Online
+    OnlineWithProxy
+    ProxyOnly
+    Offline
+}
+
+pub fn ProxyAvailability.tag(a: ProxyAvailability) -> str {
+    match a {
+        .Online => "online",
+        .OnlineWithProxy => "online_with_proxy",
+        .ProxyOnly => "proxy_only",
+        .Offline => "offline",
+    }
+}
+
+/// Returns `true` when the photo can still be viewed and edited (online or has proxy).
+pub fn ProxyAvailability.is_editable(a: ProxyAvailability) -> bool {
+    !(a is .Offline)
+}
+
+/// Named flags passed to `classify_photo_availability` (avoids transposed bools).
+@derive(Copy, Eq, Show)
+pub struct AvailabilityFlags {
+    pub offline: bool = false
+    pub has_proxy: bool = false
+}
+
+/// Classifies a photo's availability from its `offline` and `has_proxy` flags.
+pub fn classify_photo_availability(flags: AvailabilityFlags) -> ProxyAvailability {
+    if flags.offline {
+        if flags.has_proxy { .ProxyOnly } else { .Offline }
+    } else {
+        if flags.has_proxy { .OnlineWithProxy } else { .Online }
+    }
+}
+
+/// Decode/encode dimension and byte limits (`<= 32 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ProxyLimits {
+    pub max_dim: u32 = 4096u32
+    pub max_pixels: u64 = 16_777_216u64
+    pub max_bytes: u64 = 134_217_728u64
+}
+
+/// Encoding options for `.bdp` offline previews (`<= 40 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ProxyEncodeOptions {
+    pub codec: ProxyCodec = .Log12
+    pub compress: bool = true
+    pub non_finite: ProxyNonFinitePolicy = .Reject
+    pub limits: ProxyLimits = ProxyLimits {}
+}
+
+/// Metadata stored in a `.bdp` header for offline WB and exposure recovery.
+@derive(Eq, Show)
+pub struct ProxyHeader {
+    pub codec: ProxyCodec = .Log12
+    pub compressed: bool = true
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub orig_width: u32 = 0u32
+    pub orig_height: u32 = 0u32
+    /// EXIF orientation `1..=8`.
+    pub orientation: u8 = 1u8
+    /// Neutral white-balance multipliers (must be finite and `> 0`).
+    pub as_shot_neutral: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    /// Row-major 3x3 color matrix (must be finite).
+    pub color_matrix: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    pub uncomp_len: u64 = 0u64
+    pub comp_len: u64 = 0u64
+    pub payload_sha256: [u8; 32] = [0u8; 32]
+}
+
+/// Decoded linear `ROMM RGB` offline preview (interleaved `R, G, B` `f32`).
+@derive(Eq, Show)
+pub struct ProxyImage {
+    pub header: ProxyHeader
+    pub rgb: Vec<f32>
+}
+
+/// One entry in `ProxyStore`'s `manifest.bdpm`.
+@derive(Eq, Show)
+pub struct ProxyManifestEntry {
+    pub photo_id: i64 = 0i64
+    pub file_id: i64 = 0i64
+    pub leaf: str = ""
+    pub codec: ProxyCodec = .Log12
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub byte_len: u64 = 0u64
+    pub sha256: [u8; 32] = [0u8; 32]
+    pub source_digest: str = ""
+    pub created_ms: i64 = 0i64
+    pub availability: ProxyAvailability = .OnlineWithProxy
+}
+
+/// Aggregate availability counts across a catalog.
+@derive(Copy, Eq, Show)
+pub struct ProxyStatusSummary {
+    pub online: u64 = 0u64
+    pub online_with_proxy: u64 = 0u64
+    pub proxy_only: u64 = 0u64
+    pub offline: u64 = 0u64
+}
+
+/// File-backed store for explicit `.bdp` offline previews and `manifest.bdpm`.
+pub struct ProxyStore {
+    priv dir: str
+    priv limits: ProxyLimits
+    priv sync_durable: bool
+    /// Sorted strictly ascending by `photo_id`.
+    priv entries: Vec<ProxyManifestEntry>
+    priv owner_uuid: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Scalar `log12` and `f16` helpers
+// ---------------------------------------------------------------------------
+
+/// Encodes one finite linear `ROMM RGB` sample into a 12-bit `log12` code (`0..=4095`).
+/// Code `0` represents `0.0`; codes `1..=4095` span `[2^-12, 2^+4]` uniformly in `log2`.
+pub fn log12_encode_sample(v: f32) -> u16 {
+    if !std.f32.is_finite(v) {
+        if std.f32.is_nan(v) || v < 0.0f32 { return 0u16 }
+        return 4095u16
+    }
+    let d = v.to_f64()
+    if d <= 0.0 { return 0u16 }
+    if d < PX_LOG12_MIN_LIN {
+        return if d < PX_LOG12_MIN_LIN * 0.5 { 0u16 } else { 1u16 }
+    }
+    if d >= PX_LOG12_MAX_LIN { return 4095u16 }
+    let ev = std.f64.log2(d)
+    let norm = (ev - PROXY_LOG12_MIN_EV) / PX_LOG12_SPAN_EV
+    let scaled = std.f64.round(norm * PX_LOG12_STEPS)
+    if scaled <= 0.0 { return 1u16 }
+    if scaled >= PX_LOG12_STEPS { return 4095u16 }
+    (scaled.to_u32() + 1u32).to_u16()
+}
+
+/// Decodes one 12-bit `log12` code (`0..=4095`) back to a finite linear `f32`.
+pub fn log12_decode_sample(code: u16) -> f32 {
+    let c = code & 0x0FFFu16
+    if c == 0u16 { return 0.0f32 }
+    if c == 4095u16 { return 16.0f32 }
+    let ev = PROXY_LOG12_MIN_EV + ((c - 1u16).to_f64() * (PX_LOG12_SPAN_EV / PX_LOG12_STEPS))
+    let out = std.f64.exp2(ev).to_f32()
+    if std.f32.is_finite(out) { out } else { 16.0f32 }
+}
+
+priv fn px_clamp_limits(lim: ProxyLimits) -> ProxyLimits {
+    let md = if lim.max_dim == 0u32 || lim.max_dim > PROXY_HARD_MAX_DIM { PROXY_HARD_MAX_DIM } else { lim.max_dim }
+    let mp = if lim.max_pixels == 0u64 || lim.max_pixels > PROXY_HARD_MAX_PIXELS { PROXY_HARD_MAX_PIXELS } else { lim.max_pixels }
+    let mb = if lim.max_bytes == 0u64 || lim.max_bytes > PROXY_HARD_MAX_BYTES { PROXY_HARD_MAX_BYTES } else { lim.max_bytes }
+    ProxyLimits { max_dim: md, max_pixels: mp, max_bytes: mb }
+}
+
+/// Computes target `(w, h)` scaled to fit `long_edge` without enlarging.
+pub fn compute_proxy_dims(src_w: u32, src_h: u32, long_edge: u32 = 2560u32) -> Result<(u32, u32), CatError> {
+    if src_w == 0u32 || src_h == 0u32 || long_edge == 0u32 {
+        return .Err(cat_err(.InvalidInput, "proxy dimensions and long_edge must be > 0"))
+    }
+    let cap = if long_edge > PROXY_HARD_MAX_DIM { PROXY_HARD_MAX_DIM } else { long_edge }
+    let major = if src_w >= src_h { src_w } else { src_h }
+    if major <= cap { return .Ok((src_w, src_h)) }
+    if src_w >= src_h {
+        let h_num = cat_mul_u64(src_h.to_u64(), cap.to_u64(), "proxy scale h")?
+        let h = (h_num + (src_w.to_u64() / 2u64)) / src_w.to_u64()
+        let hc = if h == 0u64 { 1u32 } else { h.to_u32() }
+        .Ok((cap, hc))
+    } else {
+        let w_num = cat_mul_u64(src_w.to_u64(), cap.to_u64(), "proxy scale w")?
+        let w = (w_num + (src_h.to_u64() / 2u64)) / src_h.to_u64()
+        let wc = if w == 0u64 { 1u32 } else { w.to_u32() }
+        .Ok((wc, cap))
+    }
+}
+
+priv fn px_expected_uncomp_len(w: u32, h: u32, codec: ProxyCodec, lim: ProxyLimits) -> Result<(u64, u64), CatError> {
+    if w == 0u32 || h == 0u32 {
+        return .Err(cat_err(.InvalidInput, "proxy width and height must be > 0"))
+    }
+    if w > lim.max_dim || h > lim.max_dim {
+        return .Err(cat_err(.LimitExceeded, "proxy dimensions ${w}x${h} exceed max_dim ${lim.max_dim}"))
+    }
+    let pixels = cat_mul_u64(w.to_u64(), h.to_u64(), "proxy pixels")?
+    if pixels > lim.max_pixels {
+        return .Err(cat_err(.LimitExceeded, "proxy pixel count ${pixels} exceeds ${lim.max_pixels}"))
+    }
+    let samples = cat_mul_u64(pixels, 3u64, "proxy samples")?
+    let uncomp = match codec {
+        .Log12 => {
+            // 2 samples -> 3 bytes; odd trailing sample -> 2 bytes: ceil(samples * 3 / 2).
+            let mul3 = cat_mul_u64(samples, 3u64, "log12 bits")?
+            (mul3 + 1u64) / 2u64
+        },
+        .F16 => cat_mul_u64(samples, 2u64, "f16 bytes")?,
+    }
+    if uncomp > lim.max_bytes {
+        return .Err(cat_err(.LimitExceeded, "proxy unpacked size ${uncomp} exceeds ${lim.max_bytes}"))
+    }
+    .Ok((samples, uncomp))
+}
+
+priv fn px_validate_header_meta(hdr: ProxyHeader) -> Result<(), CatError> {
+    if hdr.orientation < 1u8 || hdr.orientation > 8u8 {
+        return .Err(cat_err(.InvalidInput, "proxy orientation must be 1..=8"))
+    }
+    for i in 0u64..3u64 {
+        let v = hdr.as_shot_neutral[i]
+        if !std.f32.is_finite(v) || v <= 0.0f32 {
+            return .Err(cat_err(.InvalidInput, "proxy as_shot_neutral[${i}] must be finite and > 0"))
+        }
+    }
+    for i in 0u64..9u64 {
+        if !std.f32.is_finite(hdr.color_matrix[i]) {
+            return .Err(cat_err(.InvalidInput, "proxy color_matrix[${i}] must be finite"))
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `Log12` and `F16` packing / unpacking
+// ---------------------------------------------------------------------------
+
+priv fn px_pack_u12_slice(codes: [u16], out_len: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(out_len)
+    let n = codes.len()
+    let i: u64 = 0u64
+    let o: u64 = 0u64
+    while i + 1u64 < n {
+        let a = codes[i] & 0x0FFFu16
+        let b = codes[i + 1u64] & 0x0FFFu16
+        out[o] = (a & 0x00FFu16).to_u8()
+        out[o + 1u64] = (((a >> 8u16) & 0x000Fu16) | ((b & 0x000Fu16) << 4u16)).to_u8()
+        out[o + 2u64] = ((b >> 4u16) & 0x00FFu16).to_u8()
+        i += 2u64
+        o += 3u64
+    }
+    if i < n {
+        let a = codes[i] & 0x0FFFu16
+        out[o] = (a & 0x00FFu16).to_u8()
+        out[o + 1u64] = ((a >> 8u16) & 0x000Fu16).to_u8()
+    }
+    out
+}
+
+priv fn px_unpack_u12_slice(packed: [u8], sample_count: u64) -> Result<Vec<u16>, CatError> {
+    let out: Vec<u16> = Vec.with_capacity(sample_count)
+    let i: u64 = 0u64
+    let o: u64 = 0u64
+    while i + 1u64 < sample_count {
+        if o + 3u64 > packed.len() {
+            return .Err(cat_err(.Corrupt, "log12 packed payload truncated"))
+        }
+        let b0 = packed[o].to_u16()
+        let b1 = packed[o + 1u64].to_u16()
+        let b2 = packed[o + 2u64].to_u16()
+        out.push(b0 | ((b1 & 0x0Fu16) << 8u16))
+        out.push(((b1 >> 4u16) & 0x0Fu16) | (b2 << 4u16))
+        i += 2u64
+        o += 3u64
+    }
+    if i < sample_count {
+        if o + 2u64 > packed.len() {
+            return .Err(cat_err(.Corrupt, "log12 trailing sample truncated"))
+        }
+        let b0 = packed[o].to_u16()
+        let b1 = packed[o + 1u64].to_u16()
+        if (b1 & 0xF0u16) != 0u16 {
+            return .Err(cat_err(.Corrupt, "log12 trailing padding nibble is non-zero"))
+        }
+        out.push(b0 | ((b1 & 0x0Fu16) << 8u16))
+    }
+    .Ok(move out)
+}
+
+priv fn px_encode_log12_planes(
+    rgb: [f32],
+    w: u32,
+    h: u32,
+    uncomp_len: u64,
+    policy: ProxyNonFinitePolicy,
+) -> Result<Vec<u8>, CatError> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pixels = wu * hu
+    let codes: Vec<u16> = Vec.with_capacity(pixels * 3u64)
+    for _ in 0u64..(pixels * 3u64) { codes.push(0u16) }
+
+    // Planar layout: [G plane][R-G mod 4096 plane][B-G mod 4096 plane],
+    // each with a per-row horizontal delta predictor mod 4096.
+    for y in 0u64..hu {
+        let prev_g: u16 = 0u16
+        let prev_rg: u16 = 0u16
+        let prev_bg: u16 = 0u16
+        let row = y * wu
+        for x in 0u64..wu {
+            let pi = row + x
+            let si = pi * 3u64
+            let rf = rgb[si]
+            let gf = rgb[si + 1u64]
+            let bf = rgb[si + 2u64]
+            if policy is .Reject {
+                if !std.f32.is_finite(rf) || !std.f32.is_finite(gf) || !std.f32.is_finite(bf) {
+                    return .Err(cat_err(.InvalidInput, "proxy input contains NaN or Inf at pixel ${pi}"))
+                }
+            }
+            let r = log12_encode_sample(rf)
+            let g = log12_encode_sample(gf)
+            let b = log12_encode_sample(bf)
+            let rg = (r + 4096u16 - g) & 0x0FFFu16
+            let bg = (b + 4096u16 - g) & 0x0FFFu16
+            codes[pi] = (g + 4096u16 - prev_g) & 0x0FFFu16
+            codes[pixels + pi] = (rg + 4096u16 - prev_rg) & 0x0FFFu16
+            codes[pixels * 2u64 + pi] = (bg + 4096u16 - prev_bg) & 0x0FFFu16
+            prev_g = g
+            prev_rg = rg
+            prev_bg = bg
+        }
+    }
+    .Ok(px_pack_u12_slice(codes.view_of(), uncomp_len))
+}
+
+priv fn px_decode_log12_planes(packed: [u8], w: u32, h: u32) -> Result<Vec<f32>, CatError> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pixels = wu * hu
+    let codes = px_unpack_u12_slice(packed, pixels * 3u64)?
+    let rgb: Vec<f32> = Vec.with_capacity(pixels * 3u64)
+    for y in 0u64..hu {
+        let prev_g: u16 = 0u16
+        let prev_rg: u16 = 0u16
+        let prev_bg: u16 = 0u16
+        let row = y * wu
+        for x in 0u64..wu {
+            let pi = row + x
+            let g = (codes[pi] + prev_g) & 0x0FFFu16
+            let rg = (codes[pixels + pi] + prev_rg) & 0x0FFFu16
+            let bg = (codes[pixels * 2u64 + pi] + prev_bg) & 0x0FFFu16
+            prev_g = g
+            prev_rg = rg
+            prev_bg = bg
+            let r = (rg + g) & 0x0FFFu16
+            let b = (bg + g) & 0x0FFFu16
+            rgb.push(log12_decode_sample(r))
+            rgb.push(log12_decode_sample(g))
+            rgb.push(log12_decode_sample(b))
+        }
+    }
+    .Ok(move rgb)
+}
+
+priv fn px_f32_to_finite_f16(v: f32, policy: ProxyNonFinitePolicy) -> Result<u16, CatError> {
+    if !std.f32.is_finite(v) {
+        if policy is .Reject {
+            return .Err(cat_err(.InvalidInput, "proxy f16 input contains NaN or Inf"))
+        }
+        if std.f32.is_nan(v) || v < 0.0f32 { return .Ok(codec_io.HALF_ZERO) }
+        return .Ok(codec_io.HALF_MAX_FINITE)
+    }
+    if v == 0.0f32 { return .Ok(codec_io.HALF_ZERO) }
+    if v > PROXY_F16_MAX_FINITE {
+        if policy is .Reject {
+            return .Err(cat_err(.InvalidInput, "proxy f16 sample overflows binary16"))
+        }
+        return .Ok(codec_io.HALF_MAX_FINITE)
+    }
+    if v < -PROXY_F16_MAX_FINITE {
+        if policy is .Reject {
+            return .Err(cat_err(.InvalidInput, "proxy f16 sample underflows binary16"))
+        }
+        return .Ok(0xFBFFu16)
+    }
+    let h = codec_io.f32_to_f16(v)
+    if (h & 0x7C00u16) == 0x7C00u16 {
+        if policy is .Reject {
+            return .Err(cat_err(.InvalidInput, "proxy f16 sample rounded to non-finite"))
+        }
+        return .Ok(if (h & 0x8000u16) != 0u16 { 0xFBFFu16 } else { codec_io.HALF_MAX_FINITE })
+    }
+    if h == codec_io.HALF_NEG_ZERO { return .Ok(codec_io.HALF_ZERO) }
+    .Ok(h)
+}
+
+priv fn px_encode_f16_planes(
+    rgb: [f32],
+    w: u32,
+    h: u32,
+    uncomp_len: u64,
+    policy: ProxyNonFinitePolicy,
+) -> Result<Vec<u8>, CatError> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let row_samples = wu * 3u64
+    let samples = hu * row_samples
+    // Byte-shuffled: [all high bytes (delta per row)][all low bytes (delta per row)].
+    let out = Vec.zeroed_u8(uncomp_len)
+    for y in 0u64..hu {
+        let prev_hi: [u8; 3] = [0u8; 3]
+        let prev_lo: [u8; 3] = [0u8; 3]
+        let base = y * row_samples
+        for x in 0u64..wu {
+            for ch in 0u64..3u64 {
+                let si = base + x * 3u64 + ch
+                let bits = px_f32_to_finite_f16(rgb[si], policy)?
+                let hi = ((bits >> 8u16) & 0xFFu16).to_u8()
+                let lo = (bits & 0xFFu16).to_u8()
+                let dhi = ((hi.to_u16() + 256u16 - prev_hi[ch].to_u16()) & 0xFFu16).to_u8()
+                let dlo = ((lo.to_u16() + 256u16 - prev_lo[ch].to_u16()) & 0xFFu16).to_u8()
+                out[si] = dhi
+                out[samples + si] = dlo
+                prev_hi[ch] = hi
+                prev_lo[ch] = lo
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn px_decode_f16_planes(packed: [u8], w: u32, h: u32) -> Result<Vec<f32>, CatError> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let row_samples = wu * 3u64
+    let samples = hu * row_samples
+    if packed.len() != samples * 2u64 {
+        return .Err(cat_err(.Corrupt, "proxy f16 unpacked length mismatch"))
+    }
+    let rgb: Vec<f32> = Vec.with_capacity(samples)
+    for y in 0u64..hu {
+        let prev_hi: [u8; 3] = [0u8; 3]
+        let prev_lo: [u8; 3] = [0u8; 3]
+        let base = y * row_samples
+        for x in 0u64..wu {
+            for ch in 0u64..3u64 {
+                let si = base + x * 3u64 + ch
+                let hi = ((packed[si].to_u16() + prev_hi[ch].to_u16()) & 0xFFu16).to_u8()
+                let lo = ((packed[samples + si].to_u16() + prev_lo[ch].to_u16()) & 0xFFu16).to_u8()
+                prev_hi[ch] = hi
+                prev_lo[ch] = lo
+                let bits = (hi.to_u16() << 8u16) | lo.to_u16()
+                if (bits & 0x7C00u16) == 0x7C00u16 {
+                    return .Err(cat_err(.Corrupt, "proxy f16 stream contains NaN or Inf"))
+                }
+                let fv = codec_io.f16_to_f32(bits)
+                if !std.f32.is_finite(fv) {
+                    return .Err(cat_err(.Corrupt, "proxy f16 decoded non-finite sample"))
+                }
+                rgb.push(if fv == 0.0f32 { 0.0f32 } else { fv })
+            }
+        }
+    }
+    .Ok(move rgb)
+}
+
+// ---------------------------------------------------------------------------
+// Public `.bdp` encode / peek / decode
+// ---------------------------------------------------------------------------
+
+/// Encodes interleaved linear `ROMM RGB` `f32` pixels into a self-verifying
+/// `.bdp` offline preview blob.
+pub fn encode_proxy(
+    header: ProxyHeader,
+    rgb: [f32],
+    options: ProxyEncodeOptions = ProxyEncodeOptions {},
+) -> Result<Vec<u8>, CatError> {
+    let lim = px_clamp_limits(options.limits)
+    px_validate_header_meta(header)?
+    let (samples, uncomp_len) = px_expected_uncomp_len(header.width, header.height, options.codec, lim)?
+    if rgb.len() != samples {
+        return .Err(cat_err(.InvalidInput, "proxy rgb length ${rgb.len()} != expected ${samples}"))
+    }
+    let packed = match options.codec {
+        .Log12 => px_encode_log12_planes(rgb, header.width, header.height, uncomp_len, options.non_finite)?,
+        .F16 => px_encode_f16_planes(rgb, header.width, header.height, uncomp_len, options.non_finite)?,
+    }
+    let payload = if options.compress {
+        compress_payload(packed.view_of())
+    } else {
+        move packed
+    }
+    let total = cat_add_u64(PROXY_HDR_BYTES, payload.len(), "proxy total bytes")?
+    if total > lim.max_bytes {
+        return .Err(cat_err(.LimitExceeded, "encoded proxy ${total} exceeds limit ${lim.max_bytes}"))
+    }
+    let sha = cat_sha256_arr(payload.view_of())
+    let hb: [u8; 128] = [0u8; 128]
+    std.bytes.store_u32_le_slice(mut hb, 0u64, PX_MAGIC)
+    std.bytes.store_u16_le_slice(mut hb, 4u64, PX_VERSION)
+    hb[6u64] = options.codec.to_u8()
+    hb[7u64] = if options.compress { PX_FLAG_ZSTD } else { 0u8 }
+    std.bytes.store_u32_le_slice(mut hb, 8u64, header.width)
+    std.bytes.store_u32_le_slice(mut hb, 12u64, header.height)
+    std.bytes.store_u32_le_slice(mut hb, 16u64, header.orig_width)
+    std.bytes.store_u32_le_slice(mut hb, 20u64, header.orig_height)
+    hb[24u64] = header.orientation
+    hb[25u64] = PX_CS_LINEAR_ROMM
+    std.bytes.store_u16_le_slice(mut hb, 26u64, 0u16)
+    for i in 0u64..3u64 {
+        std.bytes.store_u32_le_slice(mut hb, 28u64 + i * 4u64, header.as_shot_neutral[i].to_bits())
+    }
+    for i in 0u64..9u64 {
+        std.bytes.store_u32_le_slice(mut hb, 40u64 + i * 4u64, header.color_matrix[i].to_bits())
+    }
+    std.bytes.store_u64_le_slice(mut hb, 76u64, uncomp_len)
+    std.bytes.store_u64_le_slice(mut hb, 84u64, payload.len())
+    for i in 0u64..32u64 {
+        hb[92u64 + i] = sha[i]
+    }
+    let hcrc = std.hash.crc32(hb[0u64..124u64])
+    std.bytes.store_u32_le_slice(mut hb, 124u64, hcrc)
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(hb[0u64..128u64])
+    out.push_bytes(payload.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Parses and validates a 128-byte `.bdp` header (including CRC-32 and bounds)
+/// without decompressing the pixel payload.
+pub fn decode_proxy_header(raw: [u8], limits: ProxyLimits = ProxyLimits {}) -> Result<ProxyHeader, CatError> {
+    let lim = px_clamp_limits(limits)
+    if raw.len() < PROXY_HDR_BYTES {
+        return .Err(cat_err(.InvalidHeader, "proxy header shorter than 128 bytes"))
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != PX_MAGIC {
+        return .Err(cat_err(.InvalidHeader, "invalid proxy magic"))
+    }
+    let want_crc = std.bytes.load_u32_le(raw, 124u64)
+    if std.hash.crc32(raw[0u64..124u64]) != want_crc {
+        return .Err(cat_err(.Corrupt, "proxy header CRC-32 mismatch"))
+    }
+    let ver = std.bytes.load_u16_le(raw, 4u64)
+    if ver != PX_VERSION {
+        return .Err(cat_err(.Unsupported, "unsupported proxy version ${ver}"))
+    }
+    let .Some(codec) = ProxyCodec.from_u8(raw[6u64]) else {
+        return .Err(cat_err(.Unsupported, "unsupported proxy codec ${raw[6u64]}"))
+    }
+    let flags = raw[7u64]
+    if (flags & 0xFEu8) != 0u8 {
+        return .Err(cat_err(.Unsupported, "unsupported proxy flags ${flags}"))
+    }
+    let compressed = (flags & PX_FLAG_ZSTD) != 0u8
+    let w = std.bytes.load_u32_le(raw, 8u64)
+    let h = std.bytes.load_u32_le(raw, 12u64)
+    let ow = std.bytes.load_u32_le(raw, 16u64)
+    let oh = std.bytes.load_u32_le(raw, 20u64)
+    let orient = raw[24u64]
+    let cs = raw[25u64]
+    let rsv = std.bytes.load_u16_le(raw, 26u64)
+    if cs != PX_CS_LINEAR_ROMM || rsv != 0u16 {
+        return .Err(cat_err(.Unsupported, "unsupported proxy color space or reserved field"))
+    }
+    let (_, expected_uncomp) = px_expected_uncomp_len(w, h, codec, lim)?
+    let uncomp_len = std.bytes.load_u64_le(raw, 76u64)
+    let comp_len = std.bytes.load_u64_le(raw, 84u64)
+    if uncomp_len != expected_uncomp {
+        return .Err(cat_err(.Corrupt, "proxy uncomp_len ${uncomp_len} != expected ${expected_uncomp}"))
+    }
+    let total = cat_add_u64(PROXY_HDR_BYTES, comp_len, "proxy total len")?
+    if total > lim.max_bytes {
+        return .Err(cat_err(.LimitExceeded, "proxy comp_len exceeds limit"))
+    }
+    if !compressed && comp_len != uncomp_len {
+        return .Err(cat_err(.Corrupt, "uncompressed proxy comp_len != uncomp_len"))
+    }
+    let asn: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    for i in 0u64..3u64 {
+        asn[i] = std.f32.from_bits(std.bytes.load_u32_le(raw, 28u64 + i * 4u64))
+    }
+    let cm: [f32; 9] = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        cm[i] = std.f32.from_bits(std.bytes.load_u32_le(raw, 40u64 + i * 4u64))
+    }
+    let hdr = ProxyHeader {
+        codec,
+        compressed,
+        width: w,
+        height: h,
+        orig_width: ow,
+        orig_height: oh,
+        orientation: orient,
+        as_shot_neutral: asn,
+        color_matrix: cm,
+        uncomp_len,
+        comp_len,
+        payload_sha256: cat_copy_sha32(raw, 92u64),
+    }
+    px_validate_header_meta(hdr)?
+    .Ok(move hdr)
+}
+
+/// Verifies header CRC-32 and payload SHA-256 and decodes a `.bdp` offline preview.
+/// Guarantees every returned `f32` sample is finite.
+pub fn decode_proxy(raw: [u8], limits: ProxyLimits = ProxyLimits {}) -> Result<ProxyImage, CatError> {
+    let lim = px_clamp_limits(limits)
+    if raw.len() > lim.max_bytes {
+        return .Err(cat_err(.LimitExceeded, "proxy blob exceeds ${lim.max_bytes} bytes"))
+    }
+    let hdr = decode_proxy_header(raw, lim)?
+    let expected_total = cat_add_u64(PROXY_HDR_BYTES, hdr.comp_len, "proxy decode total")?
+    if raw.len() != expected_total {
+        return .Err(cat_err(.Corrupt, "proxy length ${raw.len()} != header total ${expected_total}"))
+    }
+    let payload = raw[PROXY_HDR_BYTES..raw.len()]
+    let got_sha = cat_sha256_arr(payload)
+    if !std.crypto.ct_eq_fixed(got_sha[0u64..32u64], hdr.payload_sha256[0u64..32u64]) {
+        return .Err(cat_err(.Corrupt, "proxy payload SHA-256 mismatch"))
+    }
+    let packed = if hdr.compressed {
+        let dec = decompress_payload(payload, hdr.uncomp_len)?
+        if dec.len() != hdr.uncomp_len {
+            return .Err(cat_err(.Corrupt, "proxy decompressed size mismatch"))
+        }
+        move dec
+    } else {
+        copy_bytes(payload)
+    }
+    let rgb = match hdr.codec {
+        .Log12 => px_decode_log12_planes(packed.view_of(), hdr.width, hdr.height)?,
+        .F16 => px_decode_f16_planes(packed.view_of(), hdr.width, hdr.height)?,
+    }
+    .Ok(ProxyImage { header: move hdr, rgb: move rgb })
+}
+
+/// Canonical `.bdp` leaf filename for `photo_id` (`px-<photo_id>.bdp`).
+pub fn proxy_leaf_for_photo(photo_id: i64) -> Result<str, CatError> {
+    if photo_id <= 0i64 {
+        return .Err(cat_err(.InvalidInput, "photo_id must be positive"))
+    }
+    .Ok("px-${photo_id}.bdp")
+}
+
+/// Returns `true` iff `leaf` is a safe `.bdp` proxy filename leaf.
+pub fn is_proxy_leaf(leaf: str) -> bool {
+    if path_safe.validate_leaf(leaf) is .Err(_) { return false }
+    if is_rules_json_name(leaf) { return false }
+    let (_, ext) = split_stem_ext(leaf)
+    std.text.eq_ignore_ascii_case(ext, "bdp")
+}
+
+// ---------------------------------------------------------------------------
+// `ProxyStore` + atomic `manifest.bdpm`
+// ---------------------------------------------------------------------------
+
+priv fn px_avail_to_u8(a: ProxyAvailability) -> u8 {
+    match a {
+        .Online => 0u8,
+        .OnlineWithProxy => 1u8,
+        .ProxyOnly => 2u8,
+        .Offline => 3u8,
+    }
+}
+
+priv fn px_avail_from_u8(v: u8) -> Option<ProxyAvailability> {
+    match v {
+        0u8 => .Some(.Online),
+        1u8 => .Some(.OnlineWithProxy),
+        2u8 => .Some(.ProxyOnly),
+        3u8 => .Some(.Offline),
+        _ => .None,
+    }
+}
+
+priv fn px_search_entry(entries: [ProxyManifestEntry], photo_id: i64) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = entries[mid].photo_id
+        if cur < photo_id { lo = mid + 1u64 }
+        else if cur > photo_id { hi = mid }
+        else { return (true, mid) }
+    }
+    (false, lo)
+}
+
+priv fn px_encode_manifest(entries: [ProxyManifestEntry]) -> Result<Vec<u8>, CatError> {
+    if entries.len() > PROXY_MAX_MANIFEST_ENTRIES {
+        return .Err(cat_err(.LimitExceeded, "proxy manifest exceeds entry limit"))
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + entries.len() * 96u64)
+    cat_push_u32_le(mut out, PX_MAN_MAGIC)
+    cat_push_u16_le(mut out, PX_VERSION)
+    cat_push_u16_le(mut out, 0u16)
+    cat_push_u64_le(mut out, entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let lb: [u8] = e.leaf
+        let db: [u8] = e.source_digest
+        if lb.len() > path_safe.MAX_LEAF_BYTES || db.len() > PACK_MAX_DIGEST_BYTES {
+            return .Err(cat_err(.LimitExceeded, "proxy manifest string exceeds limit"))
+        }
+        cat_push_i64_le(mut out, e.photo_id)
+        cat_push_i64_le(mut out, e.file_id)
+        cat_push_u8(mut out, e.codec.to_u8())
+        cat_push_u8(mut out, px_avail_to_u8(e.availability))
+        cat_push_u16_le(mut out, lb.len().to_u16())
+        cat_push_u16_le(mut out, db.len().to_u16())
+        cat_push_u16_le(mut out, 0u16)
+        cat_push_u32_le(mut out, e.width)
+        cat_push_u32_le(mut out, e.height)
+        cat_push_u64_le(mut out, e.byte_len)
+        cat_push_i64_le(mut out, e.created_ms)
+        out.push_bytes(e.sha256[0u64..32u64])
+        out.push_bytes(lb)
+        out.push_bytes(db)
+    }
+    if out.len() + 32u64 > PROXY_MAX_MANIFEST_BYTES {
+        return .Err(cat_err(.LimitExceeded, "proxy manifest exceeds byte limit"))
+    }
+    let sha = cat_sha256_arr(out.view_of())
+    out.push_bytes(sha[0u64..32u64])
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn px_decode_manifest(raw: [u8]) -> Result<Vec<ProxyManifestEntry>, CatError> {
+    if raw.len() < 48u64 || raw.len() > PROXY_MAX_MANIFEST_BYTES {
+        return .Err(cat_err(.InvalidHeader, "invalid proxy manifest size"))
+    }
+    let body_len = raw.len() - 32u64
+    let got_sha = cat_sha256_arr(raw[0u64..body_len])
+    if !std.crypto.ct_eq_fixed(got_sha[0u64..32u64], raw[body_len..raw.len()]) {
+        return .Err(cat_err(.Corrupt, "proxy manifest SHA-256 mismatch"))
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != PX_MAN_MAGIC {
+        return .Err(cat_err(.InvalidHeader, "invalid proxy manifest magic"))
+    }
+    if std.bytes.load_u16_le(raw, 4u64) != PX_VERSION || std.bytes.load_u16_le(raw, 6u64) != 0u16 {
+        return .Err(cat_err(.Unsupported, "unsupported proxy manifest version/flags"))
+    }
+    let count = std.bytes.load_u64_le(raw, 8u64)
+    if count > PROXY_MAX_MANIFEST_ENTRIES {
+        return .Err(cat_err(.LimitExceeded, "proxy manifest entry count exceeds limit"))
+    }
+    let pos: u64 = 16u64
+    let fixed: u64 = 80u64
+    let min_bytes = cat_mul_u64(count, fixed, "proxy manifest min")?
+    if min_bytes > body_len - pos {
+        return .Err(cat_err(.Corrupt, "proxy manifest truncated"))
+    }
+    let out: Vec<ProxyManifestEntry> = Vec.with_capacity(count)
+    let prev_pid: i64 = 0i64
+    for _ in 0u64..count {
+        if body_len - pos < fixed {
+            return .Err(cat_err(.Corrupt, "proxy manifest entry truncated"))
+        }
+        let pid = cat_load_i64_le(raw, pos)
+        let fid = cat_load_i64_le(raw, pos + 8u64)
+        let .Some(codec) = ProxyCodec.from_u8(raw[pos + 16u64]) else {
+            return .Err(cat_err(.Corrupt, "proxy manifest invalid codec"))
+        }
+        let .Some(avail) = px_avail_from_u8(raw[pos + 17u64]) else {
+            return .Err(cat_err(.Corrupt, "proxy manifest invalid availability"))
+        }
+        let llen = std.bytes.load_u16_le(raw, pos + 18u64).to_u64()
+        let dlen = std.bytes.load_u16_le(raw, pos + 20u64).to_u64()
+        let rsv = std.bytes.load_u16_le(raw, pos + 22u64)
+        if pid <= prev_pid || rsv != 0u16 || llen > path_safe.MAX_LEAF_BYTES || dlen > PACK_MAX_DIGEST_BYTES {
+            return .Err(cat_err(.Corrupt, "proxy manifest entry invalid or unsorted"))
+        }
+        let w = std.bytes.load_u32_le(raw, pos + 24u64)
+        let h = std.bytes.load_u32_le(raw, pos + 28u64)
+        let blen = std.bytes.load_u64_le(raw, pos + 32u64)
+        let cms = cat_load_i64_le(raw, pos + 40u64)
+        let sha = cat_copy_sha32(raw, pos + 48u64)
+        pos += fixed
+        if body_len - pos < llen + dlen {
+            return .Err(cat_err(.Corrupt, "proxy manifest strings truncated"))
+        }
+        let .Ok(leaf_s) = (try std.text.from_utf8_slice(raw[pos..pos + llen])) else {
+            return .Err(cat_err(.Corrupt, "proxy manifest leaf is not UTF-8"))
+        }
+        let leaf = leaf_s.clone()
+        if !is_proxy_leaf(leaf) {
+            return .Err(cat_err(.PathRefused, "proxy manifest contains unsafe leaf"))
+        }
+        pos += llen
+        let .Ok(dig_s) = (try std.text.from_utf8_slice(raw[pos..pos + dlen])) else {
+            return .Err(cat_err(.Corrupt, "proxy manifest digest is not UTF-8"))
+        }
+        pos += dlen
+        prev_pid = pid
+        out.push(ProxyManifestEntry {
+            photo_id: pid,
+            file_id: fid,
+            leaf: move leaf,
+            codec,
+            width: w,
+            height: h,
+            byte_len: blen,
+            sha256: sha,
+            source_digest: dig_s.clone(),
+            created_ms: cms,
+            availability: avail,
+        })
+    }
+    if pos != body_len {
+        return .Err(cat_err(.Corrupt, "proxy manifest has trailing bytes"))
+    }
+    .Ok(move out)
+}
+
+priv fn px_dir_has_proxy_data(dir: str) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let mp = join_dir_leaf(dir, PROXY_MANIFEST_LEAF)
+    match (try std.sys.Fs.stat(mp)) {
+        .Ok(_) => return .Ok(true),
+        .Err(e) => if !(e.kind is .NotFound) { return .Err(cat_err_io(e, "stat proxy manifest")) },
+    }
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(ents) => {
+            for i in 0u64..ents.len() {
+                if ents[i].name == PROXY_MANIFEST_LEAF || is_proxy_leaf(ents[i].name) {
+                    return .Ok(true)
+                }
+            }
+            .Ok(false)
+        },
+        .Err(e) => {
+            let ce = cat_err_io(e, "list proxy dir")
+            if ce.kind is .Unsupported { .Ok(false) } else { .Err(ce) }
+        },
+    }
+}
+
+/// Verifies (and optionally claims) `dir` as the offline preview store owned by `owner_uuid`.
+priv fn px_verify_or_claim_owner(
+    dir: str,
+    owner_uuid: str,
+    allow_claim: bool,
+    sync_durable: bool,
+) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let uid = cat_validate_owner_uid(owner_uuid, "offline preview store")?
+    if allow_claim {
+        cat_ensure_dir_nofollow(dir)?
+    } else {
+        match (try std.sys.Fs.stat(dir)) {
+            .Ok(st) => {
+                if st.kind is .Symlink { return .Err(cat_err(.PathRefused, "directory is a symlink: ${dir}")) }
+                if !(st.kind is .Dir) { return .Err(cat_err(.InvalidInput, "path is not a directory: ${dir}")) }
+            },
+            .Err(e) => if e.kind is .NotFound { return .Ok(false) } else { return .Err(cat_err_io(e, "stat proxy dir")) },
+        }
+    }
+    if cat_read_store_owner(dir, uid, "offline preview store")? {
+        return .Ok(true)
+    }
+    let has_data = px_dir_has_proxy_data(dir)?
+    cat_claim_store_owner(dir, uid, has_data, allow_claim, sync_durable, "offline preview store")
+}
+
+/// Opens a `ProxyStore` bound to `owner_uuid`, refusing stores owned by another
+/// catalog or containing unmarked data. When `allow_claim` is `false`, an empty
+/// unclaimed directory is opened without writing `owner.bdco`.
+pub fn ProxyStore.open_owned(
+    dir: str,
+    owner_uuid: str,
+    limits: ProxyLimits = ProxyLimits {},
+    sync_durable: bool = false,
+    allow_claim: bool = true,
+) -> Result<ProxyStore, CatError> needs { std.sys.Fs } {
+    let lim = px_clamp_limits(limits)
+    let uid = cat_validate_owner_uid(owner_uuid, "offline preview store")?
+    let bound = px_verify_or_claim_owner(dir, uid, allow_claim, sync_durable)?
+    if !bound {
+        return .Ok(ProxyStore { dir: dir.clone(), limits: lim, sync_durable, entries: [], owner_uuid: "" })
+    }
+    let ps = ProxyStore.open(dir, lim, sync_durable)?
+    ps.owner_uuid = uid
+    .Ok(move ps)
+}
+
+/// Opens or initializes a `ProxyStore` at `dir`.
+pub fn ProxyStore.open(
+    dir: str,
+    limits: ProxyLimits = ProxyLimits {},
+    sync_durable: bool = false,
+) -> Result<ProxyStore, CatError> needs { std.sys.Fs } {
+    let lim = px_clamp_limits(limits)
+    cat_ensure_dir_nofollow(dir)?
+    let mp = join_dir_leaf(dir, PROXY_MANIFEST_LEAF)
+    let entries: Vec<ProxyManifestEntry> = match (try std.sys.Fs.stat(mp)) {
+        .Ok(_) => {
+            let raw = cat_read_file_nofollow(mp, PROXY_MAX_MANIFEST_BYTES, "proxy manifest")?
+            px_decode_manifest(raw.view_of())?
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return .Err(cat_err_io(e, "stat proxy manifest")) }
+            []
+        },
+    }
+    .Ok(ProxyStore { dir: dir.clone(), limits: lim, sync_durable, entries: move entries })
+}
+
+pub fn ProxyStore.len(s: ProxyStore) -> u64 { s.entries.len() }
+pub fn ProxyStore.is_empty(s: ProxyStore) -> bool { s.entries.is_empty() }
+pub fn ProxyStore.entries(s: ProxyStore) -> Vec<ProxyManifestEntry> { s.entries.clone() }
+
+pub fn ProxyStore.lookup(s: ProxyStore, photo_id: i64) -> Option<ProxyManifestEntry> {
+    let (found, idx) = px_search_entry(s.entries.view_of(), photo_id)
+    if found { .Some(s.entries[idx].clone()) } else { .None }
+}
+
+/// Atomically persists `manifest.bdpm`.
+pub fn ProxyStore.save_manifest(s: ProxyStore) -> Result<(), CatError> needs { std.sys.Fs } {
+    let raw = px_encode_manifest(s.entries.view_of())?
+    let mp = join_dir_leaf(s.dir, PROXY_MANIFEST_LEAF)
+    cat_write_atomic_nofollow(mp, raw.view_of(), 0o600u32, s.sync_durable, "proxy manifest")
+}
+
+/// Validates and atomically writes an already-encoded `.bdp` blob into `s`.
+pub fn ProxyStore.put_encoded(
+    mut s: ProxyStore,
+    photo_id: i64,
+    file_id: i64,
+    bdp_bytes: [u8],
+    source_digest: str = "",
+    original_offline: bool = false,
+    now_ms: i64 = 0i64,
+) -> Result<ProxyManifestEntry, CatError> needs { std.sys.Fs } {
+    let leaf = proxy_leaf_for_photo(photo_id)?
+    if source_digest.len() > PACK_MAX_DIGEST_BYTES {
+        return .Err(cat_err(.LimitExceeded, "proxy source_digest too long"))
+    }
+    let hdr = decode_proxy_header(bdp_bytes, s.limits)?
+    let expected_total = cat_add_u64(PROXY_HDR_BYTES, hdr.comp_len, "proxy put total")?
+    if bdp_bytes.len() != expected_total {
+        return .Err(cat_err(.Corrupt, "proxy blob length mismatch"))
+    }
+    let psha = cat_sha256_arr(bdp_bytes[PROXY_HDR_BYTES..bdp_bytes.len()])
+    if !std.crypto.ct_eq_fixed(psha[0u64..32u64], hdr.payload_sha256[0u64..32u64]) {
+        return .Err(cat_err(.Corrupt, "proxy payload SHA-256 mismatch"))
+    }
+    let file_sha = cat_sha256_arr(bdp_bytes)
+    let path = join_dir_leaf(s.dir, leaf)
+    cat_write_atomic_nofollow(path, bdp_bytes, 0o600u32, s.sync_durable, "offline preview")?
+
+    let ent = ProxyManifestEntry {
+        photo_id,
+        file_id,
+        leaf: move leaf,
+        codec: hdr.codec,
+        width: hdr.width,
+        height: hdr.height,
+        byte_len: bdp_bytes.len(),
+        sha256: file_sha,
+        source_digest: source_digest.clone(),
+        created_ms: now_ms,
+        availability: classify_photo_availability(AvailabilityFlags { offline: original_offline, has_proxy: true }),
+    }
+    let (found, idx) = px_search_entry(s.entries.view_of(), photo_id)
+    if found {
+        s.entries[idx] = ent.clone()
+    } else {
+        if s.entries.len() >= PROXY_MAX_MANIFEST_ENTRIES {
+            return .Err(cat_err(.LimitExceeded, "proxy manifest full"))
+        }
+        if (try s.entries.insert(idx, ent.clone())) is .Err(_) {
+            return .Err(cat_err(.Corrupt, "proxy manifest insert out of bounds"))
+        }
+    }
+    s.save_manifest()?
+    .Ok(move ent)
+}
+
+/// Reads, verifies (file SHA-256 + header CRC-32 + payload SHA-256), and decodes
+/// the offline preview for `photo_id`.
+pub fn ProxyStore.get_decoded(s: ProxyStore, photo_id: i64) -> Result<Option<ProxyImage>, CatError>
+    needs { std.sys.Fs }
+{
+    let .Some(ent) = s.lookup(photo_id) else { return .Ok(.None) }
+    let path = join_dir_leaf(s.dir, ent.leaf)
+    let raw = cat_read_file_nofollow(path, s.limits.max_bytes, "offline preview")?
+    if raw.len() != ent.byte_len {
+        return .Err(cat_err(.Corrupt, "offline preview file size disagrees with manifest"))
+    }
+    let got_sha = cat_sha256_arr(raw.view_of())
+    if !std.crypto.ct_eq_fixed(got_sha[0u64..32u64], ent.sha256[0u64..32u64]) {
+        return .Err(cat_err(.Corrupt, "offline preview file SHA-256 disagrees with manifest"))
+    }
+    let img = decode_proxy(raw.view_of(), s.limits)?
+    .Ok(.Some(move img))
+}
+
+/// Updates tracked availability for `photo_id` when its original goes offline/online.
+pub fn ProxyStore.set_original_offline(mut s: ProxyStore, photo_id: i64, offline: bool) -> Result<bool, CatError>
+    needs { std.sys.Fs }
+{
+    let (found, idx) = px_search_entry(s.entries.view_of(), photo_id)
+    if !found { return .Ok(false) }
+    s.entries[idx].availability = classify_photo_availability(AvailabilityFlags { offline, has_proxy: true })
+    s.save_manifest()?
+    .Ok(true)
+}
+
+/// Removes an offline preview file and its manifest entry (never touches originals).
+pub fn ProxyStore.remove(mut s: ProxyStore, photo_id: i64) -> Result<bool, CatError>
+    needs { std.sys.Fs }
+{
+    let (found, idx) = px_search_entry(s.entries.view_of(), photo_id)
+    if !found { return .Ok(false) }
+    let .Some(ent) = s.entries.try_remove(idx) else { return .Ok(false) }
+    let path = join_dir_leaf(s.dir, ent.leaf)
+    if cat_check_writable_target_nofollow(path, "remove offline preview")? is .Some(_) {
+        if (try std.sys.Fs.remove(path)) is .Err(e) {
+            return .Err(cat_err_io(e, "remove offline preview"))
+        }
+    }
+    s.save_manifest()?
+    .Ok(true)
+}
+
+/// Explicitly stores an offline preview in `store` and marks `has_proxy = true`
+/// plus `preview_cache` (`OfflinePreview2560`) in `c`.
+priv fn px_ensure_catalog_owner(mut store: ProxyStore, owner_uuid: str, allow_claim: bool) -> Result<(), CatError>
+    needs { std.sys.Fs }
+{
+    let uid = cat_validate_owner_uid(owner_uuid, "offline preview store")?
+    if !store.owner_uuid.is_empty() {
+        if store.owner_uuid != uid {
+            return .Err(cat_err(.Conflict, "offline preview store belongs to a different catalog"))
+        }
+        return .Ok(())
+    }
+    if px_verify_or_claim_owner(store.dir, uid, allow_claim, store.sync_durable)? {
+        store.owner_uuid = uid
+    }
+    .Ok(())
+}
+
+pub fn store_offline_preview(
+    mut c: Catalog,
+    mut store: ProxyStore,
+    photo_id: i64,
+    bdp_bytes: [u8],
+    now_ms: i64 = 0i64,
+) -> Result<ProxyManifestEntry, CatError> needs { std.sys.Fs } {
+    px_ensure_catalog_owner(mut store, c.store_owner_id(), true)?
+    let .Some(ph) = c.get_photo(photo_id)? else {
+        return .Err(cat_err(.NotFound, "photo ${photo_id} not found"))
+    }
+    let ent = store.put_encoded(photo_id, ph.file_id, bdp_bytes, ph.develop_digest, ph.offline, now_ms)?
+    c.put_preview(PreviewRecord {
+        photo_id,
+        tier: .OfflinePreview2560,
+        digest: hex_lower_bytes(ent.sha256[0u64..32u64]),
+        shard: -1i64,
+        byte_off: 0i64,
+        byte_len: ent.byte_len.to_i64(),
+        fmt: ent.codec.to_preview_format(),
+        last_used_ms: now_ms,
+    })?
+    .Ok(move ent)
+}
+
+/// Removes an offline preview from `store` and clears `has_proxy` in `c`.
+pub fn remove_offline_preview(
+    mut c: Catalog,
+    mut store: ProxyStore,
+    photo_id: i64,
+) -> Result<bool, CatError> needs { std.sys.Fs } {
+    px_ensure_catalog_owner(mut store, c.store_owner_id(), false)?
+    let removed = store.remove(photo_id)?
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id), .Int(PreviewTier.OfflinePreview2560.to_i64())]
+    let _ = db_exec_params(
+        mut c.db,
+        "DELETE FROM preview_cache WHERE photo_id = ? AND tier = ?",
+        p.view_of(),
+        "delete offline preview row",
+    )?
+    if c.get_photo(photo_id)? is .Some(_) {
+        c.set_photo_proxy(photo_id, false)?
+    }
+    .Ok(removed)
+}
+
+/// Returns the current `ProxyAvailability` for `photo_id`.
+pub fn Catalog.photo_availability(mut c: Catalog, photo_id: i64) -> Result<ProxyAvailability, CatError>
+    needs { std.sys.Fs }
+{
+    let .Some(ph) = c.get_photo(photo_id)? else {
+        return .Err(cat_err(.NotFound, "photo ${photo_id} not found"))
+    }
+    .Ok(classify_photo_availability(AvailabilityFlags { offline: ph.offline, has_proxy: ph.has_proxy }))
+}
+
+/// Computes `Online` / `OnlineWithProxy` / `ProxyOnly` / `Offline` counts for `c`.
+pub fn Catalog.proxy_status_summary(mut c: Catalog) -> Result<ProxyStatusSummary, CatError>
+    needs { std.sys.Fs }
+{
+    let rs = db_query(
+        mut c.db,
+        "SELECT offline, has_proxy, COUNT(*) FROM photos GROUP BY offline, has_proxy",
+        "proxy status summary",
+    )?
+    let sum = ProxyStatusSummary {}
+    for i in 0u64..rs.len() {
+        let off = cell_i64(rs, i, 0u64, 0i64) != 0i64
+        let hp = cell_i64(rs, i, 1u64, 0i64) != 0i64
+        let cnt_i = cell_i64(rs, i, 2u64, 0i64)
+        let cnt = if cnt_i > 0i64 { cnt_i.to_u64() } else { 0u64 }
+        match classify_photo_availability(AvailabilityFlags { offline: off, has_proxy: hp }) {
+            .Online => { sum.online += cnt },
+            .OnlineWithProxy => { sum.online_with_proxy += cnt },
+            .ProxyOnly => { sum.proxy_only += cnt },
+            .Offline => { sum.offline += cnt },
+        }
+    }
+    .Ok(sum)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "catalog.proxy: log12 and f16 round-trip, NaN/Inf guards, tamper reject, and store status" {
+    // Odd sample count (5 * 3 * 3 = 45 samples) exercises trailing 12-bit nibble!
+    let w: u32 = 5u32
+    let h: u32 = 3u32
+    let vals: [f32; 15] = [
+        0.0f32, 0.000244140625f32, 0.001f32, 0.01f32, 0.05f32,
+        0.18f32, 0.35f32, 0.5f32, 0.75f32, 1.0f32,
+        1.5f32, 2.5f32, 4.0f32, 8.0f32, 16.0f32,
+    ]
+    let rgb: Vec<f32> = Vec.with_capacity(45u64)
+    for i in 0u64..15u64 {
+        rgb.push(vals[i])
+        rgb.push(vals[(i + 3u64) % 15u64])
+        rgb.push(vals[(i + 7u64) % 15u64])
+    }
+    let hdr = ProxyHeader {
+        width: w,
+        height: h,
+        orig_width: 6000u32,
+        orig_height: 4000u32,
+        orientation: 6u8,
+        as_shot_neutral: [0.48f32, 1.0f32, 0.62f32],
+    }
+
+    // Log12 compressed & uncompressed round-trip (relative error <= 0.25% in [2^-12, 16]).
+    let .Ok(b_log) = encode_proxy(hdr.clone(), rgb.view_of(), ProxyEncodeOptions { codec: .Log12, compress: true }) else {
+        assert false; return
+    }
+    let .Ok(d_log) = decode_proxy(b_log.view_of()) else { assert false; return }
+    assert d_log.header.codec is .Log12
+    assert d_log.header.orientation == 6u8
+    assert d_log.header.uncomp_len == 68u64 // ceil(45 * 3 / 2)
+    assert d_log.rgb.len() == 45u64
+    for i in 0u64..45u64 {
+        let src = rgb[i]
+        let got = d_log.rgb[i]
+        assert std.f32.is_finite(got)
+        if src == 0.0f32 {
+            assert got == 0.0f32
+        } else {
+            let rel = std.f32.abs(got - src) / src
+            assert rel < 0.0025f32
+        }
+    }
+
+    // F16 exact round-trip against codec_io.f32_to_f16 / f16_to_f32.
+    let .Ok(b_f16) = encode_proxy(hdr.clone(), rgb.view_of(), ProxyEncodeOptions { codec: .F16, compress: true }) else {
+        assert false; return
+    }
+    let .Ok(d_f16) = decode_proxy(b_f16.view_of()) else { assert false; return }
+    assert d_f16.header.codec is .F16
+    for i in 0u64..45u64 {
+        let want = codec_io.f16_to_f32(codec_io.f32_to_f16(rgb[i]))
+        assert d_f16.rgb[i] == want
+        assert std.f32.is_finite(d_f16.rgb[i])
+    }
+
+    // NaN / Inf / f16 overflow guards.
+    let bad = rgb.clone()
+    bad[0u64] = std.f32.from_bits(0x7FC0_0001u32) // qNaN
+    bad[1u64] = std.f32.from_bits(0x7F80_0000u32) // +Inf
+    bad[2u64] = std.f32.from_bits(0xFF80_0000u32) // -Inf
+    assert encode_proxy(hdr.clone(), bad.view_of(), ProxyEncodeOptions { codec: .Log12, non_finite: .Reject }) is .Err(_)
+    assert encode_proxy(hdr.clone(), bad.view_of(), ProxyEncodeOptions { codec: .F16, non_finite: .Reject }) is .Err(_)
+    let .Ok(clamped_f16) = encode_proxy(hdr.clone(), bad.view_of(), ProxyEncodeOptions { codec: .F16, non_finite: .Clamp }) else {
+        assert false; return
+    }
+    let .Ok(dc) = decode_proxy(clamped_f16.view_of()) else { assert false; return }
+    assert dc.rgb[0u64] == 0.0f32
+    assert dc.rgb[1u64] == PROXY_F16_MAX_FINITE
+    assert dc.rgb[2u64] == 0.0f32
+
+    // Overflowing finite f32 rejected in F16 Reject mode.
+    let ov = rgb.clone()
+    ov[0u64] = 70000.0f32
+    assert encode_proxy(hdr.clone(), ov.view_of(), ProxyEncodeOptions { codec: .F16, non_finite: .Reject }) is .Err(_)
+
+    // Non-finite header matrix rejected.
+    let bad_hdr = hdr.clone()
+    bad_hdr.as_shot_neutral[0u64] = std.f32.from_bits(0x7FC0_0000u32)
+    assert encode_proxy(bad_hdr, rgb.view_of()) is .Err(_)
+
+    // Crafted uncompressed F16 containing raw 0x7E00 (qNaN) with valid SHA/CRC is rejected on decode!
+    let .Ok(raw_f16) = encode_proxy(
+        ProxyHeader { width: 1u32, height: 1u32 },
+        [0.0f32, 0.0f32, 0.0f32],
+        ProxyEncodeOptions { codec: .F16, compress: false },
+    ) else { assert false; return }
+    raw_f16[PROXY_HDR_BYTES] = 0x7Eu8 // high byte of sample 0 -> qNaN
+    let new_sha = cat_sha256_arr(raw_f16.view_of()[PROXY_HDR_BYTES..raw_f16.len()])
+    for i in 0u64..32u64 { raw_f16[92u64 + i] = new_sha[i] }
+    let new_crc = std.hash.crc32(raw_f16.view_of()[0u64..124u64])
+    {
+        let sl = raw_f16.slice_mut(0u64, 128u64)
+        std.bytes.store_u32_le_slice(mut sl, 124u64, new_crc)
+    }
+    assert decode_proxy(raw_f16.view_of()) is .Err(_)
+
+    // Tampered payload and tampered header rejected.
+    let t_pay = b_log.clone()
+    t_pay[PROXY_HDR_BYTES] = t_pay[PROXY_HDR_BYTES] ^ 0x01u8
+    assert decode_proxy(t_pay.view_of()) is .Err(_)
+    let t_hdr = b_log.clone()
+    t_hdr[8u64] = t_hdr[8u64] ^ 0x01u8
+    assert decode_proxy(t_hdr.view_of()) is .Err(_)
+
+    // ProxyStore + Catalog availability transitions (Online -> OnlineWithProxy -> ProxyOnly -> Offline).
+    provide { std.sys.MemFs } {
+        let .Ok(c) = Catalog.open_memory(cat_test_sip()) else { assert false; return }
+        let .Ok(rid) = c.add_root(RootRecord { name: "Photos" }) else { Catalog.close(move c); assert false; return }
+        let .Ok((fid_dir, _)) = c.ensure_folder_path(rid, "2026") else { Catalog.close(move c); assert false; return }
+        let .Ok(file_id) = c.add_file(FileRecord { folder_id: fid_dir, filename: "IMG_0001.DNG", ext: "dng", is_raw: true }) else {
+            Catalog.close(move c); assert false; return
+        }
+        let .Ok(pid) = c.add_photo(PhotoRecord { file_id, folder_id: fid_dir, is_raw: true, import_ms: 1i64 }) else {
+            Catalog.close(move c); assert false; return
+        }
+        let .Ok(a0) = c.photo_availability(pid) else { Catalog.close(move c); assert false; return }
+        assert a0 is .Online
+
+        let .Ok(st) = ProxyStore.open("/cat/proxies") else { Catalog.close(move c); assert false; return }
+        let .Ok(me) = store_offline_preview(mut c, mut st, pid, b_log.view_of(), 500i64) else {
+            Catalog.close(move c); assert false; return
+        }
+        assert me.availability is .OnlineWithProxy
+        assert c.set_file_offline(file_id, true) is .Ok(_)
+        assert st.set_original_offline(pid, true) is .Ok(_)
+        let .Ok(a1) = c.photo_availability(pid) else { Catalog.close(move c); assert false; return }
+        assert a1 is .ProxyOnly
+        assert a1.is_editable()
+
+        let .Ok(st2) = ProxyStore.open("/cat/proxies") else { Catalog.close(move c); assert false; return }
+        let .Ok(.Some(got)) = st2.get_decoded(pid) else { Catalog.close(move c); assert false; return }
+        assert got.header.width == 5u32
+        let .Ok(sum) = c.proxy_status_summary() else { Catalog.close(move c); assert false; return }
+        assert sum.proxy_only == 1u64
+
+        assert remove_offline_preview(mut c, mut st2, pid) is .Ok(_)
+        let .Ok(a2) = c.photo_availability(pid) else { Catalog.close(move c); assert false; return }
+        assert a2 is .Offline
+        assert !a2.is_editable()
+        Catalog.close(move c)
+    }
+
+    let .Ok((pw, ph)) = compute_proxy_dims(6000u32, 4000u32, 2560u32) else { assert false; return }
+    assert pw == 2560u32 && ph == 1707u32
+}

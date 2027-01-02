@@ -62,19 +62,19 @@ export function createImgWorkerCore(post) {
     }
   }
 
-  async function decodeBitmap(src, sx, sy, sw, sh, resizeOpts, premultiplyAlpha = "none", isBmp = false) {
+  async function decodeBitmap(src, sx, sy, sw, sh, resizeOpts, premultiplyAlpha = "none", isBmp = false, colorSpaceConversion = "none") {
     const call = (s, opts) => (sw > 0 && sh > 0
       ? (opts ? createImageBitmap(s, sx, sy, sw, sh, opts) : createImageBitmap(s, sx, sy, sw, sh))
       : (opts ? createImageBitmap(s, opts) : createImageBitmap(s)));
     // EXIF orientation is already baked into a cached full-res ImageBitmap, so omit imageOrientation when isBmp.
     const attempts = isBmp
       ? [
-          { premultiplyAlpha, colorSpaceConversion: "none", ...resizeOpts },
+          { premultiplyAlpha, colorSpaceConversion, ...resizeOpts },
           { premultiplyAlpha, ...resizeOpts },
           resizeOpts && Object.keys(resizeOpts).length ? resizeOpts : null,
         ]
       : [
-          { premultiplyAlpha, colorSpaceConversion: "none", imageOrientation: "from-image", ...resizeOpts },
+          { premultiplyAlpha, colorSpaceConversion, imageOrientation: "from-image", ...resizeOpts },
           { premultiplyAlpha, imageOrientation: "from-image", ...resizeOpts },
           { premultiplyAlpha, ...resizeOpts },
           resizeOpts && Object.keys(resizeOpts).length ? resizeOpts : null,
@@ -274,18 +274,18 @@ export function createImgWorkerCore(post) {
     }
   }
 
-  async function handleRgba(reqId, hash, maxDim) {
+  async function handleRgba(reqId, hash, maxDim, toSrgb = false) {
     let bmp = null;
     try {
       const blob = blobs.get(hash);
       if (!blob) throw new Error("missing");
       // Canvas2D stores premultiplied pixels and getImageData() unpremultiplies;
       // WebKit treats a premultiplyAlpha:"none" ImageBitmap as premultiplied in drawImage().
-      bmp = await decodeBitmap(blob, 0, 0, 0, 0, {}, "premultiply");
+      bmp = await decodeBitmap(blob, 0, 0, 0, 0, {}, "premultiply", false, toSrgb ? "default" : "none");
       const m = Math.max(bmp.width, bmp.height);
       const s = maxDim > 0 && m > maxDim ? maxDim / m : 1;
       const w = Math.max(1, Math.round(bmp.width * s)), h = Math.max(1, Math.round(bmp.height * s));
-      const ctx = new OffscreenCanvas(w, h).getContext("2d", { willReadFrequently: true });
+      const ctx = new OffscreenCanvas(w, h).getContext("2d", { willReadFrequently: true, colorSpace: "srgb" });
       if (!ctx) throw new Error("no 2d ctx");
       ctx.drawImage(bmp, 0, 0, w, h);
       bmp.close?.(); bmp = null;
@@ -319,7 +319,7 @@ export function createImgWorkerCore(post) {
         }
         break;
       }
-      case "rgba": void handleRgba(msg.reqId, msg.hash, msg.maxDim || 0); break;
+      case "rgba": void handleRgba(msg.reqId, msg.hash, msg.maxDim || 0, !!msg.toSrgb); break;
       case "drop":
         if (!msg.hash) return;
         bump(msg.hash); removeFull(msg.hash); blobs.delete(msg.hash);

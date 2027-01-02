@@ -1,0 +1,2534 @@
+/// Atomic batch edits, `DevDelta` synchronization (absolute and relative), and
+/// conflict-aware `batch_undo` backed by `batches` and `batch_items`.
+///
+/// Enforces section 1.5 (`C-m37`) default copy/sync exclusions: `crop`,
+/// `perspective` (geometry), `retouch_spots`, `red_eye`, and `masks` are ALL
+/// excluded unless explicitly opted in via `SyncScope` — including their
+/// corresponding enable bits inside `DP_SECTION_ENABLED`. When `masks` are
+/// explicitly synced across photos, semantic mask components are marked
+/// `needs_recompute = true` and local raster matte handles are cleared.
+///
+/// Every batch runs in a single `BEGIN IMMEDIATE` transaction and keeps
+/// `HotIndex` (and FTS5 for keyword/IPTC edits) strictly synchronized,
+/// rebuilding `HotIndex` on rollback so memory never drifts from SQLite.
+namespace catalog
+
+// ---------------------------------------------------------------------------
+// Constants & binary snapshot tags
+// ---------------------------------------------------------------------------
+
+/// Hard cap on unique photos in a single batch operation.
+pub const MAX_BATCH_PHOTOS: u64 = 100_000u64
+/// Hard cap on a decoded `batch_items` snapshot payload (32 MiB).
+pub const MAX_BATCH_ITEM_BYTES: u64 = 33_554_432u64
+/// Hard cap on keywords recorded per photo snapshot.
+pub const MAX_BATCH_KEYWORDS_PER_PHOTO: u64 = 16_384u64
+
+priv const BT_KIND_DEVELOP: str = "develop"
+priv const BT_KIND_FLAGS: str = "flags"
+priv const BT_KIND_KEYWORDS: str = "keywords"
+priv const BT_KIND_IPTC: str = "iptc"
+priv const BT_KIND_GPS: str = "gps"
+priv const BT_KIND_META_CLR: str = "meta_clr"
+priv const BT_KIND_CAPTURE: str = "capture"
+
+priv const BT_DEV_MAGIC: u32 = 0x5644_5442u32 // "BTDV"
+priv const BT_FLG_MAGIC: u32 = 0x4C46_5442u32 // "BTFL"
+priv const BT_KWD_MAGIC: u32 = 0x574B_5442u32 // "BTKW"
+priv const BT_IPT_MAGIC: u32 = 0x5049_5442u32 // "BTIP"
+priv const BT_GPS_MAGIC: u32 = 0x5047_5442u32 // "BTGP"
+priv const BT_MCL_MAGIC: u32 = 0x434D_5442u32 // "BTMC"
+priv const BT_CAP_MAGIC: u32 = 0x5043_5442u32 // "BTCP"
+priv const BT_SNAP_VER: u16 = 1u16
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Controls which `DevelopSettings` groups participate in batch sync.
+/// All five image-specific groups default to `false` (section 1.5 / `C-m37`).
+@derive(Eq, Show)
+pub struct SyncScope {
+    pub include_crop: bool = false
+    pub include_perspective: bool = false
+    pub include_retouch_spots: bool = false
+    pub include_red_eye: bool = false
+    pub include_masks: bool = false
+    /// Optional explicit allowlist of `DevParam` IDs. When empty, all
+    /// non-excluded params are eligible. Exclusion flags above still apply.
+    pub allow_params: Vec<doc.DevParam> = []
+}
+
+/// Default sync scope with all five `C-m37` exclusions enforced.
+pub fn SyncScope.default() -> SyncScope {
+    SyncScope {}
+}
+
+/// Opt-in scope enabling all five normally excluded groups.
+pub fn SyncScope.include_all() -> SyncScope {
+    SyncScope {
+        include_crop: true,
+        include_perspective: true,
+        include_retouch_spots: true,
+        include_red_eye: true,
+        include_masks: true,
+    }
+}
+
+/// Returns `true` when `p` is allowed under `scope`.
+pub fn SyncScope.allows_param(scope: SyncScope, p: doc.DevParam) -> bool {
+    let id = p.id
+    if id >= 160u16 && id <= 170u16 {
+        if !scope.include_perspective { return false }
+    } else if id >= 171u16 && id <= 175u16 {
+        if !scope.include_crop { return false }
+    } else if id >= 176u16 && id <= 179u16 {
+        if !(scope.include_crop && scope.include_perspective) { return false }
+    } else if id == 240u16 {
+        if !scope.include_retouch_spots { return false }
+    } else if id == 241u16 {
+        if !scope.include_red_eye { return false }
+    } else if id == 242u16 {
+        if !scope.include_masks { return false }
+    } else if id >= 243u16 && id <= 249u16 {
+        return false
+    }
+    if !scope.allow_params.is_empty() {
+        let hit = for i in 0u64..scope.allow_params.len() {
+            if scope.allow_params[i].id == id { break true }
+        } else { false }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Returns the `section_enabled` bitmask of bits that `scope` is permitted to overwrite.
+pub fn SyncScope.allowed_section_mask(scope: SyncScope) -> u16 {
+    let mask: u16 = doc.DEV_SECTIONS_ALL
+    if !scope.include_perspective {
+        mask = mask & (doc.DEV_SECTIONS_ALL ^ doc.DevSection.Geometry.bit())
+    }
+    if !scope.include_retouch_spots {
+        mask = mask & (doc.DEV_SECTIONS_ALL ^ doc.DEV_SEC_BIT_RETOUCH)
+    }
+    if !scope.include_red_eye {
+        mask = mask & (doc.DEV_SECTIONS_ALL ^ doc.DEV_SEC_BIT_RED_EYE)
+    }
+    if !scope.include_masks {
+        mask = mask & (doc.DEV_SECTIONS_ALL ^ doc.DEV_SEC_BIT_MASKS)
+    }
+    mask
+}
+
+/// How numeric `DevDelta` values combine with each target photo.
+@derive(Copy, Eq, Show)
+pub enum SyncMode {
+    /// Set each parameter toward the delta's target value (scaled by `amount_pct`).
+    Absolute
+    /// Add each numeric parameter offset `delta * (amount_pct / 100)` to the
+    /// target photo's current value, clamped to `ParamSpec` bounds.
+    Relative
+}
+
+/// Options for batch `DevDelta` / `DevelopSettings` synchronization.
+@derive(Eq, Show)
+pub struct BatchSyncOptions {
+    pub mode: SyncMode = .Absolute
+    pub scope: SyncScope = SyncScope {}
+    /// Blend/scale amount in `0..=200` (default `100`).
+    pub amount_pct: f64 = 100.0
+    /// In `Relative` mode, also apply non-numeric entries (bool/enum/str/curve).
+    pub apply_non_numeric_in_relative: bool = false
+    pub label: str = "Sync settings"
+    pub now_ms: i64 = 0i64
+    pub record_history: bool = true
+    pub skip_locked: bool = true
+    pub skip_missing: bool = false
+    pub mark_sidecars_dirty: bool = true
+    pub batch_uuid: str = ""
+    /// Optional source image kind when applying a standalone `DevDelta` (e.g.
+    /// live auto-sync) so white balance is skipped across RAW and rendered.
+    pub src_is_raw: Option<bool> = .None
+    /// Optional per-photo RAW as-shot `(photo_id, cct_k, tint)` used as the
+    /// starting point for relative white-balance edits on `AsShot` targets.
+    pub as_shot_wb: Vec<(i64, f32, f32)> = []
+    /// Optional source RAW as-shot `(cct_k, tint)` for relative source sync.
+    pub src_as_shot_wb: Option<(f32, f32)> = .None
+}
+
+/// Options for batch flag, keyword, and metadata edits.
+@derive(Eq, Show)
+pub struct BatchEditOptions {
+    pub label: str = "Batch edit"
+    pub now_ms: i64 = 0i64
+    pub skip_locked: bool = true
+    pub skip_missing: bool = false
+    pub mark_sidecars_dirty: bool = true
+    pub batch_uuid: str = ""
+}
+
+/// Partial update for photo review flags, rating, label, orientation, and lock.
+@derive(Eq, Show)
+pub struct PhotoFlagPatch {
+    pub rating: Option<u8> = .None
+    pub flag: Option<ReviewFlag> = .None
+    pub color_label: Option<ColorLabel> = .None
+    pub color_label_text: str = ""
+    pub orientation: Option<u8> = .None
+    pub edit_lock: Option<bool> = .None
+}
+
+/// Partial update for `PhotoIptc` fields (`None` leaves the field unchanged).
+@derive(Eq, Show)
+pub struct IptcPatch {
+    pub title: Option<str> = .None
+    pub caption: Option<str> = .None
+    pub headline: Option<str> = .None
+    pub creator: Option<str> = .None
+    pub creator_title: Option<str> = .None
+    pub copyright: Option<str> = .None
+    pub copyright_state: Option<i64> = .None
+    pub credit: Option<str> = .None
+    pub source: Option<str> = .None
+    pub job_id: Option<str> = .None
+    pub city: Option<str> = .None
+    pub sublocation: Option<str> = .None
+    pub state: Option<str> = .None
+    pub country: Option<str> = .None
+    pub country_code: Option<str> = .None
+    pub alt_text: Option<str> = .None
+    pub ext_desc: Option<str> = .None
+}
+
+/// Partial update for `photo_exif` GPS coordinates.
+@derive(Eq, Show)
+pub struct GpsPatch {
+    pub clear: bool = false
+    pub lat: Option<f64> = .None
+    pub lon: Option<f64> = .None
+    pub alt: Option<f64> = .None
+}
+
+/// Combined atomic metadata update applied by `batch_edit_photo_meta`.
+@derive(Eq, Show)
+pub struct PhotoMetaPatch {
+    pub iptc: IptcPatch = IptcPatch {}
+    pub gps: Option<GpsPatch> = .None
+    pub replace_keywords: Option<Vec<i64>> = .None
+    pub flags: PhotoFlagPatch = PhotoFlagPatch {}
+    pub capture_time: Option<(i64, i32)> = .None
+    pub time_shift_min: i64 = 0i64
+}
+
+/// Summary returned by a completed batch operation.
+@derive(Eq, Show)
+pub struct BatchResult {
+    pub batch_id: i64 = 0i64
+    pub op_kind: str = ""
+    pub updated_count: u64 = 0u64
+    pub unchanged_count: u64 = 0u64
+    pub excluded_params: u32 = 0u32
+    pub skipped_locked: Vec<i64> = []
+    pub skipped_missing: Vec<i64> = []
+    pub dirty_sidecar_files: u64 = 0u64
+}
+
+/// Conflict-handling policy for `batch_undo`.
+@derive(Copy, Eq, Show)
+pub enum UndoConflictPolicy {
+    /// Fail closed and roll back the entire undo if any item diverged.
+    Abort
+    /// Restore non-conflicting items and leave diverged/missing/locked items alone.
+    SkipConflicting
+    /// Overwrite diverged items back to their recorded `before_payload`.
+    Force
+}
+
+/// Options for `batch_undo` (`<= 32 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BatchUndoOptions {
+    pub conflict: UndoConflictPolicy = .Abort
+    pub now_ms: i64 = 0i64
+    pub record_history: bool = true
+    pub mark_sidecars_dirty: bool = true
+}
+
+/// Outcome of `batch_undo` (or read-only `batch_undo_preview`).
+@derive(Eq, Show)
+pub struct BatchUndoResult {
+    pub batch_id: i64 = 0i64
+    pub restored_count: u64 = 0u64
+    pub conflicts: Vec<i64> = []
+    pub skipped_missing: Vec<i64> = []
+    pub skipped_locked: Vec<i64> = []
+    pub partial: bool = false
+    pub marked_undone: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Pure `DevDelta` filtering & relative/absolute application
+// ---------------------------------------------------------------------------
+
+/// Filters `delta` according to `scope`, returning `(filtered, stripped_count)`.
+pub fn filter_dev_delta(delta: doc.DevDelta, scope: SyncScope) -> (doc.DevDelta, u32) {
+    let out = doc.DevDelta.new()
+    let stripped: u32 = 0u32
+    for i in 0u64..delta.entries.len() {
+        let e = delta.entries[i]
+        if scope.allows_param(e.param) {
+            out.set(e.param, e.value.clone())
+        } else {
+            stripped += 1u32
+        }
+    }
+    (move out, stripped)
+}
+
+/// Computes a sparse numeric-offset `DevDelta` (`after - before`) for `SyncMode.Relative`.
+pub fn compute_relative_delta(
+    before: doc.DevelopSettings,
+    after: doc.DevelopSettings,
+    scope: SyncScope = SyncScope {},
+) -> doc.DevDelta {
+    let out = doc.DevDelta.new()
+    for id in 0u32..230u32 {
+        let p = doc.DevParam.of(id.to_u16())
+        if !scope.allows_param(p) { continue }
+        if before.get_num(p) is .Some(bv) && after.get_num(p) is .Some(av) {
+            if std.f64.is_finite(bv) && std.f64.is_finite(av) && av != bv {
+                let diff = av - bv
+                if std.f64.is_finite(diff) {
+                    out.set_num(p, diff)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn bt_clamp_param_num(specs: [doc.ParamSpec], p: doc.DevParam, val: f64) -> f64 {
+    for i in 0u64..specs.len() {
+        if specs[i].id == p {
+            return geom.clamp_f64(val, specs[i].min, specs[i].max)
+        }
+    }
+    val
+}
+
+priv fn bt_filtered_has_nonzero_wb(d: doc.DevDelta) -> bool {
+    for i in 0u64..d.entries.len() {
+        let p = d.entries[i].param
+        if p == doc.DP_TEMP || p == doc.DP_TINT {
+            if d.entries[i].value is .Num(v) && std.f64.is_finite(v) && v != 0.0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn bt_delta_has_nonzero_wb(d: doc.DevDelta, scope: SyncScope) -> bool {
+    for i in 0u64..d.entries.len() {
+        let p = d.entries[i].param
+        if (p == doc.DP_TEMP || p == doc.DP_TINT) && scope.allows_param(p) {
+            if d.entries[i].value is .Num(v) && std.f64.is_finite(v) && v != 0.0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn bt_lookup_as_shot_wb(list: [(i64, f32, f32)], pid: i64) -> Option<(f32, f32)> {
+    for i in 0u64..list.len() {
+        if list[i].0 == pid { return .Some((list[i].1, list[i].2)) }
+    }
+    .None
+}
+
+/// Applies an already-filtered `delta` to `dst` in `Absolute` or `Relative` mode,
+/// preserving `section_enabled` bits for excluded `C-m37` groups.
+pub fn apply_scoped_delta(
+    delta: doc.DevDelta,
+    mut dst: doc.DevelopSettings,
+    mode: SyncMode,
+    scope: SyncScope,
+    amount_pct: f64 = 100.0,
+    apply_non_numeric_in_relative: bool = false,
+    as_shot_wb: Option<(f32, f32)> = .None,
+) -> Result<u32, CatError> {
+    if !std.f64.is_finite(amount_pct) {
+        return .Err(cat_err(.InvalidInput, "amount_pct must be finite"))
+    }
+    let amt = geom.clamp_f64(amount_pct, 0.0, 200.0)
+    let (filtered, stripped) = filter_dev_delta(delta, scope)
+    let prev_sec = dst.section_enabled
+    let allow_sec = scope.allowed_section_mask()
+
+    match mode {
+        .Absolute => {
+            stripped += filtered.strip_incompatible_wb(dst.is_raw)
+            filtered.apply(mut dst, amt)
+        },
+        .Relative => {
+            let t = amt / 100.0
+            let specs = doc.param_specs_for(dst.is_raw)
+            let non_num = doc.DevDelta.new()
+            let seeded_wb = false
+            let orig_temp = dst.temp
+            let orig_tint = dst.tint
+            if dst.is_raw && dst.wb_preset is .AsShot && t > 0.0 {
+                if as_shot_wb is .Some((tk, ti)) && bt_filtered_has_nonzero_wb(filtered) {
+                    if std.f32.is_finite(tk) && tk >= 2000.0f32 && tk <= 50000.0f32 && std.f32.is_finite(ti) {
+                        dst.temp = tk
+                        dst.tint = geom.clamp_f32(ti, -150.0f32, 150.0f32)
+                        seeded_wb = true
+                    }
+                }
+            }
+            let wb_changed = false
+            for i in 0u64..filtered.entries.len() {
+                let p = filtered.entries[i].param
+                match filtered.entries[i].value {
+                    .Num(offset) => {
+                        if !std.f64.is_finite(offset) { continue }
+                        let .Some(cur) = dst.get_num(p) else { continue }
+                        let next = cur + offset * t
+                        if !std.f64.is_finite(next) { continue }
+                        let clamped = bt_clamp_param_num(specs.view_of(), p, next)
+                        let _ = dst.set_num(p, clamped)
+                        if (p == doc.DP_TEMP || p == doc.DP_TINT) && clamped.to_f32() != cur.to_f32() {
+                            wb_changed = true
+                        }
+                    },
+                    _ => {
+                        if apply_non_numeric_in_relative {
+                            non_num.set(p, filtered.entries[i].value.clone())
+                        }
+                    },
+                }
+            }
+            if apply_non_numeric_in_relative && !non_num.is_empty() {
+                non_num.apply(mut dst, amt)
+            }
+            if wb_changed && dst.is_raw {
+                dst.wb_preset = .Custom
+            } else if seeded_wb && !wb_changed {
+                dst.temp = orig_temp
+                dst.tint = orig_tint
+            }
+        },
+    }
+
+    // Preserve target's section_enabled bits for any excluded group.
+    let keep_mask = doc.DEV_SECTIONS_ALL ^ allow_sec
+    dst.section_enabled = (dst.section_enabled & allow_sec) | (prev_sec & keep_mask)
+    .Ok(stripped)
+}
+
+priv fn bt_copy_opted_in_lists(src: doc.DevelopSettings, mut dst: doc.DevelopSettings, scope: SyncScope) {
+    if scope.include_perspective && src.stored_homography is .None {
+        dst.stored_homography = .None
+    }
+    if scope.include_retouch_spots {
+        let spots = src.retouch_spots.clone()
+        for i in 0u64..spots.len() {
+            if spots[i].auto_source {
+                spots[i].needs_recompute = true
+            }
+        }
+        dst.retouch_spots = move spots
+    }
+    if scope.include_red_eye {
+        dst.red_eye = src.red_eye.clone()
+    }
+    if scope.include_masks {
+        let masks = src.masks.clone()
+        for mi in 0u64..masks.len() {
+            for ci in 0u64..masks[mi].components.len() {
+                if masks[mi].components[ci].src is .Semantic { kind, name, sub_category, mask_instance, gesture, .. } {
+                    masks[mi].components[ci].src = .Semantic {
+                        kind, name: name.clone(), mask_asset: "",
+                        sub_category, mask_instance: mask_instance.clone(), gesture: gesture.clone(),
+                    }
+                    masks[mi].components[ci].needs_recompute = true
+                }
+                masks[mi].components[ci].surface_id = 0u64
+                masks[mi].components[ci].tile_hashes = []
+            }
+        }
+        dst.masks = move masks
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic binary snapshot codecs for `batch_items`
+// ---------------------------------------------------------------------------
+
+priv fn bt_push_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    cat_push_u32_le(mut out, b.len().to_u32())
+    if !b.is_empty() { out.push_bytes(b) }
+}
+
+priv fn bt_read_str(raw: [u8], pos: u64, max_len: u64) -> Result<(str, u64), CatError> {
+    if raw.len() - pos < 4u64 {
+        return .Err(cat_err(.Corrupt, "batch snapshot string length truncated"))
+    }
+    let len = std.bytes.load_u32_le(raw, pos).to_u64()
+    let start = pos + 4u64
+    if len > max_len || len > raw.len() - start {
+        return .Err(cat_err(.Corrupt, "batch snapshot string out of bounds"))
+    }
+    let .Ok(s) = (try std.text.from_utf8_slice(raw[start..start + len])) else {
+        return .Err(cat_err(.Corrupt, "batch snapshot string is not UTF-8"))
+    }
+    .Ok((s.clone(), start + len))
+}
+
+priv fn bt_encode_dev_snap(dr: DevelopRecord) -> Result<Vec<u8>, CatError> {
+    let js = doc.encode_develop_settings(dr.settings)
+    let jb: [u8] = js
+    if jb.len() > MAX_DEVELOP_JSON_BYTES {
+        return .Err(cat_err(.LimitExceeded, "batch develop snapshot exceeds limit"))
+    }
+    let jcomp = compress_payload(jb)
+    let has_ex = dr.xmp_extras is .Some(_)
+    let ecomp: Vec<u8> = match dr.xmp_extras {
+        .Some(raw) => {
+            if raw.len() > MAX_XMP_EXTRAS_BYTES {
+                return .Err(cat_err(.LimitExceeded, "batch xmp_extras exceeds limit"))
+            }
+            compress_payload(raw.view_of())
+        },
+        .None => [],
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64 + jcomp.len() + ecomp.len())
+    cat_push_u32_le(mut out, BT_DEV_MAGIC)
+    cat_push_u16_le(mut out, BT_SNAP_VER)
+    cat_push_u16_le(mut out, if has_ex { 1u16 } else { 0u16 })
+    cat_push_i64_le(mut out, dr.process_ver)
+    cat_push_u32_le(mut out, jcomp.len().to_u32())
+    cat_push_u32_le(mut out, ecomp.len().to_u32())
+    out.push_bytes(jcomp.view_of())
+    if !ecomp.is_empty() { out.push_bytes(ecomp.view_of()) }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn bt_decode_dev_snap(raw: [u8]) -> Result<(doc.DevelopSettings, Option<Vec<u8>>, i64), CatError> {
+    if raw.len() < 24u64 || raw.len() > MAX_BATCH_ITEM_BYTES {
+        return .Err(cat_err(.Corrupt, "invalid batch develop snapshot size"))
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != BT_DEV_MAGIC || std.bytes.load_u16_le(raw, 4u64) != BT_SNAP_VER {
+        return .Err(cat_err(.Corrupt, "invalid batch develop snapshot header"))
+    }
+    let flags = std.bytes.load_u16_le(raw, 6u64)
+    if flags > 1u16 {
+        return .Err(cat_err(.Unsupported, "unsupported batch develop snapshot flags"))
+    }
+    let pver = cat_load_i64_le(raw, 8u64)
+    let jlen = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let elen = std.bytes.load_u32_le(raw, 20u64).to_u64()
+    let need = cat_add_u64(24u64, cat_add_u64(jlen, elen, "dev snap")?, "dev snap")?
+    if need != raw.len() {
+        return .Err(cat_err(.Corrupt, "batch develop snapshot length mismatch"))
+    }
+    let jraw = decompress_payload(raw[24u64..24u64 + jlen], MAX_DEVELOP_JSON_BYTES)?
+    let .Ok(js) = (try std.text.from_utf8_slice(jraw.view_of())) else {
+        return .Err(cat_err(.Corrupt, "batch develop JSON is not UTF-8"))
+    }
+    let settings = match doc.decode_develop_settings(js) {
+        .Ok(s) => s,
+        .Err(m) => return .Err(cat_err(.Corrupt, "batch develop decode: ${m}")),
+    }
+    let extras: Option<Vec<u8>> = if flags == 1u16 {
+        .Some(decompress_payload(raw[24u64 + jlen..need], MAX_XMP_EXTRAS_BYTES)?)
+    } else {
+        .None
+    }
+    .Ok((move settings, move extras, pver))
+}
+
+@derive(Eq, Show)
+priv struct BtFlagState {
+    rating: u8
+    flag: ReviewFlag
+    color_label: ColorLabel
+    color_label_text: str
+    orientation: u8
+    edit_lock: bool
+}
+
+priv fn bt_flag_state_of(p: PhotoRecord) -> BtFlagState {
+    BtFlagState {
+        rating: p.rating,
+        flag: p.flag,
+        color_label: p.color_label,
+        color_label_text: if p.color_label is .Custom { p.color_label_text.clone() } else { "" },
+        orientation: p.orientation,
+        edit_lock: p.edit_lock,
+    }
+}
+
+priv fn bt_encode_flags(st: BtFlagState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + st.color_label_text.len())
+    cat_push_u32_le(mut out, BT_FLG_MAGIC)
+    cat_push_u16_le(mut out, BT_SNAP_VER)
+    cat_push_u8(mut out, st.rating)
+    cat_push_u8(mut out, st.flag.to_code().to_u8())
+    cat_push_u8(mut out, st.color_label.to_u32().to_u8())
+    cat_push_u8(mut out, st.orientation)
+    cat_push_u8(mut out, if st.edit_lock { 1u8 } else { 0u8 })
+    cat_push_u8(mut out, 0u8)
+    bt_push_str(mut out, st.color_label_text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bt_decode_flags(raw: [u8]) -> Result<BtFlagState, CatError> {
+    if raw.len() < 16u64 || raw.len() > 65_536u64 {
+        return .Err(cat_err(.Corrupt, "invalid batch flags snapshot size"))
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != BT_FLG_MAGIC || std.bytes.load_u16_le(raw, 4u64) != BT_SNAP_VER {
+        return .Err(cat_err(.Corrupt, "invalid batch flags snapshot header"))
+    }
+    let rating = raw[6u64]
+    let fcode = raw[7u64]
+    let ccode = raw[8u64]
+    let orient = raw[9u64]
+    let locked = raw[10u64] != 0u8
+    if rating > 5u8 || fcode > 2u8 || ccode > 6u8 || orient < 1u8 || orient > 8u8 {
+        return .Err(cat_err(.Corrupt, "batch flags snapshot field out of range"))
+    }
+    let (txt, end) = bt_read_str(raw, 12u64, 1024u64)?
+    if end != raw.len() {
+        return .Err(cat_err(.Corrupt, "batch flags snapshot has trailing bytes"))
+    }
+    .Ok(BtFlagState {
+        rating,
+        flag: ReviewFlag.from_code(fcode.to_u32()),
+        color_label: ColorLabel.from_i64(ccode.to_i64()),
+        color_label_text: move txt,
+        orientation: orient,
+        edit_lock: locked,
+    })
+}
+
+priv fn bt_sort_i64(mut v: Vec<i64>) {
+    let n = v.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let cur = v[i]
+            let j = i
+            while j >= gap && v[j - gap] > cur {
+                v[j] = v[j - gap]
+                j -= gap
+            }
+            v[j] = cur
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+priv fn bt_encode_keywords(ids_in: [i64]) -> Result<Vec<u8>, CatError> {
+    if ids_in.len() > MAX_BATCH_KEYWORDS_PER_PHOTO {
+        return .Err(cat_err(.LimitExceeded, "too many keywords on photo for batch snapshot"))
+    }
+    let ids: Vec<i64> = Vec.with_capacity(ids_in.len())
+    for i in 0u64..ids_in.len() { ids.push(ids_in[i]) }
+    bt_sort_i64(mut ids)
+    let out = std.bytes.Bytes.with_capacity(12u64 + ids.len() * 8u64)
+    cat_push_u32_le(mut out, BT_KWD_MAGIC)
+    cat_push_u16_le(mut out, BT_SNAP_VER)
+    cat_push_u16_le(mut out, 0u16)
+    cat_push_u32_le(mut out, ids.len().to_u32())
+    for i in 0u64..ids.len() { cat_push_i64_le(mut out, ids[i]) }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn bt_decode_keywords(raw: [u8]) -> Result<Vec<i64>, CatError> {
+    if raw.len() < 12u64 || raw.len() > MAX_BATCH_ITEM_BYTES {
+        return .Err(cat_err(.Corrupt, "invalid batch keywords snapshot size"))
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != BT_KWD_MAGIC || std.bytes.load_u16_le(raw, 4u64) != BT_SNAP_VER {
+        return .Err(cat_err(.Corrupt, "invalid batch keywords snapshot header"))
+    }
+    let cnt = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    if cnt > MAX_BATCH_KEYWORDS_PER_PHOTO || 12u64 + cnt * 8u64 != raw.len() {
+        return .Err(cat_err(.Corrupt, "batch keywords snapshot length mismatch"))
+    }
+    let out: Vec<i64> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        out.push(cat_load_i64_le(raw, 12u64 + i * 8u64))
+    }
+    .Ok(move out)
+}
+
+priv fn bt_encode_iptc(ip: PhotoIptc) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    cat_push_u32_le(mut out, BT_IPT_MAGIC)
+    cat_push_u16_le(mut out, BT_SNAP_VER)
+    cat_push_u16_le(mut out, 0u16)
+    cat_push_i64_le(mut out, ip.copyright_state)
+    bt_push_str(mut out, ip.title)
+    bt_push_str(mut out, ip.caption)
+    bt_push_str(mut out, ip.headline)
+    bt_push_str(mut out, ip.creator)
+    bt_push_str(mut out, ip.creator_title)
+    bt_push_str(mut out, ip.copyright)
+    bt_push_str(mut out, ip.credit)
+    bt_push_str(mut out, ip.source)
+    bt_push_str(mut out, ip.job_id)
+    bt_push_str(mut out, ip.city)
+    bt_push_str(mut out, ip.sublocation)
+    bt_push_str(mut out, ip.state)
+    bt_push_str(mut out, ip.country)
+    bt_push_str(mut out, ip.country_code)
+    bt_push_str(mut out, ip.alt_text)
+    bt_push_str(mut out, ip.ext_desc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bt_decode_iptc(photo_id: i64, raw: [u8]) -> Result<PhotoIptc, CatError> {
+    if raw.len() < 16u64 || raw.len() > MAX_BATCH_ITEM_BYTES {
+        return .Err(cat_err(.Corrupt, "invalid batch IPTC snapshot size"))
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != BT_IPT_MAGIC || std.bytes.load_u16_le(raw, 4u64) != BT_SNAP_VER {
+        return .Err(cat_err(.Corrupt, "invalid batch IPTC snapshot header"))
+    }
+    let cs = cat_load_i64_le(raw, 8u64)
+    let pos: u64 = 16u64
+    let cap: u64 = 1_048_576u64
+    let fields: Vec<str> = Vec.with_capacity(16u64)
+    for _ in 0u64..16u64 {
+        let (s, next) = bt_read_str(raw, pos, cap)?
+        fields.push(move s)
+        pos = next
+    }
+    if pos != raw.len() {
+        return .Err(cat_err(.Corrupt, "batch IPTC snapshot has trailing bytes"))
+    }
+    .Ok(PhotoIptc {
+        photo_id,
+        title: fields[0u64].clone(),
+        caption: fields[1u64].clone(),
+        headline: fields[2u64].clone(),
+        creator: fields[3u64].clone(),
+        creator_title: fields[4u64].clone(),
+        copyright: fields[5u64].clone(),
+        copyright_state: cs,
+        credit: fields[6u64].clone(),
+        source: fields[7u64].clone(),
+        job_id: fields[8u64].clone(),
+        city: fields[9u64].clone(),
+        sublocation: fields[10u64].clone(),
+        state: fields[11u64].clone(),
+        country: fields[12u64].clone(),
+        country_code: fields[13u64].clone(),
+        alt_text: fields[14u64].clone(),
+        ext_desc: fields[15u64].clone(),
+    })
+}
+
+@derive(Eq, Show)
+priv struct BtGpsState {
+    had_row: bool = false
+    has_gps: bool = false
+    lat: Option<f64> = .None
+    lon: Option<f64> = .None
+    alt: Option<f64> = .None
+    dir: Option<f64> = .None
+}
+
+priv fn bt_gps_state_of(mut c: Catalog, ph: PhotoRecord) -> Result<(BtGpsState, Option<PhotoExif>), CatError> needs { std.sys.Fs } {
+    let ex_o = c.get_exif(ph.id, RedactionPolicy.allow_all())?
+    let st = match ex_o {
+        .Some(ex) => BtGpsState {
+            had_row: true,
+            has_gps: ph.has_gps,
+            lat: ex.gps_lat,
+            lon: ex.gps_lon,
+            alt: ex.gps_alt_m,
+            dir: ex.gps_dir,
+        },
+        .None => BtGpsState { had_row: false, has_gps: ph.has_gps },
+    }
+    .Ok((st, ex_o))
+}
+
+priv fn bt_encode_gps(st: BtGpsState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    cat_push_u32_le(mut out, BT_GPS_MAGIC)
+    cat_push_u16_le(mut out, BT_SNAP_VER)
+    let bits: u8 = (if st.had_row { 1u8 } else { 0u8 })
+        | (if st.has_gps { 2u8 } else { 0u8 })
+        | (if st.lat is .Some(_) { 4u8 } else { 0u8 })
+        | (if st.lon is .Some(_) { 8u8 } else { 0u8 })
+        | (if st.alt is .Some(_) { 16u8 } else { 0u8 })
+        | (if st.dir is .Some(_) { 32u8 } else { 0u8 })
+    cat_push_u8(mut out, bits)
+    cat_push_u8(mut out, 0u8)
+    cat_push_u64_le(mut out, match st.lat { .Some(v) => v.to_bits(), .None => 0u64 })
+    cat_push_u64_le(mut out, match st.lon { .Some(v) => v.to_bits(), .None => 0u64 })
+    cat_push_u64_le(mut out, match st.alt { .Some(v) => v.to_bits(), .None => 0u64 })
+    cat_push_u64_le(mut out, match st.dir { .Some(v) => v.to_bits(), .None => 0u64 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bt_decode_gps_opt(raw: [u8], at: u64, present: bool) -> Result<Option<f64>, CatError> {
+    if !present { return .Ok(.None) }
+    let v = std.f64.from_bits(std.bytes.load_u64_le(raw, at))
+    if !std.f64.is_finite(v) { return .Err(cat_err(.Corrupt, "non-finite GPS coordinate in batch snapshot")) }
+    .Ok(.Some(v))
+}
+
+priv fn bt_decode_gps(raw: [u8]) -> Result<BtGpsState, CatError> {
+    if raw.len() != 40u64 { return .Err(cat_err(.Corrupt, "invalid batch GPS snapshot size")) }
+    if std.bytes.load_u32_le(raw, 0u64) != BT_GPS_MAGIC || std.bytes.load_u16_le(raw, 4u64) != BT_SNAP_VER {
+        return .Err(cat_err(.Corrupt, "invalid batch GPS snapshot header"))
+    }
+    let bits = raw[6u64]
+    .Ok(BtGpsState {
+        had_row: (bits & 1u8) != 0u8,
+        has_gps: (bits & 2u8) != 0u8,
+        lat: bt_decode_gps_opt(raw, 8u64, (bits & 4u8) != 0u8)?,
+        lon: bt_decode_gps_opt(raw, 16u64, (bits & 8u8) != 0u8)?,
+        alt: bt_decode_gps_opt(raw, 24u64, (bits & 16u8) != 0u8)?,
+        dir: bt_decode_gps_opt(raw, 32u64, (bits & 32u8) != 0u8)?,
+    })
+}
+
+priv fn bt_exif_has_non_gps(ex: PhotoExif) -> bool {
+    ex.exposure_s is .Some(_) || ex.f_number is .Some(_) || ex.focal_mm is .Some(_)
+        || ex.focal_35_mm is .Some(_) || ex.exp_bias is .Some(_) || ex.flash is .Some(_)
+        || ex.metering is .Some(_) || ex.program is .Some(_) || !ex.body_serial.is_empty()
+        || !ex.lens_serial.is_empty() || ex.focus_dist_m is .Some(_)
+        || ex.shutter_count is .Some(_) || !ex.makernote_json.is_empty()
+}
+
+priv fn bt_set_has_gps_flag(mut c: Catalog, photo_id: i64, has_gps: bool) -> Result<(), CatError> needs { std.sys.Fs } {
+    let gp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.bool(has_gps), .Int(photo_id)]
+    let _ = db_exec_params(mut c.db, "UPDATE photos SET has_gps = ? WHERE id = ?", gp.view_of(), "set has_gps")?
+    c.hot.patch_gps(photo_id, has_gps)
+    .Ok(())
+}
+
+priv fn bt_encode_meta_clr(mask: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    cat_push_u32_le(mut out, BT_MCL_MAGIC)
+    cat_push_u16_le(mut out, BT_SNAP_VER)
+    cat_push_u16_le(mut out, 0u16)
+    cat_push_u32_le(mut out, mask)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bt_decode_meta_clr(raw: [u8]) -> Result<u32, CatError> {
+    if raw.len() != 12u64 { return .Err(cat_err(.Corrupt, "invalid batch meta_clr snapshot size")) }
+    if std.bytes.load_u32_le(raw, 0u64) != BT_MCL_MAGIC || std.bytes.load_u16_le(raw, 4u64) != BT_SNAP_VER {
+        return .Err(cat_err(.Corrupt, "invalid batch meta_clr snapshot header"))
+    }
+    .Ok(std.bytes.load_u32_le(raw, 8u64))
+}
+
+priv fn bt_encode_capture(ms: i64, tz_s: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    cat_push_u32_le(mut out, BT_CAP_MAGIC)
+    cat_push_u16_le(mut out, BT_SNAP_VER)
+    cat_push_u16_le(mut out, 0u16)
+    cat_push_i64_le(mut out, ms)
+    cat_push_i64_le(mut out, tz_s.to_i64())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bt_decode_capture(raw: [u8]) -> Result<(i64, i32), CatError> {
+    if raw.len() != 24u64 { return .Err(cat_err(.Corrupt, "invalid batch capture snapshot size")) }
+    if std.bytes.load_u32_le(raw, 0u64) != BT_CAP_MAGIC || std.bytes.load_u16_le(raw, 4u64) != BT_SNAP_VER {
+        return .Err(cat_err(.Corrupt, "invalid batch capture snapshot header"))
+    }
+    let ms = cat_load_i64_le(raw, 8u64)
+    let tz = cat_load_i64_le(raw, 16u64)
+    if tz < -86_400i64 || tz > 86_400i64 {
+        return .Err(cat_err(.Corrupt, "batch capture tz_s out of range"))
+    }
+    .Ok((ms, tz.to_i32()))
+}
+
+priv fn bt_record_meta_clr(
+    mut c: Catalog,
+    batch_id: i64,
+    mut seq: i64,
+    pid: i64,
+    before_clr: u32,
+    after_clr: u32,
+) -> Result<bool, CatError> needs { std.sys.Fs } {
+    if before_clr == after_clr { return .Ok(false) }
+    c.set_meta_cleared(pid, after_clr)?
+    let bp = bt_encode_meta_clr(before_clr)
+    let ap = bt_encode_meta_clr(after_clr)
+    let bd = sha256_hex(bp.view_of())
+    let ad = sha256_hex(ap.view_of())
+    let _ = c.add_batch_item(BatchItemRecord {
+        batch_id,
+        seq,
+        photo_id: pid,
+        target_kind: BT_KIND_META_CLR,
+        before_payload: .Some(move bp),
+        after_payload: .Some(move ap),
+        before_digest: move bd,
+        after_digest: move ad,
+    })?
+    seq += 1i64
+    .Ok(true)
+}
+
+priv fn bt_set_clr_bit(mask: u32, bit: u32, cleared: bool) -> u32 {
+    if cleared { mask | bit } else { mask & (0xFFFF_FFFFu32 ^ bit) }
+}
+
+// ---------------------------------------------------------------------------
+// Shared batch helpers
+// ---------------------------------------------------------------------------
+
+priv fn bt_dedup_ids(photo_ids: [i64]) -> Result<Vec<i64>, CatError> {
+    if photo_ids.len() > MAX_BATCH_PHOTOS {
+        return .Err(cat_err(.LimitExceeded, "batch exceeds ${MAX_BATCH_PHOTOS} photos"))
+    }
+    let seen: Set<i64> = Set.new()
+    let out: Vec<i64> = Vec.with_capacity(photo_ids.len())
+    for i in 0u64..photo_ids.len() {
+        let pid = photo_ids[i]
+        if !seen.contains(pid) {
+            let _ = seen.insert(pid)
+            out.push(pid)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn bt_rollback_and_resync(mut c: Catalog) needs { std.sys.Fs } {
+    c.rollback_tx()
+    if !c.is_poisoned() {
+        let _ = c.rebuild_hot_index()
+    }
+}
+
+priv fn bt_mark_sidecar_dirty_if_enabled(mut c: Catalog, ph: PhotoRecord, now_ms: i64) -> Result<bool, CatError>
+    needs { std.sys.Fs }
+{
+    // Only master photos map to `.xmp` sidecars.
+    if ph.master_id is .Some(_) { return .Ok(false) }
+    let .Some(folder) = c.get_folder(ph.folder_id)? else { return .Ok(false) }
+    if !c.should_write_sidecars(folder.root_id)? { return .Ok(false) }
+    match c.get_sync_state(ph.file_id)? {
+        .Some(prev) => {
+            let next_st: SyncStateKind = match prev.state {
+                .SidecarNewer | .BothChanged => .BothChanged,
+                _ => .CatalogNewer,
+            }
+            if next_st != prev.state {
+                let upd = prev.clone()
+                upd.state = next_st
+                upd.last_sync_ms = now_ms
+                c.put_sync_state(upd)?
+            }
+            .Ok(true)
+        },
+        .None => {
+            c.put_sync_state(SyncStateRecord {
+                file_id: ph.file_id,
+                state: .CatalogNewer,
+                last_sync_ms: now_ms,
+            })?
+            .Ok(true)
+        },
+    }
+}
+
+priv fn bt_photo_keyword_ids(mut c: Catalog, photo_id: i64) -> Result<Vec<i64>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT keyword_id FROM photo_keywords WHERE photo_id = ? ORDER BY keyword_id",
+        p.view_of(),
+        "batch photo keywords",
+    )?
+    let out: Vec<i64> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(cell_i64(rs, i, 0u64, 0i64))
+    }
+    .Ok(move out)
+}
+
+priv fn bt_apply_flags_state(mut c: Catalog, photo_id: i64, st: BtFlagState, now_ms: i64) -> Result<(), CatError>
+    needs { std.sys.Fs }
+{
+    let txt = if st.color_label is .Custom { st.color_label_text.clone() } else { "" }
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(st.rating.to_i64()),
+        .Int(st.flag.to_i64()),
+        .Int(st.color_label.to_i64()),
+        bsqlite.OwnedVal.text(txt),
+        .Int(st.orientation.to_i64()),
+        bsqlite.OwnedVal.bool(st.edit_lock),
+        .Int(now_ms),
+        .Int(photo_id),
+    ]
+    let n = db_exec_params(
+        mut c.db,
+        "UPDATE photos SET rating = ?, pick = ?, color_label = ?, color_label_text = ?, orientation = ?, edit_lock = ?, updated_ms = ? WHERE id = ?",
+        p.view_of(),
+        "batch apply flags",
+    )?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    c.hot.patch_rating(photo_id, st.rating, now_ms)
+    c.hot.patch_flag(photo_id, st.flag, now_ms)
+    c.hot.patch_color(photo_id, st.color_label, now_ms)
+    c.hot.patch_edit_lock(photo_id, st.edit_lock)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Batch `DevDelta` / `DevelopSettings` sync
+// ---------------------------------------------------------------------------
+
+priv fn bt_strip_cross_kind(mut d: doc.DevDelta, src: doc.DevelopSettings, dst_is_raw: bool, strip_defaults: bool) -> u32 {
+    if src.is_raw == dst_is_raw { return 0u32 }
+    let n = d.strip_wb()
+    if strip_defaults {
+        let src_def = if src.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() }
+        if src.sharp_amount == src_def.sharp_amount && d.remove(doc.DP_SHARP_AMOUNT) { n += 1u32 }
+        if src.nr_color == src_def.nr_color && d.remove(doc.DP_NR_COLOR) { n += 1u32 }
+        if src.use_embedded_lens == src_def.use_embedded_lens && d.remove(doc.DP_USE_EMBEDDED_LENS) { n += 1u32 }
+        if src.remove_ca == src_def.remove_ca && d.remove(doc.DP_REMOVE_CA) { n += 1u32 }
+    }
+    n
+}
+
+priv fn bt_relative_src_base(src: doc.DevelopSettings, src_as_shot_wb: Option<(f32, f32)>) -> doc.DevelopSettings {
+    let base = if src.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() }
+    if src.is_raw {
+        if src.wb_preset is .AsShot {
+            // An unedited AsShot RAW carries its own neutral readout, not a WB offset.
+            base.temp = src.temp
+            base.tint = src.tint
+        } else if src_as_shot_wb is .Some((tk, ti)) {
+            if std.f32.is_finite(tk) && tk >= 2000.0f32 && tk <= 50000.0f32 && std.f32.is_finite(ti) {
+                base.temp = tk
+                base.tint = geom.clamp_f32(ti, -150.0f32, 150.0f32)
+            }
+        }
+    }
+    base
+}
+
+/// Applies scoped `src` settings onto `cur` (shared by `batch_sync_*` and
+/// `catalog.batch_develop` with `auto_tone: true` + `src_item_id`).
+priv fn bt_apply_source_sync(
+    src: doc.DevelopSettings,
+    cur: doc.DevelopSettings,
+    mode: SyncMode,
+    scope: SyncScope,
+    amount_pct: f64,
+    apply_non_numeric_in_relative: bool,
+    rel_from_src: Option<doc.DevDelta> = .None,
+    dst_as_shot_wb: Option<(f32, f32)> = .None,
+    src_as_shot_wb: Option<(f32, f32)> = .None,
+) -> Result<(doc.DevelopSettings, u32), CatError> {
+    let next = cur.clone()
+    let stripped: u32 = 0u32
+    match mode {
+        .Absolute => {
+            let full_d = doc.DevDelta.diff(cur, src, true)
+            let kind_n = bt_strip_cross_kind(mut full_d, src, cur.is_raw, true)
+            stripped = kind_n + apply_scoped_delta(full_d, mut next, .Absolute, scope, amount_pct, false)?
+            if !scope.include_retouch_spots && !src.retouch_spots.is_empty() { stripped += 1u32 }
+            if !scope.include_red_eye && !src.red_eye.is_empty() { stripped += 1u32 }
+            if !scope.include_masks && !src.masks.is_empty() { stripped += 1u32 }
+            if amount_pct > 0.0 {
+                bt_copy_opted_in_lists(src, mut next, scope)
+            }
+        },
+        .Relative => {
+            let rd = match rel_from_src {
+                .Some(d) => d.clone(),
+                .None => {
+                    let base = bt_relative_src_base(src, src_as_shot_wb)
+                    compute_relative_delta(base, src, scope)
+                },
+            }
+            let kind_n = bt_strip_cross_kind(mut rd, src, cur.is_raw, false)
+            stripped = kind_n + apply_scoped_delta(rd, mut next, .Relative, scope, amount_pct, apply_non_numeric_in_relative, dst_as_shot_wb)?
+        },
+    }
+    .Ok((move next, stripped))
+}
+
+priv fn bt_run_develop_batch(
+    mut c: Catalog,
+    ids: [i64],
+    delta_opt: Option<doc.DevDelta>,
+    source_opt: Option<doc.DevelopSettings>,
+    options: BatchSyncOptions,
+    op_kind: str,
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    if !std.f64.is_finite(options.amount_pct) {
+        return .Err(cat_err(.InvalidInput, "amount_pct must be finite"))
+    }
+    let res = BatchResult { op_kind: op_kind.clone() }
+    let batch_id = c.create_batch(op_kind, options.label, options.now_ms, options.batch_uuid)?
+    res.batch_id = batch_id
+    let seq: i64 = 0i64
+
+    let rel_from_src: Option<doc.DevDelta> = match source_opt {
+        .Some(src) => {
+            if options.mode is .Relative {
+                let base = bt_relative_src_base(src, options.src_as_shot_wb)
+                .Some(compute_relative_delta(base, src, options.scope))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+
+    for i in 0u64..ids.len() {
+        let pid = ids[i]
+        let .Some(ph) = c.get_photo(pid)? else {
+            if options.skip_missing {
+                res.skipped_missing.push(pid)
+                continue
+            }
+            return .Err(cat_err(.NotFound, "photo ${pid} not found"))
+        }
+        if ph.edit_lock {
+            if options.skip_locked {
+                res.skipped_locked.push(pid)
+                continue
+            }
+            return .Err(cat_err(.Conflict, "photo ${pid} is edit-locked"))
+        }
+        let existing = c.get_develop(pid)?
+        let before_digest = match existing {
+            .Some(dr) => dr.digest.clone(),
+            .None => "",
+        }
+        let before_payload: Option<Vec<u8>> = match existing {
+            .Some(dr) => .Some(bt_encode_dev_snap(dr)?),
+            .None => .None,
+        }
+        let cur = match existing {
+            .Some(dr) => dr.settings.clone(),
+            .None => if ph.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() },
+        }
+        cur.is_raw = ph.is_raw
+        let extras: Option<Vec<u8>> = match existing {
+            .Some(dr) => dr.xmp_extras.clone(),
+            .None => .None,
+        }
+        let pver: i64 = match existing {
+            .Some(dr) => dr.process_ver,
+            .None => 6i64,
+        }
+
+        let dst_wb = bt_lookup_as_shot_wb(options.as_shot_wb.view_of(), pid)
+        let next = cur.clone()
+        let stripped: u32 = 0u32
+        if delta_opt is .Some(d) {
+            if options.src_is_raw is .Some(sr) && sr != cur.is_raw {
+                let ed = d.clone()
+                let wn = ed.strip_wb()
+                stripped = wn + apply_scoped_delta(
+                    ed, mut next, options.mode, options.scope,
+                    options.amount_pct, options.apply_non_numeric_in_relative, dst_wb,
+                )?
+            } else {
+                stripped = apply_scoped_delta(
+                    d, mut next, options.mode, options.scope,
+                    options.amount_pct, options.apply_non_numeric_in_relative, dst_wb,
+                )?
+            }
+        } else if source_opt is .Some(src) {
+            let (synced, st_n) = bt_apply_source_sync(
+                src, cur, options.mode, options.scope,
+                options.amount_pct, options.apply_non_numeric_in_relative, rel_from_src,
+                dst_wb, options.src_as_shot_wb,
+            )?
+            next = move synced
+            stripped = st_n
+        }
+        if stripped > res.excluded_params {
+            res.excluded_params = stripped
+        }
+
+        if next == cur {
+            res.unchanged_count += 1u64
+            continue
+        }
+        next.rev = std.u64.saturating_add(cur.rev, 1u64)
+        let after_digest = c.set_develop(
+            pid, next, extras, options.label, options.now_ms, options.record_history, pver,
+        )?
+        let after_rec = DevelopRecord {
+            photo_id: pid,
+            process_ver: pver,
+            digest: after_digest.clone(),
+            codec_ver: DEVELOP_CODEC_VERSION,
+            settings: move next,
+            xmp_extras: move extras,
+            updated_ms: options.now_ms,
+        }
+        let after_payload = bt_encode_dev_snap(after_rec)?
+        let _ = c.add_batch_item(BatchItemRecord {
+            batch_id,
+            seq,
+            photo_id: pid,
+            target_kind: BT_KIND_DEVELOP,
+            before_payload: move before_payload,
+            after_payload: .Some(move after_payload),
+            before_digest: move before_digest,
+            after_digest: move after_digest,
+        })?
+        seq += 1i64
+        res.updated_count += 1u64
+        if options.mark_sidecars_dirty && bt_mark_sidecar_dirty_if_enabled(mut c, ph, options.now_ms)? {
+            res.dirty_sidecar_files += 1u64
+        }
+    }
+    .Ok(move res)
+}
+
+/// Atomically applies a sparse `DevDelta` (absolute or relative) to `photo_ids`,
+/// enforcing `options.scope` (`C-m37` exclusions by default) and recording an
+/// undoable batch in `batches` + `batch_items`.
+pub fn batch_apply_delta(
+    mut c: Catalog,
+    photo_ids: [i64],
+    delta: doc.DevDelta,
+    options: BatchSyncOptions = BatchSyncOptions {},
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    if c.is_in_transaction() {
+        return .Err(cat_err(.Transaction, "batch_apply_delta cannot run inside an active transaction"))
+    }
+    let ids = bt_dedup_ids(photo_ids)?
+    if ids.is_empty() {
+        return .Err(cat_err(.InvalidInput, "batch_apply_delta requires at least one photo_id"))
+    }
+    c.begin_tx()?
+    match bt_run_develop_batch(mut c, ids.view_of(), .Some(delta.clone()), .None, options, "develop.delta") {
+        .Ok(r) => {
+            if c.commit_tx() is .Err(e) {
+                bt_rollback_and_resync(mut c)
+                return .Err(e)
+            }
+            .Ok(move r)
+        },
+        .Err(e) => {
+            bt_rollback_and_resync(mut c)
+            .Err(e)
+        },
+    }
+}
+
+priv fn bt_run_per_photo_develop_batch(
+    mut c: Catalog,
+    items: [(i64, doc.DevelopSettings)],
+    options: BatchSyncOptions,
+    op_kind: str,
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    let res = BatchResult { op_kind: op_kind.clone() }
+    let batch_id = c.create_batch(op_kind, options.label, options.now_ms, options.batch_uuid)?
+    res.batch_id = batch_id
+    let seq: i64 = 0i64
+    let seen: Set<i64> = Set.new()
+    for i in 0u64..items.len() {
+        let pid = items[i].0
+        if seen.contains(pid) { continue }
+        let _ = seen.insert(pid)
+        let .Some(ph) = c.get_photo(pid)? else {
+            if options.skip_missing { res.skipped_missing.push(pid); continue }
+            return .Err(cat_err(.NotFound, "photo ${pid} not found"))
+        }
+        if ph.edit_lock {
+            if options.skip_locked { res.skipped_locked.push(pid); continue }
+            return .Err(cat_err(.Conflict, "photo ${pid} is edit-locked"))
+        }
+        let existing = c.get_develop(pid)?
+        let before_digest = match existing { .Some(dr) => dr.digest.clone(), .None => "" }
+        let before_payload: Option<Vec<u8>> = match existing {
+            .Some(dr) => .Some(bt_encode_dev_snap(dr)?),
+            .None => .None,
+        }
+        let cur = match existing {
+            .Some(dr) => dr.settings.clone(),
+            .None => if ph.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() },
+        }
+        let extras: Option<Vec<u8>> = match existing { .Some(dr) => dr.xmp_extras.clone(), .None => .None }
+        let pver: i64 = match existing { .Some(dr) => dr.process_ver, .None => 6i64 }
+        let next = items[i].1.clone()
+        if next == cur {
+            res.unchanged_count += 1u64
+            continue
+        }
+        next.rev = std.u64.saturating_add(cur.rev, 1u64)
+        let after_digest = c.set_develop(pid, next, extras, options.label, options.now_ms, options.record_history, pver)?
+        let after_rec = DevelopRecord {
+            photo_id: pid,
+            process_ver: pver,
+            digest: after_digest.clone(),
+            codec_ver: DEVELOP_CODEC_VERSION,
+            settings: move next,
+            xmp_extras: move extras,
+            updated_ms: options.now_ms,
+        }
+        let after_payload = bt_encode_dev_snap(after_rec)?
+        let _ = c.add_batch_item(BatchItemRecord {
+            batch_id,
+            seq,
+            photo_id: pid,
+            target_kind: BT_KIND_DEVELOP,
+            before_payload: move before_payload,
+            after_payload: .Some(move after_payload),
+            before_digest: move before_digest,
+            after_digest: move after_digest,
+        })?
+        seq += 1i64
+        res.updated_count += 1u64
+        if options.mark_sidecars_dirty && bt_mark_sidecar_dirty_if_enabled(mut c, ph, options.now_ms)? {
+            res.dirty_sidecar_files += 1u64
+        }
+    }
+    .Ok(move res)
+}
+
+/// Atomically applies distinct per-photo `DevelopSettings` (e.g. `auto_tone`)
+/// and records one undoable batch in `batches` + `batch_items`.
+pub fn batch_apply_per_photo_settings(
+    mut c: Catalog,
+    items: [(i64, doc.DevelopSettings)],
+    options: BatchSyncOptions = BatchSyncOptions {},
+    op_kind: str = "develop.auto_tone",
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    if c.is_in_transaction() {
+        return .Err(cat_err(.Transaction, "batch_apply_per_photo_settings cannot run inside an active transaction"))
+    }
+    if items.is_empty() {
+        return .Err(cat_err(.InvalidInput, "batch_apply_per_photo_settings requires at least one item"))
+    }
+    c.begin_tx()?
+    match bt_run_per_photo_develop_batch(mut c, items, options, op_kind) {
+        .Ok(r) => {
+            if c.commit_tx() is .Err(e) {
+                bt_rollback_and_resync(mut c)
+                return .Err(e)
+            }
+            .Ok(move r)
+        },
+        .Err(e) => {
+            bt_rollback_and_resync(mut c)
+            .Err(e)
+        },
+    }
+}
+
+/// Atomically syncs `source` `DevelopSettings` onto `target_ids`, enforcing
+/// `options.scope` (`C-m37` exclusions by default).
+pub fn batch_sync_settings(
+    mut c: Catalog,
+    source: doc.DevelopSettings,
+    target_ids: [i64],
+    options: BatchSyncOptions = BatchSyncOptions {},
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    if c.is_in_transaction() {
+        return .Err(cat_err(.Transaction, "batch_sync_settings cannot run inside an active transaction"))
+    }
+    let ids = bt_dedup_ids(target_ids)?
+    if ids.is_empty() {
+        return .Err(cat_err(.InvalidInput, "batch_sync_settings requires at least one target photo_id"))
+    }
+    c.begin_tx()?
+    match bt_run_develop_batch(mut c, ids.view_of(), .None, .Some(source.clone()), options, "develop.sync") {
+        .Ok(r) => {
+            if c.commit_tx() is .Err(e) {
+                bt_rollback_and_resync(mut c)
+                return .Err(e)
+            }
+            .Ok(move r)
+        },
+        .Err(e) => {
+            bt_rollback_and_resync(mut c)
+            .Err(e)
+        },
+    }
+}
+
+/// Atomically syncs `source_photo_id`'s `DevelopSettings` onto `target_ids`
+/// (ignoring `source_photo_id` if it appears in `target_ids`).
+pub fn batch_sync_from_photo(
+    mut c: Catalog,
+    source_photo_id: i64,
+    target_ids: [i64],
+    options: BatchSyncOptions = BatchSyncOptions {},
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    let .Some(src_ph) = c.get_photo(source_photo_id)? else {
+        return .Err(cat_err(.NotFound, "source photo ${source_photo_id} not found"))
+    }
+    let src = match c.get_develop(source_photo_id)? {
+        .Some(dr) => dr.settings,
+        .None => if src_ph.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() },
+    }
+    src.is_raw = src_ph.is_raw
+    let filtered: Vec<i64> = Vec.with_capacity(target_ids.len())
+    for i in 0u64..target_ids.len() {
+        if target_ids[i] != source_photo_id {
+            filtered.push(target_ids[i])
+        }
+    }
+    batch_sync_settings(mut c, src, filtered.view_of(), options)
+}
+
+// ---------------------------------------------------------------------------
+// Batch flags, keywords, and IPTC metadata edits
+// ---------------------------------------------------------------------------
+
+priv fn bt_run_flags(
+    mut c: Catalog,
+    ids: [i64],
+    patch: PhotoFlagPatch,
+    options: BatchEditOptions,
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    let res = BatchResult { op_kind: "photo.flags" }
+    let batch_id = c.create_batch("photo.flags", options.label, options.now_ms, options.batch_uuid)?
+    res.batch_id = batch_id
+    let seq: i64 = 0i64
+    let is_unlock_only = patch.edit_lock is .Some(false)
+        && patch.rating is .None && patch.flag is .None
+        && patch.color_label is .None && patch.orientation is .None
+
+    for i in 0u64..ids.len() {
+        let pid = ids[i]
+        let .Some(ph) = c.get_photo(pid)? else {
+            if options.skip_missing { res.skipped_missing.push(pid); continue }
+            return .Err(cat_err(.NotFound, "photo ${pid} not found"))
+        }
+        if ph.edit_lock && !is_unlock_only {
+            if options.skip_locked { res.skipped_locked.push(pid); continue }
+            return .Err(cat_err(.Conflict, "photo ${pid} is edit-locked"))
+        }
+        let before = bt_flag_state_of(ph)
+        let after = before.clone()
+        if patch.rating is .Some(r) { after.rating = r }
+        if patch.flag is .Some(f) { after.flag = f }
+        if patch.color_label is .Some(cl) {
+            after.color_label = cl
+            after.color_label_text = if cl is .Custom { patch.color_label_text.clone() } else { "" }
+        }
+        if patch.orientation is .Some(o) { after.orientation = o }
+        if patch.edit_lock is .Some(lk) { after.edit_lock = lk }
+        if after == before {
+            res.unchanged_count += 1u64
+            continue
+        }
+        let bp = bt_encode_flags(before)
+        let ap = bt_encode_flags(after)
+        let bd = sha256_hex(bp.view_of())
+        let ad = sha256_hex(ap.view_of())
+        bt_apply_flags_state(mut c, pid, after, options.now_ms)?
+        let _ = c.add_batch_item(BatchItemRecord {
+            batch_id,
+            seq,
+            photo_id: pid,
+            target_kind: BT_KIND_FLAGS,
+            before_payload: .Some(move bp),
+            after_payload: .Some(move ap),
+            before_digest: move bd,
+            after_digest: move ad,
+        })?
+        seq += 1i64
+        if patch.rating is .Some(_) || patch.flag is .Some(_) || patch.color_label is .Some(_) {
+            let cur_clr = c.get_meta_cleared(pid)?
+            let next_clr = cur_clr
+            if (patch.rating is .Some(_) && after.rating != before.rating)
+                || (patch.flag is .Some(_) && after.flag != before.flag) {
+                next_clr = bt_set_clr_bit(next_clr, META_OVR_RATING, true)
+            }
+            if patch.color_label is .Some(_)
+                && (after.color_label != before.color_label || after.color_label_text != before.color_label_text) {
+                next_clr = bt_set_clr_bit(next_clr, META_OVR_LABEL, true)
+            }
+            let _ = bt_record_meta_clr(mut c, batch_id, mut seq, pid, cur_clr, next_clr)?
+        }
+        res.updated_count += 1u64
+        if options.mark_sidecars_dirty && bt_mark_sidecar_dirty_if_enabled(mut c, ph, options.now_ms)? {
+            res.dirty_sidecar_files += 1u64
+        }
+    }
+    .Ok(move res)
+}
+
+/// Atomically applies rating/flag/color-label/orientation/edit-lock edits.
+pub fn batch_set_flags(
+    mut c: Catalog,
+    photo_ids: [i64],
+    patch: PhotoFlagPatch,
+    options: BatchEditOptions = BatchEditOptions {},
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    if patch.rating is .Some(r) && r > 5u8 {
+        return .Err(cat_err(.InvalidInput, "rating must be 0..=5"))
+    }
+    if patch.orientation is .Some(o) && (o < 1u8 || o > 8u8) {
+        return .Err(cat_err(.InvalidInput, "orientation must be 1..=8"))
+    }
+    if patch.color_label_text.len() > 1024u64 {
+        return .Err(cat_err(.LimitExceeded, "color_label_text exceeds 1024 bytes"))
+    }
+    if c.is_in_transaction() {
+        return .Err(cat_err(.Transaction, "batch_set_flags cannot run inside an active transaction"))
+    }
+    let ids = bt_dedup_ids(photo_ids)?
+    if ids.is_empty() {
+        return .Err(cat_err(.InvalidInput, "batch_set_flags requires at least one photo_id"))
+    }
+    c.begin_tx()?
+    match bt_run_flags(mut c, ids.view_of(), patch, options) {
+        .Ok(r) => {
+            if c.commit_tx() is .Err(e) { bt_rollback_and_resync(mut c); return .Err(e) }
+            .Ok(move r)
+        },
+        .Err(e) => { bt_rollback_and_resync(mut c); .Err(e) },
+    }
+}
+
+priv fn bt_run_keywords(
+    mut c: Catalog,
+    ids: [i64],
+    add_ids: [i64],
+    remove_ids: [i64],
+    options: BatchEditOptions,
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    for i in 0u64..add_ids.len() {
+        if c.get_keyword(add_ids[i])? is .None {
+            return .Err(cat_err(.NotFound, "keyword ${add_ids[i]} not found"))
+        }
+    }
+    let res = BatchResult { op_kind: "photo.keywords" }
+    let batch_id = c.create_batch("photo.keywords", options.label, options.now_ms, options.batch_uuid)?
+    res.batch_id = batch_id
+    let seq: i64 = 0i64
+
+    for i in 0u64..ids.len() {
+        let pid = ids[i]
+        let .Some(ph) = c.get_photo(pid)? else {
+            if options.skip_missing { res.skipped_missing.push(pid); continue }
+            return .Err(cat_err(.NotFound, "photo ${pid} not found"))
+        }
+        if ph.edit_lock {
+            if options.skip_locked { res.skipped_locked.push(pid); continue }
+            return .Err(cat_err(.Conflict, "photo ${pid} is edit-locked"))
+        }
+        let before_ids = bt_photo_keyword_ids(mut c, pid)?
+        for ri in 0u64..remove_ids.len() {
+            let _ = c.unassign_keyword(pid, remove_ids[ri], false)?
+        }
+        for ai in 0u64..add_ids.len() {
+            c.assign_keyword(pid, add_ids[ai], false)?
+        }
+        let after_ids = bt_photo_keyword_ids(mut c, pid)?
+        if after_ids == before_ids {
+            res.unchanged_count += 1u64
+            continue
+        }
+        fts_rebuild_photo(mut c.db, pid)?
+        let bp = bt_encode_keywords(before_ids.view_of())?
+        let ap = bt_encode_keywords(after_ids.view_of())?
+        let bd = sha256_hex(bp.view_of())
+        let ad = sha256_hex(ap.view_of())
+        let _ = c.add_batch_item(BatchItemRecord {
+            batch_id,
+            seq,
+            photo_id: pid,
+            target_kind: BT_KIND_KEYWORDS,
+            before_payload: .Some(move bp),
+            after_payload: .Some(move ap),
+            before_digest: move bd,
+            after_digest: move ad,
+        })?
+        seq += 1i64
+        let cur_clr = c.get_meta_cleared(pid)?
+        let next_clr = bt_set_clr_bit(cur_clr, META_CLR_KEYWORDS, after_ids.is_empty())
+        let _ = bt_record_meta_clr(mut c, batch_id, mut seq, pid, cur_clr, next_clr)?
+        res.updated_count += 1u64
+        if options.mark_sidecars_dirty && bt_mark_sidecar_dirty_if_enabled(mut c, ph, options.now_ms)? {
+            res.dirty_sidecar_files += 1u64
+        }
+    }
+    .Ok(move res)
+}
+
+/// Atomically adds and/or removes keyword assignments across `photo_ids`.
+pub fn batch_edit_keywords(
+    mut c: Catalog,
+    photo_ids: [i64],
+    add_ids: [i64],
+    remove_ids: [i64],
+    options: BatchEditOptions = BatchEditOptions {},
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    if c.is_in_transaction() {
+        return .Err(cat_err(.Transaction, "batch_edit_keywords cannot run inside an active transaction"))
+    }
+    let ids = bt_dedup_ids(photo_ids)?
+    if ids.is_empty() {
+        return .Err(cat_err(.InvalidInput, "batch_edit_keywords requires at least one photo_id"))
+    }
+    c.begin_tx()?
+    match bt_run_keywords(mut c, ids.view_of(), add_ids, remove_ids, options) {
+        .Ok(r) => {
+            if c.commit_tx() is .Err(e) { bt_rollback_and_resync(mut c); return .Err(e) }
+            .Ok(move r)
+        },
+        .Err(e) => { bt_rollback_and_resync(mut c); .Err(e) },
+    }
+}
+
+priv fn bt_apply_iptc_patch(mut ip: PhotoIptc, mut clr: u32, p: IptcPatch) {
+    if p.title is .Some(v) { ip.title = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_TITLE, v.is_empty()) }
+    if p.caption is .Some(v) { ip.caption = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_CAPTION, v.is_empty()) }
+    if p.headline is .Some(v) { ip.headline = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_HEADLINE, v.is_empty()) }
+    if p.creator is .Some(v) { ip.creator = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_CREATOR, v.is_empty()) }
+    if p.creator_title is .Some(v) { ip.creator_title = v.clone() }
+    if p.copyright is .Some(v) { ip.copyright = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_COPYRIGHT, v.is_empty()) }
+    if p.copyright_state is .Some(v) { ip.copyright_state = v }
+    if p.credit is .Some(v) { ip.credit = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_CREDIT, v.is_empty()) }
+    if p.source is .Some(v) { ip.source = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_SOURCE, v.is_empty()) }
+    if p.job_id is .Some(v) { ip.job_id = v.clone() }
+    if p.city is .Some(v) { ip.city = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_CITY, v.is_empty()) }
+    if p.sublocation is .Some(v) { ip.sublocation = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_SUBLOCATION, v.is_empty()) }
+    if p.state is .Some(v) { ip.state = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_STATE, v.is_empty()) }
+    if p.country is .Some(v) { ip.country = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_COUNTRY, v.is_empty()) }
+    if p.country_code is .Some(v) { ip.country_code = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_COUNTRY_CODE, v.is_empty()) }
+    if p.alt_text is .Some(v) { ip.alt_text = v.clone(); clr = bt_set_clr_bit(clr, META_CLR_ALT_TEXT, v.is_empty()) }
+    if p.ext_desc is .Some(v) { ip.ext_desc = v.clone() }
+}
+
+priv fn bt_has_flag_patch(fp: PhotoFlagPatch) -> bool {
+    fp.rating is .Some(_) || fp.flag is .Some(_) || fp.color_label is .Some(_)
+        || fp.orientation is .Some(_) || fp.edit_lock is .Some(_)
+}
+
+priv fn bt_run_photo_meta(
+    mut c: Catalog,
+    ids: [i64],
+    mp: PhotoMetaPatch,
+    options: BatchEditOptions,
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    if mp.flags.rating is .Some(rt) && rt > 5u8 {
+        return .Err(cat_err(.InvalidInput, "rating must be 0..5"))
+    }
+    if mp.flags.orientation is .Some(or_) && (or_ < 1u8 || or_ > 8u8) {
+        return .Err(cat_err(.InvalidInput, "orientation must be 1..8"))
+    }
+    if mp.replace_keywords is .Some(rk) {
+        for i in 0u64..rk.len() {
+            if c.get_keyword(rk[i])? is .None {
+                return .Err(cat_err(.NotFound, "keyword ${rk[i]} not found"))
+            }
+        }
+    }
+    let has_flags = bt_has_flag_patch(mp.flags)
+    let has_extra = mp.gps is .Some(_) || mp.replace_keywords is .Some(_)
+        || has_flags || mp.capture_time is .Some(_) || mp.time_shift_min != 0i64
+    let op_kind = if has_extra { "photo.meta" } else { "photo.iptc" }
+    let res = BatchResult { op_kind: op_kind.clone() }
+    let batch_id = c.create_batch(op_kind, options.label, options.now_ms, options.batch_uuid)?
+    res.batch_id = batch_id
+    let seq: i64 = 0i64
+
+    for i in 0u64..ids.len() {
+        let pid = ids[i]
+        let .Some(ph) = c.get_photo(pid)? else {
+            if options.skip_missing { res.skipped_missing.push(pid); continue }
+            return .Err(cat_err(.NotFound, "photo ${pid} not found"))
+        }
+        if ph.edit_lock {
+            if options.skip_locked { res.skipped_locked.push(pid); continue }
+            return .Err(cat_err(.Conflict, "photo ${pid} is edit-locked"))
+        }
+        let changed = false
+        let need_fts = false
+        let cur_clr = c.get_meta_cleared(pid)?
+        let next_clr = cur_clr
+
+        // 1. IPTC fields + explicit clear bits.
+        let existing = c.get_iptc(pid, RedactionPolicy.allow_all())?
+        let (before_payload, before_digest, cur_ip): (Option<Vec<u8>>, str, PhotoIptc) = match existing {
+            .Some(ip) => {
+                let bp = bt_encode_iptc(ip)
+                let bd = sha256_hex(bp.view_of())
+                (.Some(move bp), move bd, ip)
+            },
+            .None => (.None, "", PhotoIptc { photo_id: pid }),
+        }
+        let next_ip = cur_ip.clone()
+        bt_apply_iptc_patch(mut next_ip, mut next_clr, mp.iptc)
+        let ap = bt_encode_iptc(next_ip)
+        let ad = sha256_hex(ap.view_of())
+        if !(ad == before_digest || (before_digest.is_empty() && next_ip == cur_ip)) {
+            c.set_iptc(next_ip, false)?
+            let _ = c.add_batch_item(BatchItemRecord {
+                batch_id,
+                seq,
+                photo_id: pid,
+                target_kind: BT_KIND_IPTC,
+                before_payload: move before_payload,
+                after_payload: .Some(move ap),
+                before_digest: move before_digest,
+                after_digest: move ad,
+            })?
+            seq += 1i64
+            changed = true
+            need_fts = true
+        }
+
+        // 2. Keywords replacement (when `iptc.keywords` is provided).
+        if mp.replace_keywords is .Some(want_in) {
+            let before_ids = bt_photo_keyword_ids(mut c, pid)?
+            let dp: Vec<bsqlite.OwnedVal> = [.Int(pid)]
+            let _ = db_exec_params(mut c.db, "DELETE FROM photo_keywords WHERE photo_id = ?", dp.view_of(), "meta.set clear keywords")?
+            for ki in 0u64..want_in.len() {
+                c.assign_keyword(pid, want_in[ki], false)?
+            }
+            let after_ids = bt_photo_keyword_ids(mut c, pid)?
+            next_clr = bt_set_clr_bit(next_clr, META_CLR_KEYWORDS, after_ids.is_empty())
+            if after_ids != before_ids {
+                let kbp = bt_encode_keywords(before_ids.view_of())?
+                let kap = bt_encode_keywords(after_ids.view_of())?
+                let kbd = sha256_hex(kbp.view_of())
+                let kad = sha256_hex(kap.view_of())
+                let _ = c.add_batch_item(BatchItemRecord {
+                    batch_id,
+                    seq,
+                    photo_id: pid,
+                    target_kind: BT_KIND_KEYWORDS,
+                    before_payload: .Some(move kbp),
+                    after_payload: .Some(move kap),
+                    before_digest: move kbd,
+                    after_digest: move kad,
+                })?
+                seq += 1i64
+                changed = true
+                need_fts = true
+            }
+        }
+
+        // 3. Review flags, rating, color label, and EXIF orientation.
+        if has_flags {
+            let bf = bt_flag_state_of(ph)
+            let nf = bf.clone()
+            if mp.flags.rating is .Some(v) { nf.rating = v; next_clr = bt_set_clr_bit(next_clr, META_OVR_RATING, true) }
+            if mp.flags.flag is .Some(v) { nf.flag = v; next_clr = bt_set_clr_bit(next_clr, META_OVR_RATING, true) }
+            if mp.flags.color_label is .Some(v) {
+                nf.color_label = v
+                nf.color_label_text = if v is .Custom { mp.flags.color_label_text.clone() } else { "" }
+                next_clr = bt_set_clr_bit(next_clr, META_OVR_LABEL, true)
+            }
+            if mp.flags.orientation is .Some(v) { nf.orientation = v }
+            if mp.flags.edit_lock is .Some(v) { nf.edit_lock = v }
+            let fbp = bt_encode_flags(bf)
+            let fap = bt_encode_flags(nf)
+            let fbd = sha256_hex(fbp.view_of())
+            let fad = sha256_hex(fap.view_of())
+            if fad != fbd {
+                bt_apply_flags_state(mut c, pid, nf, options.now_ms)?
+                let _ = c.add_batch_item(BatchItemRecord {
+                    batch_id,
+                    seq,
+                    photo_id: pid,
+                    target_kind: BT_KIND_FLAGS,
+                    before_payload: .Some(move fbp),
+                    after_payload: .Some(move fap),
+                    before_digest: move fbd,
+                    after_digest: move fad,
+                })?
+                seq += 1i64
+                changed = true
+            }
+        }
+
+        // 4. GPS coordinates + derived `has_gps` flag.
+        if mp.gps is .Some(gp) {
+            let (bg, ex_o) = bt_gps_state_of(mut c, ph)?
+            let ex = match ex_o { .Some(e) => e, .None => PhotoExif { photo_id: pid } }
+            if gp.clear {
+                ex.gps_lat = .None; ex.gps_lon = .None; ex.gps_alt_m = .None; ex.gps_dir = .None
+            } else {
+                if gp.lat is .Some(v) { ex.gps_lat = .Some(v) }
+                if gp.lon is .Some(v) { ex.gps_lon = .Some(v) }
+                if gp.alt is .Some(v) { ex.gps_alt_m = .Some(v) }
+            }
+            let hg = ex.gps_lat is .Some(_) || ex.gps_lon is .Some(_) || ex.gps_alt_m is .Some(_)
+            if gp.clear || !hg {
+                next_clr = bt_set_clr_bit(next_clr, META_CLR_GPS, true)
+            } else {
+                next_clr = bt_set_clr_bit(next_clr, META_CLR_GPS, false)
+            }
+            let coords_changed = bg.lat != ex.gps_lat || bg.lon != ex.gps_lon
+                || bg.alt != ex.gps_alt_m || bg.dir != ex.gps_dir || bg.has_gps != hg
+            if coords_changed {
+                c.set_exif(ex.clone())?
+                bt_set_has_gps_flag(mut c, pid, hg)?
+                let ag = BtGpsState {
+                    had_row: true,
+                    has_gps: hg,
+                    lat: ex.gps_lat,
+                    lon: ex.gps_lon,
+                    alt: ex.gps_alt_m,
+                    dir: ex.gps_dir,
+                }
+                let gbp = bt_encode_gps(bg)
+                let gap = bt_encode_gps(ag)
+                let gbd = sha256_hex(gbp.view_of())
+                let gad = sha256_hex(gap.view_of())
+                let _ = c.add_batch_item(BatchItemRecord {
+                    batch_id,
+                    seq,
+                    photo_id: pid,
+                    target_kind: BT_KIND_GPS,
+                    before_payload: .Some(move gbp),
+                    after_payload: .Some(move gap),
+                    before_digest: move gbd,
+                    after_digest: move gad,
+                })?
+                seq += 1i64
+                changed = true
+            }
+        }
+
+        // 5. Capture timestamp (`exif.datetime_original` or `time_shift_min`).
+        if mp.capture_time is .Some(_) || mp.time_shift_min != 0i64 {
+            let (next_ms, next_tz) = match mp.capture_time {
+                .Some((ms, tz)) => (ms, tz),
+                .None => {
+                    let base_ms = if ph.capture_ms > 0i64 { ph.capture_ms } else { ph.import_ms }
+                    let delta_ms = mp.time_shift_min * 60_000i64
+                    let nm = if base_ms + delta_ms > 0i64 { base_ms + delta_ms } else { 0i64 }
+                    (nm, ph.capture_tz_s)
+                },
+            }
+            if next_ms != ph.capture_ms || next_tz != ph.capture_tz_s || mp.capture_time is .Some(_) {
+                next_clr = bt_set_clr_bit(next_clr, META_OVR_CAPTURE, true)
+            }
+            if next_ms != ph.capture_ms || next_tz != ph.capture_tz_s {
+                let tp: Vec<bsqlite.OwnedVal> = [.Int(next_ms), .Int(next_tz.to_i64()), .Int(options.now_ms), .Int(pid)]
+                let _ = db_exec_params(mut c.db, "UPDATE photos SET capture_ms = ?, capture_tz_s = ?, updated_ms = ? WHERE id = ?", tp.view_of(), "set capture_ms")?
+                c.hot.patch_capture_ms(pid, next_ms, options.now_ms)
+                let cbp = bt_encode_capture(ph.capture_ms, ph.capture_tz_s)
+                let cap = bt_encode_capture(next_ms, next_tz)
+                let cbd = sha256_hex(cbp.view_of())
+                let cad = sha256_hex(cap.view_of())
+                let _ = c.add_batch_item(BatchItemRecord {
+                    batch_id,
+                    seq,
+                    photo_id: pid,
+                    target_kind: BT_KIND_CAPTURE,
+                    before_payload: .Some(move cbp),
+                    after_payload: .Some(move cap),
+                    before_digest: move cbd,
+                    after_digest: move cad,
+                })?
+                seq += 1i64
+                changed = true
+            }
+        }
+
+        // 6. Explicit metadata-clear mask.
+        if bt_record_meta_clr(mut c, batch_id, mut seq, pid, cur_clr, next_clr)? {
+            changed = true
+        }
+
+        if need_fts {
+            fts_rebuild_photo(mut c.db, pid)?
+        }
+        if !changed {
+            res.unchanged_count += 1u64
+            continue
+        }
+        res.updated_count += 1u64
+        if options.mark_sidecars_dirty && bt_mark_sidecar_dirty_if_enabled(mut c, ph, options.now_ms)? {
+            res.dirty_sidecar_files += 1u64
+        }
+    }
+    .Ok(move res)
+}
+
+/// Atomically applies combined IPTC, keyword, review/orientation, GPS, and
+/// capture-time metadata edits across `photo_ids` in one undoable batch.
+pub fn batch_edit_photo_meta(
+    mut c: Catalog,
+    photo_ids: [i64],
+    patch: PhotoMetaPatch,
+    options: BatchEditOptions = BatchEditOptions {},
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    if c.is_in_transaction() {
+        return .Err(cat_err(.Transaction, "batch_edit_photo_meta cannot run inside an active transaction"))
+    }
+    let ids = bt_dedup_ids(photo_ids)?
+    if ids.is_empty() {
+        return .Err(cat_err(.InvalidInput, "batch_edit_photo_meta requires at least one photo_id"))
+    }
+    c.begin_tx()?
+    match bt_run_photo_meta(mut c, ids.view_of(), patch, options) {
+        .Ok(r) => {
+            if c.commit_tx() is .Err(e) { bt_rollback_and_resync(mut c); return .Err(e) }
+            .Ok(move r)
+        },
+        .Err(e) => { bt_rollback_and_resync(mut c); .Err(e) },
+    }
+}
+
+/// Atomically applies partial IPTC metadata edits across `photo_ids` and updates FTS5.
+pub fn batch_edit_metadata(
+    mut c: Catalog,
+    photo_ids: [i64],
+    patch: IptcPatch,
+    options: BatchEditOptions = BatchEditOptions {},
+) -> Result<BatchResult, CatError> needs { std.sys.Fs } {
+    batch_edit_photo_meta(mut c, photo_ids, PhotoMetaPatch { iptc: patch.clone() }, options)
+}
+
+// ---------------------------------------------------------------------------
+// Conflict-aware `batch_undo` and read-only preview
+// ---------------------------------------------------------------------------
+
+priv fn bt_current_item_digest(mut c: Catalog, ph: PhotoRecord, kind: str) -> Result<str, CatError>
+    needs { std.sys.Fs }
+{
+    if kind == BT_KIND_DEVELOP {
+        return match c.get_develop(ph.id)? {
+            .Some(dr) => .Ok(dr.digest),
+            .None => .Ok(""),
+        }
+    }
+    if kind == BT_KIND_FLAGS {
+        let enc = bt_encode_flags(bt_flag_state_of(ph))
+        return .Ok(sha256_hex(enc.view_of()))
+    }
+    if kind == BT_KIND_KEYWORDS {
+        let ids = bt_photo_keyword_ids(mut c, ph.id)?
+        let enc = bt_encode_keywords(ids.view_of())?
+        return .Ok(sha256_hex(enc.view_of()))
+    }
+    if kind == BT_KIND_IPTC {
+        return match c.get_iptc(ph.id, RedactionPolicy.allow_all())? {
+            .Some(ip) => {
+                let enc = bt_encode_iptc(ip)
+                .Ok(sha256_hex(enc.view_of()))
+            },
+            .None => .Ok(""),
+        }
+    }
+    if kind == BT_KIND_GPS {
+        let (st, _) = bt_gps_state_of(mut c, ph)?
+        let enc = bt_encode_gps(st)
+        return .Ok(sha256_hex(enc.view_of()))
+    }
+    if kind == BT_KIND_META_CLR {
+        let enc = bt_encode_meta_clr(c.get_meta_cleared(ph.id)?)
+        return .Ok(sha256_hex(enc.view_of()))
+    }
+    if kind == BT_KIND_CAPTURE {
+        let enc = bt_encode_capture(ph.capture_ms, ph.capture_tz_s)
+        return .Ok(sha256_hex(enc.view_of()))
+    }
+    .Err(cat_err(.Unsupported, "unknown batch item target_kind '${kind}'"))
+}
+
+priv fn bt_clear_develop_row(mut c: Catalog, photo_id: i64, label: str, now_ms: i64, record_history: bool) -> Result<(), CatError>
+    needs { std.sys.Fs }
+{
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let _ = db_exec_params(mut c.db, "DELETE FROM develop_settings WHERE photo_id = ?", p.view_of(), "undo delete develop")?
+    let has_masks = false
+    let needs_rec = false
+    let up: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.bool(false),
+        bsqlite.OwnedVal.bool(false),
+        bsqlite.OwnedVal.bool(has_masks),
+        bsqlite.OwnedVal.bool(needs_rec),
+        bsqlite.OwnedVal.text(""),
+        .Int(now_ms),
+        .Int(photo_id),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "UPDATE photos SET has_edits = ?, has_crop = ?, has_masks = ?, needs_mask_recompute = ?, develop_digest = ?, updated_ms = ? WHERE id = ?",
+        up.view_of(),
+        "undo reset photo develop flags",
+    )?
+    c.hot.patch_develop_flags(
+        photo_id,
+        DevelopFlags { has_edits: false, has_crop: false, has_masks, needs_recompute: needs_rec },
+        now_ms,
+    )
+    if record_history {
+        let _ = c.append_history_step(photo_id, label, "", "", .None, "", now_ms)?
+    }
+    .Ok(())
+}
+
+priv fn bt_restore_item(
+    mut c: Catalog,
+    item: BatchItemRecord,
+    undo_label: str,
+    options: BatchUndoOptions,
+) -> Result<(), CatError> needs { std.sys.Fs } {
+    let pid = item.photo_id
+    if item.target_kind == BT_KIND_DEVELOP {
+        match item.before_payload {
+            .Some(raw) => {
+                let (settings, extras, pver) = bt_decode_dev_snap(raw.view_of())?
+                let _ = c.set_develop(pid, settings, extras, undo_label, options.now_ms, options.record_history, pver)?
+            },
+            .None => {
+                bt_clear_develop_row(mut c, pid, undo_label, options.now_ms, options.record_history)?
+            },
+        }
+        return .Ok(())
+    }
+    if item.target_kind == BT_KIND_FLAGS {
+        let .Some(raw) = item.before_payload else {
+            return .Err(cat_err(.Corrupt, "batch flags item missing before_payload"))
+        }
+        let st = bt_decode_flags(raw.view_of())?
+        return bt_apply_flags_state(mut c, pid, st, options.now_ms)
+    }
+    if item.target_kind == BT_KIND_KEYWORDS {
+        let .Some(raw) = item.before_payload else {
+            return .Err(cat_err(.Corrupt, "batch keywords item missing before_payload"))
+        }
+        let want = bt_decode_keywords(raw.view_of())?
+        if options.conflict is .Abort {
+            for i in 0u64..want.len() {
+                if c.get_keyword(want[i])? is .None {
+                    return .Err(cat_err(.Conflict, "cannot undo batch: keyword ${want[i]} was deleted"))
+                }
+            }
+        }
+        let dp: Vec<bsqlite.OwnedVal> = [.Int(pid)]
+        let _ = db_exec_params(mut c.db, "DELETE FROM photo_keywords WHERE photo_id = ?", dp.view_of(), "undo clear keywords")?
+        for i in 0u64..want.len() {
+            if c.get_keyword(want[i])? is .Some(_) {
+                c.assign_keyword(pid, want[i], false)?
+            }
+        }
+        return fts_rebuild_photo(mut c.db, pid)
+    }
+    if item.target_kind == BT_KIND_IPTC {
+        match item.before_payload {
+            .Some(raw) => {
+                let ip = bt_decode_iptc(pid, raw.view_of())?
+                c.set_iptc(ip, true)?
+            },
+            .None => {
+                let dp: Vec<bsqlite.OwnedVal> = [.Int(pid)]
+                let _ = db_exec_params(mut c.db, "DELETE FROM photo_iptc WHERE photo_id = ?", dp.view_of(), "undo delete iptc")?
+                fts_rebuild_photo(mut c.db, pid)?
+            },
+        }
+        return .Ok(())
+    }
+    if item.target_kind == BT_KIND_GPS {
+        let .Some(raw) = item.before_payload else {
+            return .Err(cat_err(.Corrupt, "batch gps item missing before_payload"))
+        }
+        let st = bt_decode_gps(raw.view_of())?
+        let cur_ex = c.get_exif(pid, RedactionPolicy.allow_all())?
+        if !st.had_row && (match cur_ex { .Some(e) => !bt_exif_has_non_gps(e), .None => true }) {
+            let dp: Vec<bsqlite.OwnedVal> = [.Int(pid)]
+            let _ = db_exec_params(mut c.db, "DELETE FROM photo_exif WHERE photo_id = ?", dp.view_of(), "undo delete exif")?
+        } else {
+            let ex = match cur_ex { .Some(e) => e, .None => PhotoExif { photo_id: pid } }
+            ex.gps_lat = st.lat
+            ex.gps_lon = st.lon
+            ex.gps_alt_m = st.alt
+            ex.gps_dir = st.dir
+            c.set_exif(ex)?
+        }
+        return bt_set_has_gps_flag(mut c, pid, st.has_gps)
+    }
+    if item.target_kind == BT_KIND_META_CLR {
+        let .Some(raw) = item.before_payload else {
+            return .Err(cat_err(.Corrupt, "batch meta_clr item missing before_payload"))
+        }
+        let mask = bt_decode_meta_clr(raw.view_of())?
+        return c.set_meta_cleared(pid, mask)
+    }
+    if item.target_kind == BT_KIND_CAPTURE {
+        let .Some(raw) = item.before_payload else {
+            return .Err(cat_err(.Corrupt, "batch capture item missing before_payload"))
+        }
+        let (ms, tz) = bt_decode_capture(raw.view_of())?
+        let tp: Vec<bsqlite.OwnedVal> = [.Int(ms), .Int(tz.to_i64()), .Int(options.now_ms), .Int(pid)]
+        let _ = db_exec_params(mut c.db, "UPDATE photos SET capture_ms = ?, capture_tz_s = ?, updated_ms = ? WHERE id = ?", tp.view_of(), "undo capture_ms")?
+        c.hot.patch_capture_ms(pid, ms, options.now_ms)
+        return .Ok(())
+    }
+    .Err(cat_err(.Unsupported, "unknown batch item target_kind '${item.target_kind}'"))
+}
+
+priv fn bt_push_unique_i64(mut v: Vec<i64>, id: i64) {
+    for i in 0u64..v.len() { if v[i] == id { return } }
+    v.push(id)
+}
+
+/// Read-only preview of `batch_undo` reporting missing, locked, and diverged photos.
+pub fn batch_undo_preview(mut c: Catalog, batch_id: i64) -> Result<BatchUndoResult, CatError>
+    needs { std.sys.Fs }
+{
+    let .Some(batch) = c.get_batch(batch_id)? else {
+        return .Err(cat_err(.NotFound, "batch ${batch_id} not found"))
+    }
+    if batch.status is .Undone {
+        return .Err(cat_err(.Conflict, "batch ${batch_id} is already undone"))
+    }
+    if batch.status is .Failed {
+        return .Err(cat_err(.Conflict, "batch ${batch_id} failed and cannot be undone"))
+    }
+    let items = c.list_batch_items(batch_id)?
+    let skip_clr = bt_conflicting_primary_photos(mut c, items.view_of())?
+    let out = BatchUndoResult { batch_id }
+    let restored_ids: Set<i64> = Set.new()
+    let k = items.len()
+    while k > 0u64 {
+        k -= 1u64
+        let it = items[k]
+        if it.target_kind == BT_KIND_META_CLR && skip_clr.contains(it.photo_id) {
+            continue
+        }
+        let .Some(ph) = c.get_photo(it.photo_id)? else {
+            bt_push_unique_i64(mut out.skipped_missing, it.photo_id)
+            continue
+        }
+        if ph.edit_lock && it.target_kind != BT_KIND_FLAGS {
+            bt_push_unique_i64(mut out.skipped_locked, it.photo_id)
+            continue
+        }
+        let cur_d = bt_current_item_digest(mut c, ph, it.target_kind)?
+        if cur_d != it.after_digest {
+            bt_push_unique_i64(mut out.conflicts, it.photo_id)
+        } else if !restored_ids.contains(it.photo_id) {
+            let _ = restored_ids.insert(it.photo_id)
+            out.restored_count += 1u64
+        }
+    }
+    out.partial = !out.conflicts.is_empty() || !out.skipped_missing.is_empty() || !out.skipped_locked.is_empty()
+    .Ok(move out)
+}
+
+/// Returns photo IDs whose primary (non-`BT_KIND_META_CLR`) item diverged since
+/// the batch, so `SkipConflicting` undo does not strip their companion
+/// clear/override mask or count them as restored.
+priv fn bt_conflicting_primary_photos(mut c: Catalog, items: [BatchItemRecord]) -> Result<Set<i64>, CatError> needs { std.sys.Fs } {
+    let out: Set<i64> = Set.new()
+    let has_clr = false
+    for i in 0u64..items.len() {
+        if items[i].target_kind == BT_KIND_META_CLR { has_clr = true; break }
+    }
+    if !has_clr { return .Ok(move out) }
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if it.target_kind == BT_KIND_META_CLR { continue }
+        let .Some(ph) = c.get_photo(it.photo_id)? else { continue }
+        let cur_d = bt_current_item_digest(mut c, ph, it.target_kind)?
+        if cur_d != it.after_digest {
+            let _ = out.insert(it.photo_id)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn bt_run_undo(
+    mut c: Catalog,
+    batch: BatchRecord,
+    options: BatchUndoOptions,
+) -> Result<BatchUndoResult, CatError> needs { std.sys.Fs } {
+    let items = c.list_batch_items(batch.id)?
+    let skip_clr: Set<i64> = if options.conflict is .SkipConflicting {
+        bt_conflicting_primary_photos(mut c, items.view_of())?
+    } else { Set.new() }
+    let undo_label = if batch.label.is_empty() { "Undo batch" } else { "Undo: ${batch.label}" }
+    let out = BatchUndoResult { batch_id: batch.id }
+    let restored_ids: Set<i64> = Set.new()
+    let k = items.len()
+    while k > 0u64 {
+        k -= 1u64
+        let it = items[k]
+        if it.target_kind == BT_KIND_META_CLR && skip_clr.contains(it.photo_id) {
+            continue
+        }
+        let .Some(ph) = c.get_photo(it.photo_id)? else {
+            if options.conflict is .Abort {
+                return .Err(cat_err(.Conflict, "cannot undo batch ${batch.id}: photo ${it.photo_id} no longer exists"))
+            }
+            bt_push_unique_i64(mut out.skipped_missing, it.photo_id)
+            continue
+        }
+        let was_locked = ph.edit_lock
+        if was_locked && it.target_kind != BT_KIND_FLAGS {
+            match options.conflict {
+                .Abort => return .Err(cat_err(.Conflict, "cannot undo batch ${batch.id}: photo ${it.photo_id} is edit-locked")),
+                .SkipConflicting => { bt_push_unique_i64(mut out.skipped_locked, it.photo_id); continue },
+                .Force => { c.set_edit_lock(it.photo_id, false)? },
+            }
+        }
+        let cur_d = bt_current_item_digest(mut c, ph, it.target_kind)?
+        if cur_d != it.after_digest {
+            match options.conflict {
+                .Abort => {
+                    return .Err(cat_err(.Conflict, "cannot undo batch ${batch.id}: photo ${it.photo_id} was modified after batch"))
+                },
+                .SkipConflicting => {
+                    bt_push_unique_i64(mut out.conflicts, it.photo_id)
+                    continue
+                },
+                .Force => {},
+            }
+        }
+        bt_restore_item(mut c, it, undo_label, options)?
+        if was_locked && it.target_kind != BT_KIND_FLAGS && (options.conflict is .Force) {
+            c.set_edit_lock(it.photo_id, true)?
+        }
+        if options.mark_sidecars_dirty {
+            let _ = bt_mark_sidecar_dirty_if_enabled(mut c, ph, options.now_ms)?
+        }
+        if !restored_ids.contains(it.photo_id) {
+            let _ = restored_ids.insert(it.photo_id)
+            out.restored_count += 1u64
+        }
+    }
+    out.partial = !out.conflicts.is_empty() || !out.skipped_missing.is_empty() || !out.skipped_locked.is_empty()
+    if out.restored_count > 0u64 || !out.partial {
+        c.set_batch_status(batch.id, .Undone, options.now_ms)?
+        out.marked_undone = true
+    }
+    .Ok(move out)
+}
+
+/// Atomically undoes `batch_id` in reverse `seq` order, checking for post-batch
+/// conflicts against `after_digest` and keeping `HotIndex` and FTS5 in sync.
+pub fn batch_undo(
+    mut c: Catalog,
+    batch_id: i64,
+    options: BatchUndoOptions = BatchUndoOptions {},
+) -> Result<BatchUndoResult, CatError> needs { std.sys.Fs } {
+    if c.is_in_transaction() {
+        return .Err(cat_err(.Transaction, "batch_undo cannot run inside an active transaction"))
+    }
+    let .Some(batch) = c.get_batch(batch_id)? else {
+        return .Err(cat_err(.NotFound, "batch ${batch_id} not found"))
+    }
+    if batch.status is .Undone {
+        return .Err(cat_err(.Conflict, "batch ${batch_id} is already undone"))
+    }
+    if batch.status is .Failed {
+        return .Err(cat_err(.Conflict, "batch ${batch_id} failed and cannot be undone"))
+    }
+    c.begin_tx()?
+    match bt_run_undo(mut c, batch, options) {
+        .Ok(r) => {
+            if c.commit_tx() is .Err(e) { bt_rollback_and_resync(mut c); return .Err(e) }
+            .Ok(move r)
+        },
+        .Err(e) => { bt_rollback_and_resync(mut c); .Err(e) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "catalog.batch: DevDelta abs/rel sync, C-m37 exclusions, flags/kw/iptc, conflict-aware batch_undo" {
+    provide { std.sys.MemFs } {
+        let .Ok(c) = Catalog.open_memory(cat_test_sip()) else { assert false; return }
+        let .Ok(rid) = c.add_root(RootRecord { name: "R", write_sidecars: true }) else { Catalog.close(move c); assert false; return }
+        let .Ok((fdir, _)) = c.ensure_folder_path(rid, "shoot") else { Catalog.close(move c); assert false; return }
+        let .Ok(f1) = c.add_file(FileRecord { folder_id: fdir, filename: "a.dng", ext: "dng", is_raw: true }) else { Catalog.close(move c); assert false; return }
+        let .Ok(f2) = c.add_file(FileRecord { folder_id: fdir, filename: "b.dng", ext: "dng", is_raw: true }) else { Catalog.close(move c); assert false; return }
+        let .Ok(f3) = c.add_file(FileRecord { folder_id: fdir, filename: "c.dng", ext: "dng", is_raw: true }) else { Catalog.close(move c); assert false; return }
+        let .Ok(p1) = c.add_photo(PhotoRecord { file_id: f1, folder_id: fdir, is_raw: true, import_ms: 1i64 }) else { Catalog.close(move c); assert false; return }
+        let .Ok(p2) = c.add_photo(PhotoRecord { file_id: f2, folder_id: fdir, is_raw: true, import_ms: 2i64 }) else { Catalog.close(move c); assert false; return }
+        let .Ok(p3) = c.add_photo(PhotoRecord { file_id: f3, folder_id: fdir, is_raw: true, import_ms: 3i64 }) else { Catalog.close(move c); assert false; return }
+
+        // Source photo has exposure + ALL 5 C-m37 excluded groups changed!
+        let src = doc.DevelopSettings.for_raw()
+        src.exposure = 1.25f32
+        src.contrast = 20.0f32
+        src.crop = [0.1f32, 0.2f32, 0.7f32, 0.6f32]
+        src.crop_angle = 3.5f32
+        src.perspective = .Vertical
+        src.geom_vert = 15.0f32
+        src.retouch_spots.push(doc.RetouchSpot { id: geom.NodeId { peer: 1u64, seq: 1u64 }, cx: 0.5f32, cy: 0.5f32 })
+        src.red_eye.push(doc.RedEyeSpot { id: geom.NodeId { peer: 1u64, seq: 2u64 }, x: 0.4f32, y: 0.4f32 })
+        src.masks.push(doc.DevelopMask {
+            id: geom.NodeId { peer: 1u64, seq: 3u64 },
+            name: "Sky",
+            components: [doc.MaskComponent {
+                id: geom.NodeId { peer: 1u64, seq: 4u64 },
+                surface_id: 99u64,
+                src: .Semantic { kind: .Sky, name: "Sky", mask_asset: "sky1", sub_category: 0u32, mask_instance: "0", gesture: .None },
+            }],
+        })
+        src.section_enabled = doc.DEV_SECTIONS_ALL ^ doc.DEV_SEC_BIT_MASKS
+        assert c.set_develop(p1, src, .None, "src", 10i64) is .Ok(_)
+
+        // Give p2 its own crop so we verify default sync preserves it.
+        let p2_init = doc.DevelopSettings.for_raw()
+        p2_init.exposure = -0.5f32
+        p2_init.crop = [0.05f32, 0.05f32, 0.9f32, 0.9f32]
+        assert c.set_develop(p2, p2_init, .None, "p2", 11i64) is .Ok(_)
+
+        // Default sync (C-m37): excludes crop, perspective, retouch_spots, red_eye, masks!
+        let .Ok(br) = batch_sync_from_photo(mut c, p1, [p2, p3], BatchSyncOptions { now_ms: 20i64 }) else {
+            Catalog.close(move c); assert false; return
+        }
+        assert br.updated_count == 2u64
+        assert br.excluded_params >= 5u32
+        assert br.dirty_sidecar_files == 2u64
+
+        let .Ok(.Some(d2)) = c.get_develop(p2) else { Catalog.close(move c); assert false; return }
+        assert d2.settings.exposure == 1.25f32
+        assert d2.settings.contrast == 20.0f32
+        assert d2.settings.crop[0u64] == 0.05f32
+        assert d2.settings.crop_angle == 0.0f32
+        assert d2.settings.perspective is .Off
+        assert d2.settings.geom_vert == 0.0f32
+        assert d2.settings.retouch_spots.is_empty()
+        assert d2.settings.red_eye.is_empty()
+        assert d2.settings.masks.is_empty()
+        // Excluded Masks section_enabled bit stayed ON on p2!
+        assert (d2.settings.section_enabled & doc.DEV_SEC_BIT_MASKS) != 0u16
+
+        // Undo restores p2 to -0.5 EV and deletes p3's develop_settings row + syncs HotIndex!
+        let .Ok(ur) = batch_undo(mut c, br.batch_id, BatchUndoOptions { now_ms: 30i64 }) else {
+            Catalog.close(move c); assert false; return
+        }
+        assert ur.restored_count == 2u64
+        assert ur.marked_undone
+        let .Ok(.Some(d2_u)) = c.get_develop(p2) else { Catalog.close(move c); assert false; return }
+        assert d2_u.settings.exposure == -0.5f32
+        let .Ok(d3_u) = c.get_develop(p3) else { Catalog.close(move c); assert false; return }
+        assert d3_u is .None
+        let .Some(h3) = c.hot_get(p3) else { Catalog.close(move c); assert false; return }
+        assert !h3.has_edits
+        // Double undo refused.
+        assert batch_undo(mut c, br.batch_id) is .Err(_)
+
+        // Explicit opt-in sync copies masks and marks semantic mask needs_recompute = true.
+        let .Ok(br_all) = batch_sync_from_photo(
+            mut c, p1, [p3],
+            BatchSyncOptions { scope: SyncScope.include_all(), now_ms: 40i64 },
+        ) else { Catalog.close(move c); assert false; return }
+        assert br_all.updated_count == 1u64
+        let .Ok(.Some(d3_all)) = c.get_develop(p3) else { Catalog.close(move c); assert false; return }
+        assert d3_all.settings.crop_angle == 3.5f32
+        assert d3_all.settings.perspective is .Vertical
+        assert d3_all.settings.retouch_spots.len() == 1u64
+        assert d3_all.settings.red_eye.len() == 1u64
+        assert d3_all.settings.masks.len() == 1u64
+        assert d3_all.settings.masks[0u64].components[0u64].needs_recompute
+        assert d3_all.settings.masks[0u64].components[0u64].surface_id == 0u64
+        assert d3_all.settings.masks[0u64].components[0u64].src is .Semantic { mask_asset, .. } && mask_asset.is_empty()
+        let .Some(h3m) = c.hot_get(p3) else { Catalog.close(move c); assert false; return }
+        assert h3m.has_masks && h3m.needs_mask_recompute && h3m.has_crop
+
+        // Relative DevDelta sync (+0.5 EV, and +10 EV clamps to +5.0 EV).
+        let rel = doc.DevDelta.new()
+        rel.set_num(doc.DP_EXPOSURE, 0.5)
+        rel.set_num(doc.DP_CROP_ANGLE, 12.0) // excluded by default!
+        let .Ok(br_rel) = batch_apply_delta(
+            mut c, [p2, p3], rel,
+            BatchSyncOptions { mode: .Relative, now_ms: 50i64 },
+        ) else { Catalog.close(move c); assert false; return }
+        assert br_rel.updated_count == 2u64
+        let .Ok(.Some(d2_r)) = c.get_develop(p2) else { Catalog.close(move c); assert false; return }
+        let .Ok(.Some(d3_r)) = c.get_develop(p3) else { Catalog.close(move c); assert false; return }
+        assert d2_r.settings.exposure == 0.0f32
+        assert d3_r.settings.exposure == 1.75f32
+        assert d3_r.settings.crop_angle == 3.5f32
+
+        // Cross-kind sync (RAW <-> rendered) skips WB and unchanged kind defaults,
+        // while still syncing kind-default params the source explicitly changed.
+        let .Ok(fj) = c.add_file(FileRecord { folder_id: fdir, filename: "j.jpg", ext: "jpg", is_raw: false }) else { Catalog.close(move c); assert false; return }
+        let .Ok(pj) = c.add_photo(PhotoRecord { file_id: fj, folder_id: fdir, is_raw: false, import_ms: 4i64 }) else { Catalog.close(move c); assert false; return }
+        let .Ok(br_rj) = batch_sync_from_photo(mut c, p1, [pj], BatchSyncOptions { now_ms: 51i64 }) else { Catalog.close(move c); assert false; return }
+        assert br_rj.updated_count == 1u64 && br_rj.excluded_params > 0u32
+        let .Ok(.Some(dj)) = c.get_develop(pj) else { Catalog.close(move c); assert false; return }
+        assert dj.settings.exposure == 1.25f32 && dj.settings.temp == 0.0f32 && dj.settings.tint == 0.0f32 && (dj.settings.wb_preset is .AsShot)
+        assert dj.settings.sharp_amount == 0.0f32 && dj.settings.nr_color == 0.0f32 && !dj.settings.use_embedded_lens && !dj.settings.remove_ca
+        let js = doc.DevelopSettings.for_rendered()
+        js.exposure = 0.5f32
+        js.temp = 40.0f32
+        js.tint = -12.0f32
+        js.wb_preset = .Custom
+        js.sharp_amount = 30.0f32 // explicitly edited on JPEG; nr_color left at default 0
+        let .Ok(br_jr) = batch_sync_settings(mut c, js, [p2], BatchSyncOptions { now_ms: 52i64 }) else { Catalog.close(move c); assert false; return }
+        assert br_jr.updated_count == 1u64 && br_jr.excluded_params >= 3u32
+        let .Ok(.Some(d2_jr)) = c.get_develop(p2) else { Catalog.close(move c); assert false; return }
+        assert d2_jr.settings.exposure == 0.5f32 && d2_jr.settings.temp == 5500.0f32 && d2_jr.settings.tint == 0.0f32 && (d2_jr.settings.wb_preset is .AsShot)
+        assert d2_jr.settings.sharp_amount == 30.0f32 && d2_jr.settings.nr_color == 25.0f32 && d2_jr.settings.use_embedded_lens && d2_jr.settings.remove_ca
+        // Tint-only delta with explicit `src_is_raw` skips WB across kinds.
+        let td = doc.DevDelta.new()
+        td.set_num(doc.DP_TINT, 25.0)
+        td.set(doc.DP_WB_PRESET, .Int(doc.WbPreset.Custom.to_u8().to_i64()))
+        let .Ok(br_td) = batch_apply_delta(mut c, [pj], td, BatchSyncOptions { src_is_raw: .Some(true), now_ms: 53i64 }) else { Catalog.close(move c); assert false; return }
+        assert br_td.unchanged_count == 1u64 && br_td.excluded_params == 2u32
+        // Relative WB on an AsShot RAW seeds from known as-shot WB and switches to Custom; amount 0 is a no-op.
+        let rwb = doc.DevDelta.new()
+        rwb.set_num(doc.DP_TINT, 40.0)
+        let .Ok(br_wb0) = batch_apply_delta(mut c, [p2], rwb.clone(), BatchSyncOptions { mode: .Relative, amount_pct: 0.0, as_shot_wb: [(p2, 6500.0f32, 10.0f32)], now_ms: 54i64 }) else { Catalog.close(move c); assert false; return }
+        assert br_wb0.unchanged_count == 1u64
+        let .Ok(br_wb) = batch_apply_delta(mut c, [p2], rwb, BatchSyncOptions { mode: .Relative, as_shot_wb: [(p2, 6500.0f32, 10.0f32)], now_ms: 55i64 }) else { Catalog.close(move c); assert false; return }
+        assert br_wb.updated_count == 1u64
+        let .Ok(.Some(d2_wb)) = c.get_develop(p2) else { Catalog.close(move c); assert false; return }
+        assert (d2_wb.settings.wb_preset is .Custom) && d2_wb.settings.temp == 6500.0f32 && d2_wb.settings.tint == 50.0f32
+        assert batch_undo(mut c, br_wb.batch_id, BatchUndoOptions { now_ms: 56i64 }) is .Ok(_)
+        let .Ok(.Some(d2_wbu)) = c.get_develop(p2) else { Catalog.close(move c); assert false; return }
+        assert (d2_wbu.settings.wb_preset is .AsShot) && d2_wbu.settings.temp == 5500.0f32 && d2_wbu.settings.tint == 0.0f32
+        // Relative sync from an AsShot RAW with a non-5500 readout does not shift target WB.
+        let as_src = doc.DevelopSettings.for_raw()
+        as_src.temp = 6500.0f32
+        as_src.tint = 10.0f32
+        let .Ok(br_as) = batch_sync_settings(mut c, as_src, [p2], BatchSyncOptions { mode: .Relative, now_ms: 57i64 }) else { Catalog.close(move c); assert false; return }
+        assert br_as.unchanged_count == 1u64
+
+        // Batch flags + conflict-aware undo (Abort rolls back + keeps HotIndex synced; SkipConflicting succeeds).
+        let .Ok(bf) = batch_set_flags(
+            mut c, [p1, p2],
+            PhotoFlagPatch { rating: .Some(4u8), flag: .Some(.Keep), color_label: .Some(.Green) },
+            BatchEditOptions { now_ms: 60i64 },
+        ) else { Catalog.close(move c); assert false; return }
+        assert c.set_rating(p1, 5u8, 61i64) is .Ok(_) // diverge p1!
+        assert batch_undo(mut c, bf.batch_id, BatchUndoOptions { conflict: .Abort, now_ms: 62i64 }) is .Err(_)
+        // p2 must still be rating 4 in BOTH DB and HotIndex after aborted undo!
+        let .Some(h2_after_abort) = c.hot_get(p2) else { Catalog.close(move c); assert false; return }
+        assert h2_after_abort.rating == 4u8
+        let .Ok(uf_skip) = batch_undo(mut c, bf.batch_id, BatchUndoOptions { conflict: .SkipConflicting, now_ms: 63i64 }) else {
+            Catalog.close(move c); assert false; return
+        }
+        assert uf_skip.restored_count == 1u64
+        assert uf_skip.conflicts.len() == 1u64 && uf_skip.conflicts[0u64] == p1
+        assert uf_skip.partial
+        let .Some(h2_rest) = c.hot_get(p2) else { Catalog.close(move c); assert false; return }
+        assert h2_rest.rating == 0u8 && (h2_rest.flag is .Unflagged)
+
+        // Batch keywords + IPTC + undo (including FTS5 sync).
+        let .Ok(kw) = c.add_keyword("alpine") else { Catalog.close(move c); assert false; return }
+        let .Ok(bk) = batch_edit_keywords(mut c, [p2], [kw], [], BatchEditOptions { now_ms: 70i64 }) else {
+            Catalog.close(move c); assert false; return
+        }
+        let .Ok(bm) = batch_edit_metadata(mut c, [p2], IptcPatch { title: .Some("Matterhorn") }, BatchEditOptions { now_ms: 71i64 }) else {
+            Catalog.close(move c); assert false; return
+        }
+        let .Ok(hits1) = c.search_text("Matterhorn") else { Catalog.close(move c); assert false; return }
+        assert hits1.len() == 1u64
+        assert batch_undo(mut c, bm.batch_id, BatchUndoOptions { now_ms: 72i64 }) is .Ok(_)
+        assert batch_undo(mut c, bk.batch_id, BatchUndoOptions { now_ms: 73i64 }) is .Ok(_)
+        let .Ok(hits2) = c.search_text("Matterhorn") else { Catalog.close(move c); assert false; return }
+        assert hits2.is_empty()
+        let .Ok(kws_after) = c.list_photo_keywords(p2) else { Catalog.close(move c); assert false; return }
+        assert kws_after.is_empty()
+
+        Catalog.close(move c)
+    }
+}
+
+test "catalog.meta_clear_and_undo: explicit clears in export meta_json and atomic GPS/meta undo" {
+    provide { std.sys.MemFs } {
+        let .Ok(c) = Catalog.open_memory(cat_test_sip()) else { assert false; return }
+        defer Catalog.close(move c)
+        let .Ok(rid) = c.add_root(RootRecord { name: "R" }) else { assert false; return }
+        let .Ok((fid, _)) = c.ensure_folder_path(rid, "") else { assert false; return }
+        let .Ok(fl) = c.add_file(FileRecord { folder_id: fid, filename: "a.jpg" }) else { assert false; return }
+        let .Ok(p1) = c.add_photo(PhotoRecord { file_id: fl, folder_id: fid, import_ms: 10i64, updated_ms: 10i64 }) else { assert false; return }
+
+        // Untouched photo emits empty override JSON.
+        assert svc_build_export_meta_json(mut c, p1, false) == ""
+
+        let .Ok(kw) = c.add_keyword("coast") else { assert false; return }
+        let .Ok(b1) = batch_edit_photo_meta(mut c, [p1], PhotoMetaPatch {
+            iptc: IptcPatch { title: .Some("Granted"), caption: .Some("Cap"), copyright: .Some("(c) Test"), city: .Some("SF") },
+            gps: .Some(GpsPatch { lat: .Some(12.0), lon: .Some(34.0) }),
+            replace_keywords: .Some([kw]),
+        }, BatchEditOptions { now_ms: 20i64 }) else { assert false; return }
+        assert b1.updated_count == 1u64
+        assert c.hot_get(p1) is .Some(h1) && h1.has_gps
+
+        // Clear GPS, title, caption, copyright, city, alt_text, and keywords; leave creator untouched.
+        let .Ok(b2) = batch_edit_photo_meta(mut c, [p1], PhotoMetaPatch {
+            iptc: IptcPatch { title: .Some(""), caption: .Some(""), copyright: .Some(""), city: .Some(""), alt_text: .Some("") },
+            gps: .Some(GpsPatch { clear: true }),
+            replace_keywords: .Some([]),
+        }, BatchEditOptions { now_ms: 30i64 }) else { assert false; return }
+        assert b2.updated_count == 1u64
+        assert c.hot_get(p1) is .Some(h2) && !h2.has_gps
+
+        let mj = svc_build_export_meta_json(mut c, p1, false)
+        assert mj.contains("\"title\":\"\"")
+        assert mj.contains("\"caption\":\"\"")
+        assert mj.contains("\"copyright\":\"\"")
+        assert mj.contains("\"city\":\"\"")
+        assert mj.contains("\"alt_text\":\"\"")
+        assert mj.contains("\"keywords\":[]")
+        assert mj.contains("\"clear_gps\":true")
+        assert mj.contains("\"gps\":null")
+        assert !mj.contains("\"creator\"")
+        assert !mj.contains("\"state\"")
+        assert !mj.contains("\"country\"")
+
+        // Undo restores title, GPS (12, 34), has_gps, keywords, and clears the clear-mask in one batch.
+        let .Ok(u2) = batch_undo(mut c, b2.batch_id, BatchUndoOptions { now_ms: 40i64 }) else { assert false; return }
+        assert u2.restored_count == 1u64 && !u2.partial && u2.marked_undone
+        assert c.hot_get(p1) is .Some(h3) && h3.has_gps
+        assert c.get_meta_cleared(p1) is .Ok(0u32)
+        let .Ok(.Some(ex)) = c.get_exif(p1, RedactionPolicy.allow_all()) else { assert false; return }
+        assert ex.gps_lat == .Some(12.0) && ex.gps_lon == .Some(34.0)
+        let .Ok(.Some(ip)) = c.get_iptc(p1, RedactionPolicy.allow_all()) else { assert false; return }
+        assert ip.title == "Granted" && ip.city == "SF"
+        let .Ok(kws) = c.list_photo_keywords(p1) else { assert false; return }
+        assert kws.len() == 1u64
+        let mj_after = svc_build_export_meta_json(mut c, p1, false)
+        assert !mj_after.contains("clear_gps") && mj_after.contains("\"lat\":12")
+
+        // GPS-only edit counts as updated: 1 and undoes cleanly.
+        let .Ok(b3) = batch_edit_photo_meta(mut c, [p1], PhotoMetaPatch {
+            gps: .Some(GpsPatch { lat: .Some(55.0), lon: .Some(66.0) }),
+        }, BatchEditOptions { now_ms: 50i64 }) else { assert false; return }
+        assert b3.updated_count == 1u64
+        assert batch_undo(mut c, b3.batch_id, BatchUndoOptions { now_ms: 60i64 }) is .Ok(_)
+
+        // R2A-M1: deleting the only keyword or excluding all keywords emits `"keywords":[]`,
+        // while a photo whose keywords were never read still emits `""`.
+        let .Ok(fl2) = c.add_file(FileRecord { folder_id: fid, filename: "b.jpg" }) else { assert false; return }
+        let .Ok(p2) = c.add_photo(PhotoRecord { file_id: fl2, folder_id: fid, import_ms: 10i64, updated_ms: 10i64 }) else { assert false; return }
+        assert svc_build_export_meta_json(mut c, p2, false) == ""
+        let .Ok(kw_ex) = c.add_keyword("secret", .None, KeywordOptions { include_export: false }) else { assert false; return }
+        assert c.assign_keyword(p2, kw_ex, false) is .Ok(_)
+        assert svc_build_export_meta_json(mut c, p2, false).contains("\"keywords\":[]")
+        assert c.remove_keyword(kw) is .Ok(true)
+        assert svc_build_export_meta_json(mut c, p1, false).contains("\"keywords\":[]")
+
+        // R2A-m3: edited rating, label, and capture time appear in export meta_json and undo cleanly.
+        let .Some(dt_pair) = parse_iso8601_ms("2020-05-06T07:08:09Z") else { assert false; return }
+        let .Ok(b4) = batch_edit_photo_meta(mut c, [p2], PhotoMetaPatch {
+            flags: PhotoFlagPatch { rating: .Some(5u8), color_label: .Some(.Blue) },
+            capture_time: .Some(dt_pair),
+        }, BatchEditOptions { now_ms: 70i64 }) else { assert false; return }
+        let mj4 = svc_build_export_meta_json(mut c, p2, false)
+        assert mj4.contains("\"rating\":5") && mj4.contains("\"label\":\"Blue\"") && mj4.contains("\"datetime_original\":\"2020-05-06T07:08:09Z\"")
+        assert batch_undo(mut c, b4.batch_id, BatchUndoOptions { now_ms: 80i64 }) is .Ok(_)
+        let mj4u = svc_build_export_meta_json(mut c, p2, false)
+        assert !mj4u.contains("\"rating\"") && !mj4u.contains("\"label\"") && !mj4u.contains("\"datetime_original\"")
+        let .Ok(.Some(ex2)) = c.get_exif(p1, RedactionPolicy.allow_all()) else { assert false; return }
+        assert ex2.gps_lat == .Some(12.0) && ex2.gps_lon == .Some(34.0)
+    }
+}

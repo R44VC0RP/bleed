@@ -1,0 +1,1670 @@
+/// Compact columnar Struct-of-Arrays (SoA) in-memory index for 100k+ photos.
+///
+/// Designed for `< 16 ms` multi-facet filter + facet histogram + multi-key sort
+/// at 100,000 photos with:
+/// - `O(1)` incremental `upsert`, `remove` (swap-remove), and field `patch_*`.
+/// - All boolean predicates folded into one packed `u32` bitmask test.
+/// - Pure-integer order keys (zero floating-point comparisons, so `NaN` sort
+///   bugs are structurally impossible).
+/// - Strictly iterative sorting: byte-skipping 8-bit LSD radix sort on the
+///   primary key (and large secondary-key runs) plus iterative introsort
+///   (explicit stack + heapsort fallback + insertion sort) for tie-breaking,
+///   always finalized by `photo_id ASC`.
+/// - Flat `name_arena` for lowercase filenames (zero per-photo string heap
+///   allocations) with bounded compaction on churn.
+namespace catalog
+
+// ---------------------------------------------------------------------------
+// Packed `flags: u32` bit layout
+// ---------------------------------------------------------------------------
+
+priv const HF_RATING_MASK: u32 = 0x7u32           // bits 0..2 (0..5)
+priv const HF_FLAG_SHIFT: u32 = 3u32              // bits 3..4 (0=Reject, 1=Unflagged, 2=Keep)
+priv const HF_FLAG_MASK: u32 = 0x3u32
+priv const HF_COLOR_SHIFT: u32 = 5u32             // bits 5..7 (0..6)
+priv const HF_COLOR_MASK: u32 = 0x7u32
+priv const HF_FMT_SHIFT: u32 = 8u32               // bits 8..11 (FileFormat 0..9)
+priv const HF_FMT_MASK: u32 = 0xFu32
+priv const HF_HAS_EDITS: u32 = 1u32 << 12u32
+priv const HF_IS_EDIT_COPY: u32 = 1u32 << 13u32
+priv const HF_HAS_GPS: u32 = 1u32 << 14u32
+priv const HF_IS_RAW: u32 = 1u32 << 15u32
+priv const HF_OFFLINE: u32 = 1u32 << 16u32
+priv const HF_HAS_PROXY: u32 = 1u32 << 17u32
+priv const HF_STACK_TOP: u32 = 1u32 << 18u32
+priv const HF_HAS_CROP: u32 = 1u32 << 19u32
+priv const HF_HAS_MASKS: u32 = 1u32 << 20u32
+priv const HF_HAS_DHASH: u32 = 1u32 << 21u32
+priv const HF_NEEDS_RECOMPUTE: u32 = 1u32 << 22u32
+priv const HF_EDIT_LOCK: u32 = 1u32 << 23u32
+priv const HF_HAS_PRESET: u32 = 1u32 << 24u32
+
+priv const FOLDER_BITSET_MAX_ID: u32 = 262_144u32
+priv const NAME_ARENA_COMPACT_MIN: u64 = 4_194_304u64
+priv const RADIX_THRESHOLD: u64 = 256u64
+priv const INSERTION_THRESHOLD: u64 = 24u64
+
+// ---------------------------------------------------------------------------
+// Compact slot bitset (`12.5 KiB` at 100k photos)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SlotMask {
+    pub words: Vec<u64> = []
+    pub len: u64 = 0u64
+}
+
+pub fn SlotMask.new(num_slots: u64) -> SlotMask {
+    let nw = (num_slots + 63u64) / 64u64
+    SlotMask { words: Vec.filled(nw, 0u64), len: num_slots }
+}
+
+pub fn SlotMask.all_set(num_slots: u64) -> SlotMask {
+    let nw = (num_slots + 63u64) / 64u64
+    let words = Vec.filled(nw, 0xFFFF_FFFF_FFFF_FFFFu64)
+    let rem = num_slots & 63u64
+    if rem != 0u64 && nw > 0u64 {
+        words[nw - 1u64] = (1u64 << rem) - 1u64
+    }
+    SlotMask { words: move words, len: num_slots }
+}
+
+pub fn SlotMask.set(mut m: SlotMask, slot: u64) {
+    if slot >= m.len { return }
+    let wi = slot >> 6u64
+    let bi = slot & 63u64
+    m.words[wi] = m.words[wi] | (1u64 << bi)
+}
+
+pub fn SlotMask.clear_bit(mut m: SlotMask, slot: u64) {
+    if slot >= m.len { return }
+    let wi = slot >> 6u64
+    let bi = slot & 63u64
+    m.words[wi] = m.words[wi] & ((1u64 << bi) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+pub fn SlotMask.contains(m: SlotMask, slot: u64) -> bool {
+    if slot >= m.len { return false }
+    let wi = slot >> 6u64
+    let bi = slot & 63u64
+    ((m.words[wi] >> bi) & 1u64) != 0u64
+}
+
+pub fn SlotMask.intersect_with(mut m: SlotMask, other: SlotMask) {
+    let n = if m.words.len() < other.words.len() { m.words.len() } else { other.words.len() }
+    for i in 0u64..n {
+        m.words[i] = m.words[i] & other.words[i]
+    }
+    for i in n..m.words.len() {
+        m.words[i] = 0u64
+    }
+}
+
+pub fn SlotMask.union_with(mut m: SlotMask, other: SlotMask) {
+    let n = if m.words.len() < other.words.len() { m.words.len() } else { other.words.len() }
+    for i in 0u64..n {
+        m.words[i] = m.words[i] | other.words[i]
+    }
+}
+
+pub fn SlotMask.is_all_zero(m: SlotMask) -> bool {
+    for i in 0u64..m.words.len() {
+        if m.words[i] != 0u64 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Entry, filter, facets, and query page types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct HotEntry {
+    pub photo_id: i64 = 0i64
+    pub capture_ms: i64 = 0i64
+    pub import_ms: i64 = 0i64
+    pub updated_ms: i64 = 0i64
+    pub folder_id: u32 = 0u32
+    pub stack_id: u32 = 0u32
+    pub preset_id: u32 = 0u32
+    pub camera_id: u32 = 0u32
+    pub lens_id: u32 = 0u32
+    pub iso: u32 = 0u32
+    pub focal_x10: u32 = 0u32
+    pub aperture_x100: u16 = 0u16
+    pub shutter_log2_q8: i16 = 0i16
+    pub aspect_q8: u16 = 0u16
+    pub rating: u8 = 0u8
+    pub flag: ReviewFlag = .Unflagged
+    pub color_label: ColorLabel = .None
+    pub format: FileFormat = .Unknown
+    pub has_edits: bool = false
+    pub is_edit_copy: bool = false
+    pub has_gps: bool = false
+    pub is_raw: bool = false
+    pub offline: bool = false
+    pub has_proxy: bool = false
+    pub stack_top: bool = true
+    pub has_crop: bool = false
+    pub has_masks: bool = false
+    pub needs_mask_recompute: bool = false
+    pub edit_lock: bool = false
+    pub dhash: Option<u64> = .None
+    /// Optional lowercase filename (used for `Filename` sort and `SmartExpr`).
+    pub lc_filename: str = ""
+}
+
+pub fn HotEntry.from_photo(p: PhotoRecord, lc_filename: str = "") -> HotEntry {
+    let pid: u32 = match p.preset_id {
+        .Some(v) => clamp_u32_from_i64(v),
+        .None => 0u32,
+    }
+    HotEntry {
+        photo_id: p.id,
+        capture_ms: p.capture_ms,
+        import_ms: p.import_ms,
+        updated_ms: p.updated_ms,
+        folder_id: clamp_u32_from_i64(p.folder_id),
+        stack_id: clamp_u32_from_i64(p.stack_id),
+        preset_id: pid,
+        camera_id: clamp_u32_from_i64(p.camera_id),
+        lens_id: clamp_u32_from_i64(p.lens_id),
+        iso: p.iso,
+        focal_x10: p.focal_x10,
+        aperture_x100: p.aperture_x100,
+        shutter_log2_q8: p.shutter_log2_q8,
+        aspect_q8: dims_to_aspect_q8(p.width, p.height),
+        rating: if p.rating > 5u8 { 5u8 } else { p.rating },
+        flag: p.flag,
+        color_label: p.color_label,
+        format: p.format,
+        has_edits: p.has_edits,
+        is_edit_copy: p.master_id is .Some(_),
+        has_gps: p.has_gps,
+        is_raw: p.is_raw,
+        offline: p.offline,
+        has_proxy: p.has_proxy,
+        stack_top: p.stack_top,
+        has_crop: p.has_crop,
+        has_masks: p.has_masks,
+        needs_mask_recompute: p.needs_mask_recompute,
+        edit_lock: p.edit_lock,
+        dhash: p.dhash,
+        lc_filename: std.text.ascii_lower_str(lc_filename),
+    }
+}
+
+/// Sanitizes floating-point lens/exposure metadata (NaN/Inf/negative -> 0)
+/// before storing into integer SoA columns.
+pub fn HotEntry.set_optics_f64(mut e: HotEntry, focal_mm: f64, f_number: f64, exposure_s: f64) {
+    e.focal_x10 = focal_to_x10(focal_mm)
+    e.aperture_x100 = fnum_to_x100(f_number)
+    e.shutter_log2_q8 = shutter_secs_to_log2_q8(exposure_s)
+}
+
+@derive(Eq, Show)
+pub struct HotFilter {
+    pub min_rating: u8 = 0u8
+    pub max_rating: u8 = 5u8
+    /// Bitmask over `ReviewFlag.to_code()` (`0=Reject, 1=Unflagged, 2=Keep`). `0x7` = all.
+    pub flag_mask: u8 = 0x7u8
+    /// Bitmask over `ColorLabel.to_u32()` (`0..6`). `0x7F` = all.
+    pub color_mask: u8 = 0x7Fu8
+    /// Bitmask over `FileFormat.to_u32()` (`0..9`). `0x3FF` = all.
+    pub format_mask: u16 = 0x03FFu16
+    pub capture_min_ms: Option<i64> = .None
+    pub capture_max_ms: Option<i64> = .None
+    pub import_min_ms: Option<i64> = .None
+    pub import_max_ms: Option<i64> = .None
+    pub camera_id: Option<u32> = .None
+    pub lens_id: Option<u32> = .None
+    pub iso_min: Option<u32> = .None
+    pub iso_max: Option<u32> = .None
+    pub focal_min_x10: Option<u32> = .None
+    pub focal_max_x10: Option<u32> = .None
+    pub aperture_min_x100: Option<u16> = .None
+    pub aperture_max_x100: Option<u16> = .None
+    pub folder_id: Option<u32> = .None
+    /// Materialized `path_key` prefix (e.g. `"/1/42/"`) matched against `folder_paths`.
+    pub folder_prefix: str = ""
+    pub stack_id: Option<u32> = .None
+    pub preset_id: Option<u32> = .None
+    /// Standalone album/keyword lookup using `HotIndex`'s in-memory membership maps.
+    pub album_id: Option<i64> = .None
+    pub keyword_ids: Vec<i64> = []
+    pub match_any_keyword: bool = false
+    /// Optional pre-resolved slot bitsets (e.g. from `bsqlite` `collection_photos`,
+    /// `keyword_closure`, and `photo_fts`).
+    pub include_mask: Option<SlotMask> = .None
+    pub exclude_mask: Option<SlotMask> = .None
+    pub has_masks: Option<bool> = .None
+    pub has_edits: Option<bool> = .None
+    pub has_crop: Option<bool> = .None
+    pub has_gps: Option<bool> = .None
+    pub has_proxy: Option<bool> = .None
+    pub is_raw: Option<bool> = .None
+    pub is_edit_copy: Option<bool> = .None
+    pub offline: Option<bool> = .None
+    pub collapse_stacks: bool = false
+    pub sort_keys: Vec<SortKey> = []
+    pub offset: u32 = 0u32
+    pub limit: u32 = 200u32
+    pub want_facets: bool = true
+    pub want_gear_facets: bool = false
+    /// When `false`, `has_gps` filtering is ignored/masked and `facets.gps_count` is `0`.
+    pub allow_gps: bool = true
+}
+
+@derive(Eq, Show)
+pub struct FacetCounts {
+    pub ratings: [u32; 6] = [0u32; 6]
+    pub flags: [u32; 3] = [0u32; 3]
+    pub colors: [u32; 7] = [0u32; 7]
+    pub formats: [u32; 10] = [0u32; 10]
+    pub raw_count: u32 = 0u32
+    pub edit_copy_count: u32 = 0u32
+    pub edited_count: u32 = 0u32
+    pub masked_count: u32 = 0u32
+    pub offline_count: u32 = 0u32
+    pub proxy_count: u32 = 0u32
+    pub gps_count: u32 = 0u32
+    pub cameras: Vec<(u32, u32)> = []
+    pub lenses: Vec<(u32, u32)> = []
+}
+
+@derive(Eq, Show)
+pub struct QueryPage {
+    pub photo_ids: Vec<i64> = []
+    pub total_count: u64 = 0u64
+    pub offset: u32 = 0u32
+    pub facets: FacetCounts = FacetCounts {}
+}
+
+// ---------------------------------------------------------------------------
+// `HotIndex` SoA struct
+// ---------------------------------------------------------------------------
+
+pub struct HotIndex {
+    priv max_photos: u64
+    priv photo_id: Vec<i64>
+    priv capture_ms: Vec<i64>
+    priv import_ms: Vec<i64>
+    priv updated_ms: Vec<i64>
+    priv dhash: Vec<u64>
+    priv name_key: Vec<u64>
+    priv folder_id: Vec<u32>
+    priv stack_id: Vec<u32>
+    priv preset_id: Vec<u32>
+    priv camera_id: Vec<u32>
+    priv lens_id: Vec<u32>
+    priv iso: Vec<u32>
+    priv focal_x10: Vec<u32>
+    priv flags: Vec<u32>
+    priv name_off: Vec<u32>
+    priv name_len: Vec<u16>
+    priv aperture_x100: Vec<u16>
+    priv shutter_log2_q8: Vec<i16>
+    priv aspect_q8: Vec<u16>
+    priv name_arena: Vec<u8>
+    priv name_dead_bytes: u64
+    priv id_to_slot: Map<i64, u32>
+    priv folder_paths: Map<u32, str>
+    priv album_members: Map<i64, Vec<i64>>
+    priv keyword_members: Map<i64, Vec<i64>>
+    priv max_folder_id: u32
+}
+
+pub fn HotIndex.new(max_photos: u64 = 2_000_000u64) -> HotIndex {
+    HotIndex.with_capacity(0u64, max_photos)
+}
+
+pub fn HotIndex.with_capacity(cap: u64, max_photos: u64 = 2_000_000u64) -> HotIndex {
+    let lim = if max_photos == 0u64 { 1u64 } else { max_photos }
+    let c = if cap > lim { lim } else { cap }
+    HotIndex {
+        max_photos: lim,
+        photo_id: Vec.with_capacity(c),
+        capture_ms: Vec.with_capacity(c),
+        import_ms: Vec.with_capacity(c),
+        updated_ms: Vec.with_capacity(c),
+        dhash: Vec.with_capacity(c),
+        name_key: Vec.with_capacity(c),
+        folder_id: Vec.with_capacity(c),
+        stack_id: Vec.with_capacity(c),
+        preset_id: Vec.with_capacity(c),
+        camera_id: Vec.with_capacity(c),
+        lens_id: Vec.with_capacity(c),
+        iso: Vec.with_capacity(c),
+        focal_x10: Vec.with_capacity(c),
+        flags: Vec.with_capacity(c),
+        name_off: Vec.with_capacity(c),
+        name_len: Vec.with_capacity(c),
+        aperture_x100: Vec.with_capacity(c),
+        shutter_log2_q8: Vec.with_capacity(c),
+        aspect_q8: Vec.with_capacity(c),
+        name_arena: [],
+        name_dead_bytes: 0u64,
+        id_to_slot: Map.with_capacity(c),
+        folder_paths: Map.new(),
+        album_members: Map.new(),
+        keyword_members: Map.new(),
+        max_folder_id: 0u32,
+    }
+}
+
+pub fn HotIndex.clear(mut idx: HotIndex) {
+    idx.photo_id.clear()
+    idx.capture_ms.clear()
+    idx.import_ms.clear()
+    idx.updated_ms.clear()
+    idx.dhash.clear()
+    idx.name_key.clear()
+    idx.folder_id.clear()
+    idx.stack_id.clear()
+    idx.preset_id.clear()
+    idx.camera_id.clear()
+    idx.lens_id.clear()
+    idx.iso.clear()
+    idx.focal_x10.clear()
+    idx.flags.clear()
+    idx.name_off.clear()
+    idx.name_len.clear()
+    idx.aperture_x100.clear()
+    idx.shutter_log2_q8.clear()
+    idx.aspect_q8.clear()
+    idx.name_arena.clear()
+    idx.name_dead_bytes = 0u64
+    idx.id_to_slot.clear()
+    idx.folder_paths.clear()
+    idx.album_members.clear()
+    idx.keyword_members.clear()
+    idx.max_folder_id = 0u32
+}
+
+pub fn HotIndex.len(idx: HotIndex) -> u64 { idx.photo_id.len() }
+pub fn HotIndex.is_empty(idx: HotIndex) -> bool { idx.photo_id.is_empty() }
+pub fn HotIndex.max_photos(idx: HotIndex) -> u64 { idx.max_photos }
+
+/// Approximate live memory footprint in bytes (SoA columns + filename arena + map).
+pub fn HotIndex.approx_bytes(idx: HotIndex) -> u64 {
+    let n = idx.photo_id.len()
+    // 6*8 + 9*4 + 4*2 = 92 B/row in SoA columns + ~24 B/row map entry.
+    n * 116u64 + idx.name_arena.len() + idx.folder_paths.len() * 48u64
+}
+
+pub fn HotIndex.slot_of(idx: HotIndex, photo_id: i64) -> Option<u32> {
+    idx.id_to_slot.lookup(photo_id)
+}
+
+pub fn HotIndex.photo_id_at(idx: HotIndex, slot: u64) -> i64 {
+    idx.photo_id[slot]
+}
+
+priv fn pack_flags(e: HotEntry) -> u32 {
+    let r = if e.rating > 5u8 { 5u32 } else { e.rating.to_u32() }
+    let fl = e.flag.to_code() & HF_FLAG_MASK
+    let cl = e.color_label.to_u32() & HF_COLOR_MASK
+    let fm = e.format.to_u32() & HF_FMT_MASK
+    let bits = r
+        | (fl << HF_FLAG_SHIFT)
+        | (cl << HF_COLOR_SHIFT)
+        | (fm << HF_FMT_SHIFT)
+    if e.has_edits { bits = bits | HF_HAS_EDITS }
+    if e.is_edit_copy { bits = bits | HF_IS_EDIT_COPY }
+    if e.has_gps { bits = bits | HF_HAS_GPS }
+    if e.is_raw { bits = bits | HF_IS_RAW }
+    if e.offline { bits = bits | HF_OFFLINE }
+    if e.has_proxy { bits = bits | HF_HAS_PROXY }
+    if e.stack_top { bits = bits | HF_STACK_TOP }
+    if e.has_crop { bits = bits | HF_HAS_CROP }
+    if e.has_masks { bits = bits | HF_HAS_MASKS }
+    if e.dhash is .Some(_) { bits = bits | HF_HAS_DHASH }
+    if e.needs_mask_recompute { bits = bits | HF_NEEDS_RECOMPUTE }
+    if e.edit_lock { bits = bits | HF_EDIT_LOCK }
+    if e.preset_id != 0u32 { bits = bits | HF_HAS_PRESET }
+    bits
+}
+
+priv fn pack_name_key(b: [u8]) -> u64 {
+    let k: u64 = 0u64
+    let n = if b.len() < 8u64 { b.len() } else { 8u64 }
+    for i in 0u64..n {
+        let c = b[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        let shift = (7u64 - i) * 8u64
+        k = k | (lc.to_u64() << shift)
+    }
+    k
+}
+
+priv fn hot_push_name(mut idx: HotIndex, raw: str) -> (u32, u16, u64) {
+    let b: [u8] = raw
+    if b.len() == 0u64 { return (0u32, 0u16, 0u64) }
+    let take = if b.len() > 255u64 { 255u64 } else { b.len() }
+    if idx.name_arena.len() + take > 0xFFFF_FF00u64 {
+        hot_compact_names(mut idx)
+    }
+    if idx.name_arena.len() + take > 0xFFFF_FF00u64 {
+        return (0u32, 0u16, pack_name_key(b[0u64..take]))
+    }
+    let off = idx.name_arena.len().to_u32()
+    for i in 0u64..take {
+        let c = b[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        idx.name_arena.push(lc)
+    }
+    (off, take.to_u16(), pack_name_key(b[0u64..take]))
+}
+
+priv fn hot_compact_names(mut idx: HotIndex) {
+    let n = idx.photo_id.len()
+    let live = if idx.name_arena.len() > idx.name_dead_bytes {
+        idx.name_arena.len() - idx.name_dead_bytes
+    } else {
+        0u64
+    }
+    let fresh: Vec<u8> = Vec.with_capacity(live)
+    for i in 0u64..n {
+        let ln = idx.name_len[i].to_u64()
+        if ln == 0u64 {
+            idx.name_off[i] = 0u32
+            continue
+        }
+        let off = idx.name_off[i].to_u64()
+        let new_off = fresh.len().to_u32()
+        for k in 0u64..ln {
+            fresh.push(idx.name_arena[off + k])
+        }
+        idx.name_off[i] = new_off
+    }
+    idx.name_arena = move fresh
+    idx.name_dead_bytes = 0u64
+}
+
+priv fn hot_maybe_compact_names(mut idx: HotIndex) {
+    if idx.name_dead_bytes >= NAME_ARENA_COMPACT_MIN
+        && idx.name_dead_bytes * 2u64 >= idx.name_arena.len() {
+        hot_compact_names(mut idx)
+    }
+}
+
+priv fn hot_name_slice(idx: HotIndex, slot: u64) -> [u8] from { idx } {
+    let ln = idx.name_len[slot].to_u64()
+    if ln == 0u64 { return b"" }
+    let off = idx.name_off[slot].to_u64()
+    let v = idx.name_arena.view_of()
+    v[off..(off + ln)]
+}
+
+/// Inserts or updates a photo in `O(1)` amortized time.
+pub fn HotIndex.upsert(mut idx: HotIndex, entry: HotEntry) -> Result<u32, CatError> {
+    let fl = pack_flags(entry)
+    let dh = entry.dhash ?? 0u64
+    if entry.folder_id > idx.max_folder_id {
+        idx.max_folder_id = entry.folder_id
+    }
+    if idx.id_to_slot.lookup(entry.photo_id) is .Some(slot_u32) {
+        let s = slot_u32.to_u64()
+        idx.capture_ms[s] = entry.capture_ms
+        idx.import_ms[s] = entry.import_ms
+        idx.updated_ms[s] = entry.updated_ms
+        idx.dhash[s] = dh
+        idx.folder_id[s] = entry.folder_id
+        idx.stack_id[s] = entry.stack_id
+        idx.preset_id[s] = entry.preset_id
+        idx.camera_id[s] = entry.camera_id
+        idx.lens_id[s] = entry.lens_id
+        idx.iso[s] = entry.iso
+        idx.focal_x10[s] = entry.focal_x10
+        idx.flags[s] = fl
+        idx.aperture_x100[s] = entry.aperture_x100
+        idx.shutter_log2_q8[s] = entry.shutter_log2_q8
+        idx.aspect_q8[s] = entry.aspect_q8
+        if !entry.lc_filename.is_empty() {
+            idx.name_dead_bytes += idx.name_len[s].to_u64()
+            let (no, nl, nk) = hot_push_name(mut idx, entry.lc_filename)
+            idx.name_off[s] = no
+            idx.name_len[s] = nl
+            idx.name_key[s] = nk
+            hot_maybe_compact_names(mut idx)
+        }
+        return .Ok(slot_u32)
+    }
+    if idx.photo_id.len() >= idx.max_photos || idx.photo_id.len() >= 0xFFFF_FFFEu64 {
+        return .Err(cat_err(.LimitExceeded, "HotIndex exceeded max_photos (${idx.max_photos})"))
+    }
+    let slot_u32 = idx.photo_id.len().to_u32()
+    let (no, nl, nk) = hot_push_name(mut idx, entry.lc_filename)
+    idx.photo_id.push(entry.photo_id)
+    idx.capture_ms.push(entry.capture_ms)
+    idx.import_ms.push(entry.import_ms)
+    idx.updated_ms.push(entry.updated_ms)
+    idx.dhash.push(dh)
+    idx.name_key.push(nk)
+    idx.folder_id.push(entry.folder_id)
+    idx.stack_id.push(entry.stack_id)
+    idx.preset_id.push(entry.preset_id)
+    idx.camera_id.push(entry.camera_id)
+    idx.lens_id.push(entry.lens_id)
+    idx.iso.push(entry.iso)
+    idx.focal_x10.push(entry.focal_x10)
+    idx.flags.push(fl)
+    idx.name_off.push(no)
+    idx.name_len.push(nl)
+    idx.aperture_x100.push(entry.aperture_x100)
+    idx.shutter_log2_q8.push(entry.shutter_log2_q8)
+    idx.aspect_q8.push(entry.aspect_q8)
+    idx.id_to_slot.insert(entry.photo_id, slot_u32)
+    .Ok(slot_u32)
+}
+
+/// Removes a photo in `O(1)` via swap-remove. Returns `true` if present.
+pub fn HotIndex.remove(mut idx: HotIndex, photo_id: i64) -> bool {
+    let .Some(slot_u32) = idx.id_to_slot.remove(photo_id) else { return false }
+    let s = slot_u32.to_u64()
+    let last = idx.photo_id.len() - 1u64
+    idx.name_dead_bytes += idx.name_len[s].to_u64()
+    if s != last {
+        let moved_id = idx.photo_id[last]
+        idx.photo_id[s] = moved_id
+        idx.capture_ms[s] = idx.capture_ms[last]
+        idx.import_ms[s] = idx.import_ms[last]
+        idx.updated_ms[s] = idx.updated_ms[last]
+        idx.dhash[s] = idx.dhash[last]
+        idx.name_key[s] = idx.name_key[last]
+        idx.folder_id[s] = idx.folder_id[last]
+        idx.stack_id[s] = idx.stack_id[last]
+        idx.preset_id[s] = idx.preset_id[last]
+        idx.camera_id[s] = idx.camera_id[last]
+        idx.lens_id[s] = idx.lens_id[last]
+        idx.iso[s] = idx.iso[last]
+        idx.focal_x10[s] = idx.focal_x10[last]
+        idx.flags[s] = idx.flags[last]
+        idx.name_off[s] = idx.name_off[last]
+        idx.name_len[s] = idx.name_len[last]
+        idx.aperture_x100[s] = idx.aperture_x100[last]
+        idx.shutter_log2_q8[s] = idx.shutter_log2_q8[last]
+        idx.aspect_q8[s] = idx.aspect_q8[last]
+        idx.id_to_slot.insert(moved_id, slot_u32)
+    }
+    idx.photo_id.truncate(last)
+    idx.capture_ms.truncate(last)
+    idx.import_ms.truncate(last)
+    idx.updated_ms.truncate(last)
+    idx.dhash.truncate(last)
+    idx.name_key.truncate(last)
+    idx.folder_id.truncate(last)
+    idx.stack_id.truncate(last)
+    idx.preset_id.truncate(last)
+    idx.camera_id.truncate(last)
+    idx.lens_id.truncate(last)
+    idx.iso.truncate(last)
+    idx.focal_x10.truncate(last)
+    idx.flags.truncate(last)
+    idx.name_off.truncate(last)
+    idx.name_len.truncate(last)
+    idx.aperture_x100.truncate(last)
+    idx.shutter_log2_q8.truncate(last)
+    idx.aspect_q8.truncate(last)
+    hot_maybe_compact_names(mut idx)
+    true
+}
+
+pub fn HotIndex.get(idx: HotIndex, photo_id: i64) -> Option<HotEntry> {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return .None }
+    let s = su.to_u64()
+    let fl = idx.flags[s]
+    let nm = std.text.from_utf8_lossy(hot_name_slice(idx, s))
+    .Some(HotEntry {
+        photo_id: idx.photo_id[s],
+        capture_ms: idx.capture_ms[s],
+        import_ms: idx.import_ms[s],
+        updated_ms: idx.updated_ms[s],
+        folder_id: idx.folder_id[s],
+        stack_id: idx.stack_id[s],
+        preset_id: idx.preset_id[s],
+        camera_id: idx.camera_id[s],
+        lens_id: idx.lens_id[s],
+        iso: idx.iso[s],
+        focal_x10: idx.focal_x10[s],
+        aperture_x100: idx.aperture_x100[s],
+        shutter_log2_q8: idx.shutter_log2_q8[s],
+        aspect_q8: idx.aspect_q8[s],
+        rating: (fl & HF_RATING_MASK).to_u8(),
+        flag: ReviewFlag.from_code((fl >> HF_FLAG_SHIFT) & HF_FLAG_MASK),
+        color_label: ColorLabel.from_i64(((fl >> HF_COLOR_SHIFT) & HF_COLOR_MASK).to_i64()),
+        format: FileFormat.from_u32((fl >> HF_FMT_SHIFT) & HF_FMT_MASK),
+        has_edits: (fl & HF_HAS_EDITS) != 0u32,
+        is_edit_copy: (fl & HF_IS_EDIT_COPY) != 0u32,
+        has_gps: (fl & HF_HAS_GPS) != 0u32,
+        is_raw: (fl & HF_IS_RAW) != 0u32,
+        offline: (fl & HF_OFFLINE) != 0u32,
+        has_proxy: (fl & HF_HAS_PROXY) != 0u32,
+        stack_top: (fl & HF_STACK_TOP) != 0u32,
+        has_crop: (fl & HF_HAS_CROP) != 0u32,
+        has_masks: (fl & HF_HAS_MASKS) != 0u32,
+        needs_mask_recompute: (fl & HF_NEEDS_RECOMPUTE) != 0u32,
+        edit_lock: (fl & HF_EDIT_LOCK) != 0u32,
+        dhash: if (fl & HF_HAS_DHASH) != 0u32 { .Some(idx.dhash[s]) } else { .None },
+        lc_filename: move nm,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// O(1) incremental slot patchers
+// ---------------------------------------------------------------------------
+
+priv fn set_bit(bits: u32, mask: u32, on: bool) -> u32 {
+    if on { bits | mask } else { bits & (mask ^ 0xFFFF_FFFFu32) }
+}
+
+pub fn HotIndex.patch_rating(mut idx: HotIndex, photo_id: i64, rating: u8, updated_ms: i64) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    let r = if rating > 5u8 { 5u32 } else { rating.to_u32() }
+    idx.flags[s] = (idx.flags[s] & (HF_RATING_MASK ^ 0xFFFF_FFFFu32)) | r
+    idx.updated_ms[s] = updated_ms
+}
+
+pub fn HotIndex.patch_flag(mut idx: HotIndex, photo_id: i64, flag: ReviewFlag, updated_ms: i64) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    let clear = (HF_FLAG_MASK << HF_FLAG_SHIFT) ^ 0xFFFF_FFFFu32
+    idx.flags[s] = (idx.flags[s] & clear) | (flag.to_code() << HF_FLAG_SHIFT)
+    idx.updated_ms[s] = updated_ms
+}
+
+pub fn HotIndex.patch_color(mut idx: HotIndex, photo_id: i64, color: ColorLabel, updated_ms: i64) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    let clear = (HF_COLOR_MASK << HF_COLOR_SHIFT) ^ 0xFFFF_FFFFu32
+    idx.flags[s] = (idx.flags[s] & clear) | ((color.to_u32() & HF_COLOR_MASK) << HF_COLOR_SHIFT)
+    idx.updated_ms[s] = updated_ms
+}
+
+pub fn HotIndex.patch_offline(mut idx: HotIndex, photo_id: i64, offline: bool) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    idx.flags[s] = set_bit(idx.flags[s], HF_OFFLINE, offline)
+}
+
+pub fn HotIndex.patch_stack(mut idx: HotIndex, photo_id: i64, stack_id: u32, stack_top: bool) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    idx.stack_id[s] = stack_id
+    idx.flags[s] = set_bit(idx.flags[s], HF_STACK_TOP, stack_top)
+}
+
+pub fn HotIndex.patch_develop_flags(
+    mut idx: HotIndex,
+    photo_id: i64,
+    df: DevelopFlags,
+    updated_ms: i64,
+) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    let fl = idx.flags[s]
+    fl = set_bit(fl, HF_HAS_EDITS, df.has_edits)
+    fl = set_bit(fl, HF_HAS_CROP, df.has_crop)
+    fl = set_bit(fl, HF_HAS_MASKS, df.has_masks)
+    fl = set_bit(fl, HF_NEEDS_RECOMPUTE, df.needs_recompute)
+    idx.flags[s] = fl
+    idx.updated_ms[s] = updated_ms
+}
+
+pub fn HotIndex.patch_masks(mut idx: HotIndex, photo_id: i64, mf: MaskFlags) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    let fl = set_bit(idx.flags[s], HF_HAS_MASKS, mf.has_masks)
+    idx.flags[s] = set_bit(fl, HF_NEEDS_RECOMPUTE, mf.needs_recompute)
+}
+
+pub fn HotIndex.patch_capture_ms(mut idx: HotIndex, photo_id: i64, capture_ms: i64, updated_ms: i64) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    idx.capture_ms[s] = capture_ms
+    idx.updated_ms[s] = updated_ms
+}
+
+pub fn HotIndex.patch_gps(mut idx: HotIndex, photo_id: i64, has_gps: bool) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    idx.flags[s] = set_bit(idx.flags[s], HF_HAS_GPS, has_gps)
+}
+
+pub fn HotIndex.patch_proxy(mut idx: HotIndex, photo_id: i64, has_proxy: bool) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    idx.flags[s] = set_bit(idx.flags[s], HF_HAS_PROXY, has_proxy)
+}
+
+pub fn HotIndex.patch_edit_lock(mut idx: HotIndex, photo_id: i64, locked: bool) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    idx.flags[s] = set_bit(idx.flags[s], HF_EDIT_LOCK, locked)
+}
+
+pub fn HotIndex.patch_preset(mut idx: HotIndex, photo_id: i64, preset_id: Option<i64>, updated_ms: i64) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    let pid = match preset_id {
+        .Some(v) => clamp_u32_from_i64(v),
+        .None => 0u32,
+    }
+    idx.preset_id[s] = pid
+    idx.flags[s] = set_bit(idx.flags[s], HF_HAS_PRESET, pid != 0u32)
+    idx.updated_ms[s] = updated_ms
+}
+
+pub fn HotIndex.patch_dhash(mut idx: HotIndex, photo_id: i64, dhash: Option<u64>) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    match dhash {
+        .Some(h) => {
+            idx.dhash[s] = h
+            idx.flags[s] = set_bit(idx.flags[s], HF_HAS_DHASH, true)
+        },
+        .None => {
+            idx.dhash[s] = 0u64
+            idx.flags[s] = set_bit(idx.flags[s], HF_HAS_DHASH, false)
+        },
+    }
+}
+
+pub fn HotIndex.patch_folder_and_name(mut idx: HotIndex, photo_id: i64, folder_id: u32, offline: bool, lc_filename: str) {
+    let .Some(su) = idx.id_to_slot.lookup(photo_id) else { return }
+    let s = su.to_u64()
+    idx.folder_id[s] = folder_id
+    if folder_id > idx.max_folder_id { idx.max_folder_id = folder_id }
+    idx.flags[s] = set_bit(idx.flags[s], HF_OFFLINE, offline)
+    if !lc_filename.is_empty() {
+        idx.name_dead_bytes += idx.name_len[s].to_u64()
+        let (no, nl, nk) = hot_push_name(mut idx, lc_filename)
+        idx.name_off[s] = no
+        idx.name_len[s] = nl
+        idx.name_key[s] = nk
+        hot_maybe_compact_names(mut idx)
+    }
+}
+
+/// Returns all `(photo_id, dhash)` pairs for `W6.10` visual deduplication.
+pub fn HotIndex.dhash_entries(idx: HotIndex) -> Vec<(i64, u64)> {
+    let out: Vec<(i64, u64)> = []
+    let n = idx.photo_id.len()
+    for i in 0u64..n {
+        if (idx.flags[i] & HF_HAS_DHASH) != 0u32 {
+            out.push((idx.photo_id[i], idx.dhash[i]))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Folder-prefix & standalone album/keyword membership helpers
+// ---------------------------------------------------------------------------
+
+pub fn HotIndex.set_folder_path(mut idx: HotIndex, folder_id: u32, path_key: str) {
+    if folder_id > idx.max_folder_id { idx.max_folder_id = folder_id }
+    idx.folder_paths.insert(folder_id, path_key.clone())
+}
+
+pub fn HotIndex.remove_folder_path(mut idx: HotIndex, folder_id: u32) {
+    let _ = idx.folder_paths.remove(folder_id)
+}
+
+pub fn HotIndex.set_album_photos(mut idx: HotIndex, album_id: i64, photo_ids: [i64]) {
+    let v: Vec<i64> = Vec.with_capacity(photo_ids.len())
+    for i in 0u64..photo_ids.len() { v.push(photo_ids[i]) }
+    idx.album_members.insert(album_id, move v)
+}
+
+pub fn HotIndex.set_keyword_photos(mut idx: HotIndex, keyword_id: i64, photo_ids: [i64]) {
+    let v: Vec<i64> = Vec.with_capacity(photo_ids.len())
+    for i in 0u64..photo_ids.len() { v.push(photo_ids[i]) }
+    idx.keyword_members.insert(keyword_id, move v)
+}
+
+pub fn HotIndex.mask_from_photo_ids(idx: HotIndex, photo_ids: [i64]) -> SlotMask {
+    let m = SlotMask.new(idx.photo_id.len())
+    for i in 0u64..photo_ids.len() {
+        if idx.id_to_slot.lookup(photo_ids[i]) is .Some(su) {
+            m.set(su.to_u64())
+        }
+    }
+    m
+}
+
+pub fn HotIndex.album_mask(idx: HotIndex, album_id: i64) -> SlotMask {
+    match idx.album_members.get_view(album_id) {
+        .Some(ids) => idx.mask_from_photo_ids(ids.view_of()),
+        .None => SlotMask.new(idx.photo_id.len()),
+    }
+}
+
+pub fn HotIndex.keyword_mask(idx: HotIndex, keyword_id: i64) -> SlotMask {
+    match idx.keyword_members.get_view(keyword_id) {
+        .Some(ids) => idx.mask_from_photo_ids(ids.view_of()),
+        .None => SlotMask.new(idx.photo_id.len()),
+    }
+}
+
+priv struct FolderMatcher {
+    active: bool = false
+    use_bits: bool = false
+    bits: SlotMask = SlotMask {}
+    set: Set<u32> = Set.new()
+}
+
+priv fn build_folder_matcher(idx: HotIndex, prefix: str) -> FolderMatcher {
+    if prefix.is_empty() { return FolderMatcher {} }
+    let keys = idx.folder_paths.keys_view()
+    let vals = idx.folder_paths.values_view()
+    if idx.max_folder_id <= FOLDER_BITSET_MAX_ID {
+        let bits = SlotMask.new(idx.max_folder_id.to_u64() + 1u64)
+        for i in 0u64..keys.len() {
+            if vals[i].starts_with(prefix) {
+                bits.set(keys[i].to_u64())
+            }
+        }
+        FolderMatcher { active: true, use_bits: true, bits: move bits, set: Set.new() }
+    } else {
+        let s: Set<u32> = Set.new()
+        for i in 0u64..keys.len() {
+            if vals[i].starts_with(prefix) {
+                let _ = s.insert(keys[i])
+            }
+        }
+        FolderMatcher { active: true, use_bits: false, bits: SlotMask {}, set: move s }
+    }
+}
+
+priv fn folder_matcher_contains(fm: FolderMatcher, fid: u32) -> bool {
+    if fm.use_bits { fm.bits.contains(fid.to_u64()) } else { fm.set.contains(fid) }
+}
+
+// ---------------------------------------------------------------------------
+// Iterative, NaN-free sorting (8-bit LSD radix + iterative introsort)
+// ---------------------------------------------------------------------------
+
+priv fn slot_ord_key(idx: HotIndex, slot: u64, sk: SortKey) -> u64 {
+    let raw: u64 = match sk.field {
+        .CaptureTime => i64_to_ord_u64(idx.capture_ms[slot]),
+        .ImportTime => i64_to_ord_u64(idx.import_ms[slot]),
+        .UpdatedTime => i64_to_ord_u64(idx.updated_ms[slot]),
+        .Rating => (idx.flags[slot] & HF_RATING_MASK).to_u64(),
+        .Flag => ((idx.flags[slot] >> HF_FLAG_SHIFT) & HF_FLAG_MASK).to_u64(),
+        .ColorLabel => ((idx.flags[slot] >> HF_COLOR_SHIFT) & HF_COLOR_MASK).to_u64(),
+        .Iso => idx.iso[slot].to_u64(),
+        .FocalLength => idx.focal_x10[slot].to_u64(),
+        .Aperture => idx.aperture_x100[slot].to_u64(),
+        .Shutter => (idx.shutter_log2_q8[slot].to_i32() + 32768i32).to_u64(),
+        .AspectRatio => idx.aspect_q8[slot].to_u64(),
+        .FileFormat => ((idx.flags[slot] >> HF_FMT_SHIFT) & HF_FMT_MASK).to_u64(),
+        .PhotoId => i64_to_ord_u64(idx.photo_id[slot]),
+        .FolderId => idx.folder_id[slot].to_u64(),
+        .Filename => idx.name_key[slot],
+    }
+    if sk.desc { raw ^ 0xFFFF_FFFF_FFFF_FFFFu64 } else { raw }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_name_slots(idx: HotIndex, a: u64, b: u64) -> i32 {
+    let ka = idx.name_key[a]
+    let kb = idx.name_key[b]
+    if ka < kb { return -1i32 }
+    if ka > kb { return 1i32 }
+    let sa = hot_name_slice(idx, a)
+    let sb = hot_name_slice(idx, b)
+    let n = if sa.len() < sb.len() { sa.len() } else { sb.len() }
+    for i in 0u64..n {
+        if sa[i] < sb[i] { return -1i32 }
+        if sa[i] > sb[i] { return 1i32 }
+    }
+    if sa.len() < sb.len() { -1i32 }
+    else if sa.len() > sb.len() { 1i32 }
+    else { 0i32 }
+}
+
+priv fn cmp_slots_from(idx: HotIndex, a_u32: u32, b_u32: u32, sort_keys: [SortKey], start_key: u64) -> i32 {
+    let a = a_u32.to_u64()
+    let b = b_u32.to_u64()
+    for k in start_key..sort_keys.len() {
+        let sk = sort_keys[k]
+        let c = if sk.field is .Filename {
+            let r = cmp_name_slots(idx, a, b)
+            if sk.desc { 0i32 - r } else { r }
+        } else {
+            cmp_u64(slot_ord_key(idx, a, sk), slot_ord_key(idx, b, sk))
+        }
+        if c != 0i32 { return c }
+    }
+    cmp_i64(idx.photo_id[a], idx.photo_id[b])
+}
+
+priv fn radix_sort_subrange(
+    idx: HotIndex,
+    mut slots: Vec<u32>,
+    lo: u64,
+    hi: u64,
+    sk: SortKey,
+    mut keys_out: Vec<u64>,
+) {
+    let n = hi - lo
+    keys_out.clear()
+    keys_out.reserve(n)
+    let tmp_slots: Vec<u32> = Vec.filled(n, 0u32)
+    let tmp_keys: Vec<u64> = Vec.filled(n, 0u64)
+    let cur_slots: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let sl = slots[lo + i]
+        cur_slots.push(sl)
+        keys_out.push(slot_ord_key(idx, sl.to_u64(), sk))
+    }
+    let in_tmp = false
+    for pass in 0u64..8u64 {
+        let shift = pass * 8u64
+        let hist: [u32; 256] = [0u32; 256]
+        let first_b: u64 = if in_tmp {
+            (tmp_keys[0u64] >> shift) & 0xFFu64
+        } else {
+            (keys_out[0u64] >> shift) & 0xFFu64
+        }
+        if in_tmp {
+            for i in 0u64..n {
+                let b = (tmp_keys[i] >> shift) & 0xFFu64
+                hist[b] += 1u32
+            }
+        } else {
+            for i in 0u64..n {
+                let b = (keys_out[i] >> shift) & 0xFFu64
+                hist[b] += 1u32
+            }
+        }
+        if hist[first_b].to_u64() == n {
+            continue
+        }
+        let sum: u32 = 0u32
+        for b in 0u64..256u64 {
+            let c = hist[b]
+            hist[b] = sum
+            sum += c
+        }
+        if in_tmp {
+            for i in 0u64..n {
+                let k = tmp_keys[i]
+                let b = (k >> shift) & 0xFFu64
+                let dst = hist[b].to_u64()
+                hist[b] += 1u32
+                keys_out[dst] = k
+                cur_slots[dst] = tmp_slots[i]
+            }
+            in_tmp = false
+        } else {
+            for i in 0u64..n {
+                let k = keys_out[i]
+                let b = (k >> shift) & 0xFFu64
+                let dst = hist[b].to_u64()
+                hist[b] += 1u32
+                tmp_keys[dst] = k
+                tmp_slots[dst] = cur_slots[i]
+            }
+            in_tmp = true
+        }
+    }
+    if in_tmp {
+        for i in 0u64..n {
+            slots[lo + i] = tmp_slots[i]
+            keys_out[i] = tmp_keys[i]
+        }
+    } else {
+        for i in 0u64..n {
+            slots[lo + i] = cur_slots[i]
+        }
+    }
+}
+
+priv fn insertion_sort_slots(idx: HotIndex, mut slots: Vec<u32>, lo: u64, hi: u64, sort_keys: [SortKey], start_key: u64) {
+    let i = lo + 1u64
+    while i < hi {
+        let cur = slots[i]
+        let j = i
+        while j > lo && cmp_slots_from(idx, cur, slots[j - 1u64], sort_keys, start_key) < 0i32 {
+            slots[j] = slots[j - 1u64]
+            j -= 1u64
+        }
+        slots[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn heap_sift_down(idx: HotIndex, mut slots: Vec<u32>, base: u64, root_in: u64, count: u64, sort_keys: [SortKey], start_key: u64) {
+    let root = root_in
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= count { break }
+        let best = root
+        if cmp_slots_from(idx, slots[base + best], slots[base + left], sort_keys, start_key) < 0i32 {
+            best = left
+        }
+        let right = left + 1u64
+        if right < count && cmp_slots_from(idx, slots[base + best], slots[base + right], sort_keys, start_key) < 0i32 {
+            best = right
+        }
+        if best == root { break }
+        let tmp = slots[base + root]
+        slots[base + root] = slots[base + best]
+        slots[base + best] = tmp
+        root = best
+    }
+}
+
+priv fn heapsort_slots(idx: HotIndex, mut slots: Vec<u32>, lo: u64, hi: u64, sort_keys: [SortKey], start_key: u64) {
+    let count = hi - lo
+    if count <= 1u64 { return }
+    let start = count / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        heap_sift_down(idx, mut slots, lo, start, count, sort_keys, start_key)
+    }
+    let end = count
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = slots[lo]
+        slots[lo] = slots[lo + end]
+        slots[lo + end] = tmp
+        heap_sift_down(idx, mut slots, lo, 0u64, end, sort_keys, start_key)
+    }
+}
+
+/// Strictly iterative introsort (explicit stack, median-of-3, 3-way Dutch
+/// national flag partition, heapsort fallback when depth limit is reached).
+priv fn introsort_slots_iter(idx: HotIndex, mut slots: Vec<u32>, lo_in: u64, hi_in: u64, sort_keys: [SortKey], start_key: u64) {
+    if hi_in <= lo_in + 1u64 { return }
+    let n = hi_in - lo_in
+    if n <= INSERTION_THRESHOLD {
+        insertion_sort_slots(idx, mut slots, lo_in, hi_in, sort_keys, start_key)
+        return
+    }
+    let max_depth: u32 = 2u32
+    let t = n
+    while t > 1u64 {
+        t = t >> 1u64
+        max_depth += 2u32
+    }
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let st_d: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    st_lo[0u64] = lo_in
+    st_hi[0u64] = hi_in
+    st_d[0u64] = max_depth
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let lo = st_lo[sp]
+        let hi = st_hi[sp]
+        let depth = st_d[sp]
+        while hi > lo + INSERTION_THRESHOLD {
+            if depth == 0u32 || sp >= 63u64 {
+                heapsort_slots(idx, mut slots, lo, hi, sort_keys, start_key)
+                lo = hi
+                break
+            }
+            depth -= 1u32
+            let mid = lo + (hi - lo) / 2u64
+            let last = hi - 1u64
+            if cmp_slots_from(idx, slots[mid], slots[lo], sort_keys, start_key) < 0i32 {
+                let tmp = slots[mid]; slots[mid] = slots[lo]; slots[lo] = tmp
+            }
+            if cmp_slots_from(idx, slots[last], slots[lo], sort_keys, start_key) < 0i32 {
+                let tmp = slots[last]; slots[last] = slots[lo]; slots[lo] = tmp
+            }
+            if cmp_slots_from(idx, slots[last], slots[mid], sort_keys, start_key) < 0i32 {
+                let tmp = slots[last]; slots[last] = slots[mid]; slots[mid] = tmp
+            }
+            let pivot = slots[mid]
+            let lt = lo
+            let i = lo
+            let gt = hi
+            while i < gt {
+                let c = cmp_slots_from(idx, slots[i], pivot, sort_keys, start_key)
+                if c < 0i32 {
+                    let tmp = slots[lt]; slots[lt] = slots[i]; slots[i] = tmp
+                    lt += 1u64
+                    i += 1u64
+                } else if c > 0i32 {
+                    gt -= 1u64
+                    let tmp = slots[i]; slots[i] = slots[gt]; slots[gt] = tmp
+                } else {
+                    i += 1u64
+                }
+            }
+            // Push larger partition, loop on smaller to bound stack <= log2(N).
+            if lt - lo < hi - gt {
+                if hi > gt + 1u64 {
+                    st_lo[sp] = gt; st_hi[sp] = hi; st_d[sp] = depth; sp += 1u64
+                }
+                hi = lt
+            } else {
+                if lt > lo + 1u64 {
+                    st_lo[sp] = lo; st_hi[sp] = lt; st_d[sp] = depth; sp += 1u64
+                }
+                lo = gt
+            }
+        }
+        if hi > lo + 1u64 {
+            insertion_sort_slots(idx, mut slots, lo, hi, sort_keys, start_key)
+        }
+    }
+}
+
+priv fn sort_matched_slots(idx: HotIndex, mut slots: Vec<u32>, sort_keys: [SortKey]) {
+    let n = slots.len()
+    if n <= 1u64 { return }
+    let default_key: [SortKey; 1] = [SortKey { field: .CaptureTime, desc: true }]
+    let keys: [SortKey] = if sort_keys.len() == 0u64 { default_key[0u64..1u64] } else { sort_keys }
+    if n < RADIX_THRESHOLD {
+        introsort_slots_iter(idx, mut slots, 0u64, n, keys, 0u64)
+        return
+    }
+    let sk0 = keys[0u64]
+    let pkeys: Vec<u64> = []
+    radix_sort_subrange(idx, mut slots, 0u64, n, sk0, mut pkeys)
+    if sk0.field is .PhotoId {
+        return
+    }
+    let next_k: u64 = if sk0.field is .Filename { 0u64 } else { 1u64 }
+    let skeys: Vec<u64> = []
+    let rlo: u64 = 0u64
+    while rlo < n {
+        let kv = pkeys[rlo]
+        let rhi = rlo + 1u64
+        while rhi < n && pkeys[rhi] == kv { rhi += 1u64 }
+        let rlen = rhi - rlo
+        if rlen > 1u64 {
+            if next_k == 1u64 && keys.len() >= 2u64 && rlen >= 512u64 && !(keys[1u64].field is .Filename) {
+                let sk1 = keys[1u64]
+                radix_sort_subrange(idx, mut slots, rlo, rhi, sk1, mut skeys)
+                if !(sk1.field is .PhotoId) {
+                    let s0: u64 = 0u64
+                    while s0 < rlen {
+                        let sv = skeys[s0]
+                        let s1 = s0 + 1u64
+                        while s1 < rlen && skeys[s1] == sv { s1 += 1u64 }
+                        if s1 - s0 > 1u64 {
+                            introsort_slots_iter(idx, mut slots, rlo + s0, rlo + s1, keys, 2u64)
+                        }
+                        s0 = s1
+                    }
+                }
+            } else {
+                introsort_slots_iter(idx, mut slots, rlo, rhi, keys, next_k)
+            }
+        }
+        rlo = rhi
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query execution (filter + facets + sort + window)
+// ---------------------------------------------------------------------------
+
+priv fn fold_bool_opt(opt: Option<bool>, bit: u32, mut mask: u32, mut want: u32) {
+    match opt {
+        .Some(true) => { mask = mask | bit; want = want | bit },
+        .Some(false) => { mask = mask | bit },
+        .None => {},
+    }
+}
+
+priv fn sort_gear_counts(m: Map<u32, u32>) -> Vec<(u32, u32)> {
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    let out: Vec<(u32, u32)> = Vec.with_capacity(ks.len())
+    for i in 0u64..ks.len() {
+        out.push((ks[i], vs[i]))
+    }
+    if out.len() > 1u64 {
+        out.sort_by(|a: (u32, u32), b: (u32, u32)| {
+            if a.1 > b.1 { .Less }
+            else if a.1 < b.1 { .Greater }
+            else if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else { .Equal }
+        })
+    }
+    out
+}
+
+/// Runs a multi-facet filter, optional facet-count histogram, multi-key sort,
+/// and virtualized slice over the SoA index.
+pub fn HotIndex.query(idx: HotIndex, filter: HotFilter) -> QueryPage {
+    idx.query_with_smart(filter, .None)
+}
+
+/// Same as `HotIndex.query`, additionally intersecting a pre-compiled
+/// `CompiledHotExpr` (from `smart_query.blood`).
+pub fn HotIndex.query_with_smart(idx: HotIndex, filter: HotFilter, smart: Option<CompiledHotExpr>) -> QueryPage {
+    let n = idx.photo_id.len()
+    if n == 0u64 {
+        return QueryPage { offset: filter.offset }
+    }
+    if !filter.allow_gps && filter.has_gps is .Some(true) {
+        return QueryPage { offset: filter.offset }
+    }
+
+    // Combine include_mask + standalone album_id + keyword_ids into one bitset.
+    let has_inc = false
+    let inc = SlotMask {}
+    if filter.include_mask is .Some(im) {
+        inc = im.clone()
+        has_inc = true
+    }
+    if filter.album_id is .Some(aid) {
+        let am = idx.album_mask(aid)
+        if has_inc { inc.intersect_with(am) } else { inc = move am; has_inc = true }
+    }
+    if !filter.keyword_ids.is_empty() {
+        if filter.match_any_keyword {
+            let km = SlotMask.new(n)
+            for i in 0u64..filter.keyword_ids.len() {
+                km.union_with(idx.keyword_mask(filter.keyword_ids[i]))
+            }
+            if has_inc { inc.intersect_with(km) } else { inc = move km; has_inc = true }
+        } else {
+            for i in 0u64..filter.keyword_ids.len() {
+                let km = idx.keyword_mask(filter.keyword_ids[i])
+                if has_inc { inc.intersect_with(km) } else { inc = move km; has_inc = true }
+            }
+        }
+    }
+    if has_inc && inc.is_all_zero() {
+        return QueryPage { offset: filter.offset }
+    }
+
+    let has_exc = filter.exclude_mask is .Some(_)
+    let exc = match filter.exclude_mask {
+        .Some(em) => em.clone(),
+        .None => SlotMask {},
+    }
+
+    let fm = build_folder_matcher(idx, filter.folder_prefix)
+
+    // Fold all boolean predicates into one `(fl & bool_mask) == bool_want`.
+    let bool_mask: u32 = 0u32
+    let bool_want: u32 = 0u32
+    fold_bool_opt(filter.has_masks, HF_HAS_MASKS, mut bool_mask, mut bool_want)
+    fold_bool_opt(filter.has_edits, HF_HAS_EDITS, mut bool_mask, mut bool_want)
+    fold_bool_opt(filter.has_crop, HF_HAS_CROP, mut bool_mask, mut bool_want)
+    if filter.allow_gps {
+        fold_bool_opt(filter.has_gps, HF_HAS_GPS, mut bool_mask, mut bool_want)
+    }
+    fold_bool_opt(filter.has_proxy, HF_HAS_PROXY, mut bool_mask, mut bool_want)
+    fold_bool_opt(filter.is_raw, HF_IS_RAW, mut bool_mask, mut bool_want)
+    fold_bool_opt(filter.is_edit_copy, HF_IS_EDIT_COPY, mut bool_mask, mut bool_want)
+    fold_bool_opt(filter.offline, HF_OFFLINE, mut bool_mask, mut bool_want)
+    if filter.collapse_stacks {
+        bool_mask = bool_mask | HF_STACK_TOP
+        bool_want = bool_want | HF_STACK_TOP
+    }
+
+    let r_min = filter.min_rating.to_u32()
+    let r_max = filter.max_rating.to_u32()
+    let flag_mask = filter.flag_mask.to_u32()
+    let color_mask = filter.color_mask.to_u32()
+    let fmt_mask = filter.format_mask.to_u32()
+
+    let has_cap_min = filter.capture_min_ms is .Some(_)
+    let cap_min = filter.capture_min_ms ?? 0i64
+    let has_cap_max = filter.capture_max_ms is .Some(_)
+    let cap_max = filter.capture_max_ms ?? 0i64
+    let has_imp_min = filter.import_min_ms is .Some(_)
+    let imp_min = filter.import_min_ms ?? 0i64
+    let has_imp_max = filter.import_max_ms is .Some(_)
+    let imp_max = filter.import_max_ms ?? 0i64
+    let has_cam = filter.camera_id is .Some(_)
+    let want_cam = filter.camera_id ?? 0u32
+    let has_lens = filter.lens_id is .Some(_)
+    let want_lens = filter.lens_id ?? 0u32
+    let has_iso_min = filter.iso_min is .Some(_)
+    let iso_min = filter.iso_min ?? 0u32
+    let has_iso_max = filter.iso_max is .Some(_)
+    let iso_max = filter.iso_max ?? 0u32
+    let has_foc_min = filter.focal_min_x10 is .Some(_)
+    let foc_min = filter.focal_min_x10 ?? 0u32
+    let has_foc_max = filter.focal_max_x10 is .Some(_)
+    let foc_max = filter.focal_max_x10 ?? 0u32
+    let has_ap_min = filter.aperture_min_x100 is .Some(_)
+    let ap_min = filter.aperture_min_x100 ?? 0u16
+    let has_ap_max = filter.aperture_max_x100 is .Some(_)
+    let ap_max = filter.aperture_max_x100 ?? 0u16
+    let has_folder = filter.folder_id is .Some(_)
+    let want_folder = filter.folder_id ?? 0u32
+    let has_stack = filter.stack_id is .Some(_)
+    let want_stack = filter.stack_id ?? 0u32
+    let has_preset = filter.preset_id is .Some(_)
+    let want_preset = filter.preset_id ?? 0u32
+    let has_smart = smart is .Some(_)
+
+    let facets = FacetCounts {}
+    let cam_map: Map<u32, u32> = Map.new()
+    let lens_map: Map<u32, u32> = Map.new()
+    let matched: Vec<u32> = Vec.with_capacity(if n > 4096u64 { n / 4u64 } else { n })
+
+    for i in 0u64..n {
+        if has_inc && !inc.contains(i) { continue }
+        if has_exc && exc.contains(i) { continue }
+        let fl = idx.flags[i]
+        if (fl & bool_mask) != bool_want { continue }
+        let r = fl & HF_RATING_MASK
+        if r < r_min || r > r_max { continue }
+        let fc = (fl >> HF_FLAG_SHIFT) & HF_FLAG_MASK
+        if ((flag_mask >> fc) & 1u32) == 0u32 { continue }
+        let cc = (fl >> HF_COLOR_SHIFT) & HF_COLOR_MASK
+        if ((color_mask >> cc) & 1u32) == 0u32 { continue }
+        let ft = (fl >> HF_FMT_SHIFT) & HF_FMT_MASK
+        if ((fmt_mask >> ft) & 1u32) == 0u32 { continue }
+        if has_folder && idx.folder_id[i] != want_folder { continue }
+        if fm.active && !folder_matcher_contains(fm, idx.folder_id[i]) { continue }
+        if has_cap_min && idx.capture_ms[i] < cap_min { continue }
+        if has_cap_max && idx.capture_ms[i] > cap_max { continue }
+        if has_imp_min && idx.import_ms[i] < imp_min { continue }
+        if has_imp_max && idx.import_ms[i] > imp_max { continue }
+        if has_cam && idx.camera_id[i] != want_cam { continue }
+        if has_lens && idx.lens_id[i] != want_lens { continue }
+        if has_iso_min && idx.iso[i] < iso_min { continue }
+        if has_iso_max && idx.iso[i] > iso_max { continue }
+        if has_foc_min && idx.focal_x10[i] < foc_min { continue }
+        if has_foc_max && idx.focal_x10[i] > foc_max { continue }
+        if has_ap_min && idx.aperture_x100[i] < ap_min { continue }
+        if has_ap_max && idx.aperture_x100[i] > ap_max { continue }
+        if has_stack && idx.stack_id[i] != want_stack { continue }
+        if has_preset && idx.preset_id[i] != want_preset { continue }
+        if has_smart {
+            if smart is .Some(ref_sm) && !eval_compiled_hot_slot(ref_sm, idx, i) {
+                continue
+            }
+        }
+        matched.push(i.to_u32())
+        if filter.want_facets {
+            if r <= 5u32 { facets.ratings[r.to_u64()] += 1u32 }
+            if fc <= 2u32 { facets.flags[fc.to_u64()] += 1u32 }
+            if cc <= 6u32 { facets.colors[cc.to_u64()] += 1u32 }
+            if ft <= 9u32 { facets.formats[ft.to_u64()] += 1u32 }
+            if (fl & HF_IS_RAW) != 0u32 { facets.raw_count += 1u32 }
+            if (fl & HF_IS_EDIT_COPY) != 0u32 { facets.edit_copy_count += 1u32 }
+            if (fl & HF_HAS_EDITS) != 0u32 { facets.edited_count += 1u32 }
+            if (fl & HF_HAS_MASKS) != 0u32 { facets.masked_count += 1u32 }
+            if (fl & HF_OFFLINE) != 0u32 { facets.offline_count += 1u32 }
+            if (fl & HF_HAS_PROXY) != 0u32 { facets.proxy_count += 1u32 }
+            if filter.allow_gps && (fl & HF_HAS_GPS) != 0u32 { facets.gps_count += 1u32 }
+            if filter.want_gear_facets {
+                let cid = idx.camera_id[i]
+                if cid != 0u32 {
+                    let prev = cam_map.lookup(cid) ?? 0u32
+                    cam_map.insert(cid, prev + 1u32)
+                }
+                let lid = idx.lens_id[i]
+                if lid != 0u32 {
+                    let prev = lens_map.lookup(lid) ?? 0u32
+                    lens_map.insert(lid, prev + 1u32)
+                }
+            }
+        }
+    }
+
+    if filter.want_facets && filter.want_gear_facets {
+        facets.cameras = sort_gear_counts(cam_map)
+        facets.lenses = sort_gear_counts(lens_map)
+    }
+
+    let total = matched.len()
+    let lim = if filter.limit > MAX_QUERY_LIMIT { MAX_QUERY_LIMIT } else { filter.limit }
+    let off = filter.offset.to_u64()
+    if lim > 0u32 && off < total {
+        sort_matched_slots(idx, mut matched, filter.sort_keys.view_of())
+    }
+    let out_ids: Vec<i64> = []
+    if lim > 0u32 && off < total {
+        let end = if total - off < lim.to_u64() { total } else { off + lim.to_u64() }
+        out_ids.reserve(end - off)
+        for i in off..end {
+            out_ids.push(idx.photo_id[matched[i].to_u64()])
+        }
+    }
+    QueryPage {
+        photo_ids: move out_ids,
+        total_count: total,
+        offset: filter.offset,
+        facets: move facets,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hot_test_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+test "catalog.hot_index: incremental CRUD, all filters, facets, NaN-safe optics, and dhash bounds" {
+    let idx = HotIndex.new(4u64)
+    idx.set_folder_path(1u32, "/1/")
+    idx.set_folder_path(2u32, "/1/2/")
+    idx.set_folder_path(3u32, "/1/3/")
+    idx.set_folder_path(10u32, "/10/")
+
+    let e1 = HotEntry {
+        photo_id: 101i64, capture_ms: 1000i64, folder_id: 2u32, camera_id: 1u32, lens_id: 5u32,
+        iso: 100u32, rating: 5u8, flag: .Keep, color_label: .Red, format: .Raw, is_raw: true,
+        has_masks: true, has_gps: true, stack_id: 7u32, stack_top: true,
+        dhash: .Some(0xFFFF_FFFF_FFFF_FFFFu64), lc_filename: "img_0001_alpha.arw",
+    }
+    e1.set_optics_f64(35.0, 1.4, 0.004)
+    let e2 = HotEntry {
+        photo_id: 102i64, capture_ms: 2000i64, folder_id: 2u32, camera_id: 1u32, lens_id: 5u32,
+        iso: 800u32, rating: 5u8, flag: .Unflagged, color_label: .Blue, format: .Jpeg,
+        stack_id: 7u32, stack_top: false, offline: true,
+        dhash: .Some(0x8000_0000_0000_0000u64), lc_filename: "img_0001_beta.jpg",
+    }
+    // NaN / Inf / negative optics must sanitize to 0 without breaking sort.
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    e2.set_optics_f64(nan, inf, -5.0)
+    assert e2.focal_x10 == 0u32 && e2.aperture_x100 == 0u16 && e2.shutter_log2_q8 == 0i16
+
+    let e3 = HotEntry {
+        photo_id: 103i64, capture_ms: 1500i64, folder_id: 10u32, camera_id: 2u32, lens_id: 6u32,
+        iso: 3200u32, rating: 2u8, flag: .Reject, color_label: .Green, format: .Dng, is_raw: true,
+        lc_filename: "dsc_0009.dng",
+    }
+    let e4 = HotEntry {
+        photo_id: 104i64, capture_ms: 1000i64, folder_id: 3u32, camera_id: 2u32, lens_id: 6u32,
+        iso: 400u32, rating: 4u8, flag: .Keep, color_label: .Red, format: .Png,
+        has_masks: true, lc_filename: "img_0001_aaaa.png",
+    }
+    assert idx.upsert(e1) is .Ok(_)
+    assert idx.upsert(e2) is .Ok(_)
+    assert idx.upsert(e3) is .Ok(_)
+    assert idx.upsert(e4) is .Ok(_)
+    // Bounded max_photos enforced.
+    assert idx.upsert(HotEntry { photo_id: 999i64 }) is .Err(_)
+
+    // dHash extreme round-trip.
+    assert i64_to_dhash(dhash_to_i64(0xFFFF_FFFF_FFFF_FFFFu64)) == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert i64_to_dhash(dhash_to_i64(0x8000_0000_0000_0000u64)) == 0x8000_0000_0000_0000u64
+    assert idx.dhash_entries().len() == 2u64
+
+    // Folder prefix "/1/" must NOT match "/10/".
+    let p_sub = idx.query(HotFilter { folder_prefix: "/1/", sort_keys: [SortKey { field: .PhotoId, desc: false }] })
+    assert p_sub.photo_ids == [101i64, 102i64, 104i64]
+
+    // Collapse stacks hides 102.
+    let p_st = idx.query(HotFilter { folder_prefix: "/1/", collapse_stacks: true, sort_keys: [SortKey { field: .PhotoId, desc: false }] })
+    assert p_st.photo_ids == [101i64, 104i64]
+
+    // Filename sort with shared 8-byte prefix ("img_0001").
+    let p_fn = idx.query(HotFilter { sort_keys: [SortKey { field: .Filename, desc: false }] })
+    assert p_fn.photo_ids == [103i64, 104i64, 101i64, 102i64]
+
+    // Multi-key sort: Rating DESC, CaptureTime DESC, tie-break PhotoId ASC.
+    let p_mk = idx.query(HotFilter {
+        sort_keys: [SortKey { field: .Rating, desc: true }, SortKey { field: .CaptureTime, desc: true }],
+        want_gear_facets: true,
+    })
+    assert p_mk.photo_ids == [102i64, 101i64, 104i64, 103i64]
+    assert p_mk.facets.ratings[5u64] == 2u32
+    assert p_mk.facets.masked_count == 2u32
+    assert p_mk.facets.offline_count == 1u32
+    assert p_mk.facets.gps_count == 1u32
+    assert p_mk.facets.cameras.len() == 2u64
+
+    // GPS redaction hides gps_count and blocks has_gps=true.
+    let p_nogps = idx.query(HotFilter { allow_gps: false })
+    assert p_nogps.facets.gps_count == 0u32
+    let p_probe = idx.query(HotFilter { allow_gps: false, has_gps: .Some(true) })
+    assert p_probe.total_count == 0u64
+
+    // Standalone album + keyword filters.
+    idx.set_album_photos(50i64, [101i64, 103i64, 104i64])
+    idx.set_keyword_photos(9i64, [101i64, 104i64])
+    idx.set_keyword_photos(10i64, [104i64])
+    let p_ak = idx.query(HotFilter { album_id: .Some(50i64), keyword_ids: [9i64, 10i64] })
+    assert p_ak.photo_ids == [104i64]
+
+    // Patch + swap-remove consistency.
+    idx.patch_rating(103i64, 5u8, 9999i64)
+    idx.patch_offline(102i64, false)
+    assert idx.remove(101i64)
+    assert !idx.remove(101i64)
+    assert idx.len() == 3u64
+    assert idx.get(101i64) is .None
+    assert idx.get(104i64) is .Some(g4) && g4.rating == 4u8
+    assert idx.get(103i64) is .Some(g3) && g3.rating == 5u8
+    assert idx.get(102i64) is .Some(g2) && !g2.offline
+    // Free slot allows new insert under max_photos = 4.
+    assert idx.upsert(HotEntry { photo_id: 105i64, rating: 1u8 }) is .Ok(_)
+}
+
+test "catalog.hot_index: 100k synthetic filter, facets, and multi-key sort timing" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let total_n: u64 = 100_000u64
+        let idx = HotIndex.with_capacity(total_n, 200_000u64)
+        for fid in 1u32..51u32 {
+            let group = if fid <= 25u32 { "/1/10/${fid}/" } else { "/1/20/${fid}/" }
+            idx.set_folder_path(fid, group)
+        }
+        let seed: u64 = 0x1234_5678_9ABC_DEF0u64
+        for i in 0u64..total_n {
+            let r = hot_test_rng(mut seed)
+            let rating = (r % 6u64).to_u8()
+            let fc = ((r >> 3u64) % 3u64).to_u32()
+            let cc = ((r >> 5u64) % 6u64).to_i64()
+            let fm = (1u64 + ((r >> 8u64) % 5u64)).to_u32()
+            let fid = (1u64 + ((r >> 11u64) % 50u64)).to_u32()
+            let cam = (1u64 + ((r >> 17u64) % 8u64)).to_u32()
+            let lens = (1u64 + ((r >> 20u64) % 16u64)).to_u32()
+            let iso = (100u64 << ((r >> 24u64) % 7u64)).to_u32()
+            let cap_ms = 1_600_000_000_000i64 + ((r >> 4u64) % 100_000_000_000u64).to_i64()
+            let e = HotEntry {
+                photo_id: (i + 1u64).to_i64(),
+                capture_ms: cap_ms,
+                import_ms: cap_ms + 1000i64,
+                updated_ms: cap_ms + 2000i64,
+                folder_id: fid,
+                camera_id: cam,
+                lens_id: lens,
+                iso,
+                focal_x10: (240u64 + ((r >> 28u64) % 1800u64)).to_u32(),
+                aperture_x100: (140u64 + ((r >> 32u64) % 1400u64)).to_u16(),
+                shutter_log2_q8: (((r >> 36u64) % 4096u64).to_i32() - 2048i32).to_i16(),
+                aspect_q8: 384u16,
+                rating,
+                flag: ReviewFlag.from_code(fc),
+                color_label: ColorLabel.from_i64(cc),
+                format: FileFormat.from_u32(fm),
+                is_raw: fm <= 2u32,
+                has_masks: ((r >> 40u64) & 3u64) == 0u64,
+                offline: ((r >> 42u64) & 15u64) == 0u64,
+                has_gps: ((r >> 46u64) & 1u64) == 0u64,
+                stack_id: if (i % 10u64) < 2u64 { (1u64 + i / 10u64).to_u32() } else { 0u32 },
+                stack_top: (i % 10u64) != 1u64,
+            }
+            assert idx.upsert(e) is .Ok(_)
+        }
+        assert idx.len() == total_n
+
+        // Warmup
+        let _ = idx.query(HotFilter { limit: 200u32 })
+
+        // (a) Full 100k scan + facets + CaptureTime DESC sort.
+        let t0 = std.time.Timer.start()
+        let p_all = idx.query(HotFilter {
+            sort_keys: [SortKey { field: .CaptureTime, desc: true }],
+            limit: 200u32,
+            want_facets: true,
+        })
+        let ns_all = t0.elapsed_ns()
+        assert p_all.total_count == total_n
+        assert p_all.photo_ids.len() == 200u64
+        for i in 1u64..p_all.photo_ids.len() {
+            let .Some(a) = idx.get(p_all.photo_ids[i - 1u64]) else { assert false; return }
+            let .Some(b) = idx.get(p_all.photo_ids[i]) else { assert false; return }
+            assert a.capture_ms > b.capture_ms || (a.capture_ms == b.capture_ms && a.photo_id < b.photo_id)
+        }
+
+        // (b) Selective multi-facet filter + folder prefix + multi-key sort.
+        let t1 = std.time.Timer.start()
+        let p_sel = idx.query(HotFilter {
+            min_rating: 3u8,
+            folder_prefix: "/1/10/",
+            iso_min: .Some(100u32),
+            iso_max: .Some(3200u32),
+            offline: .Some(false),
+            collapse_stacks: true,
+            sort_keys: [
+                SortKey { field: .Rating, desc: true },
+                SortKey { field: .CaptureTime, desc: true },
+            ],
+            limit: 200u32,
+            want_facets: true,
+        })
+        let ns_sel = t1.elapsed_ns()
+        assert p_sel.total_count > 1000u64 && p_sel.total_count < total_n
+        for i in 1u64..p_sel.photo_ids.len() {
+            let .Some(a) = idx.get(p_sel.photo_ids[i - 1u64]) else { assert false; return }
+            let .Some(b) = idx.get(p_sel.photo_ids[i]) else { assert false; return }
+            assert a.rating > b.rating
+                || (a.rating == b.rating && a.capture_ms > b.capture_ms)
+                || (a.rating == b.rating && a.capture_ms == b.capture_ms && a.photo_id < b.photo_id)
+        }
+
+        // (c) Worst-case full 100k multi-key sort (6 huge rating buckets -> CaptureTime DESC).
+        let t2 = std.time.Timer.start()
+        let p_mk = idx.query(HotFilter {
+            sort_keys: [
+                SortKey { field: .Rating, desc: true },
+                SortKey { field: .CaptureTime, desc: true },
+            ],
+            limit: 200u32,
+            want_facets: true,
+        })
+        let ns_mk = t2.elapsed_ns()
+        assert p_mk.total_count == total_n
+
+        let bytes = idx.approx_bytes()
+        std.sys.Stdio.eprintln("HOTINDEX_100K bytes=${bytes} full_cap_us=${ns_all / 1000u64} selective_mk_us=${ns_sel / 1000u64} (matched=${p_sel.total_count}) full_mk_us=${ns_mk / 1000u64}")
+    }
+}

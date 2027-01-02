@@ -1,0 +1,3610 @@
+/// Core `Catalog` handle: lifecycle (`open`, `open_memory`, `close`,
+/// `checkpoint`, `verify`), 100% parameterized CRUD over schema v1, RAW+JPEG
+/// pairing (`files.pair_id`), edit copies, stacks, ratings/flags/color labels,
+/// albums & smart albums (`collections.role` incl. Quick Collection),
+/// hierarchical keywords (`keyword_closure`), `DevelopSettings`/`DevDelta`
+/// history & snapshots, `mask_assets`, presets, `batches`/`batch_items`,
+/// `preview_cache`, `sync_state`, explicit GPS/serial/path redaction, and
+/// unified `HotIndex` + FTS5 + `SmartExpr` querying.
+///
+/// Originals are strictly immutable: this module never opens, writes, renames,
+/// or deletes any original image or RAW file. Zero `WITH RECURSIVE`, zero
+/// correlated subqueries, zero SQL string interpolation of user values.
+namespace catalog
+
+@derive(Eq, Show)
+pub struct Query {
+    pub folder_id: Option<i64> = .None
+    pub include_subfolders: bool = true
+    pub album_id: Option<i64> = .None
+    pub keyword_ids: Vec<i64> = []
+    pub match_any_keyword: bool = false
+    pub include_keyword_descendants: bool = true
+    pub min_rating: u8 = 0u8
+    pub max_rating: u8 = 5u8
+    pub flag: Option<ReviewFlag> = .None
+    pub flag_mask: u8 = 0x7u8
+    pub color_mask: u8 = 0x7Fu8
+    pub format_mask: u16 = 0x03FFu16
+    pub capture_min_ms: Option<i64> = .None
+    pub capture_max_ms: Option<i64> = .None
+    pub camera_id: Option<i64> = .None
+    pub lens_id: Option<i64> = .None
+    pub iso_min: Option<u32> = .None
+    pub iso_max: Option<u32> = .None
+    pub focal_min_x10: Option<u32> = .None
+    pub focal_max_x10: Option<u32> = .None
+    pub aperture_min_x100: Option<u16> = .None
+    pub aperture_max_x100: Option<u16> = .None
+    pub stack_id: Option<i64> = .None
+    pub preset_id: Option<i64> = .None
+    pub has_masks: Option<bool> = .None
+    pub has_edits: Option<bool> = .None
+    pub has_crop: Option<bool> = .None
+    pub has_gps: Option<bool> = .None
+    pub has_proxy: Option<bool> = .None
+    pub is_raw: Option<bool> = .None
+    pub is_edit_copy: Option<bool> = .None
+    pub offline: Option<bool> = .None
+    pub text: str = ""
+    pub text_field: FtsField = .All
+    pub smart: Option<SmartExpr> = .None
+    pub collapse_stacks: bool = false
+    pub sort_keys: Vec<SortKey> = []
+    pub offset: u32 = 0u32
+    pub limit: u32 = 200u32
+    pub want_facets: bool = true
+    pub want_gear_facets: bool = false
+    /// Fail-closed redaction policy (controls GPS/location visibility in FTS,
+    /// `SmartExpr`, `has_gps` filtering, and `facets.gps_count`).
+    pub redaction: RedactionPolicy = RedactionPolicy {}
+}
+
+pub linear struct Catalog {
+    priv db: bsqlite.Database
+    priv hot: HotIndex
+    priv sip: std.crypto.SipKey
+    priv mode: StorageMode
+    priv path: str
+    priv scratch: str
+    priv trusted: bool
+    priv sync_full: bool
+    priv reopened: bool
+    priv write_sidecars: bool
+    priv uuid_seq: u64
+    priv uuid_seq_reserved: u64
+    priv catalog_uuid: str
+    priv store_instance_id: str
+}
+
+/// Reserved `catalog_meta` key storing a fork-unique local DB instance ID.
+/// Never copied across `.bleedcat` export/import and rejected by `set_meta`.
+pub const STORE_INSTANCE_META_KEY: str = "store_instance_id"
+
+/// Mints a fresh 32-hex local DB instance ID using only `std.sys.Fs`.
+priv fn cat_mint_store_instance_id(path: str, now_ms: i64, extra: str) -> str
+    needs { std.sys.Fs }
+{
+    let (pid1, s1) = std.sys.Fs.temp_seed("bdinst")
+    let (pid2, s2) = std.sys.Fs.temp_seed("bdinst.2")
+    let (_, s3) = std.sys.Fs.temp_seed(path)
+    let p1 = if pid1 < 0i32 { 0u64 } else { pid1.to_u64() }
+    let p2 = if pid2 < 0i32 { 0u64 } else { pid2.to_u64() }
+    let m = std.bytes.Bytes.with_capacity(96u64 + path.len() + extra.len())
+    m.push_str("bleed-store-instance-v1")
+    m.push_byte(0u8)
+    m.push_u64_le(path.len())
+    m.push_str(path)
+    m.push_u64_le(extra.len())
+    m.push_str(extra)
+    cat_push_i64_le(mut m, now_ms)
+    m.push_u64_le(p1)
+    m.push_u64_le(p2)
+    m.push_u64_le(s1)
+    m.push_u64_le(s2)
+    m.push_u64_le(s3)
+    let dig = std.crypto.sha256(m.view_of())
+    hex_lower_bytes(dig[0u64..16u64])
+}
+
+/// Derives the `owner.bdco` identity from the public catalog UUID and the
+/// local DB instance ID. The UUID alone never identifies a store, because
+/// forks share it; without an instance ID the result is empty and refused.
+priv fn cat_format_store_owner(catalog_uuid: str, instance_id: str) -> str {
+    let uid = catalog_uuid.trim()
+    if uid.is_empty() { return "" }
+    let inst = instance_id.trim()
+    if inst.is_empty() { return "" }
+    let m = std.bytes.Bytes.with_capacity(48u64 + uid.len() + inst.len())
+    m.push_str("bleed-store-owner-v1")
+    m.push_byte(0u8)
+    m.push_u64_le(uid.len())
+    m.push_str(uid)
+    m.push_u64_le(inst.len())
+    m.push_str(inst)
+    let dig = std.crypto.sha256(m.view_of())
+    "inst1:${hex_lower_bytes(dig[0u64..32u64])}"
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle & metadata
+// ---------------------------------------------------------------------------
+
+priv fn hydrate_hot_index(mut db: bsqlite.Database, mut hot: HotIndex) -> Result<(), CatError> needs { std.sys.Fs } {
+    hot.clear()
+    let frs = db_query(mut db, "SELECT id, path_key FROM folders ORDER BY id", "hydrate folders")?
+    for i in 0u64..frs.len() {
+        let fid = clamp_u32_from_i64(cell_i64(frs, i, 0u64, 0i64))
+        hot.set_folder_path(fid, cell_str(frs, i, 1u64))
+    }
+    let last_id: i64 = 0i64
+    loop {
+        let p: Vec<bsqlite.OwnedVal> = [.Int(last_id)]
+        let rs = db_query_params(
+            mut db,
+            "SELECT p.id, p.master_id, p.folder_id, p.capture_ms, p.import_ms, p.updated_ms,
+                    p.width, p.height, p.format, p.is_raw, p.rating, p.pick, p.color_label,
+                    p.has_edits, p.has_crop, p.has_masks, p.has_gps, p.has_proxy,
+                    p.needs_mask_recompute, p.edit_lock, p.offline, p.stack_id, p.stack_top,
+                    p.preset_id, p.camera_id, p.lens_id, p.iso, p.focal_x10, p.aperture_x100,
+                    p.shutter_log2_q8, p.dhash, f.lc_filename
+             FROM photos p
+             JOIN files f ON f.id = p.file_id
+             WHERE p.id > ?
+             ORDER BY p.id
+             LIMIT 2000",
+            p.view_of(),
+            "hydrate photos",
+        )?
+        if rs.is_empty() { break }
+        for i in 0u64..rs.len() {
+            let pid = cell_i64(rs, i, 0u64, 0i64)
+            if pid > last_id { last_id = pid }
+            let dh: Option<u64> = match cell_opt_i64(rs, i, 30u64) {
+                .Some(v) => .Some(i64_to_dhash(v)),
+                .None => .None,
+            }
+            let preset_u32 = match cell_opt_i64(rs, i, 23u64) {
+                .Some(v) => clamp_u32_from_i64(v),
+                .None => 0u32,
+            }
+            let w = clamp_u32_from_i64(cell_i64(rs, i, 6u64, 0i64))
+            let h = clamp_u32_from_i64(cell_i64(rs, i, 7u64, 0i64))
+            let entry = HotEntry {
+                photo_id: pid,
+                capture_ms: cell_i64(rs, i, 3u64, 0i64),
+                import_ms: cell_i64(rs, i, 4u64, 0i64),
+                updated_ms: cell_i64(rs, i, 5u64, 0i64),
+                folder_id: clamp_u32_from_i64(cell_i64(rs, i, 2u64, 0i64)),
+                stack_id: clamp_u32_from_i64(cell_i64(rs, i, 21u64, 0i64)),
+                preset_id: preset_u32,
+                camera_id: clamp_u32_from_i64(cell_i64(rs, i, 24u64, 0i64)),
+                lens_id: clamp_u32_from_i64(cell_i64(rs, i, 25u64, 0i64)),
+                iso: clamp_u32_from_i64(cell_i64(rs, i, 26u64, 0i64)),
+                focal_x10: clamp_u32_from_i64(cell_i64(rs, i, 27u64, 0i64)),
+                aperture_x100: clamp_u16_from_i64(cell_i64(rs, i, 28u64, 0i64)),
+                shutter_log2_q8: clamp_i16_from_i64(cell_i64(rs, i, 29u64, 0i64)),
+                aspect_q8: dims_to_aspect_q8(w, h),
+                rating: clamp_u8_rating(cell_i64(rs, i, 10u64, 0i64)),
+                flag: ReviewFlag.from_i64(cell_i64(rs, i, 11u64, 0i64)),
+                color_label: ColorLabel.from_i64(cell_i64(rs, i, 12u64, 0i64)),
+                format: FileFormat.from_tag(cell_str(rs, i, 8u64)),
+                has_edits: cell_i64(rs, i, 13u64, 0i64) != 0i64,
+                is_edit_copy: cell_opt_i64(rs, i, 1u64) is .Some(_),
+                has_gps: cell_i64(rs, i, 16u64, 0i64) != 0i64,
+                is_raw: cell_i64(rs, i, 9u64, 0i64) != 0i64,
+                offline: cell_i64(rs, i, 20u64, 0i64) != 0i64,
+                has_proxy: cell_i64(rs, i, 17u64, 0i64) != 0i64,
+                stack_top: cell_i64(rs, i, 22u64, 1i64) != 0i64,
+                has_crop: cell_i64(rs, i, 14u64, 0i64) != 0i64,
+                has_masks: cell_i64(rs, i, 15u64, 0i64) != 0i64,
+                needs_mask_recompute: cell_i64(rs, i, 18u64, 0i64) != 0i64,
+                edit_lock: cell_i64(rs, i, 19u64, 0i64) != 0i64,
+                dhash: dh,
+                lc_filename: cell_str(rs, i, 31u64),
+            }
+            let _ = hot.upsert(entry)?
+        }
+        if rs.len() < 2000u64 { break }
+    }
+    .Ok(())
+}
+
+priv fn finish_open_catalog(
+    move db: bsqlite.Database,
+    sip: std.crypto.SipKey,
+    path: str,
+    scratch: str,
+    existed: bool,
+    options: OpenOptions,
+) -> Result<Catalog, CatError> needs { std.sys.Fs } {
+    let pages = match configure_catalog_pragmas(mut db, options) {
+        .Ok(p) => p,
+        .Err(e) => { bsqlite.Database.close(move db); return .Err(e) },
+    }
+    let created = match ensure_catalog_schema(mut db, options.catalog_uuid, options.now_ms) {
+        .Ok(v) => v,
+        .Err(e) => { bsqlite.Database.close(move db); return .Err(e) },
+    }
+    let cat_uuid = match schema_get_meta(mut db, "uuid") {
+        .Ok(.Some(u)) => u,
+        .Ok(.None) => "bleed-cat",
+        .Err(e) => { bsqlite.Database.close(move db); return .Err(e) },
+    }
+    let known_inst = if created {
+        ""
+    } else {
+        match schema_get_meta(mut db, STORE_INSTANCE_META_KEY) {
+            .Ok(.Some(v)) => {
+                let t = v.trim()
+                if t.len() <= 128u64 && !has_control_or_bidi(t) { t.clone() } else { "" }
+            },
+            .Ok(.None) => "",
+            .Err(e) => { bsqlite.Database.close(move db); return .Err(e) },
+        }
+    }
+    // Databases from before instance IDs get one now, so caches keyed on the
+    // shared UUID alone stay untrusted.
+    let store_inst = if known_inst.is_empty() {
+        let minted = cat_mint_store_instance_id(path, options.now_ms, "create:${cat_uuid}")
+        if schema_set_meta(mut db, STORE_INSTANCE_META_KEY, minted) is .Err(e) {
+            bsqlite.Database.close(move db)
+            return .Err(e)
+        }
+        minted
+    } else { known_inst }
+    let ws = match schema_get_meta(mut db, "write_sidecars") {
+        .Ok(.Some(v)) => v == "1",
+        .Ok(.None) => false,
+        .Err(e) => { bsqlite.Database.close(move db); return .Err(e) },
+    }
+    let seq_start: u64 = match schema_get_meta(mut db, "uuid_seq") {
+        .Ok(.Some(v)) => match meta.parse_i64_strict(v) {
+            .Some(n) => if n > 0i64 { n.to_u64() } else { 0u64 },
+            .None => 0u64,
+        },
+        _ => 0u64,
+    }
+    let was_clean = match schema_get_meta(mut db, "clean_shutdown") {
+        .Ok(.Some(v)) => v == "1",
+        _ => false,
+    }
+    if !created && (!was_clean || seq_start == 0u64) {
+        let hwm = recover_uuid_seq_hwm(mut db, cat_uuid, seq_start)
+        if hwm > seq_start {
+            seq_start = hwm
+            let _ = schema_set_meta(mut db, "uuid_seq", "${seq_start}")
+        }
+    }
+    if !created {
+        if schema_set_meta(mut db, "clean_shutdown", "0") is .Err(e) {
+            bsqlite.Database.close(move db)
+            return .Err(e)
+        }
+    }
+    let hot = HotIndex.new(options.max_hot_photos)
+    if !created {
+        if hydrate_hot_index(mut db, mut hot) is .Err(e) {
+            bsqlite.Database.close(move db)
+            return .Err(e)
+        }
+    }
+    .Ok(Catalog {
+        db: move db,
+        hot: move hot,
+        sip,
+        mode: options.mode,
+        path: path.clone(),
+        scratch: scratch.clone(),
+        trusted: options.trusted,
+        sync_full: options.sync_full,
+        reopened: existed && pages > 0i64 && !created,
+        write_sidecars: ws,
+        uuid_seq: seq_start,
+        uuid_seq_reserved: seq_start,
+        catalog_uuid: move cat_uuid,
+        store_instance_id: move store_inst,
+    })
+}
+
+/// Opens or creates a file-backed catalog using `bsqlite.Database.open_writer*_with_key`
+/// (never `open_rw_*`, so scratch spills stay confined to `scratch`).
+pub fn Catalog.open(
+    path: str,
+    scratch: str,
+    sip: std.crypto.SipKey,
+    options: OpenOptions = OpenOptions {},
+) -> Result<Catalog, CatError> needs { std.sys.Fs } {
+    if options.mode is .Memory {
+        return Catalog.open_memory(sip, options)
+    }
+    if path.is_empty() || scratch.is_empty() {
+        return .Err(cat_err(.InvalidInput, "catalog path and scratch directory are required"))
+    }
+    if is_shm_path(path) || is_wal_path(path) || is_journal_path(path) {
+        return .Err(cat_err(.InvalidInput, "cannot open SQLite sidecar as catalog database"))
+    }
+    if (try std.sys.Fs.make_dir_all(scratch)) is .Err(e) {
+        return .Err(cat_err_io(e, "create scratch dir"))
+    }
+    let existed = match (try std.sys.Fs.exists(path)) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let db_res = if options.trusted {
+        try bsqlite.Database.open_writer_trusted_with_key(path, scratch, sip)
+    } else {
+        try bsqlite.Database.open_writer_with_key(path, scratch, sip)
+    }
+    let db = match db_res {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(cat_err_bsq(e, "open catalog")),
+    }
+    finish_open_catalog(move db, sip, path, scratch, existed, options)
+}
+
+/// Opens a fresh ephemeral in-memory catalog (no filesystem writes).
+pub fn Catalog.open_memory(
+    sip: std.crypto.SipKey,
+    options: OpenOptions = OpenOptions {},
+) -> Result<Catalog, CatError> needs { std.sys.Fs } {
+    let opts = options.clone()
+    opts.mode = .Memory
+    opts.trusted = false
+    opts.sync_full = false
+    let db = match (try bsqlite.Database.open_memory_rw_with_key(sip)) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(cat_err_bsq(e, "open memory catalog")),
+    }
+    finish_open_catalog(move db, sip, ":memory:", "", false, opts)
+}
+
+/// Cleanly closes the catalog, recording `clean_shutdown = '1'` and running a
+/// `FULL` WAL checkpoint when in `ExclusiveWal` mode and not poisoned.
+pub fn Catalog.close(move c: Catalog) needs { std.sys.Fs } {
+    let Catalog {
+        db,
+        hot: _hot,
+        sip: _sip,
+        mode,
+        path: _path,
+        scratch: _scratch,
+        trusted: _trusted,
+        sync_full: _sync_full,
+        reopened: _reopened,
+        write_sidecars: _ws,
+        uuid_seq,
+        uuid_seq_reserved: _usr,
+        catalog_uuid: _cu,
+        store_instance_id: _si,
+    } = move c
+    if !db.is_poisoned() {
+        if db.is_in_transaction() {
+            let _ = db_exec(mut db, "ROLLBACK", "close rollback")
+        }
+        let _ = schema_set_meta(mut db, "uuid_seq", "${uuid_seq}")
+        let _ = schema_set_meta(mut db, "clean_shutdown", "1")
+        if mode is .ExclusiveWal {
+            let _ = db_exec(mut db, "PRAGMA wal_checkpoint(FULL)", "close checkpoint")
+        }
+    }
+    bsqlite.Database.close(move db)
+}
+
+pub fn Catalog.mode(c: Catalog) -> StorageMode { c.mode }
+pub fn Catalog.path(c: Catalog) -> str { c.path.clone() }
+pub fn Catalog.scratch(c: Catalog) -> str { c.scratch.clone() }
+pub fn Catalog.uuid(c: Catalog) -> str { c.catalog_uuid.clone() }
+/// Fork-unique local owner identity recorded in thumbnail/proxy `owner.bdco`.
+pub fn Catalog.store_owner_id(c: Catalog) -> str {
+    cat_format_store_owner(c.catalog_uuid, c.store_instance_id)
+}
+pub fn Catalog.sip_key(c: Catalog) -> std.crypto.SipKey { c.sip }
+pub fn Catalog.is_trusted(c: Catalog) -> bool { c.trusted }
+pub fn Catalog.is_sync_full(c: Catalog) -> bool { c.sync_full }
+pub fn Catalog.is_reopened(c: Catalog) -> bool { c.reopened }
+pub fn Catalog.is_poisoned(c: Catalog) -> bool { c.db.is_poisoned() }
+pub fn Catalog.is_in_transaction(c: Catalog) -> bool { c.db.is_in_transaction() }
+pub fn Catalog.hot_len(c: Catalog) -> u64 { c.hot.len() }
+pub fn Catalog.hot_approx_bytes(c: Catalog) -> u64 { c.hot.approx_bytes() }
+pub fn Catalog.sidecars_enabled(c: Catalog) -> bool { c.write_sidecars }
+
+pub fn Catalog.set_clock(mut c: Catalog, wall_ns: i64, tz_offset_s: i32) {
+    if wall_ns != 0i64 { c.db.set_clock_wall_ns(wall_ns) }
+    c.db.set_zone_offset_s(tz_offset_s.to_i64())
+}
+
+pub fn Catalog.set_sidecars_enabled(mut c: Catalog, enabled: bool) -> Result<(), CatError> needs { std.sys.Fs } {
+    schema_set_meta(mut c.db, "write_sidecars", if enabled { "1" } else { "0" })?
+    c.write_sidecars = enabled
+    .Ok(())
+}
+
+pub fn Catalog.get_meta(mut c: Catalog, key: str) -> Result<Option<str>, CatError> needs { std.sys.Fs } {
+    schema_get_meta(mut c.db, key)
+}
+
+pub fn Catalog.set_meta(mut c: Catalog, key: str, value: str) -> Result<(), CatError> needs { std.sys.Fs } {
+    if key == "schema_ver" || key == STORE_INSTANCE_META_KEY {
+        return .Err(cat_err(.InvalidInput, "${key} is managed internally"))
+    }
+    schema_set_meta(mut c.db, key, value)
+}
+
+pub fn Catalog.rebuild_hot_index(mut c: Catalog) -> Result<(), CatError> needs { std.sys.Fs } {
+    hydrate_hot_index(mut c.db, mut c.hot)
+}
+
+pub fn Catalog.rebuild_fts(mut c: Catalog) -> Result<u64, CatError> needs { std.sys.Fs } {
+    fts_rebuild_all(mut c.db)
+}
+
+pub fn Catalog.dhash_entries(c: Catalog) -> Vec<(i64, u64)> {
+    c.hot.dhash_entries()
+}
+
+pub fn Catalog.hot_get(c: Catalog, photo_id: i64) -> Option<HotEntry> {
+    c.hot.get(photo_id)
+}
+
+pub fn Catalog.begin_tx(mut c: Catalog) -> Result<(), CatError> needs { std.sys.Fs } {
+    if c.db.is_poisoned() { return .Err(cat_err(.Poisoned, "catalog database is poisoned")) }
+    db_exec(mut c.db, "BEGIN IMMEDIATE", "begin tx")
+}
+
+pub fn Catalog.commit_tx(mut c: Catalog) -> Result<(), CatError> needs { std.sys.Fs } {
+    db_exec(mut c.db, "COMMIT", "commit tx")
+}
+
+pub fn Catalog.rollback_tx(mut c: Catalog) needs { std.sys.Fs } {
+    if c.db.is_in_transaction() && !c.db.is_poisoned() {
+        let _ = db_exec(mut c.db, "ROLLBACK", "rollback tx")
+    }
+    // A rolled-back transaction may have undone a `uuid_seq` block reservation.
+    c.uuid_seq_reserved = 0u64
+}
+
+pub fn Catalog.checkpoint(mut c: Catalog, mode: CheckpointMode) -> Result<CheckpointResult, CatError> needs { std.sys.Fs } {
+    if !(c.mode is .ExclusiveWal) {
+        return .Ok(CheckpointResult {})
+    }
+    if c.db.is_in_transaction() {
+        return .Err(cat_err(.Transaction, "cannot checkpoint inside an active transaction"))
+    }
+    let sql = match mode {
+        .Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+        .Full => "PRAGMA wal_checkpoint(FULL)",
+        .Restart => "PRAGMA wal_checkpoint(RESTART)",
+        .Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+    }
+    let rs = db_query(mut c.db, sql, "wal_checkpoint")?
+    .Ok(CheckpointResult {
+        busy: cell_i64(rs, 0u64, 0u64, 0i64),
+        log_frames: cell_i64(rs, 0u64, 1u64, 0i64),
+        checkpointed_frames: cell_i64(rs, 0u64, 2u64, 0i64),
+    })
+}
+
+/// Runs `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, schema version
+/// verification, and symmetric `files.pair_id` consistency checks.
+pub fn Catalog.verify(mut c: Catalog) -> Result<IntegrityReport, CatError> needs { std.sys.Fs } {
+    if c.db.is_poisoned() {
+        return .Err(cat_err(.Poisoned, "catalog database is poisoned"))
+    }
+    let ver = read_schema_version(mut c.db)?
+    let irs = db_query(mut c.db, "PRAGMA integrity_check", "integrity_check")?
+    let msgs: Vec<str> = Vec.with_capacity(irs.len())
+    let ic_ok = irs.len() == 1u64
+    for i in 0u64..irs.len() {
+        let m = cell_str(irs, i, 0u64)
+        if m != "ok" { ic_ok = false }
+        msgs.push(move m)
+    }
+    let fkrs = db_query(mut c.db, "PRAGMA foreign_key_check", "foreign_key_check")?
+    let fk_v = fkrs.len()
+    let pc = db_query_i64(mut c.db, "SELECT COUNT(*) FROM photos", "count photos")?
+    let fc = db_query_i64(mut c.db, "SELECT COUNT(*) FROM files", "count files")?
+    let op = db_query_i64(
+        mut c.db,
+        "SELECT COUNT(*) FROM files a LEFT JOIN files b ON b.id = a.pair_id
+         WHERE a.pair_id IS NOT NULL AND (b.id IS NULL OR b.pair_id IS NULL OR b.pair_id != a.id)",
+        "check orphan pairs",
+    )?
+    let ok = ic_ok && fk_v == 0u64 && op == 0i64 && ver == SCHEMA_VERSION
+    .Ok(IntegrityReport {
+        ok,
+        schema_version: ver,
+        integrity_messages: move msgs,
+        fk_violations: fk_v,
+        photo_count: if pc > 0i64 { pc.to_u64() } else { 0u64 },
+        file_count: if fc > 0i64 { fc.to_u64() } else { 0u64 },
+        orphan_pairs: if op > 0i64 { op.to_u64() } else { 0u64 },
+    })
+}
+
+priv const UUID_SEQ_RESERVE_STEP: u64 = 64u64
+
+/// Scans existing UUIDs generated for `cat_uuid` to recover the monotonic
+/// counter high-water mark after an unclean close or bundle import.
+priv fn recover_uuid_seq_hwm(mut db: bsqlite.Database, cat_uuid: str, start: u64) -> u64 needs { std.sys.Fs } {
+    let best = start
+    if cat_uuid.is_empty() { return best }
+    let pref = "${cat_uuid}-"
+    let tables: [str; 10] = [
+        "roots", "files", "photos", "develop_snapshots", "mask_assets",
+        "presets", "collections", "keywords", "stacks", "batches",
+    ]
+    for ti in 0u64..tables.len {
+        let sql = "SELECT uuid FROM ${tables[ti]}"
+        let .Ok(rs) = db_query(mut db, sql, "recover uuid_seq") else { continue }
+        for i in 0u64..rs.len() {
+            let u = cell_str(rs, i, 0u64)
+            if !u.starts_with(pref) { continue }
+            let ub: [u8] = u
+            let dash: Option<u64> = .None
+            let k = ub.len()
+            while k > pref.len() {
+                k -= 1u64
+                if ub[k] == '-' { dash = .Some(k); break }
+            }
+            if dash is .Some(di) && di + 1u64 < ub.len() {
+                let tail = u[(di + 1u64)..ub.len()]
+                if meta.parse_i64_strict(tail) is .Some(n) && n > 0i64 && n.to_u64() > best {
+                    best = n.to_u64()
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Synchronizes `uuid_seq` to at least the highest committed UUID suffix and
+/// persists it (used after bulk raw-SQL imports such as `.bleedcat`).
+priv fn sync_uuid_seq_hwm(mut c: Catalog) -> Result<(), CatError> needs { std.sys.Fs } {
+    let hwm = recover_uuid_seq_hwm(mut c.db, c.catalog_uuid, c.uuid_seq)
+    if hwm > c.uuid_seq { c.uuid_seq = hwm }
+    schema_set_meta(mut c.db, "uuid_seq", "${c.uuid_seq}")?
+    c.uuid_seq_reserved = c.uuid_seq
+    .Ok(())
+}
+
+priv fn next_uuid(mut c: Catalog, prefix: str, given: str) -> str needs { std.sys.Fs } {
+    if !given.is_empty() { return given.clone() }
+    c.uuid_seq = std.u64.saturating_add(c.uuid_seq, 1u64)
+    if c.uuid_seq > c.uuid_seq_reserved && !c.db.is_poisoned() {
+        let next_res = std.u64.saturating_add(c.uuid_seq, UUID_SEQ_RESERVE_STEP - 1u64)
+        if schema_set_meta(mut c.db, "uuid_seq", "${next_res}") is .Ok(_) {
+            c.uuid_seq_reserved = next_res
+        }
+    }
+    "${c.catalog_uuid}-${prefix}-${c.uuid_seq}"
+}
+
+// ---------------------------------------------------------------------------
+// Roots
+// ---------------------------------------------------------------------------
+
+priv fn row_to_root(rs: bsqlite.RowSet, i: u64) -> RootRecord {
+    RootRecord {
+        id: cell_i64(rs, i, 0u64, 0i64),
+        uuid: cell_str(rs, i, 1u64),
+        name: cell_str(rs, i, 2u64),
+        kind: RootKind.from_i64(cell_i64(rs, i, 3u64, 2i64)),
+        handle_key: cell_str(rs, i, 4u64),
+        legacy_abs_path: cell_str(rs, i, 5u64),
+        rel_hint: cell_str(rs, i, 6u64),
+        status: RootStatus.from_i64(cell_i64(rs, i, 7u64, 0i64)),
+        write_sidecars: cell_i64(rs, i, 8u64, 0i64) != 0i64,
+        last_scan_ms: cell_i64(rs, i, 9u64, 0i64),
+    }
+}
+
+pub fn Catalog.add_root(mut c: Catalog, rec: RootRecord) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let uid = next_uuid(mut c, "root", rec.uuid)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        bsqlite.OwnedVal.text(rec.name),
+        .Int(rec.kind.to_i64()),
+        bsqlite.OwnedVal.text(rec.handle_key),
+        bsqlite.OwnedVal.text(normalize_slashes(rec.legacy_abs_path)),
+        bsqlite.OwnedVal.text(normalize_slashes(rec.rel_hint)),
+        .Int(rec.status.to_i64()),
+        bsqlite.OwnedVal.bool(rec.write_sidecars),
+        .Int(rec.last_scan_ms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO roots(uuid, name, kind, handle_key, legacy_abs_path, rel_hint, status, write_sidecars, last_scan_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+        "add root",
+    )?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.get_root(mut c: Catalog, root_id: i64) -> Result<Option<RootRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(root_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, name, kind, handle_key, legacy_abs_path, rel_hint, status, write_sidecars, last_scan_ms
+         FROM roots WHERE id = ?",
+        p.view_of(),
+        "get root",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_root(rs, 0u64)))
+}
+
+pub fn Catalog.list_roots(mut c: Catalog, redaction: RedactionPolicy = RedactionPolicy.allow_all()) -> Result<Vec<RootRecord>, CatError> needs { std.sys.Fs } {
+    let rs = db_query(
+        mut c.db,
+        "SELECT id, uuid, name, kind, handle_key, legacy_abs_path, rel_hint, status, write_sidecars, last_scan_ms
+         FROM roots ORDER BY name, id",
+        "list roots",
+    )?
+    let out: Vec<RootRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(redact_root(row_to_root(rs, i), redaction))
+    }
+    .Ok(move out)
+}
+
+pub fn Catalog.set_root_status(mut c: Catalog, root_id: i64, status: RootStatus, handle_key: str = "") -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(status.to_i64()),
+        bsqlite.OwnedVal.text(handle_key),
+        bsqlite.OwnedVal.text(handle_key),
+        .Int(root_id),
+    ]
+    let n = db_exec_params(
+        mut c.db,
+        "UPDATE roots SET status = ?, handle_key = CASE WHEN ? != '' THEN ? ELSE handle_key END WHERE id = ?",
+        p.view_of(),
+        "set root status",
+    )?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "root ${root_id} not found")) }
+    .Ok(())
+}
+
+pub fn Catalog.set_root_write_sidecars(mut c: Catalog, root_id: i64, enabled: bool) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.bool(enabled), .Int(root_id)]
+    let n = db_exec_params(mut c.db, "UPDATE roots SET write_sidecars = ? WHERE id = ?", p.view_of(), "set root write_sidecars")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "root ${root_id} not found")) }
+    .Ok(())
+}
+
+pub fn Catalog.remove_root(mut c: Catalog, root_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(root_id)]
+    let prs = db_query_params(
+        mut c.db,
+        "SELECT p.id FROM photos p JOIN folders d ON d.id = p.folder_id WHERE d.root_id = ?",
+        p.view_of(),
+        "root photos before delete",
+    )?
+    let frs = db_query_params(mut c.db, "SELECT id FROM folders WHERE root_id = ?", p.view_of(), "root folders before delete")?
+    let n = db_exec_params(mut c.db, "DELETE FROM roots WHERE id = ?", p.view_of(), "remove root")?
+    if n == 0i64 { return .Ok(false) }
+    for i in 0u64..prs.len() {
+        let pid = cell_i64(prs, i, 0u64, 0i64)
+        let _ = fts_delete(mut c.db, pid)
+        let _ = c.hot.remove(pid)
+    }
+    for i in 0u64..frs.len() {
+        c.hot.remove_folder_path(clamp_u32_from_i64(cell_i64(frs, i, 0u64, 0i64)))
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Folders (materialized `path_key`, zero `WITH RECURSIVE`)
+// ---------------------------------------------------------------------------
+
+priv fn row_to_folder(rs: bsqlite.RowSet, i: u64) -> FolderRecord {
+    FolderRecord {
+        id: cell_i64(rs, i, 0u64, 0i64),
+        root_id: cell_i64(rs, i, 1u64, 0i64),
+        parent_id: cell_opt_i64(rs, i, 2u64),
+        rel_path: cell_str(rs, i, 3u64),
+        path_key: cell_str(rs, i, 4u64),
+        name: cell_str(rs, i, 5u64),
+        photo_count: cell_i64(rs, i, 6u64, 0i64),
+    }
+}
+
+pub fn Catalog.add_folder(
+    mut c: Catalog,
+    root_id: i64,
+    parent_id: Option<i64>,
+    rel_path: str,
+    name: str,
+) -> Result<i64, CatError> needs { std.sys.Fs } {
+    if !rel_path.is_empty() {
+        if path_safe.validate_rel_path(rel_path) is .Err(e) {
+            return .Err(cat_err_path(e, "folder rel_path"))
+        }
+    }
+    let parent_key = "/"
+    if parent_id is .Some(pid) {
+        let .Some(pf) = c.get_folder(pid)? else {
+            return .Err(cat_err(.NotFound, "parent folder ${pid} not found"))
+        }
+        if pf.root_id != root_id {
+            return .Err(cat_err(.InvalidInput, "parent folder belongs to a different root"))
+        }
+        parent_key = pf.path_key
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(root_id),
+        val_opt_i64(parent_id),
+        bsqlite.OwnedVal.text(rel_path),
+        bsqlite.OwnedVal.text(""),
+        bsqlite.OwnedVal.text(name),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO folders(root_id, parent_id, rel_path, path_key, name, photo_count) VALUES (?, ?, ?, ?, ?, 0)",
+        params.view_of(),
+        "add folder",
+    )?
+    let id = c.db.last_insert_rowid()
+    let pk = "${parent_key}${id}/"
+    let up: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pk), .Int(id)]
+    let _ = db_exec_params(mut c.db, "UPDATE folders SET path_key = ? WHERE id = ?", up.view_of(), "set folder path_key")?
+    c.hot.set_folder_path(clamp_u32_from_i64(id), pk)
+    .Ok(id)
+}
+
+pub fn Catalog.find_folder(mut c: Catalog, root_id: i64, rel_path: str) -> Result<Option<FolderRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(root_id), bsqlite.OwnedVal.text(rel_path)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, root_id, parent_id, rel_path, path_key, name, photo_count FROM folders WHERE root_id = ? AND rel_path = ?",
+        p.view_of(),
+        "find folder",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_folder(rs, 0u64)))
+}
+
+/// Iteratively ensures `rel_path` (and all ancestor segments, including `""` root
+/// folder) exist under `root_id`. Returns `(folder_id, created_count)`.
+pub fn Catalog.ensure_folder_path(mut c: Catalog, root_id: i64, rel_path: str) -> Result<(i64, u64), CatError> needs { std.sys.Fs } {
+    if !rel_path.is_empty() {
+        if path_safe.validate_rel_path(rel_path) is .Err(e) {
+            return .Err(cat_err_path(e, "ensure_folder_path"))
+        }
+    }
+    let created: u64 = 0u64
+    let root_fid = match c.find_folder(root_id, "")? {
+        .Some(f) => f.id,
+        .None => {
+            let rname = match c.get_root(root_id)? {
+                .Some(r) => r.name,
+                .None => return .Err(cat_err(.NotFound, "root ${root_id} not found")),
+            }
+            let id = c.add_folder(root_id, .None, "", rname)?
+            created += 1u64
+            id
+        },
+    }
+    if rel_path.is_empty() { return .Ok((root_fid, created)) }
+    let b: [u8] = rel_path
+    let cur_parent = root_fid
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let depth: u32 = 0u32
+    while i <= b.len() {
+        if i == b.len() || b[i] == '/' {
+            depth += 1u32
+            if depth > MAX_HIERARCHY_DEPTH {
+                return .Err(cat_err(.LimitExceeded, "folder path exceeds max depth"))
+            }
+            let seg = std.text.from_utf8_lossy(b[start..i])
+            let sub = std.text.from_utf8_lossy(b[0u64..i])
+            cur_parent = match c.find_folder(root_id, sub)? {
+                .Some(f) => f.id,
+                .None => {
+                    let id = c.add_folder(root_id, .Some(cur_parent), sub, seg)?
+                    created += 1u64
+                    id
+                },
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok((cur_parent, created))
+}
+
+pub fn Catalog.get_folder(mut c: Catalog, folder_id: i64) -> Result<Option<FolderRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(folder_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, root_id, parent_id, rel_path, path_key, name, photo_count FROM folders WHERE id = ?",
+        p.view_of(),
+        "get folder",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_folder(rs, 0u64)))
+}
+
+pub fn Catalog.list_folders(mut c: Catalog, root_id: i64) -> Result<Vec<FolderRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(root_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, root_id, parent_id, rel_path, path_key, name, photo_count FROM folders WHERE root_id = ? ORDER BY rel_path, id",
+        p.view_of(),
+        "list folders",
+    )?
+    let out: Vec<FolderRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_folder(rs, i)) }
+    .Ok(move out)
+}
+
+/// Returns `folder_id` and all descendants via a materialized `path_key`
+/// B-tree range scan (zero `WITH RECURSIVE`).
+pub fn Catalog.list_subfolders(mut c: Catalog, folder_id: i64) -> Result<Vec<FolderRecord>, CatError> needs { std.sys.Fs } {
+    let .Some(f) = c.get_folder(folder_id)? else { return .Ok([]) }
+    let .Some(hi) = path_key_upper_bound(f.path_key) else { return .Ok([f]) }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(f.root_id), bsqlite.OwnedVal.text(f.path_key), bsqlite.OwnedVal.text(hi)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, root_id, parent_id, rel_path, path_key, name, photo_count
+         FROM folders WHERE root_id = ? AND path_key >= ? AND path_key < ?
+         ORDER BY path_key",
+        p.view_of(),
+        "list subfolders",
+    )?
+    let out: Vec<FolderRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_folder(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.remove_folder(mut c: Catalog, folder_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let subs = c.list_subfolders(folder_id)?
+    if subs.is_empty() { return .Ok(false) }
+    let f = subs[0u64]
+    let .Some(hi) = path_key_upper_bound(f.path_key) else {
+        return .Err(cat_err(.Corrupt, "invalid folder path_key"))
+    }
+    let pp: Vec<bsqlite.OwnedVal> = [.Int(f.root_id), bsqlite.OwnedVal.text(f.path_key), bsqlite.OwnedVal.text(hi)]
+    let prs = db_query_params(
+        mut c.db,
+        "SELECT p.id FROM photos p JOIN folders d ON d.id = p.folder_id
+         WHERE d.root_id = ? AND d.path_key >= ? AND d.path_key < ?",
+        pp.view_of(),
+        "folder photos before delete",
+    )?
+    let dp: Vec<bsqlite.OwnedVal> = [.Int(folder_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM folders WHERE id = ?", dp.view_of(), "remove folder")?
+    if n == 0i64 { return .Ok(false) }
+    for i in 0u64..prs.len() {
+        let pid = cell_i64(prs, i, 0u64, 0i64)
+        let _ = fts_delete(mut c.db, pid)
+        let _ = c.hot.remove(pid)
+    }
+    for i in 0u64..subs.len() {
+        c.hot.remove_folder_path(clamp_u32_from_i64(subs[i].id))
+    }
+    .Ok(true)
+}
+
+/// Recomputes `folders.photo_count` without correlated subqueries.
+pub fn Catalog.refresh_folder_counts(mut c: Catalog) -> Result<(), CatError> needs { std.sys.Fs } {
+    db_exec(mut c.db, "UPDATE folders SET photo_count = 0", "reset folder counts")?
+    let rs = db_query(mut c.db, "SELECT folder_id, COUNT(*) FROM photos GROUP BY folder_id", "group folder counts")?
+    for i in 0u64..rs.len() {
+        let fid = cell_i64(rs, i, 0u64, 0i64)
+        let cnt = cell_i64(rs, i, 1u64, 0i64)
+        let p: Vec<bsqlite.OwnedVal> = [.Int(cnt), .Int(fid)]
+        let _ = db_exec_params(mut c.db, "UPDATE folders SET photo_count = ? WHERE id = ?", p.view_of(), "update folder count")?
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Files & RAW+JPEG pairing (`files.pair_id`)
+// ---------------------------------------------------------------------------
+
+priv fn row_to_file(rs: bsqlite.RowSet, i: u64) -> FileRecord {
+    let sz: Option<u64> = match cell_opt_i64(rs, i, 7u64) {
+        .Some(v) => if v >= 0i64 { .Some(v.to_u64()) } else { .None },
+        .None => .None,
+    }
+    FileRecord {
+        id: cell_i64(rs, i, 0u64, 0i64),
+        uuid: cell_str(rs, i, 1u64),
+        folder_id: cell_i64(rs, i, 2u64, 0i64),
+        filename: cell_str(rs, i, 3u64),
+        lc_filename: cell_str(rs, i, 4u64),
+        ext: cell_str(rs, i, 5u64),
+        orig_filename: cell_str(rs, i, 6u64),
+        size_bytes: sz,
+        mtime_ms: cell_i64(rs, i, 8u64, 0i64),
+        fast_hash: cell_opt_blob(rs, i, 9u64),
+        sha256: cell_opt_blob(rs, i, 10u64),
+        import_hash: cell_str(rs, i, 11u64),
+        is_raw: cell_i64(rs, i, 12u64, 0i64) != 0i64,
+        offline: cell_i64(rs, i, 13u64, 0i64) != 0i64,
+        pair_id: cell_opt_i64(rs, i, 14u64),
+        sidecar_exts: cell_str(rs, i, 15u64),
+        opfs_key: cell_str(rs, i, 16u64),
+        preview_off: cell_i64(rs, i, 17u64, 0i64),
+        preview_len: cell_i64(rs, i, 18u64, 0i64),
+    }
+}
+
+priv const FILE_SELECT_COLS: str =
+    "id, uuid, folder_id, filename, lc_filename, ext, orig_filename, size_bytes, mtime_ms, fast_hash, sha256, import_hash, is_raw, offline, pair_id, sidecar_exts, opfs_key, preview_off, preview_len"
+
+pub fn Catalog.add_file(mut c: Catalog, rec: FileRecord) -> Result<i64, CatError> needs { std.sys.Fs } {
+    if path_safe.validate_leaf(rec.filename) is .Err(e) {
+        return .Err(cat_err_path(e, "file filename"))
+    }
+    if is_rules_json_name(rec.filename) {
+        return .Err(cat_err(.PathRefused, "rules.json is refused"))
+    }
+    let uid = next_uuid(mut c, "file", rec.uuid)
+    let lc = std.text.ascii_lower_str(rec.filename)
+    let (_, parsed_ext) = split_stem_ext(rec.filename)
+    let ext = if rec.ext.is_empty() { std.text.ascii_lower_str(parsed_ext) } else { std.text.ascii_lower_str(rec.ext) }
+    let is_raw = rec.is_raw || FileFormat.from_ext(ext).is_raw()
+    let sc_norm = join_strs(split_sidecar_extensions(rec.sidecar_exts).view_of(), ",")
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        .Int(rec.folder_id),
+        bsqlite.OwnedVal.text(rec.filename),
+        bsqlite.OwnedVal.text(lc),
+        bsqlite.OwnedVal.text(ext),
+        bsqlite.OwnedVal.text(rec.orig_filename),
+        val_opt_u64(rec.size_bytes),
+        .Int(rec.mtime_ms),
+        val_opt_blob(rec.fast_hash),
+        val_opt_blob(rec.sha256),
+        bsqlite.OwnedVal.text(rec.import_hash),
+        bsqlite.OwnedVal.bool(is_raw),
+        bsqlite.OwnedVal.bool(rec.offline),
+        val_opt_i64(rec.pair_id),
+        bsqlite.OwnedVal.text(sc_norm),
+        bsqlite.OwnedVal.text(rec.opfs_key),
+        .Int(rec.preview_off),
+        .Int(rec.preview_len),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO files(uuid, folder_id, filename, lc_filename, ext, orig_filename, size_bytes, mtime_ms,
+                           fast_hash, sha256, import_hash, is_raw, offline, pair_id, sidecar_exts,
+                           opfs_key, preview_off, preview_len)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+        "add file",
+    )?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.get_file(mut c: Catalog, file_id: i64) -> Result<Option<FileRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(file_id)]
+    let rs = db_query_params(mut c.db, "SELECT ${FILE_SELECT_COLS} FROM files WHERE id = ?", p.view_of(), "get file")?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_file(rs, 0u64)))
+}
+
+pub fn Catalog.list_files_in_folder(mut c: Catalog, folder_id: i64) -> Result<Vec<FileRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(folder_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT ${FILE_SELECT_COLS} FROM files WHERE folder_id = ? ORDER BY lc_filename, id",
+        p.view_of(),
+        "list files in folder",
+    )?
+    let out: Vec<FileRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_file(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.list_offline_files(mut c: Catalog, root_id: Option<i64> = .None) -> Result<Vec<FileRecord>, CatError> needs { std.sys.Fs } {
+    let rs = match root_id {
+        .Some(rid) => {
+            let p: Vec<bsqlite.OwnedVal> = [.Int(rid)]
+            db_query_params(
+                mut c.db,
+                "SELECT f.id, f.uuid, f.folder_id, f.filename, f.lc_filename, f.ext, f.orig_filename,
+                        f.size_bytes, f.mtime_ms, f.fast_hash, f.sha256, f.import_hash, f.is_raw,
+                        f.offline, f.pair_id, f.sidecar_exts, f.opfs_key, f.preview_off, f.preview_len
+                 FROM files f JOIN folders d ON d.id = f.folder_id
+                 WHERE f.offline = 1 AND d.root_id = ?
+                 ORDER BY f.id",
+                p.view_of(),
+                "list offline files for root",
+            )?
+        },
+        .None => {
+            db_query(mut c.db, "SELECT ${FILE_SELECT_COLS} FROM files WHERE offline = 1 ORDER BY id", "list offline files")?
+        },
+    }
+    let out: Vec<FileRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_file(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.set_file_offline(mut c: Catalog, file_id: i64, offline: bool) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.bool(offline), .Int(file_id)]
+    let n = db_exec_params(mut c.db, "UPDATE files SET offline = ? WHERE id = ?", p.view_of(), "set file offline")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "file ${file_id} not found")) }
+    let _ = db_exec_params(mut c.db, "UPDATE photos SET offline = ? WHERE file_id = ?", p.view_of(), "sync photo offline")?
+    let fp: Vec<bsqlite.OwnedVal> = [.Int(file_id)]
+    let prs = db_query_params(mut c.db, "SELECT id FROM photos WHERE file_id = ?", fp.view_of(), "file photos")?
+    for i in 0u64..prs.len() {
+        c.hot.patch_offline(cell_i64(prs, i, 0u64, 0i64), offline)
+    }
+    .Ok(())
+}
+
+pub fn Catalog.set_file_hashes(
+    mut c: Catalog,
+    file_id: i64,
+    fast_hash: Option<Vec<u8>>,
+    sha256: Option<Vec<u8>>,
+) -> Result<(), CatError> needs { std.sys.Fs } {
+    if sha256 is .Some(s) && s.len() != 32u64 {
+        return .Err(cat_err(.InvalidInput, "sha256 must be 32 bytes"))
+    }
+    let p: Vec<bsqlite.OwnedVal> = [val_opt_blob(fast_hash), val_opt_blob(sha256), .Int(file_id)]
+    let n = db_exec_params(mut c.db, "UPDATE files SET fast_hash = ?, sha256 = ? WHERE id = ?", p.view_of(), "set file hashes")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "file ${file_id} not found")) }
+    .Ok(())
+}
+
+/// Symmetrically links two files (typically RAW + JPEG) via `files.pair_id`,
+/// clearing any previous partners cleanly.
+pub fn Catalog.pair_files(mut c: Catalog, file_a: i64, file_b: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    if file_a == file_b {
+        return .Err(cat_err(.InvalidInput, "cannot pair a file with itself"))
+    }
+    if c.get_file(file_a)? is .None { return .Err(cat_err(.NotFound, "file ${file_a} not found")) }
+    if c.get_file(file_b)? is .None { return .Err(cat_err(.NotFound, "file ${file_b} not found")) }
+    c.unpair_file(file_a)?
+    c.unpair_file(file_b)?
+    let pa: Vec<bsqlite.OwnedVal> = [.Int(file_b), .Int(file_a)]
+    let pb: Vec<bsqlite.OwnedVal> = [.Int(file_a), .Int(file_b)]
+    let _ = db_exec_params(mut c.db, "UPDATE files SET pair_id = ? WHERE id = ?", pa.view_of(), "pair a->b")?
+    let _ = db_exec_params(mut c.db, "UPDATE files SET pair_id = ? WHERE id = ?", pb.view_of(), "pair b->a")?
+    .Ok(())
+}
+
+pub fn Catalog.unpair_file(mut c: Catalog, file_id: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(file_id), .Int(file_id)]
+    let _ = db_exec_params(
+        mut c.db,
+        "UPDATE files SET pair_id = NULL WHERE id = ? OR pair_id = ?",
+        p.view_of(),
+        "unpair file",
+    )?
+    .Ok(())
+}
+
+/// Deterministically pairs unpaired RAW and JPEG files sharing the same
+/// lowercase stem in `folder_id`. Returns the number of new pairs created.
+pub fn Catalog.auto_pair_raw_jpeg_in_folder(mut c: Catalog, folder_id: i64) -> Result<u32, CatError> needs { std.sys.Fs } {
+    let files = c.list_files_in_folder(folder_id)?
+    let raw_by_stem: Map<str, i64> = Map.new()
+    let jpg_by_stem: Map<str, i64> = Map.new()
+    for i in 0u64..files.len() {
+        let f = files[i]
+        if f.pair_id is .Some(_) { continue }
+        let (stem, ext) = split_stem_ext(f.lc_filename)
+        if stem.is_empty() { continue }
+        let fmt = FileFormat.from_ext(ext)
+        if f.is_raw || fmt.is_raw() {
+            if !raw_by_stem.contains_str(stem) {
+                raw_by_stem.insert(move stem, f.id)
+            }
+        } else if fmt is .Jpeg {
+            if !jpg_by_stem.contains_str(stem) {
+                jpg_by_stem.insert(move stem, f.id)
+            }
+        }
+    }
+    let stems = raw_by_stem.keys()
+    let pairs: u32 = 0u32
+    for i in 0u64..stems.len() {
+        let st = stems[i]
+        if raw_by_stem.lookup_str(st) is .Some(rid) && jpg_by_stem.lookup_str(st) is .Some(jid) {
+            c.pair_files(rid, jid)?
+            pairs += 1u32
+        }
+    }
+    .Ok(pairs)
+}
+
+pub fn Catalog.remove_file(mut c: Catalog, file_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(file_id)]
+    let prs = db_query_params(mut c.db, "SELECT id FROM photos WHERE file_id = ?", p.view_of(), "file photos before delete")?
+    c.unpair_file(file_id)?
+    let n = db_exec_params(mut c.db, "DELETE FROM files WHERE id = ?", p.view_of(), "remove file")?
+    if n == 0i64 { return .Ok(false) }
+    for i in 0u64..prs.len() {
+        let pid = cell_i64(prs, i, 0u64, 0i64)
+        let _ = fts_delete(mut c.db, pid)
+        let _ = c.hot.remove(pid)
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Cameras & lenses
+// ---------------------------------------------------------------------------
+
+pub fn Catalog.intern_camera(mut c: Catalog, make: str, model: str) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let mk = meta.ascii_trim(make)
+    let md = meta.ascii_trim(model)
+    if mk.is_empty() && md.is_empty() { return .Ok(0i64) }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(mk), bsqlite.OwnedVal.text(md)]
+    let rs = db_query_params(mut c.db, "SELECT id FROM cameras WHERE make = ? AND model = ?", p.view_of(), "find camera")?
+    if !rs.is_empty() { return .Ok(cell_i64(rs, 0u64, 0u64, 0i64)) }
+    let _ = db_exec_params(mut c.db, "INSERT INTO cameras(make, model) VALUES (?, ?)", p.view_of(), "insert camera")?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.intern_lens(mut c: Catalog, name: str) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let nm = meta.ascii_trim(name)
+    if nm.is_empty() { return .Ok(0i64) }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(nm)]
+    let rs = db_query_params(mut c.db, "SELECT id FROM lenses WHERE name = ?", p.view_of(), "find lens")?
+    if !rs.is_empty() { return .Ok(cell_i64(rs, 0u64, 0u64, 0i64)) }
+    let _ = db_exec_params(mut c.db, "INSERT INTO lenses(name) VALUES (?)", p.view_of(), "insert lens")?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.list_cameras(mut c: Catalog) -> Result<Vec<CameraRecord>, CatError> needs { std.sys.Fs } {
+    let rs = db_query(mut c.db, "SELECT id, make, model FROM cameras ORDER BY make, model, id", "list cameras")?
+    let out: Vec<CameraRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(CameraRecord {
+            id: cell_i64(rs, i, 0u64, 0i64),
+            make: cell_str(rs, i, 1u64),
+            model: cell_str(rs, i, 2u64),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn Catalog.list_lenses(mut c: Catalog) -> Result<Vec<LensRecord>, CatError> needs { std.sys.Fs } {
+    let rs = db_query(mut c.db, "SELECT id, name FROM lenses ORDER BY name, id", "list lenses")?
+    let out: Vec<LensRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(LensRecord { id: cell_i64(rs, i, 0u64, 0i64), name: cell_str(rs, i, 1u64) })
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Photos & edit copies
+// ---------------------------------------------------------------------------
+
+priv const PHOTO_SELECT_COLS: str =
+    "id, uuid, file_id, master_id, copy_name, folder_id, capture_ms, capture_tz_s, import_ms, updated_ms, width, height, orientation, format, is_raw, rating, pick, color_label, color_label_text, has_edits, has_crop, has_masks, has_gps, has_proxy, needs_mask_recompute, edit_lock, offline, stack_id, stack_top, preset_id, camera_id, lens_id, iso, focal_x10, aperture_x100, shutter_log2_q8, dhash, develop_digest, sort_key"
+
+priv fn row_to_photo(rs: bsqlite.RowSet, i: u64) -> PhotoRecord {
+    let dh: Option<u64> = match cell_opt_i64(rs, i, 36u64) {
+        .Some(v) => .Some(i64_to_dhash(v)),
+        .None => .None,
+    }
+    PhotoRecord {
+        id: cell_i64(rs, i, 0u64, 0i64),
+        uuid: cell_str(rs, i, 1u64),
+        file_id: cell_i64(rs, i, 2u64, 0i64),
+        master_id: cell_opt_i64(rs, i, 3u64),
+        copy_name: cell_str(rs, i, 4u64),
+        folder_id: cell_i64(rs, i, 5u64, 0i64),
+        capture_ms: cell_i64(rs, i, 6u64, 0i64),
+        capture_tz_s: cell_i64(rs, i, 7u64, 0i64).to_i32(),
+        import_ms: cell_i64(rs, i, 8u64, 0i64),
+        updated_ms: cell_i64(rs, i, 9u64, 0i64),
+        width: clamp_u32_from_i64(cell_i64(rs, i, 10u64, 0i64)),
+        height: clamp_u32_from_i64(cell_i64(rs, i, 11u64, 0i64)),
+        orientation: clamp_u8_orientation(cell_i64(rs, i, 12u64, 1i64)),
+        format: FileFormat.from_tag(cell_str(rs, i, 13u64)),
+        is_raw: cell_i64(rs, i, 14u64, 0i64) != 0i64,
+        rating: clamp_u8_rating(cell_i64(rs, i, 15u64, 0i64)),
+        flag: ReviewFlag.from_i64(cell_i64(rs, i, 16u64, 0i64)),
+        color_label: ColorLabel.from_i64(cell_i64(rs, i, 17u64, 0i64)),
+        color_label_text: cell_str(rs, i, 18u64),
+        has_edits: cell_i64(rs, i, 19u64, 0i64) != 0i64,
+        has_crop: cell_i64(rs, i, 20u64, 0i64) != 0i64,
+        has_masks: cell_i64(rs, i, 21u64, 0i64) != 0i64,
+        has_gps: cell_i64(rs, i, 22u64, 0i64) != 0i64,
+        has_proxy: cell_i64(rs, i, 23u64, 0i64) != 0i64,
+        needs_mask_recompute: cell_i64(rs, i, 24u64, 0i64) != 0i64,
+        edit_lock: cell_i64(rs, i, 25u64, 0i64) != 0i64,
+        offline: cell_i64(rs, i, 26u64, 0i64) != 0i64,
+        stack_id: cell_i64(rs, i, 27u64, 0i64),
+        stack_top: cell_i64(rs, i, 28u64, 1i64) != 0i64,
+        preset_id: cell_opt_i64(rs, i, 29u64),
+        camera_id: cell_i64(rs, i, 30u64, 0i64),
+        lens_id: cell_i64(rs, i, 31u64, 0i64),
+        iso: clamp_u32_from_i64(cell_i64(rs, i, 32u64, 0i64)),
+        focal_x10: clamp_u32_from_i64(cell_i64(rs, i, 33u64, 0i64)),
+        aperture_x100: clamp_u16_from_i64(cell_i64(rs, i, 34u64, 0i64)),
+        shutter_log2_q8: clamp_i16_from_i64(cell_i64(rs, i, 35u64, 0i64)),
+        dhash: dh,
+        develop_digest: cell_str(rs, i, 37u64),
+        sort_key: cell_str(rs, i, 38u64),
+    }
+}
+
+pub fn Catalog.add_photo(mut c: Catalog, rec: PhotoRecord, index_fts: bool = true) -> Result<i64, CatError> needs { std.sys.Fs } {
+    if rec.rating > 5u8 {
+        return .Err(cat_err(.InvalidInput, "rating must be 0..5"))
+    }
+    if rec.orientation < 1u8 || rec.orientation > 8u8 {
+        return .Err(cat_err(.InvalidInput, "orientation must be 1..8"))
+    }
+    let .Some(file) = c.get_file(rec.file_id)? else {
+        return .Err(cat_err(.NotFound, "file ${rec.file_id} not found"))
+    }
+    let p = rec.clone()
+    p.uuid = next_uuid(mut c, "photo", rec.uuid)
+    if p.folder_id == 0i64 { p.folder_id = file.folder_id }
+    if p.format is .Unknown { p.format = FileFormat.from_ext(file.ext) }
+    p.is_raw = p.is_raw || file.is_raw || p.format.is_raw()
+    p.offline = p.offline || file.offline
+    if p.updated_ms == 0i64 { p.updated_ms = p.import_ms }
+    let (dh_v, b0, b1, b2, b3) = match p.dhash {
+        .Some(h) => {
+            let bs = dhash_bands(h)
+            (bsqlite.OwnedVal.Int(dhash_to_i64(h)), bsqlite.OwnedVal.Int(bs.0), bsqlite.OwnedVal.Int(bs.1), bsqlite.OwnedVal.Int(bs.2), bsqlite.OwnedVal.Int(bs.3))
+        },
+        .None => (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null),
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(p.uuid),
+        .Int(p.file_id),
+        val_opt_i64(p.master_id),
+        bsqlite.OwnedVal.text(p.copy_name),
+        .Int(p.folder_id),
+        .Int(p.capture_ms),
+        .Int(p.capture_tz_s.to_i64()),
+        .Int(p.import_ms),
+        .Int(p.updated_ms),
+        .Int(p.width.to_i64()),
+        .Int(p.height.to_i64()),
+        .Int(p.orientation.to_i64()),
+        bsqlite.OwnedVal.text(p.format.tag()),
+        bsqlite.OwnedVal.bool(p.is_raw),
+        .Int(p.rating.to_i64()),
+        .Int(p.flag.to_i64()),
+        .Int(p.color_label.to_i64()),
+        bsqlite.OwnedVal.text(p.color_label_text),
+        bsqlite.OwnedVal.bool(p.has_edits),
+        bsqlite.OwnedVal.bool(p.has_crop),
+        bsqlite.OwnedVal.bool(p.has_masks),
+        bsqlite.OwnedVal.bool(p.has_gps),
+        bsqlite.OwnedVal.bool(p.has_proxy),
+        bsqlite.OwnedVal.bool(p.needs_mask_recompute),
+        bsqlite.OwnedVal.bool(p.edit_lock),
+        bsqlite.OwnedVal.bool(p.offline),
+        .Int(p.stack_id),
+        bsqlite.OwnedVal.bool(p.stack_top),
+        val_opt_i64(p.preset_id),
+        .Int(p.camera_id),
+        .Int(p.lens_id),
+        .Int(p.iso.to_i64()),
+        .Int(p.focal_x10.to_i64()),
+        .Int(p.aperture_x100.to_i64()),
+        .Int(p.shutter_log2_q8.to_i64()),
+        dh_v, b0, b1, b2, b3,
+        bsqlite.OwnedVal.text(p.develop_digest),
+        bsqlite.OwnedVal.text(if p.sort_key.is_empty() { "z" } else { p.sort_key }),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO photos(
+            uuid, file_id, master_id, copy_name, folder_id, capture_ms, capture_tz_s,
+            import_ms, updated_ms, width, height, orientation, format, is_raw,
+            rating, pick, color_label, color_label_text, has_edits, has_crop, has_masks,
+            has_gps, has_proxy, needs_mask_recompute, edit_lock, offline, stack_id, stack_top,
+            preset_id, camera_id, lens_id, iso, focal_x10, aperture_x100, shutter_log2_q8,
+            dhash, dhash_b0, dhash_b1, dhash_b2, dhash_b3, develop_digest, sort_key
+         ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?
+         )",
+        params.view_of(),
+        "add photo",
+    )?
+    let id = c.db.last_insert_rowid()
+    p.id = id
+    let fcp: Vec<bsqlite.OwnedVal> = [.Int(p.folder_id)]
+    let _ = db_exec_params(mut c.db, "UPDATE folders SET photo_count = photo_count + 1 WHERE id = ?", fcp.view_of(), "bump folder count")?
+    let _ = c.hot.upsert(HotEntry.from_photo(p, file.lc_filename))?
+    if index_fts {
+        fts_rebuild_photo(mut c.db, id)?
+    }
+    .Ok(id)
+}
+
+/// Creates a non-destructive edit copy referencing the root master photo,
+/// cloning EXIF, IPTC, keywords, and `develop_settings` without touching the
+/// original file on disk.
+pub fn Catalog.create_edit_copy(
+    mut c: Catalog,
+    source_photo_id: i64,
+    copy_name: str,
+    now_ms: i64,
+) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let .Some(src) = c.get_photo(source_photo_id)? else {
+        return .Err(cat_err(.NotFound, "photo ${source_photo_id} not found"))
+    }
+    let root_master = src.master_id ?? src.id
+    let cp = src.clone()
+    cp.id = 0i64
+    cp.uuid = ""
+    cp.master_id = .Some(root_master)
+    cp.copy_name = if !copy_name.is_empty() {
+        copy_name.clone()
+    } else {
+        let existing_copies = c.list_edit_copies(root_master)?
+        let ord: u64 = existing_copies.len() + 1u64
+        let chosen = "Copy ${ord}"
+        let tries: u64 = 0u64
+        while tries < 10_000u64 {
+            let taken = false
+            for i in 0u64..existing_copies.len() {
+                if existing_copies[i].copy_name == chosen { taken = true; break }
+            }
+            if !taken { break }
+            ord += 1u64
+            tries += 1u64
+            chosen = "Copy ${ord}"
+        }
+        chosen
+    }
+    cp.import_ms = now_ms
+    cp.updated_ms = now_ms
+    cp.edit_lock = false
+    cp.stack_id = 0i64
+    cp.stack_top = true
+    let new_id = c.add_photo(cp, false)?
+
+    if c.get_exif(source_photo_id, RedactionPolicy.allow_all())? is .Some(ex) {
+        ex.photo_id = new_id
+        c.set_exif(ex)?
+    }
+    if c.get_iptc(source_photo_id, RedactionPolicy.allow_all())? is .Some(ip) {
+        ip.photo_id = new_id
+        c.set_iptc(ip, false)?
+    }
+    let kws = c.list_photo_keywords(source_photo_id)?
+    for i in 0u64..kws.len() {
+        let kp: Vec<bsqlite.OwnedVal> = [.Int(new_id), .Int(kws[i].id)]
+        let _ = db_exec_params(mut c.db, "INSERT OR IGNORE INTO photo_keywords(photo_id, keyword_id) VALUES (?, ?)", kp.view_of(), "copy keyword")?
+    }
+    let dp: Vec<bsqlite.OwnedVal> = [.Int(new_id), .Int(now_ms), .Int(source_photo_id)]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO develop_settings(photo_id, process_ver, digest, codec_ver, payload, xmp_extras, updated_ms)
+         SELECT ?, process_ver, digest, codec_ver, payload, xmp_extras, ? FROM develop_settings WHERE photo_id = ?",
+        dp.view_of(),
+        "copy develop_settings",
+    )?
+    let src_masks = c.list_mask_assets(source_photo_id)?
+    for i in 0u64..src_masks.len() {
+        let mr = src_masks[i].clone()
+        mr.id = 0i64
+        mr.uuid = ""
+        mr.photo_id = new_id
+        mr.updated_ms = now_ms
+        let _ = c.put_mask_asset(mr)?
+    }
+    let src_clr = c.get_meta_cleared(source_photo_id)?
+    if src_clr != 0u32 {
+        c.set_meta_cleared(new_id, src_clr)?
+    }
+    fts_rebuild_photo(mut c.db, new_id)?
+    .Ok(new_id)
+}
+
+pub fn Catalog.get_photo(mut c: Catalog, photo_id: i64) -> Result<Option<PhotoRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(mut c.db, "SELECT ${PHOTO_SELECT_COLS} FROM photos WHERE id = ?", p.view_of(), "get photo")?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_photo(rs, 0u64)))
+}
+
+pub fn Catalog.find_master_photo_for_file(mut c: Catalog, file_id: i64) -> Result<Option<PhotoRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(file_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT ${PHOTO_SELECT_COLS} FROM photos WHERE file_id = ? AND master_id IS NULL ORDER BY id LIMIT 1",
+        p.view_of(),
+        "find master photo",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_photo(rs, 0u64)))
+}
+
+pub fn Catalog.list_edit_copies(mut c: Catalog, master_id: i64) -> Result<Vec<PhotoRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(master_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT ${PHOTO_SELECT_COLS} FROM photos WHERE master_id = ? ORDER BY id",
+        p.view_of(),
+        "list edit copies",
+    )?
+    let out: Vec<PhotoRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_photo(rs, i)) }
+    .Ok(move out)
+}
+
+/// Loads a full `PhotoDetail` with explicit, fail-closed `RedactionPolicy`.
+pub fn Catalog.get_photo_detail(
+    mut c: Catalog,
+    photo_id: i64,
+    redaction: RedactionPolicy = RedactionPolicy.strict(),
+) -> Result<Option<PhotoDetail>, CatError> needs { std.sys.Fs } {
+    let .Some(photo) = c.get_photo(photo_id)? else { return .Ok(.None) }
+    let file = c.get_file(photo.file_id)?
+    let folder_rel = ""
+    let root_abs = ""
+    if c.get_folder(photo.folder_id)? is .Some(fl) {
+        folder_rel = fl.rel_path
+        if c.get_root(fl.root_id)? is .Some(rt) {
+            root_abs = rt.legacy_abs_path
+        }
+    }
+    let cam_make = ""
+    let cam_model = ""
+    if photo.camera_id > 0i64 {
+        let cp: Vec<bsqlite.OwnedVal> = [.Int(photo.camera_id)]
+        let crs = db_query_params(mut c.db, "SELECT make, model FROM cameras WHERE id = ?", cp.view_of(), "detail camera")?
+        if !crs.is_empty() {
+            cam_make = cell_str(crs, 0u64, 0u64)
+            cam_model = cell_str(crs, 0u64, 1u64)
+        }
+    }
+    let lens_name = ""
+    if photo.lens_id > 0i64 {
+        let lp: Vec<bsqlite.OwnedVal> = [.Int(photo.lens_id)]
+        let lrs = db_query_params(mut c.db, "SELECT name FROM lenses WHERE id = ?", lp.view_of(), "detail lens")?
+        if !lrs.is_empty() { lens_name = cell_str(lrs, 0u64, 0u64) }
+    }
+    let exif = c.get_exif(photo_id, RedactionPolicy.allow_all())?
+    let iptc = c.get_iptc(photo_id, RedactionPolicy.allow_all())?
+    let kw_recs = c.list_photo_keywords(photo_id)?
+    let kws: Vec<str> = Vec.with_capacity(kw_recs.len())
+    for i in 0u64..kw_recs.len() { kws.push(kw_recs[i].name.clone()) }
+    let raw = PhotoDetail {
+        photo: move photo,
+        file: move file,
+        folder_rel_path: move folder_rel,
+        root_legacy_path: move root_abs,
+        camera_make: move cam_make,
+        camera_model: move cam_model,
+        lens_name: move lens_name,
+        exif: move exif,
+        iptc: move iptc,
+        keywords: move kws,
+    }
+    .Ok(.Some(redact_photo_detail(raw, redaction)))
+}
+
+pub fn Catalog.set_rating(mut c: Catalog, photo_id: i64, rating: u8, now_ms: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    if rating > 5u8 { return .Err(cat_err(.InvalidInput, "rating must be 0..5")) }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(rating.to_i64()), .Int(now_ms), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "UPDATE photos SET rating = ?, updated_ms = ? WHERE id = ?", p.view_of(), "set rating")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    c.hot.patch_rating(photo_id, rating, now_ms)
+    .Ok(())
+}
+
+pub fn Catalog.set_flag(mut c: Catalog, photo_id: i64, flag: ReviewFlag, now_ms: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(flag.to_i64()), .Int(now_ms), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "UPDATE photos SET pick = ?, updated_ms = ? WHERE id = ?", p.view_of(), "set flag")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    c.hot.patch_flag(photo_id, flag, now_ms)
+    .Ok(())
+}
+
+pub fn Catalog.set_color_label(mut c: Catalog, photo_id: i64, label: ColorLabel, custom_text: str, now_ms: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let txt = if label is .Custom { custom_text.clone() } else { "" }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(label.to_i64()), bsqlite.OwnedVal.text(txt), .Int(now_ms), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "UPDATE photos SET color_label = ?, color_label_text = ?, updated_ms = ? WHERE id = ?", p.view_of(), "set color label")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    c.hot.patch_color(photo_id, label, now_ms)
+    .Ok(())
+}
+
+pub fn Catalog.set_orientation(mut c: Catalog, photo_id: i64, orientation: u8, now_ms: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    if orientation < 1u8 || orientation > 8u8 {
+        return .Err(cat_err(.InvalidInput, "orientation must be 1..8"))
+    }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(orientation.to_i64()), .Int(now_ms), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "UPDATE photos SET orientation = ?, updated_ms = ? WHERE id = ?", p.view_of(), "set orientation")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    .Ok(())
+}
+
+pub fn Catalog.set_edit_lock(mut c: Catalog, photo_id: i64, locked: bool) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.bool(locked), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "UPDATE photos SET edit_lock = ? WHERE id = ?", p.view_of(), "set edit_lock")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    c.hot.patch_edit_lock(photo_id, locked)
+    .Ok(())
+}
+
+pub fn Catalog.set_dhash(mut c: Catalog, photo_id: i64, dhash: Option<u64>) -> Result<(), CatError> needs { std.sys.Fs } {
+    let (dh_v, b0, b1, b2, b3) = match dhash {
+        .Some(h) => {
+            let bs = dhash_bands(h)
+            (bsqlite.OwnedVal.Int(dhash_to_i64(h)), bsqlite.OwnedVal.Int(bs.0), bsqlite.OwnedVal.Int(bs.1), bsqlite.OwnedVal.Int(bs.2), bsqlite.OwnedVal.Int(bs.3))
+        },
+        .None => (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null),
+    }
+    let p: Vec<bsqlite.OwnedVal> = [dh_v, b0, b1, b2, b3, .Int(photo_id)]
+    let n = db_exec_params(
+        mut c.db,
+        "UPDATE photos SET dhash = ?, dhash_b0 = ?, dhash_b1 = ?, dhash_b2 = ?, dhash_b3 = ? WHERE id = ?",
+        p.view_of(),
+        "set dhash",
+    )?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    c.hot.patch_dhash(photo_id, dhash)
+    .Ok(())
+}
+
+pub fn Catalog.set_photo_preset(mut c: Catalog, photo_id: i64, preset_id: Option<i64>, now_ms: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [val_opt_i64(preset_id), .Int(now_ms), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "UPDATE photos SET preset_id = ?, updated_ms = ? WHERE id = ?", p.view_of(), "set photo preset")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    c.hot.patch_preset(photo_id, preset_id, now_ms)
+    .Ok(())
+}
+
+pub fn Catalog.set_photo_proxy(mut c: Catalog, photo_id: i64, has_proxy: bool) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.bool(has_proxy), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "UPDATE photos SET has_proxy = ? WHERE id = ?", p.view_of(), "set photo proxy")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "photo ${photo_id} not found")) }
+    c.hot.patch_proxy(photo_id, has_proxy)
+    .Ok(())
+}
+
+/// Removes a photo (and cascaded edit copies) from the catalog ONLY. Never
+/// touches the original file on disk.
+pub fn Catalog.remove_photo(mut c: Catalog, photo_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let .Some(ph) = c.get_photo(photo_id)? else { return .Ok(false) }
+    let copies = c.list_edit_copies(photo_id)?
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM photos WHERE id = ?", p.view_of(), "remove photo")?
+    if n == 0i64 { return .Ok(false) }
+    let _ = c.set_meta_cleared(photo_id, 0u32)
+    let _ = fts_delete(mut c.db, photo_id)
+    let _ = c.hot.remove(photo_id)
+    for i in 0u64..copies.len() {
+        let _ = c.set_meta_cleared(copies[i].id, 0u32)
+        let _ = fts_delete(mut c.db, copies[i].id)
+        let _ = c.hot.remove(copies[i].id)
+    }
+    let dec = (1u64 + copies.len()).to_i64()
+    let fp: Vec<bsqlite.OwnedVal> = [.Int(dec), .Int(dec), .Int(ph.folder_id)]
+    let _ = db_exec_params(
+        mut c.db,
+        "UPDATE folders SET photo_count = CASE WHEN photo_count >= ? THEN photo_count - ? ELSE 0 END WHERE id = ?",
+        fp.view_of(),
+        "dec folder count",
+    )?
+    if ph.stack_id > 0i64 {
+        let _ = refresh_folder_stack_denorm(mut c, ph.stack_id)
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// EXIF, IPTC & explicit metadata-clear tracking (schema v1 `catalog_meta`)
+// ---------------------------------------------------------------------------
+
+pub const META_CLR_TITLE: u32        = 1u32 << 0u32
+pub const META_CLR_CAPTION: u32      = 1u32 << 1u32
+pub const META_CLR_HEADLINE: u32     = 1u32 << 2u32
+pub const META_CLR_CREATOR: u32      = 1u32 << 3u32
+pub const META_CLR_COPYRIGHT: u32    = 1u32 << 4u32
+pub const META_CLR_CREDIT: u32       = 1u32 << 5u32
+pub const META_CLR_SOURCE: u32       = 1u32 << 6u32
+pub const META_CLR_CITY: u32         = 1u32 << 7u32
+pub const META_CLR_SUBLOCATION: u32  = 1u32 << 8u32
+pub const META_CLR_STATE: u32        = 1u32 << 9u32
+pub const META_CLR_COUNTRY: u32      = 1u32 << 10u32
+pub const META_CLR_COUNTRY_CODE: u32 = 1u32 << 11u32
+pub const META_CLR_ALT_TEXT: u32     = 1u32 << 12u32
+pub const META_CLR_KEYWORDS: u32     = 1u32 << 13u32
+pub const META_CLR_GPS: u32          = 1u32 << 14u32
+/// Explicit catalog-override bits (distinguishing edited rating/label/capture
+/// time from untouched defaults without changing the catalog schema version).
+pub const META_OVR_RATING: u32       = 1u32 << 15u32
+pub const META_OVR_LABEL: u32        = 1u32 << 16u32
+pub const META_OVR_CAPTURE: u32      = 1u32 << 17u32
+
+priv fn meta_cleared_key(photo_id: i64) -> str { "meta_cleared:${photo_id}" }
+
+/// Returns the bitmask of metadata fields explicitly cleared by the user for
+/// `photo_id` (distinguishing cleared `""`/`[]`/no-GPS from untouched fields).
+pub fn Catalog.get_meta_cleared(mut c: Catalog, photo_id: i64) -> Result<u32, CatError> needs { std.sys.Fs } {
+    match schema_get_meta(mut c.db, meta_cleared_key(photo_id))? {
+        .Some(v) => match meta.parse_i64_strict(v) {
+            .Some(n) => if n > 0i64 && n <= 0xFFFF_FFFFi64 { .Ok(n.to_u32()) } else { .Ok(0u32) },
+            .None => .Ok(0u32),
+        },
+        .None => .Ok(0u32),
+    }
+}
+
+/// Persists (or removes when zero) the explicit metadata-clear bitmask for `photo_id`.
+pub fn Catalog.set_meta_cleared(mut c: Catalog, photo_id: i64, mask: u32) -> Result<(), CatError> needs { std.sys.Fs } {
+    let k = meta_cleared_key(photo_id)
+    if mask == 0u32 {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(k)]
+        let _ = db_exec_params(mut c.db, "DELETE FROM catalog_meta WHERE k = ?", p.view_of(), "delete meta_cleared")?
+        return .Ok(())
+    }
+    schema_set_meta(mut c.db, k, "${mask}")
+}
+
+pub fn Catalog.set_exif(mut c: Catalog, ex: PhotoExif) -> Result<(), CatError> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(ex.photo_id),
+        val_opt_f64(ex.exposure_s),
+        val_opt_f64(ex.f_number),
+        val_opt_f64(ex.focal_mm),
+        val_opt_i64(ex.focal_35_mm),
+        val_opt_f64(ex.exp_bias),
+        val_opt_i64(ex.flash),
+        val_opt_i64(ex.metering),
+        val_opt_i64(ex.program),
+        bsqlite.OwnedVal.text(ex.body_serial),
+        bsqlite.OwnedVal.text(ex.lens_serial),
+        val_opt_f64(ex.focus_dist_m),
+        val_opt_i64(ex.shutter_count),
+        val_opt_f64(ex.gps_lat),
+        val_opt_f64(ex.gps_lon),
+        val_opt_f64(ex.gps_alt_m),
+        val_opt_f64(ex.gps_dir),
+        bsqlite.OwnedVal.text(ex.makernote_json),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT OR REPLACE INTO photo_exif(
+            photo_id, exposure_s, f_number, focal_mm, focal_35_mm, exp_bias, flash,
+            metering, program, body_serial, lens_serial, focus_dist_m, shutter_count,
+            gps_lat, gps_lon, gps_alt_m, gps_dir, makernote_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+        "set exif",
+    )?
+    let has_gps = (ex.gps_lat is .Some(la) && std.f64.is_finite(la))
+        && (ex.gps_lon is .Some(lo) && std.f64.is_finite(lo))
+    let gp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.bool(has_gps), .Int(ex.photo_id)]
+    let _ = db_exec_params(mut c.db, "UPDATE photos SET has_gps = ? WHERE id = ?", gp.view_of(), "sync has_gps")?
+    c.hot.patch_gps(ex.photo_id, has_gps)
+    .Ok(())
+}
+
+pub fn Catalog.get_exif(
+    mut c: Catalog,
+    photo_id: i64,
+    redaction: RedactionPolicy = RedactionPolicy.strict(),
+) -> Result<Option<PhotoExif>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT photo_id, exposure_s, f_number, focal_mm, focal_35_mm, exp_bias, flash,
+                metering, program, body_serial, lens_serial, focus_dist_m, shutter_count,
+                gps_lat, gps_lon, gps_alt_m, gps_dir, makernote_json
+         FROM photo_exif WHERE photo_id = ?",
+        p.view_of(),
+        "get exif",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    let ex = PhotoExif {
+        photo_id: cell_i64(rs, 0u64, 0u64, photo_id),
+        exposure_s: cell_opt_f64(rs, 0u64, 1u64),
+        f_number: cell_opt_f64(rs, 0u64, 2u64),
+        focal_mm: cell_opt_f64(rs, 0u64, 3u64),
+        focal_35_mm: cell_opt_i64(rs, 0u64, 4u64),
+        exp_bias: cell_opt_f64(rs, 0u64, 5u64),
+        flash: cell_opt_i64(rs, 0u64, 6u64),
+        metering: cell_opt_i64(rs, 0u64, 7u64),
+        program: cell_opt_i64(rs, 0u64, 8u64),
+        body_serial: cell_str(rs, 0u64, 9u64),
+        lens_serial: cell_str(rs, 0u64, 10u64),
+        focus_dist_m: cell_opt_f64(rs, 0u64, 11u64),
+        shutter_count: cell_opt_i64(rs, 0u64, 12u64),
+        gps_lat: cell_opt_f64(rs, 0u64, 13u64),
+        gps_lon: cell_opt_f64(rs, 0u64, 14u64),
+        gps_alt_m: cell_opt_f64(rs, 0u64, 15u64),
+        gps_dir: cell_opt_f64(rs, 0u64, 16u64),
+        makernote_json: cell_str(rs, 0u64, 17u64),
+    }
+    .Ok(.Some(redact_exif(ex, redaction)))
+}
+
+pub fn Catalog.set_iptc(mut c: Catalog, ip: PhotoIptc, index_fts: bool = true) -> Result<(), CatError> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(ip.photo_id),
+        bsqlite.OwnedVal.text(ip.title),
+        bsqlite.OwnedVal.text(ip.caption),
+        bsqlite.OwnedVal.text(ip.headline),
+        bsqlite.OwnedVal.text(ip.creator),
+        bsqlite.OwnedVal.text(ip.creator_title),
+        bsqlite.OwnedVal.text(ip.copyright),
+        .Int(ip.copyright_state),
+        bsqlite.OwnedVal.text(ip.credit),
+        bsqlite.OwnedVal.text(ip.source),
+        bsqlite.OwnedVal.text(ip.job_id),
+        bsqlite.OwnedVal.text(ip.city),
+        bsqlite.OwnedVal.text(ip.sublocation),
+        bsqlite.OwnedVal.text(ip.state),
+        bsqlite.OwnedVal.text(ip.country),
+        bsqlite.OwnedVal.text(ip.country_code),
+        bsqlite.OwnedVal.text(ip.alt_text),
+        bsqlite.OwnedVal.text(ip.ext_desc),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT OR REPLACE INTO photo_iptc(
+            photo_id, title, caption, headline, creator, creator_title, copyright,
+            copyright_state, credit, source, job_id, city, sublocation, state,
+            country, country_code, alt_text, ext_desc
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+        "set iptc",
+    )?
+    if index_fts {
+        fts_rebuild_photo(mut c.db, ip.photo_id)?
+    }
+    .Ok(())
+}
+
+pub fn Catalog.get_iptc(
+    mut c: Catalog,
+    photo_id: i64,
+    redaction: RedactionPolicy = RedactionPolicy.strict(),
+) -> Result<Option<PhotoIptc>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT photo_id, title, caption, headline, creator, creator_title, copyright,
+                copyright_state, credit, source, job_id, city, sublocation, state,
+                country, country_code, alt_text, ext_desc
+         FROM photo_iptc WHERE photo_id = ?",
+        p.view_of(),
+        "get iptc",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    let ip = PhotoIptc {
+        photo_id: cell_i64(rs, 0u64, 0u64, photo_id),
+        title: cell_str(rs, 0u64, 1u64),
+        caption: cell_str(rs, 0u64, 2u64),
+        headline: cell_str(rs, 0u64, 3u64),
+        creator: cell_str(rs, 0u64, 4u64),
+        creator_title: cell_str(rs, 0u64, 5u64),
+        copyright: cell_str(rs, 0u64, 6u64),
+        copyright_state: cell_i64(rs, 0u64, 7u64, 0i64),
+        credit: cell_str(rs, 0u64, 8u64),
+        source: cell_str(rs, 0u64, 9u64),
+        job_id: cell_str(rs, 0u64, 10u64),
+        city: cell_str(rs, 0u64, 11u64),
+        sublocation: cell_str(rs, 0u64, 12u64),
+        state: cell_str(rs, 0u64, 13u64),
+        country: cell_str(rs, 0u64, 14u64),
+        country_code: cell_str(rs, 0u64, 15u64),
+        alt_text: cell_str(rs, 0u64, 16u64),
+        ext_desc: cell_str(rs, 0u64, 17u64),
+    }
+    .Ok(.Some(redact_iptc(ip, redaction)))
+}
+
+// ---------------------------------------------------------------------------
+// DevelopSettings, DevDelta, history & snapshots
+// ---------------------------------------------------------------------------
+
+pub fn Catalog.set_develop(
+    mut c: Catalog,
+    photo_id: i64,
+    settings: doc.DevelopSettings,
+    xmp_extras: Option<Vec<u8>> = .None,
+    label: str = "Edit",
+    now_ms: i64 = 0i64,
+    record_history: bool = true,
+    process_ver: i64 = 6i64,
+) -> Result<str, CatError> needs { std.sys.Fs } {
+    let .Some(ph) = c.get_photo(photo_id)? else {
+        return .Err(cat_err(.NotFound, "photo ${photo_id} not found"))
+    }
+    if ph.edit_lock {
+        return .Err(cat_err(.Conflict, "photo ${photo_id} is edit-locked"))
+    }
+    let settings = settings.clone()
+    settings.sanitize_profile_ids()
+    let json = doc.encode_develop_settings(settings)
+    let jb: [u8] = json
+    if jb.len() > MAX_DEVELOP_JSON_BYTES {
+        return .Err(cat_err(.LimitExceeded, "develop settings JSON exceeds limit"))
+    }
+    let digest = sha256_hex(jb)
+    let comp = compress_payload(jb)
+    let extras_comp: Option<Vec<u8>> = match xmp_extras {
+        .Some(raw) => {
+            if raw.len() > MAX_XMP_EXTRAS_BYTES {
+                return .Err(cat_err(.LimitExceeded, "xmp_extras exceeds limit"))
+            }
+            .Some(compress_payload(raw.view_of()))
+        },
+        .None => .None,
+    }
+    let delta_json = ""
+    if record_history {
+        // Diff against the last committed history step (not `develop_settings`,
+        // which an idle autosave with `record_history = false` may already have
+        // updated to `settings`).
+        let hp: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+        let hrs = db_query_params(
+            mut c.db,
+            "SELECT payload FROM develop_history WHERE photo_id = ? ORDER BY seq DESC LIMIT 1",
+            hp.view_of(),
+            "prev history payload",
+        )?
+        let base_def = if ph.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() }
+        let prev_s = if hrs.is_empty() {
+            base_def
+        } else if cell_opt_blob(hrs, 0u64, 0u64) is .Some(pb) {
+            let dec_s: Option<doc.DevelopSettings> = match decompress_payload(pb.view_of(), MAX_DEVELOP_JSON_BYTES) {
+                .Ok(raw) => match (try std.text.from_utf8_slice(raw.view_of())) {
+                    .Ok(txt) => match doc.decode_develop_settings(txt) { .Ok(v) => .Some(v), .Err(_) => .None },
+                    .Err(_) => .None,
+                },
+                .Err(_) => .None,
+            }
+            match dec_s { .Some(v) => v, .None => base_def }
+        } else {
+            // Prior history row has no stored payload (e.g. imported catalog); fall back to current row.
+            match c.get_develop(photo_id)? { .Some(dr) => dr.settings, .None => base_def }
+        }
+        let delta = doc.DevDelta.diff(prev_s, settings, true)
+        delta_json = doc.encode_dev_delta(delta)
+    }
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(photo_id),
+        .Int(process_ver),
+        bsqlite.OwnedVal.text(digest),
+        .Int(DEVELOP_CODEC_VERSION),
+        bsqlite.OwnedVal.blob(comp.view_of()),
+        val_opt_blob(extras_comp),
+        .Int(now_ms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT OR REPLACE INTO develop_settings(photo_id, process_ver, digest, codec_ver, payload, xmp_extras, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+        "set develop_settings",
+    )?
+
+    let has_edits = develop_has_edits(settings)
+    let has_crop = develop_has_crop(settings)
+    let has_masks = !settings.masks.is_empty()
+    let needs_rec = develop_needs_mask_recompute(settings)
+
+    let up: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.bool(has_edits),
+        bsqlite.OwnedVal.bool(has_crop),
+        bsqlite.OwnedVal.bool(has_masks),
+        bsqlite.OwnedVal.bool(needs_rec),
+        bsqlite.OwnedVal.text(digest),
+        .Int(now_ms),
+        .Int(photo_id),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "UPDATE photos SET has_edits = ?, has_crop = ?, has_masks = ?, needs_mask_recompute = ?, develop_digest = ?, updated_ms = ? WHERE id = ?",
+        up.view_of(),
+        "sync photo develop flags",
+    )?
+    c.hot.patch_develop_flags(photo_id, DevelopFlags { has_edits, has_crop, has_masks, needs_recompute: needs_rec }, now_ms)
+
+    if record_history {
+        let _ = c.append_history_step(photo_id, label, "", digest, .Some(comp), delta_json, now_ms)?
+    }
+    .Ok(move digest)
+}
+
+pub fn Catalog.apply_develop_delta(
+    mut c: Catalog,
+    photo_id: i64,
+    delta: doc.DevDelta,
+    amount_pct: f64 = 100.0,
+    label: str = "Adjust",
+    now_ms: i64 = 0i64,
+) -> Result<str, CatError> needs { std.sys.Fs } {
+    let .Some(ph) = c.get_photo(photo_id)? else {
+        return .Err(cat_err(.NotFound, "photo ${photo_id} not found"))
+    }
+    if ph.edit_lock {
+        return .Err(cat_err(.Conflict, "photo ${photo_id} is edit-locked"))
+    }
+    let existing = c.get_develop(photo_id)?
+    let cur = match existing {
+        .Some(dr) => dr.settings.clone(),
+        .None => if ph.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() },
+    }
+    let extras: Option<Vec<u8>> = match existing {
+        .Some(dr) => dr.xmp_extras.clone(),
+        .None => .None,
+    }
+    let amt = if std.f64.is_finite(amount_pct) { amount_pct } else { 100.0 }
+    delta.apply(mut cur, amt)
+    cur.rev += 1u64
+    c.set_develop(photo_id, cur, extras, label, now_ms, true, 6i64)
+}
+
+pub fn Catalog.get_develop(mut c: Catalog, photo_id: i64) -> Result<Option<DevelopRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT photo_id, process_ver, digest, codec_ver, payload, xmp_extras, updated_ms
+         FROM develop_settings WHERE photo_id = ?",
+        p.view_of(),
+        "get develop_settings",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    let codec_ver = cell_i64(rs, 0u64, 3u64, 1i64)
+    if codec_ver != DEVELOP_CODEC_VERSION {
+        return .Err(cat_err(.Unsupported, "unsupported develop codec_ver ${codec_ver}"))
+    }
+    let raw_comp = cell_blob(rs, 0u64, 4u64)
+    let raw_json = decompress_payload(raw_comp.view_of(), MAX_DEVELOP_JSON_BYTES)?
+    let json_str = match (try std.text.from_utf8_slice(raw_json.view_of())) {
+        .Ok(s) => s.clone(),
+        .Err(_) => return .Err(cat_err(.Corrupt, "develop settings payload is not valid UTF-8")),
+    }
+    let settings = match doc.decode_develop_settings(json_str) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(cat_err(.Corrupt, "decode develop settings: ${msg}")),
+    }
+    let extras: Option<Vec<u8>> = match cell_opt_blob(rs, 0u64, 5u64) {
+        .Some(ec) => .Some(decompress_payload(ec.view_of(), MAX_XMP_EXTRAS_BYTES)?),
+        .None => .None,
+    }
+    .Ok(.Some(DevelopRecord {
+        photo_id,
+        process_ver: cell_i64(rs, 0u64, 1u64, 6i64),
+        digest: cell_str(rs, 0u64, 2u64),
+        codec_ver,
+        settings: move settings,
+        xmp_extras: move extras,
+        updated_ms: cell_i64(rs, 0u64, 6u64, 0i64),
+    }))
+}
+
+pub fn Catalog.append_history_step(
+    mut c: Catalog,
+    photo_id: i64,
+    label: str,
+    value_text: str,
+    digest: str,
+    compressed_payload: Option<Vec<u8>>,
+    delta_json: str,
+    created_ms: i64,
+) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let sp: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let next_seq = db_query_i64_params(
+        mut c.db,
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM develop_history WHERE photo_id = ?",
+        sp.view_of(),
+        "next history seq",
+    )?
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(photo_id),
+        .Int(next_seq),
+        .Int(created_ms),
+        bsqlite.OwnedVal.text(label),
+        bsqlite.OwnedVal.text(value_text),
+        bsqlite.OwnedVal.text(digest),
+        val_opt_blob(compressed_payload),
+        bsqlite.OwnedVal.text(if delta_json.is_empty() {
+            ""
+        } else {
+            match doc.decode_dev_delta(delta_json) {
+                .Ok(dd) => doc.encode_dev_delta(dd),
+                .Err(_) => delta_json.clone(),
+            }
+        }),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO develop_history(photo_id, seq, created_ms, label, value_text, digest, payload, delta_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "append history step",
+    )?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.list_history(mut c: Catalog, photo_id: i64, limit: u32 = 200u32) -> Result<Vec<HistoryStepRecord>, CatError> needs { std.sys.Fs } {
+    let lim = if limit > MAX_QUERY_LIMIT { MAX_QUERY_LIMIT } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id), .Int(lim.to_i64())]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, photo_id, seq, created_ms, label, value_text, digest,
+                CASE WHEN payload IS NOT NULL THEN 1 ELSE 0 END, delta_json
+         FROM develop_history WHERE photo_id = ? ORDER BY seq DESC LIMIT ?",
+        p.view_of(),
+        "list history",
+    )?
+    let out: Vec<HistoryStepRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(HistoryStepRecord {
+            id: cell_i64(rs, i, 0u64, 0i64),
+            photo_id: cell_i64(rs, i, 1u64, photo_id),
+            seq: cell_i64(rs, i, 2u64, 0i64),
+            created_ms: cell_i64(rs, i, 3u64, 0i64),
+            label: cell_str(rs, i, 4u64),
+            value_text: cell_str(rs, i, 5u64),
+            digest: cell_str(rs, i, 6u64),
+            has_payload: cell_i64(rs, i, 7u64, 0i64) != 0i64,
+            delta_json: cell_str(rs, i, 8u64),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn Catalog.add_snapshot(mut c: Catalog, rec: SnapshotRecord) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let uid = next_uuid(mut c, "snap", rec.uuid)
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        .Int(rec.photo_id),
+        bsqlite.OwnedVal.text(rec.name),
+        .Int(rec.created_ms),
+        bsqlite.OwnedVal.bool(rec.locked),
+        bsqlite.OwnedVal.text(rec.digest),
+        bsqlite.OwnedVal.blob(rec.payload.view_of()),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO develop_snapshots(uuid, photo_id, name, created_ms, locked, digest, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "add snapshot",
+    )?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.list_snapshots(mut c: Catalog, photo_id: i64) -> Result<Vec<SnapshotRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, photo_id, name, created_ms, locked, digest, payload
+         FROM develop_snapshots WHERE photo_id = ? ORDER BY id",
+        p.view_of(),
+        "list snapshots",
+    )?
+    let out: Vec<SnapshotRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(SnapshotRecord {
+            id: cell_i64(rs, i, 0u64, 0i64),
+            uuid: cell_str(rs, i, 1u64),
+            photo_id: cell_i64(rs, i, 2u64, photo_id),
+            name: cell_str(rs, i, 3u64),
+            created_ms: cell_i64(rs, i, 4u64, 0i64),
+            locked: cell_i64(rs, i, 5u64, 0i64) != 0i64,
+            digest: cell_str(rs, i, 6u64),
+            payload: cell_blob(rs, i, 7u64),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn Catalog.remove_snapshot(mut c: Catalog, snapshot_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(snapshot_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM develop_snapshots WHERE id = ?", p.view_of(), "remove snapshot")?
+    .Ok(n > 0i64)
+}
+
+// ---------------------------------------------------------------------------
+// Mask assets (`mask_assets`)
+// ---------------------------------------------------------------------------
+
+priv fn sync_photo_mask_flags(mut c: Catalog, photo_id: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let hm = false
+    let nr = false
+    if c.get_develop(photo_id)? is .Some(dr) {
+        hm = !dr.settings.masks.is_empty()
+        nr = develop_needs_mask_recompute(dr.settings)
+    }
+    let up: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.bool(hm), bsqlite.OwnedVal.bool(nr), .Int(photo_id)]
+    let _ = db_exec_params(mut c.db, "UPDATE photos SET has_masks = ?, needs_mask_recompute = ? WHERE id = ?", up.view_of(), "sync mask flags")?
+    c.hot.patch_masks(photo_id, MaskFlags { has_masks: hm, needs_recompute: nr })
+    .Ok(())
+}
+
+priv fn row_to_mask_asset(rs: bsqlite.RowSet, i: u64) -> MaskAssetRecord {
+    MaskAssetRecord {
+        id: cell_i64(rs, i, 0u64, 0i64),
+        uuid: cell_str(rs, i, 1u64),
+        photo_id: cell_i64(rs, i, 2u64, 0i64),
+        mask_key: cell_str(rs, i, 3u64),
+        kind: MaskAssetKind.from_i64(cell_i64(rs, i, 4u64, 0i64)),
+        width: clamp_u32_from_i64(cell_i64(rs, i, 5u64, 0i64)),
+        height: clamp_u32_from_i64(cell_i64(rs, i, 6u64, 0i64)),
+        digest: cell_str(rs, i, 7u64),
+        blob_key: cell_str(rs, i, 8u64),
+        payload: cell_opt_blob(rs, i, 9u64),
+        needs_recompute: cell_i64(rs, i, 10u64, 0i64) != 0i64,
+        updated_ms: cell_i64(rs, i, 11u64, 0i64),
+    }
+}
+
+pub fn Catalog.put_mask_asset(mut c: Catalog, rec: MaskAssetRecord) -> Result<i64, CatError> needs { std.sys.Fs } {
+    if rec.mask_key.is_empty() {
+        return .Err(cat_err(.InvalidInput, "mask_key is required"))
+    }
+    if rec.payload is .Some(b) && b.len() > MAX_MASK_ASSET_BYTES {
+        return .Err(cat_err(.LimitExceeded, "mask asset payload exceeds limit"))
+    }
+    let uid = next_uuid(mut c, "mask", rec.uuid)
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        .Int(rec.photo_id),
+        bsqlite.OwnedVal.text(rec.mask_key),
+        .Int(rec.kind.to_i64()),
+        .Int(rec.width.to_i64()),
+        .Int(rec.height.to_i64()),
+        bsqlite.OwnedVal.text(rec.digest),
+        bsqlite.OwnedVal.text(rec.blob_key),
+        val_opt_blob(rec.payload),
+        bsqlite.OwnedVal.bool(rec.needs_recompute),
+        .Int(rec.updated_ms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT OR REPLACE INTO mask_assets(uuid, photo_id, mask_key, kind, width, height, digest, blob_key, payload, needs_recompute, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "put mask_asset",
+    )?
+    let id = c.db.last_insert_rowid()
+    sync_photo_mask_flags(mut c, rec.photo_id)?
+    .Ok(id)
+}
+
+pub fn Catalog.get_mask_asset(mut c: Catalog, photo_id: i64, mask_key: str) -> Result<Option<MaskAssetRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id), bsqlite.OwnedVal.text(mask_key)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, photo_id, mask_key, kind, width, height, digest, blob_key, payload, needs_recompute, updated_ms
+         FROM mask_assets WHERE photo_id = ? AND mask_key = ?",
+        p.view_of(),
+        "get mask_asset",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_mask_asset(rs, 0u64)))
+}
+
+pub fn Catalog.list_mask_assets(mut c: Catalog, photo_id: i64) -> Result<Vec<MaskAssetRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, photo_id, mask_key, kind, width, height, digest, blob_key, payload, needs_recompute, updated_ms
+         FROM mask_assets WHERE photo_id = ? ORDER BY mask_key",
+        p.view_of(),
+        "list mask_assets",
+    )?
+    let out: Vec<MaskAssetRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_mask_asset(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.remove_mask_asset(mut c: Catalog, photo_id: i64, mask_key: str) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id), bsqlite.OwnedVal.text(mask_key)]
+    let n = db_exec_params(mut c.db, "DELETE FROM mask_assets WHERE photo_id = ? AND mask_key = ?", p.view_of(), "remove mask_asset")?
+    if n > 0i64 { sync_photo_mask_flags(mut c, photo_id)? }
+    .Ok(n > 0i64)
+}
+
+// ---------------------------------------------------------------------------
+// Presets & LUT tables (`presets`)
+// ---------------------------------------------------------------------------
+
+priv fn row_to_preset(rs: bsqlite.RowSet, i: u64) -> PresetRecord {
+    PresetRecord {
+        id: cell_i64(rs, i, 0u64, 0i64),
+        uuid: cell_str(rs, i, 1u64),
+        kind: PresetKind.from_i64(cell_i64(rs, i, 2u64, 0i64)),
+        name: cell_str(rs, i, 3u64),
+        group_name: cell_str(rs, i, 4u64),
+        sort_name: cell_str(rs, i, 5u64),
+        camera_filter: cell_str(rs, i, 6u64),
+        lens_filter: cell_str(rs, i, 7u64),
+        supports_amount: cell_i64(rs, i, 8u64, 1i64) != 0i64,
+        supports_mono: cell_i64(rs, i, 9u64, 1i64) != 0i64,
+        supports_hdr: cell_i64(rs, i, 10u64, 1i64) != 0i64,
+        embed_policy: cell_i64(rs, i, 11u64, 0i64),
+        favorite: cell_i64(rs, i, 12u64, 0i64) != 0i64,
+        payload: cell_blob(rs, i, 13u64),
+        blob_key: cell_str(rs, i, 14u64),
+        created_ms: cell_i64(rs, i, 15u64, 0i64),
+    }
+}
+
+pub fn Catalog.add_preset(mut c: Catalog, rec: PresetRecord) -> Result<i64, CatError> needs { std.sys.Fs } {
+    if rec.payload.len() > MAX_PRESET_PAYLOAD_BYTES {
+        return .Err(cat_err(.LimitExceeded, "preset payload exceeds limit"))
+    }
+    let uid = next_uuid(mut c, "preset", rec.uuid)
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        .Int(rec.kind.to_i64()),
+        bsqlite.OwnedVal.text(rec.name),
+        bsqlite.OwnedVal.text(rec.group_name),
+        bsqlite.OwnedVal.text(rec.sort_name),
+        bsqlite.OwnedVal.text(rec.camera_filter),
+        bsqlite.OwnedVal.text(rec.lens_filter),
+        bsqlite.OwnedVal.bool(rec.supports_amount),
+        bsqlite.OwnedVal.bool(rec.supports_mono),
+        bsqlite.OwnedVal.bool(rec.supports_hdr),
+        .Int(rec.embed_policy),
+        bsqlite.OwnedVal.bool(rec.favorite),
+        bsqlite.OwnedVal.blob(rec.payload.view_of()),
+        bsqlite.OwnedVal.text(rec.blob_key),
+        .Int(rec.created_ms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO presets(uuid, kind, name, group_name, sort_name, camera_filter, lens_filter,
+                             supports_amount, supports_mono, supports_hdr, embed_policy, favorite,
+                             payload, blob_key, created_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "add preset",
+    )?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.get_preset(mut c: Catalog, preset_id: i64) -> Result<Option<PresetRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(preset_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, kind, name, group_name, sort_name, camera_filter, lens_filter,
+                supports_amount, supports_mono, supports_hdr, embed_policy, favorite,
+                payload, blob_key, created_ms
+         FROM presets WHERE id = ?",
+        p.view_of(),
+        "get preset",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_preset(rs, 0u64)))
+}
+
+pub fn Catalog.find_preset_by_blob_key(mut c: Catalog, blob_key: str) -> Result<Option<PresetRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(blob_key)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, kind, name, group_name, sort_name, camera_filter, lens_filter,
+                supports_amount, supports_mono, supports_hdr, embed_policy, favorite,
+                payload, blob_key, created_ms
+         FROM presets WHERE blob_key = ? ORDER BY id LIMIT 1",
+        p.view_of(),
+        "find preset by blob_key",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_preset(rs, 0u64)))
+}
+
+pub fn Catalog.list_presets(mut c: Catalog, kind: Option<PresetKind> = .None) -> Result<Vec<PresetRecord>, CatError> needs { std.sys.Fs } {
+    let rs = match kind {
+        .Some(k) => {
+            let p: Vec<bsqlite.OwnedVal> = [.Int(k.to_i64())]
+            db_query_params(
+                mut c.db,
+                "SELECT id, uuid, kind, name, group_name, sort_name, camera_filter, lens_filter,
+                        supports_amount, supports_mono, supports_hdr, embed_policy, favorite,
+                        payload, blob_key, created_ms
+                 FROM presets WHERE kind = ? ORDER BY group_name, name, id",
+                p.view_of(),
+                "list presets by kind",
+            )?
+        },
+        .None => {
+            db_query(
+                mut c.db,
+                "SELECT id, uuid, kind, name, group_name, sort_name, camera_filter, lens_filter,
+                        supports_amount, supports_mono, supports_hdr, embed_policy, favorite,
+                        payload, blob_key, created_ms
+                 FROM presets ORDER BY kind, group_name, name, id",
+                "list presets",
+            )?
+        },
+    }
+    let out: Vec<PresetRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_preset(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.remove_preset(mut c: Catalog, preset_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(preset_id)]
+    let prs = db_query_params(mut c.db, "SELECT id, updated_ms FROM photos WHERE preset_id = ?", p.view_of(), "preset photos")?
+    let n = db_exec_params(mut c.db, "DELETE FROM presets WHERE id = ?", p.view_of(), "remove preset")?
+    if n == 0i64 { return .Ok(false) }
+    for i in 0u64..prs.len() {
+        c.hot.patch_preset(cell_i64(prs, i, 0u64, 0i64), .None, cell_i64(prs, i, 1u64, 0i64))
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Albums & smart albums (`collections`, `collections.role`, `smart_collections`)
+// ---------------------------------------------------------------------------
+
+priv fn row_to_album(rs: bsqlite.RowSet, i: u64) -> AlbumRecord {
+    AlbumRecord {
+        id: cell_i64(rs, i, 0u64, 0i64),
+        uuid: cell_str(rs, i, 1u64),
+        parent_id: cell_opt_i64(rs, i, 2u64),
+        kind: AlbumKind.from_i64(cell_i64(rs, i, 3u64, 0i64)),
+        role: AlbumRole.from_i64(cell_i64(rs, i, 4u64, 0i64)),
+        name: cell_str(rs, i, 5u64),
+        path_key: cell_str(rs, i, 6u64),
+        cover_photo_id: cell_opt_i64(rs, i, 7u64),
+        created_ms: cell_i64(rs, i, 8u64, 0i64),
+        updated_ms: cell_i64(rs, i, 9u64, 0i64),
+    }
+}
+
+pub fn Catalog.create_album(
+    mut c: Catalog,
+    name: str,
+    kind: AlbumKind = .Regular,
+    role: AlbumRole = .None,
+    parent_id: Option<i64> = .None,
+    now_ms: i64 = 0i64,
+    uuid: str = "",
+) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let parent_key = "/"
+    if parent_id is .Some(pid) {
+        let .Some(pa) = c.get_album(pid)? else {
+            return .Err(cat_err(.NotFound, "parent album ${pid} not found"))
+        }
+        parent_key = pa.path_key
+    }
+    if role is .Quick | .Target {
+        let rp: Vec<bsqlite.OwnedVal> = [.Int(role.to_i64())]
+        let _ = db_exec_params(mut c.db, "UPDATE collections SET role = 0 WHERE role = ?", rp.view_of(), "clear singleton album role")?
+    }
+    let uid = next_uuid(mut c, "album", uuid)
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        val_opt_i64(parent_id),
+        .Int(kind.to_i64()),
+        .Int(role.to_i64()),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(""),
+        .Int(now_ms),
+        .Int(now_ms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO collections(uuid, parent_id, kind, role, name, path_key, created_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "create album",
+    )?
+    let id = c.db.last_insert_rowid()
+    let pk = "${parent_key}${id}/"
+    let up: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pk), .Int(id)]
+    let _ = db_exec_params(mut c.db, "UPDATE collections SET path_key = ? WHERE id = ?", up.view_of(), "set album path_key")?
+    .Ok(id)
+}
+
+pub fn Catalog.get_album(mut c: Catalog, album_id: i64) -> Result<Option<AlbumRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(album_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, parent_id, kind, role, name, path_key, cover_photo_id, created_ms, updated_ms
+         FROM collections WHERE id = ?",
+        p.view_of(),
+        "get album",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_album(rs, 0u64)))
+}
+
+pub fn Catalog.get_album_by_role(mut c: Catalog, role: AlbumRole) -> Result<Option<AlbumRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(role.to_i64())]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, parent_id, kind, role, name, path_key, cover_photo_id, created_ms, updated_ms
+         FROM collections WHERE role = ? ORDER BY id LIMIT 1",
+        p.view_of(),
+        "get album by role",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_album(rs, 0u64)))
+}
+
+pub fn Catalog.ensure_quick_album(mut c: Catalog, now_ms: i64 = 0i64) -> Result<i64, CatError> needs { std.sys.Fs } {
+    if c.get_album_by_role(.Quick)? is .Some(a) { return .Ok(a.id) }
+    c.create_album("Quick Album", .Regular, .Quick, .None, now_ms, "")
+}
+
+pub fn Catalog.set_album_role(mut c: Catalog, album_id: i64, role: AlbumRole) -> Result<(), CatError> needs { std.sys.Fs } {
+    if c.get_album(album_id)? is .None { return .Err(cat_err(.NotFound, "album ${album_id} not found")) }
+    if role is .Quick | .Target {
+        let rp: Vec<bsqlite.OwnedVal> = [.Int(role.to_i64())]
+        let _ = db_exec_params(mut c.db, "UPDATE collections SET role = 0 WHERE role = ?", rp.view_of(), "clear role")?
+    }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(role.to_i64()), .Int(album_id)]
+    let _ = db_exec_params(mut c.db, "UPDATE collections SET role = ? WHERE id = ?", p.view_of(), "set album role")?
+    .Ok(())
+}
+
+pub fn Catalog.list_albums(mut c: Catalog) -> Result<Vec<AlbumRecord>, CatError> needs { std.sys.Fs } {
+    let rs = db_query(
+        mut c.db,
+        "SELECT id, uuid, parent_id, kind, role, name, path_key, cover_photo_id, created_ms, updated_ms
+         FROM collections ORDER BY path_key, id",
+        "list albums",
+    )?
+    let out: Vec<AlbumRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_album(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.add_photo_to_album(
+    mut c: Catalog,
+    album_id: i64,
+    photo_id: i64,
+    flag: ReviewFlag = .Unflagged,
+    position: str = "z",
+) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(album_id),
+        .Int(photo_id),
+        .Int(flag.to_i64()),
+        bsqlite.OwnedVal.text(if position.is_empty() { "z" } else { position }),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT OR REPLACE INTO collection_photos(collection_id, photo_id, pick, position) VALUES (?, ?, ?, ?)",
+        p.view_of(),
+        "add photo to album",
+    )?
+    .Ok(())
+}
+
+pub fn Catalog.remove_photo_from_album(mut c: Catalog, album_id: i64, photo_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(album_id), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM collection_photos WHERE collection_id = ? AND photo_id = ?", p.view_of(), "remove photo from album")?
+    .Ok(n > 0i64)
+}
+
+pub fn Catalog.list_album_photo_ids(mut c: Catalog, album_id: i64) -> Result<Vec<i64>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(album_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT photo_id FROM collection_photos WHERE collection_id = ? ORDER BY position, photo_id",
+        p.view_of(),
+        "list album photos",
+    )?
+    let out: Vec<i64> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(cell_i64(rs, i, 0u64, 0i64)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.set_smart_album_rule(
+    mut c: Catalog,
+    album_id: i64,
+    expr: SmartExpr,
+    raw_import: str = "",
+) -> Result<(), CatError> needs { std.sys.Fs } {
+    let json = encode_smart_json(expr)?
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(album_id),
+        .Int(1i64),
+        bsqlite.OwnedVal.text(json),
+        bsqlite.OwnedVal.text(raw_import),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT OR REPLACE INTO smart_collections(collection_id, rule_ver, query_json, raw_import) VALUES (?, ?, ?, ?)",
+        p.view_of(),
+        "set smart album rule",
+    )?
+    .Ok(())
+}
+
+pub fn Catalog.get_smart_album_rule(mut c: Catalog, album_id: i64) -> Result<Option<(SmartExpr, str)>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(album_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT query_json, raw_import FROM smart_collections WHERE collection_id = ?",
+        p.view_of(),
+        "get smart album rule",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    let expr = decode_smart_json(cell_str(rs, 0u64, 0u64))?
+    .Ok(.Some((move expr, cell_str(rs, 0u64, 1u64))))
+}
+
+pub fn Catalog.remove_album(mut c: Catalog, album_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(album_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM collections WHERE id = ?", p.view_of(), "remove album")?
+    .Ok(n > 0i64)
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchical keywords (`keywords` + `keyword_closure`, zero `WITH RECURSIVE`)
+// ---------------------------------------------------------------------------
+
+priv fn row_to_keyword(rs: bsqlite.RowSet, i: u64) -> KeywordRecord {
+    KeywordRecord {
+        id: cell_i64(rs, i, 0u64, 0i64),
+        uuid: cell_str(rs, i, 1u64),
+        parent_id: cell_opt_i64(rs, i, 2u64),
+        name: cell_str(rs, i, 3u64),
+        lc_name: cell_str(rs, i, 4u64),
+        path_key: cell_str(rs, i, 5u64),
+        kind: KeywordKind.from_i64(cell_i64(rs, i, 6u64, 0i64)),
+        include_export: cell_i64(rs, i, 7u64, 1i64) != 0i64,
+        include_parents: cell_i64(rs, i, 8u64, 1i64) != 0i64,
+        include_synonyms: cell_i64(rs, i, 9u64, 1i64) != 0i64,
+    }
+}
+
+pub fn Catalog.add_keyword(
+    mut c: Catalog,
+    name: str,
+    parent_id: Option<i64> = .None,
+    options: KeywordOptions = KeywordOptions {},
+    uuid: str = "",
+) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let nm = meta.ascii_trim(name)
+    if nm.is_empty() { return .Err(cat_err(.InvalidInput, "keyword name cannot be empty")) }
+    let parent_key = "/"
+    if parent_id is .Some(pid) {
+        let .Some(pk) = c.get_keyword(pid)? else {
+            return .Err(cat_err(.NotFound, "parent keyword ${pid} not found"))
+        }
+        parent_key = pk.path_key
+    }
+    let uid = next_uuid(mut c, "kw", uuid)
+    let lc = std.text.ascii_lower_str(nm)
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        val_opt_i64(parent_id),
+        bsqlite.OwnedVal.text(nm),
+        bsqlite.OwnedVal.text(lc),
+        bsqlite.OwnedVal.text(""),
+        .Int(options.kind.to_i64()),
+        bsqlite.OwnedVal.bool(options.include_export),
+        bsqlite.OwnedVal.bool(options.include_parents),
+        bsqlite.OwnedVal.bool(options.include_synonyms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO keywords(uuid, parent_id, name, lc_name, path_key, kind, include_export, include_parents, include_synonyms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "add keyword",
+    )?
+    let id = c.db.last_insert_rowid()
+    let path_key = "${parent_key}${id}/"
+    let up: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(path_key), .Int(id)]
+    let _ = db_exec_params(mut c.db, "UPDATE keywords SET path_key = ? WHERE id = ?", up.view_of(), "set kw path_key")?
+    let sp: Vec<bsqlite.OwnedVal> = [.Int(id), .Int(id)]
+    let _ = db_exec_params(mut c.db, "INSERT INTO keyword_closure(ancestor_id, descendant_id, depth) VALUES (?, ?, 0)", sp.view_of(), "kw closure self")?
+    if parent_id is .Some(pid) {
+        let cp: Vec<bsqlite.OwnedVal> = [.Int(id), .Int(pid)]
+        let _ = db_exec_params(
+            mut c.db,
+            "INSERT INTO keyword_closure(ancestor_id, descendant_id, depth)
+             SELECT ancestor_id, ?, depth + 1 FROM keyword_closure WHERE descendant_id = ?",
+            cp.view_of(),
+            "kw closure ancestors",
+        )?
+    }
+    .Ok(id)
+}
+
+pub fn Catalog.find_keyword_by_name(mut c: Catalog, name: str, parent_id: Option<i64> = .None) -> Result<Option<KeywordRecord>, CatError> needs { std.sys.Fs } {
+    let lc = std.text.ascii_lower_str(meta.ascii_trim(name))
+    let rs = match parent_id {
+        .Some(pid) => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(lc), .Int(pid)]
+            db_query_params(
+                mut c.db,
+                "SELECT id, uuid, parent_id, name, lc_name, path_key, kind, include_export, include_parents, include_synonyms
+                 FROM keywords WHERE lc_name = ? AND parent_id = ? ORDER BY id LIMIT 1",
+                p.view_of(),
+                "find keyword child",
+            )?
+        },
+        .None => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(lc)]
+            db_query_params(
+                mut c.db,
+                "SELECT id, uuid, parent_id, name, lc_name, path_key, kind, include_export, include_parents, include_synonyms
+                 FROM keywords WHERE lc_name = ? AND parent_id IS NULL ORDER BY id LIMIT 1",
+                p.view_of(),
+                "find keyword root",
+            )?
+        },
+    }
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_keyword(rs, 0u64)))
+}
+
+pub fn Catalog.add_keyword_synonym(mut c: Catalog, keyword_id: i64, name: str) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let nm = meta.ascii_trim(name)
+    if nm.is_empty() { return .Err(cat_err(.InvalidInput, "synonym cannot be empty")) }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(keyword_id), bsqlite.OwnedVal.text(nm), bsqlite.OwnedVal.text(std.text.ascii_lower_str(nm))]
+    let _ = db_exec_params(mut c.db, "INSERT INTO keyword_synonyms(keyword_id, name, lc_name) VALUES (?, ?, ?)", p.view_of(), "add kw synonym")?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.get_keyword(mut c: Catalog, keyword_id: i64) -> Result<Option<KeywordRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(keyword_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, parent_id, name, lc_name, path_key, kind, include_export, include_parents, include_synonyms
+         FROM keywords WHERE id = ?",
+        p.view_of(),
+        "get keyword",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_keyword(rs, 0u64)))
+}
+
+pub fn Catalog.list_keywords(mut c: Catalog) -> Result<Vec<KeywordRecord>, CatError> needs { std.sys.Fs } {
+    let rs = db_query(
+        mut c.db,
+        "SELECT id, uuid, parent_id, name, lc_name, path_key, kind, include_export, include_parents, include_synonyms
+         FROM keywords ORDER BY path_key, id",
+        "list keywords",
+    )?
+    let out: Vec<KeywordRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_keyword(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.assign_keyword(mut c: Catalog, photo_id: i64, keyword_id: i64, index_fts: bool = true) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id), .Int(keyword_id)]
+    let _ = db_exec_params(mut c.db, "INSERT OR IGNORE INTO photo_keywords(photo_id, keyword_id) VALUES (?, ?)", p.view_of(), "assign keyword")?
+    if index_fts { fts_rebuild_photo(mut c.db, photo_id)? }
+    .Ok(())
+}
+
+pub fn Catalog.unassign_keyword(mut c: Catalog, photo_id: i64, keyword_id: i64, index_fts: bool = true) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id), .Int(keyword_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM photo_keywords WHERE photo_id = ? AND keyword_id = ?", p.view_of(), "unassign keyword")?
+    if n > 0i64 && index_fts { fts_rebuild_photo(mut c.db, photo_id)? }
+    .Ok(n > 0i64)
+}
+
+pub fn Catalog.list_photo_keywords(mut c: Catalog, photo_id: i64) -> Result<Vec<KeywordRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT k.id, k.uuid, k.parent_id, k.name, k.lc_name, k.path_key, k.kind, k.include_export, k.include_parents, k.include_synonyms
+         FROM photo_keywords pk JOIN keywords k ON k.id = pk.keyword_id
+         WHERE pk.photo_id = ? ORDER BY k.lc_name, k.id",
+        p.view_of(),
+        "list photo keywords",
+    )?
+    let out: Vec<KeywordRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_keyword(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.list_keyword_photo_ids(mut c: Catalog, keyword_id: i64, include_descendants: bool = true) -> Result<Vec<i64>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(keyword_id)]
+    let rs = if include_descendants {
+        db_query_params(
+            mut c.db,
+            "SELECT DISTINCT pk.photo_id
+             FROM photo_keywords pk
+             JOIN keyword_closure kc ON kc.descendant_id = pk.keyword_id
+             WHERE kc.ancestor_id = ?
+             ORDER BY pk.photo_id",
+            p.view_of(),
+            "list keyword subtree photos",
+        )?
+    } else {
+        db_query_params(
+            mut c.db,
+            "SELECT photo_id FROM photo_keywords WHERE keyword_id = ? ORDER BY photo_id",
+            p.view_of(),
+            "list keyword direct photos",
+        )?
+    }
+    let out: Vec<i64> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(cell_i64(rs, i, 0u64, 0i64)) }
+    .Ok(move out)
+}
+
+/// Iteratively rebuilds `keywords.path_key` and `keyword_closure` (cycle-safe,
+/// bounded by `MAX_HIERARCHY_DEPTH`, zero `WITH RECURSIVE`).
+pub fn Catalog.rebuild_keyword_closure(mut c: Catalog) -> Result<(), CatError> needs { std.sys.Fs } {
+    let rs = db_query(mut c.db, "SELECT id, parent_id FROM keywords ORDER BY id", "load keywords for closure")?
+    let parent_of: Map<i64, i64> = Map.with_capacity(rs.len())
+    let ids: Vec<i64> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        let id = cell_i64(rs, i, 0u64, 0i64)
+        ids.push(id)
+        if cell_opt_i64(rs, i, 1u64) is .Some(pid) {
+            parent_of.insert(id, pid)
+        }
+    }
+    db_exec(mut c.db, "DELETE FROM keyword_closure", "clear keyword_closure")?
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let chain: Vec<i64> = [id]
+        let cur = id
+        let depth: u32 = 0u32
+        while depth < MAX_HIERARCHY_DEPTH {
+            let .Some(pid) = parent_of.lookup(cur) else { break }
+            let cyc = for j in 0u64..chain.len() {
+                if chain[j] == pid { break true }
+            } else { false }
+            if cyc { break }
+            chain.push(pid)
+            cur = pid
+            depth += 1u32
+        }
+        let pk = std.bytes.Bytes.new()
+        pk.push_bytes(b"/")
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            pk.push_str("${chain[k]}/")
+        }
+        let up: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(std.text.from_utf8_lossy(pk.view_of())), .Int(id)]
+        let _ = db_exec_params(mut c.db, "UPDATE keywords SET path_key = ? WHERE id = ?", up.view_of(), "rebuild kw path_key")?
+        for d in 0u64..chain.len() {
+            let cp: Vec<bsqlite.OwnedVal> = [.Int(chain[d]), .Int(id), .Int(d.to_i64())]
+            let _ = db_exec_params(
+                mut c.db,
+                "INSERT OR IGNORE INTO keyword_closure(ancestor_id, descendant_id, depth) VALUES (?, ?, ?)",
+                cp.view_of(),
+                "insert kw closure",
+            )?
+        }
+    }
+    .Ok(())
+}
+
+pub fn Catalog.remove_keyword(mut c: Catalog, keyword_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let affected = c.list_keyword_photo_ids(keyword_id, true)?
+    let p: Vec<bsqlite.OwnedVal> = [.Int(keyword_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM keywords WHERE id = ?", p.view_of(), "remove keyword")?
+    if n == 0i64 { return .Ok(false) }
+    for i in 0u64..affected.len() {
+        let pid = affected[i]
+        let pp: Vec<bsqlite.OwnedVal> = [.Int(pid)]
+        let rem = db_query_params(mut c.db, "SELECT 1 FROM photo_keywords WHERE photo_id = ? LIMIT 1", pp.view_of(), "check remaining photo keywords")?
+        if rem.is_empty() {
+            let cur = c.get_meta_cleared(pid)?
+            let next = cur | META_CLR_KEYWORDS
+            if next != cur { c.set_meta_cleared(pid, next)? }
+        }
+        let _ = fts_rebuild_photo(mut c.db, pid)
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Stacks (denormalizes `photos.stack_id` and `photos.stack_top` for folder scope)
+// ---------------------------------------------------------------------------
+
+priv fn refresh_folder_stack_denorm(mut c: Catalog, stack_id: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(stack_id)]
+    let srs = db_query_params(mut c.db, "SELECT scope FROM stacks WHERE id = ?", p.view_of(), "stack scope")?
+    if srs.is_empty() || cell_i64(srs, 0u64, 0u64, 0i64) != 0i64 { return .Ok(()) }
+    let irs = db_query_params(
+        mut c.db,
+        "SELECT photo_id FROM stack_items WHERE stack_id = ? ORDER BY pos ASC, photo_id ASC",
+        p.view_of(),
+        "stack items",
+    )?
+    for i in 0u64..irs.len() {
+        let pid = cell_i64(irs, i, 0u64, 0i64)
+        let is_top = i == 0u64
+        let up: Vec<bsqlite.OwnedVal> = [.Int(stack_id), bsqlite.OwnedVal.bool(is_top), .Int(pid)]
+        let _ = db_exec_params(mut c.db, "UPDATE photos SET stack_id = ?, stack_top = ? WHERE id = ?", up.view_of(), "sync stack denorm")?
+        c.hot.patch_stack(pid, clamp_u32_from_i64(stack_id), is_top)
+    }
+    .Ok(())
+}
+
+pub fn Catalog.create_stack(
+    mut c: Catalog,
+    scope: StackScope,
+    owner_id: i64,
+    photo_ids: [i64],
+    collapsed: bool = true,
+    uuid: str = "",
+) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let uid = next_uuid(mut c, "stack", uuid)
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        .Int(scope.to_i64()),
+        .Int(owner_id),
+        bsqlite.OwnedVal.bool(collapsed),
+    ]
+    let _ = db_exec_params(mut c.db, "INSERT INTO stacks(uuid, scope, owner_id, collapsed) VALUES (?, ?, ?, ?)", p.view_of(), "create stack")?
+    let sid = c.db.last_insert_rowid()
+    for i in 0u64..photo_ids.len() {
+        let ip: Vec<bsqlite.OwnedVal> = [.Int(sid), .Int(photo_ids[i]), .Int(i.to_i64())]
+        let _ = db_exec_params(mut c.db, "INSERT OR REPLACE INTO stack_items(stack_id, photo_id, pos) VALUES (?, ?, ?)", ip.view_of(), "add stack item")?
+    }
+    if scope is .Folder {
+        refresh_folder_stack_denorm(mut c, sid)?
+    }
+    .Ok(sid)
+}
+
+pub fn Catalog.get_stack(mut c: Catalog, stack_id: i64) -> Result<Option<StackRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(stack_id)]
+    let rs = db_query_params(mut c.db, "SELECT id, uuid, scope, owner_id, collapsed FROM stacks WHERE id = ?", p.view_of(), "get stack")?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(StackRecord {
+        id: cell_i64(rs, 0u64, 0u64, stack_id),
+        uuid: cell_str(rs, 0u64, 1u64),
+        scope: StackScope.from_i64(cell_i64(rs, 0u64, 2u64, 0i64)),
+        owner_id: cell_i64(rs, 0u64, 3u64, 0i64),
+        collapsed: cell_i64(rs, 0u64, 4u64, 1i64) != 0i64,
+    }))
+}
+
+pub fn Catalog.list_stack_items(mut c: Catalog, stack_id: i64) -> Result<Vec<StackItemRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(stack_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT stack_id, photo_id, pos FROM stack_items WHERE stack_id = ? ORDER BY pos ASC, photo_id ASC",
+        p.view_of(),
+        "list stack items",
+    )?
+    let out: Vec<StackItemRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(StackItemRecord {
+            stack_id: cell_i64(rs, i, 0u64, stack_id),
+            photo_id: cell_i64(rs, i, 1u64, 0i64),
+            pos: cell_i64(rs, i, 2u64, 0i64),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn Catalog.set_stack_collapsed(mut c: Catalog, stack_id: i64, collapsed: bool) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.bool(collapsed), .Int(stack_id)]
+    let n = db_exec_params(mut c.db, "UPDATE stacks SET collapsed = ? WHERE id = ?", p.view_of(), "set stack collapsed")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "stack ${stack_id} not found")) }
+    .Ok(())
+}
+
+pub fn Catalog.add_to_stack(mut c: Catalog, stack_id: i64, photo_id: i64, pos: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(stack_id), .Int(photo_id), .Int(pos)]
+    let _ = db_exec_params(mut c.db, "INSERT OR REPLACE INTO stack_items(stack_id, photo_id, pos) VALUES (?, ?, ?)", p.view_of(), "add to stack")?
+    refresh_folder_stack_denorm(mut c, stack_id)
+}
+
+pub fn Catalog.remove_from_stack(mut c: Catalog, stack_id: i64, photo_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let st = c.get_stack(stack_id)?
+    let p: Vec<bsqlite.OwnedVal> = [.Int(stack_id), .Int(photo_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM stack_items WHERE stack_id = ? AND photo_id = ?", p.view_of(), "remove from stack")?
+    if n == 0i64 { return .Ok(false) }
+    if st is .Some(s) && s.scope is .Folder {
+        let up: Vec<bsqlite.OwnedVal> = [.Int(photo_id), .Int(stack_id)]
+        let _ = db_exec_params(mut c.db, "UPDATE photos SET stack_id = 0, stack_top = 1 WHERE id = ? AND stack_id = ?", up.view_of(), "clear stack denorm")?
+        c.hot.patch_stack(photo_id, 0u32, true)
+        refresh_folder_stack_denorm(mut c, stack_id)?
+    }
+    .Ok(true)
+}
+
+pub fn Catalog.remove_stack(mut c: Catalog, stack_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let .Some(st) = c.get_stack(stack_id)? else { return .Ok(false) }
+    let items = c.list_stack_items(stack_id)?
+    let p: Vec<bsqlite.OwnedVal> = [.Int(stack_id)]
+    let n = db_exec_params(mut c.db, "DELETE FROM stacks WHERE id = ?", p.view_of(), "remove stack")?
+    if n == 0i64 { return .Ok(false) }
+    if st.scope is .Folder {
+        let _ = db_exec_params(mut c.db, "UPDATE photos SET stack_id = 0, stack_top = 1 WHERE stack_id = ?", p.view_of(), "clear stack photos")?
+        for i in 0u64..items.len() {
+            c.hot.patch_stack(items[i].photo_id, 0u32, true)
+        }
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Batches & batch_items (foundation for `W6.10` `batch_undo`)
+// ---------------------------------------------------------------------------
+
+pub fn Catalog.create_batch(mut c: Catalog, op_kind: str, label: str, now_ms: i64, uuid: str = "") -> Result<i64, CatError> needs { std.sys.Fs } {
+    let uid = next_uuid(mut c, "batch", uuid)
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        bsqlite.OwnedVal.text(op_kind),
+        bsqlite.OwnedVal.text(label),
+        .Int(now_ms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO batches(uuid, op_kind, label, status, item_count, created_ms, undone_ms) VALUES (?, ?, ?, 0, 0, ?, 0)",
+        p.view_of(),
+        "create batch",
+    )?
+    .Ok(c.db.last_insert_rowid())
+}
+
+pub fn Catalog.add_batch_item(mut c: Catalog, item: BatchItemRecord) -> Result<i64, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(item.batch_id),
+        .Int(item.seq),
+        .Int(item.photo_id),
+        bsqlite.OwnedVal.text(item.target_kind),
+        val_opt_blob(item.before_payload),
+        val_opt_blob(item.after_payload),
+        bsqlite.OwnedVal.text(item.before_digest),
+        bsqlite.OwnedVal.text(item.after_digest),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT INTO batch_items(batch_id, seq, photo_id, target_kind, before_payload, after_payload, before_digest, after_digest)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "add batch_item",
+    )?
+    let id = c.db.last_insert_rowid()
+    let bp: Vec<bsqlite.OwnedVal> = [.Int(item.batch_id)]
+    let _ = db_exec_params(mut c.db, "UPDATE batches SET item_count = item_count + 1 WHERE id = ?", bp.view_of(), "bump batch count")?
+    .Ok(id)
+}
+
+pub fn Catalog.get_batch(mut c: Catalog, batch_id: i64) -> Result<Option<BatchRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(batch_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, op_kind, label, status, item_count, created_ms, undone_ms FROM batches WHERE id = ?",
+        p.view_of(),
+        "get batch",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(BatchRecord {
+        id: cell_i64(rs, 0u64, 0u64, batch_id),
+        uuid: cell_str(rs, 0u64, 1u64),
+        op_kind: cell_str(rs, 0u64, 2u64),
+        label: cell_str(rs, 0u64, 3u64),
+        status: BatchStatus.from_i64(cell_i64(rs, 0u64, 4u64, 0i64)),
+        item_count: cell_i64(rs, 0u64, 5u64, 0i64),
+        created_ms: cell_i64(rs, 0u64, 6u64, 0i64),
+        undone_ms: cell_i64(rs, 0u64, 7u64, 0i64),
+    }))
+}
+
+pub fn Catalog.list_batches(mut c: Catalog, limit: u32 = 100u32) -> Result<Vec<BatchRecord>, CatError> needs { std.sys.Fs } {
+    let lim = if limit > MAX_QUERY_LIMIT { MAX_QUERY_LIMIT } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(lim.to_i64())]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, uuid, op_kind, label, status, item_count, created_ms, undone_ms FROM batches ORDER BY created_ms DESC, id DESC LIMIT ?",
+        p.view_of(),
+        "list batches",
+    )?
+    let out: Vec<BatchRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(BatchRecord {
+            id: cell_i64(rs, i, 0u64, 0i64),
+            uuid: cell_str(rs, i, 1u64),
+            op_kind: cell_str(rs, i, 2u64),
+            label: cell_str(rs, i, 3u64),
+            status: BatchStatus.from_i64(cell_i64(rs, i, 4u64, 0i64)),
+            item_count: cell_i64(rs, i, 5u64, 0i64),
+            created_ms: cell_i64(rs, i, 6u64, 0i64),
+            undone_ms: cell_i64(rs, i, 7u64, 0i64),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn Catalog.list_batch_items(mut c: Catalog, batch_id: i64) -> Result<Vec<BatchItemRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(batch_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT id, batch_id, seq, photo_id, target_kind, before_payload, after_payload, before_digest, after_digest
+         FROM batch_items WHERE batch_id = ? ORDER BY seq ASC, id ASC",
+        p.view_of(),
+        "list batch_items",
+    )?
+    let out: Vec<BatchItemRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(BatchItemRecord {
+            id: cell_i64(rs, i, 0u64, 0i64),
+            batch_id: cell_i64(rs, i, 1u64, batch_id),
+            seq: cell_i64(rs, i, 2u64, 0i64),
+            photo_id: cell_i64(rs, i, 3u64, 0i64),
+            target_kind: cell_str(rs, i, 4u64),
+            before_payload: cell_opt_blob(rs, i, 5u64),
+            after_payload: cell_opt_blob(rs, i, 6u64),
+            before_digest: cell_str(rs, i, 7u64),
+            after_digest: cell_str(rs, i, 8u64),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn Catalog.set_batch_status(mut c: Catalog, batch_id: i64, status: BatchStatus, now_ms: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let undone_ms = if status is .Undone { now_ms } else { 0i64 }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(status.to_i64()), .Int(undone_ms), .Int(batch_id)]
+    let n = db_exec_params(mut c.db, "UPDATE batches SET status = ?, undone_ms = ? WHERE id = ?", p.view_of(), "set batch status")?
+    if n == 0i64 { return .Err(cat_err(.NotFound, "batch ${batch_id} not found")) }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Sync state & preview cache
+// ---------------------------------------------------------------------------
+
+priv fn row_to_sync_state(rs: bsqlite.RowSet, i: u64) -> SyncStateRecord {
+    SyncStateRecord {
+        file_id: cell_i64(rs, i, 0u64, 0i64),
+        sidecar_name: cell_str(rs, i, 1u64),
+        sidecar_mtime_ms: cell_i64(rs, i, 2u64, 0i64),
+        sidecar_sha256: cell_opt_blob(rs, i, 3u64),
+        sidecar_mode: clamp_u32_from_i64(cell_i64(rs, i, 4u64, 0i64)),
+        catalog_digest: cell_str(rs, i, 5u64),
+        state: SyncStateKind.from_i64(cell_i64(rs, i, 6u64, 0i64)),
+        last_sync_ms: cell_i64(rs, i, 7u64, 0i64),
+    }
+}
+
+pub fn Catalog.get_sync_state(mut c: Catalog, file_id: i64) -> Result<Option<SyncStateRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(file_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT file_id, sidecar_name, sidecar_mtime_ms, sidecar_sha256, sidecar_mode, catalog_digest, state, last_sync_ms
+         FROM sync_state WHERE file_id = ?",
+        p.view_of(),
+        "get sync_state",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(row_to_sync_state(rs, 0u64)))
+}
+
+pub fn Catalog.put_sync_state(mut c: Catalog, rec: SyncStateRecord) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(rec.file_id),
+        bsqlite.OwnedVal.text(rec.sidecar_name),
+        .Int(rec.sidecar_mtime_ms),
+        val_opt_blob(rec.sidecar_sha256),
+        .Int(rec.sidecar_mode.to_i64()),
+        bsqlite.OwnedVal.text(rec.catalog_digest),
+        .Int(rec.state.to_i64()),
+        .Int(rec.last_sync_ms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT OR REPLACE INTO sync_state(file_id, sidecar_name, sidecar_mtime_ms, sidecar_sha256, sidecar_mode, catalog_digest, state, last_sync_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "put sync_state",
+    )?
+    .Ok(())
+}
+
+pub fn Catalog.list_dirty_sync_states(mut c: Catalog) -> Result<Vec<SyncStateRecord>, CatError> needs { std.sys.Fs } {
+    let rs = db_query(
+        mut c.db,
+        "SELECT file_id, sidecar_name, sidecar_mtime_ms, sidecar_sha256, sidecar_mode, catalog_digest, state, last_sync_ms
+         FROM sync_state WHERE state != 0 ORDER BY file_id",
+        "list dirty sync_state",
+    )?
+    let out: Vec<SyncStateRecord> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(row_to_sync_state(rs, i)) }
+    .Ok(move out)
+}
+
+pub fn Catalog.put_preview(mut c: Catalog, rec: PreviewRecord) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        .Int(rec.photo_id),
+        .Int(rec.tier.to_i64()),
+        bsqlite.OwnedVal.text(rec.digest),
+        .Int(rec.shard),
+        .Int(rec.byte_off),
+        .Int(rec.byte_len),
+        .Int(rec.fmt.to_i64()),
+        .Int(rec.last_used_ms),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "INSERT OR REPLACE INTO preview_cache(photo_id, tier, digest, shard, byte_off, byte_len, fmt, last_used_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        p.view_of(),
+        "put preview",
+    )?
+    if rec.tier is .OfflinePreview2560 {
+        c.set_photo_proxy(rec.photo_id, true)?
+    }
+    .Ok(())
+}
+
+pub fn Catalog.get_preview(mut c: Catalog, photo_id: i64, tier: PreviewTier) -> Result<Option<PreviewRecord>, CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id), .Int(tier.to_i64())]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT photo_id, tier, digest, shard, byte_off, byte_len, fmt, last_used_ms
+         FROM preview_cache WHERE photo_id = ? AND tier = ?",
+        p.view_of(),
+        "get preview",
+    )?
+    if rs.is_empty() { return .Ok(.None) }
+    .Ok(.Some(PreviewRecord {
+        photo_id: cell_i64(rs, 0u64, 0u64, photo_id),
+        tier: PreviewTier.from_i64(cell_i64(rs, 0u64, 1u64, 0i64)),
+        digest: cell_str(rs, 0u64, 2u64),
+        shard: cell_i64(rs, 0u64, 3u64, 0i64),
+        byte_off: cell_i64(rs, 0u64, 4u64, 0i64),
+        byte_len: cell_i64(rs, 0u64, 5u64, 0i64),
+        fmt: PreviewFormat.from_i64(cell_i64(rs, 0u64, 6u64, 0i64)),
+        last_used_ms: cell_i64(rs, 0u64, 7u64, 0i64),
+    }))
+}
+
+pub fn Catalog.remove_previews_for_photo(mut c: Catalog, photo_id: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let _ = db_exec_params(mut c.db, "DELETE FROM preview_cache WHERE photo_id = ?", p.view_of(), "remove previews")?
+    c.set_photo_proxy(photo_id, false)
+}
+
+// ---------------------------------------------------------------------------
+// Unified query (`HotIndex` + FTS5 + `SmartExpr`) & direct SQL `SmartExpr`
+// ---------------------------------------------------------------------------
+
+pub fn Catalog.search_text(mut c: Catalog, raw_query: str, options: FtsOptions = FtsOptions {}) -> Result<Vec<i64>, CatError> needs { std.sys.Fs } {
+    fts_search(mut c.db, raw_query, options)
+}
+
+/// Pre-resolves `AlbumId`, `KeywordId` (via `keyword_closure`), and `Text`
+/// (via FTS5, honoring `allow_location`) masks for `SmartExpr` evaluation on
+/// `HotIndex`.
+pub fn Catalog.prepare_smart_ctx(
+    mut c: Catalog,
+    expr: SmartExpr,
+    allow_location: bool = false,
+) -> Result<SmartEvalCtx, CatError> needs { std.sys.Fs } {
+    expr.validate()?
+    let ctx = SmartEvalCtx.new(allow_location)
+    for i in 0u64..expr.nodes.len() {
+        if expr.nodes[i] is .Rule(r) {
+            if r.field is .AlbumId {
+                if r.op is .In {
+                    for j in 0u64..r.list.len() {
+                        if meta.parse_i64_strict(meta.ascii_trim(r.list[j])) is .Some(aid) {
+                            if !ctx.album_masks.contains(aid) {
+                                let ids = c.list_album_photo_ids(aid)?
+                                ctx.album_masks.insert(aid, c.hot.mask_from_photo_ids(ids.view_of()))
+                            }
+                        }
+                    }
+                } else if meta.parse_i64_strict(meta.ascii_trim(r.val)) is .Some(aid) {
+                    if !ctx.album_masks.contains(aid) {
+                        let ids = c.list_album_photo_ids(aid)?
+                        ctx.album_masks.insert(aid, c.hot.mask_from_photo_ids(ids.view_of()))
+                    }
+                }
+            } else if r.field is .KeywordId {
+                if r.op is .In {
+                    for j in 0u64..r.list.len() {
+                        if meta.parse_i64_strict(meta.ascii_trim(r.list[j])) is .Some(kid) {
+                            if !ctx.keyword_masks.contains(kid) {
+                                let ids = c.list_keyword_photo_ids(kid, true)?
+                                ctx.keyword_masks.insert(kid, c.hot.mask_from_photo_ids(ids.view_of()))
+                            }
+                        }
+                    }
+                } else if meta.parse_i64_strict(meta.ascii_trim(r.val)) is .Some(kid) {
+                    if !ctx.keyword_masks.contains(kid) {
+                        let ids = c.list_keyword_photo_ids(kid, true)?
+                        ctx.keyword_masks.insert(kid, c.hot.mask_from_photo_ids(ids.view_of()))
+                    }
+                }
+            } else if r.field is .Text {
+                if !ctx.text_masks.contains_str(r.val) {
+                    let ids = fts_search(mut c.db, r.val, FtsOptions {
+                        field: .All,
+                        allow_location,
+                        prefix_last: true,
+                        max_results: MAX_FTS_RESULTS,
+                    })?
+                    ctx.text_masks.insert(r.val.clone(), c.hot.mask_from_photo_ids(ids.view_of()))
+                }
+            }
+        }
+    }
+    .Ok(move ctx)
+}
+
+pub fn Catalog.query(mut c: Catalog, q: Query) -> Result<QueryPage, CatError> needs { std.sys.Fs } {
+    let f = HotFilter {
+        min_rating: q.min_rating,
+        max_rating: q.max_rating,
+        flag_mask: match q.flag {
+            .Some(fl) => (1u32 << fl.to_code()).to_u8(),
+            .None => q.flag_mask,
+        },
+        color_mask: q.color_mask,
+        format_mask: q.format_mask,
+        capture_min_ms: q.capture_min_ms,
+        capture_max_ms: q.capture_max_ms,
+        camera_id: match q.camera_id { .Some(v) => .Some(clamp_u32_from_i64(v)), .None => .None },
+        lens_id: match q.lens_id { .Some(v) => .Some(clamp_u32_from_i64(v)), .None => .None },
+        iso_min: q.iso_min,
+        iso_max: q.iso_max,
+        focal_min_x10: q.focal_min_x10,
+        focal_max_x10: q.focal_max_x10,
+        aperture_min_x100: q.aperture_min_x100,
+        aperture_max_x100: q.aperture_max_x100,
+        stack_id: match q.stack_id { .Some(v) => .Some(clamp_u32_from_i64(v)), .None => .None },
+        preset_id: match q.preset_id { .Some(v) => .Some(clamp_u32_from_i64(v)), .None => .None },
+        has_masks: q.has_masks,
+        has_edits: q.has_edits,
+        has_crop: q.has_crop,
+        has_gps: q.has_gps,
+        has_proxy: q.has_proxy,
+        is_raw: q.is_raw,
+        is_edit_copy: q.is_edit_copy,
+        offline: q.offline,
+        collapse_stacks: q.collapse_stacks,
+        sort_keys: q.sort_keys.clone(),
+        offset: q.offset,
+        limit: q.limit,
+        want_facets: q.want_facets,
+        want_gear_facets: q.want_gear_facets,
+        allow_gps: q.redaction.allow_gps,
+    }
+
+    if q.folder_id is .Some(fid) {
+        if q.include_subfolders {
+            let .Some(fl) = c.get_folder(fid)? else {
+                return .Ok(QueryPage { offset: q.offset })
+            }
+            f.folder_prefix = fl.path_key
+        } else {
+            f.folder_id = .Some(clamp_u32_from_i64(fid))
+        }
+    }
+
+    let has_inc = false
+    let inc = SlotMask {}
+    let smart_expr = q.smart.clone()
+
+    if q.album_id is .Some(aid) {
+        let .Some(alb) = c.get_album(aid)? else {
+            return .Ok(QueryPage { offset: q.offset })
+        }
+        if alb.kind is .Smart {
+            if c.get_smart_album_rule(aid)? is .Some(pair) {
+                smart_expr = match smart_expr {
+                    .Some(existing) => .Some(SmartExpr.and_all([pair.0, existing])),
+                    .None => .Some(pair.0),
+                }
+            } else {
+                return .Ok(QueryPage { offset: q.offset })
+            }
+        } else {
+            let ids = c.list_album_photo_ids(aid)?
+            inc = c.hot.mask_from_photo_ids(ids.view_of())
+            has_inc = true
+        }
+    }
+
+    if !q.keyword_ids.is_empty() {
+        if q.match_any_keyword {
+            let km = SlotMask.new(c.hot.len())
+            for i in 0u64..q.keyword_ids.len() {
+                let ids = c.list_keyword_photo_ids(q.keyword_ids[i], q.include_keyword_descendants)?
+                km.union_with(c.hot.mask_from_photo_ids(ids.view_of()))
+            }
+            if has_inc { inc.intersect_with(km) } else { inc = move km; has_inc = true }
+        } else {
+            for i in 0u64..q.keyword_ids.len() {
+                let ids = c.list_keyword_photo_ids(q.keyword_ids[i], q.include_keyword_descendants)?
+                let km = c.hot.mask_from_photo_ids(ids.view_of())
+                if has_inc { inc.intersect_with(km) } else { inc = move km; has_inc = true }
+            }
+        }
+    }
+
+    if !meta.ascii_trim(q.text).is_empty() {
+        let ids = fts_search(mut c.db, q.text, FtsOptions {
+            field: q.text_field,
+            allow_location: q.redaction.allow_gps,
+            prefix_last: true,
+            max_results: MAX_FTS_RESULTS,
+        })?
+        let tm = c.hot.mask_from_photo_ids(ids.view_of())
+        if has_inc { inc.intersect_with(tm) } else { inc = move tm; has_inc = true }
+    }
+
+    if has_inc {
+        f.include_mask = .Some(move inc)
+    }
+
+    let compiled: Option<CompiledHotExpr> = match smart_expr {
+        .Some(se) => {
+            let ctx = c.prepare_smart_ctx(se, q.redaction.allow_gps)?
+            .Some(compile_smart_hot(se, c.hot, ctx)?)
+        },
+        .None => .None,
+    }
+    .Ok(c.hot.query_with_smart(f, compiled))
+}
+
+/// Executes a `SmartExpr` directly against `bsqlite` using compiled
+/// parameterized SQL (used for verification, parity checks, and SQL-backed callers).
+pub fn Catalog.query_smart_sql(
+    mut c: Catalog,
+    expr: SmartExpr,
+    sort_keys: [SortKey] = [],
+    limit: u32 = 1000u32,
+    offset: u32 = 0u32,
+    allow_location: bool = false,
+) -> Result<Vec<i64>, CatError> needs { std.sys.Fs } {
+    let compiled = compile_smart_select(expr, sort_keys, limit, offset, SmartSqlOptions {
+        allow_location,
+        prefix_last_text: true,
+    })?
+    let rs = db_query_params(mut c.db, compiled.sql, compiled.params.view_of(), "query_smart_sql")?
+    let out: Vec<i64> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(cell_i64(rs, i, 0u64, 0i64))
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "catalog.crud: pairing, edit copies, stacks, Quick Album, keywords, develop, masks, batches, redaction" {
+    provide { std.sys.MemFs } {
+        let .Ok(c) = Catalog.open("/lib/catalog.db", "/lib/tmp", cat_test_sip(), OpenOptions {
+            mode: .ExclusiveWal,
+            catalog_uuid: "crud-1",
+            now_ms: 1000i64,
+        }) else { assert false; return }
+        defer Catalog.close(move c)
+
+        let .Ok(rid) = c.add_root(RootRecord {
+            name: "Archive",
+            legacy_abs_path: "/Users/alice/Pictures/Archive",
+            handle_key: "hk-secret",
+        }) else { assert false; return }
+        // Sidecars strictly off by default on root and catalog.
+        assert !c.sidecars_enabled()
+        let .Ok(sw) = c.should_write_sidecars(rid) else { assert false; return }
+        assert !sw
+
+        let .Ok((f_2026, _)) = c.ensure_folder_path(rid, "2026/12") else { assert false; return }
+        let .Ok((f_2026_top, _)) = c.ensure_folder_path(rid, "2026") else { assert false; return }
+        let .Ok(subs) = c.list_subfolders(f_2026_top) else { assert false; return }
+        assert subs.len() == 2u64
+
+        // Refuse rules.json and path traversal in add_file.
+        assert c.add_file(FileRecord { folder_id: f_2026, filename: "rules.json" }) is .Err(e) && e.kind is .PathRefused
+        assert c.add_file(FileRecord { folder_id: f_2026, filename: "../evil.jpg" }) is .Err(e2) && e2.kind is .PathRefused
+
+        // RAW + JPEG auto-pairing via files.pair_id.
+        let .Ok(f_raw) = c.add_file(FileRecord { folder_id: f_2026, filename: "IMG_0010.CR3", size_bytes: .Some(25_000_000u64) }) else { assert false; return }
+        let .Ok(f_jpg) = c.add_file(FileRecord { folder_id: f_2026, filename: "IMG_0010.JPG", size_bytes: .Some(4_000_000u64) }) else { assert false; return }
+        let .Ok(paired) = c.auto_pair_raw_jpeg_in_folder(f_2026) else { assert false; return }
+        assert paired == 1u32
+        let .Ok(.Some(fr)) = c.get_file(f_raw) else { assert false; return }
+        let .Ok(.Some(fj)) = c.get_file(f_jpg) else { assert false; return }
+        assert fr.pair_id == .Some(f_jpg)
+        assert fj.pair_id == .Some(f_raw)
+        assert c.pair_files(f_raw, f_raw) is .Err(_)
+
+        let .Ok(cam) = c.intern_camera("Canon", "EOS R5") else { assert false; return }
+        let .Ok(lens) = c.intern_lens("RF 50mm F1.2L") else { assert false; return }
+        let .Ok(p1) = c.add_photo(PhotoRecord {
+            file_id: f_raw, capture_ms: 5000i64, import_ms: 6000i64,
+            width: 8192u32, height: 5464u32, camera_id: cam, lens_id: lens, iso: 100u32,
+        }) else { assert false; return }
+        let .Ok(p2) = c.add_photo(PhotoRecord {
+            file_id: f_jpg, capture_ms: 5001i64, import_ms: 6000i64,
+        }) else { assert false; return }
+
+        // Ratings / flags / color labels / dHash / preview 1:1 tier.
+        assert c.set_rating(p1, 5u8, 7000i64) is .Ok(_)
+        assert c.set_rating(p1, 6u8, 7000i64) is .Err(_)
+        assert c.set_flag(p1, .Keep, 7000i64) is .Ok(_)
+        assert c.set_color_label(p1, .Custom, "Hero", 7000i64) is .Ok(_)
+        assert c.set_dhash(p1, .Some(0xDEAD_BEEF_CAFE_BABEu64)) is .Ok(_)
+        assert c.put_preview(PreviewRecord { photo_id: p1, tier: .Full1To1, digest: "d1", shard: 0i64, byte_off: 0i64, byte_len: 1024i64, fmt: .Jpeg }) is .Ok(_)
+        assert c.get_preview(p1, .Full1To1) is .Ok(.Some(_))
+
+        // EXIF + IPTC + explicit GPS/serial/path redaction.
+        assert c.set_exif(PhotoExif {
+            photo_id: p1,
+            f_number: .Some(1.2),
+            body_serial: "SN-BODY-999",
+            lens_serial: "SN-LENS-111",
+            gps_lat: .Some(37.7749),
+            gps_lon: .Some(-122.4194),
+            makernote_json: "{\"serial\":\"secret\"}",
+        }) is .Ok(_)
+        assert c.set_iptc(PhotoIptc {
+            photo_id: p1,
+            title: "Foggy bridge",
+            creator: "Alice",
+            city: "San Francisco",
+            country: "USA",
+        }) is .Ok(_)
+
+        let .Ok(.Some(det_strict)) = c.get_photo_detail(p1, RedactionPolicy.strict()) else { assert false; return }
+        assert !det_strict.photo.has_gps
+        assert det_strict.folder_rel_path.is_empty()
+        assert det_strict.root_legacy_path.is_empty()
+        let .Some(ex_s) = det_strict.exif else { assert false; return }
+        assert ex_s.gps_lat is .None && ex_s.gps_lon is .None
+        assert ex_s.body_serial.is_empty() && ex_s.lens_serial.is_empty() && ex_s.makernote_json.is_empty()
+        let .Some(ip_s) = det_strict.iptc else { assert false; return }
+        assert ip_s.city.is_empty() && ip_s.country.is_empty() && ip_s.title == "Foggy bridge"
+
+        let .Ok(.Some(det_full)) = c.get_photo_detail(p1, RedactionPolicy.allow_all()) else { assert false; return }
+        assert det_full.photo.has_gps
+        assert det_full.folder_rel_path == "2026/12"
+        assert det_full.root_legacy_path == "/Users/alice/Pictures/Archive"
+        assert det_full.exif is .Some(ex_f) && ex_f.body_serial == "SN-BODY-999" && ex_f.gps_lat is .Some(_)
+        assert det_full.iptc is .Some(ip_f) && ip_f.city == "San Francisco"
+
+        // DevelopSettings + DevDelta + edit_lock + history.
+        let ds = doc.DevelopSettings.for_raw()
+        ds.exposure = 1.25f32
+        ds.crop = [0.1f32, 0.1f32, 0.9f32, 0.9f32]
+        let .Ok(dig1) = c.set_develop(p1, ds, .None, "Exposure +1.25", 8000i64, true) else { assert false; return }
+        assert !dig1.is_empty()
+        let ds2 = ds.clone()
+        ds2.contrast = 20.0f32
+        let delta = doc.DevDelta.diff(ds, ds2, false)
+        let .Ok(_dig2) = c.apply_develop_delta(p1, delta, 100.0, "Contrast +20", 8100i64) else { assert false; return }
+        let .Ok(.Some(dr)) = c.get_develop(p1) else { assert false; return }
+        assert dr.settings.exposure == 1.25f32
+        assert dr.settings.contrast == 20.0f32
+        let .Ok(hist) = c.list_history(p1) else { assert false; return }
+        assert hist.len() == 2u64
+        assert c.set_edit_lock(p1, true) is .Ok(_)
+        assert c.set_develop(p1, ds, .None, "Blocked", 8200i64, true) is .Err(le) && le.kind is .Conflict
+        assert c.set_edit_lock(p1, false) is .Ok(_)
+        // R1B-M9: history step after an idle autosave (record_history=false) diffs against the last committed step.
+        let ds3 = ds2.clone()
+        ds3.exposure = 2.0f32
+        assert c.set_develop(p1, ds3, .None, "Idle", 8250i64, false) is .Ok(_)
+        assert c.set_develop(p1, ds3, .None, "Exposure +2", 8300i64, true) is .Ok(_)
+        let .Ok(hist2) = c.list_history(p1) else { assert false; return }
+        assert hist2.len() == 3u64 && hist2[0u64].delta_json == doc.encode_dev_delta(doc.DevDelta.diff(ds2, ds3, true))
+        assert hist2[0u64].delta_json != "[]" && !hist2[0u64].delta_json.is_empty()
+
+        // R2B-m1: photos.has_masks reflects develop settings, not leftover mask_assets rows.
+        let .Ok(_mid) = c.put_mask_asset(MaskAssetRecord {
+            photo_id: p1, mask_key: "m1", kind: .Semantic, width: 64u32, height: 64u32,
+            payload: .Some(copy_bytes(b"matte")), needs_recompute: true,
+        }) else { assert false; return }
+        assert c.hot_get(p1) is .Some(he0) && !he0.has_masks && !he0.needs_mask_recompute
+        let dsm = ds3.clone()
+        dsm.masks.push(doc.DevelopMask {
+            id: geom.NodeId { peer: 1u64, seq: 90u64 },
+            name: "Sky",
+            components: [doc.MaskComponent {
+                id: geom.NodeId { peer: 1u64, seq: 91u64 },
+                needs_recompute: true,
+                src: .Semantic { kind: .Sky, name: "Sky", mask_asset: "m1", sub_category: 0u32, mask_instance: "0", gesture: .None },
+            }],
+        })
+        assert c.set_develop(p1, dsm, .None, "Add mask", 8400i64, false) is .Ok(_)
+        assert c.hot_get(p1) is .Some(he1) && he1.has_masks && he1.needs_mask_recompute
+        assert c.set_develop(p1, ds3, .None, "Remove mask", 8500i64, false) is .Ok(_)
+        assert c.hot_get(p1) is .Some(he2) && !he2.has_masks && !he2.needs_mask_recompute
+        assert c.remove_mask_asset(p1, "m1") is .Ok(true)
+
+        // Edit copy inherits develop & keywords and cascades on master delete.
+        let .Ok(kw_top) = c.add_keyword("Travel") else { assert false; return }
+        let .Ok(kw_sub) = c.add_keyword("Coast", .Some(kw_top)) else { assert false; return }
+        assert c.assign_keyword(p1, kw_sub) is .Ok(_)
+        let .Ok(pc) = c.create_edit_copy(p1, "BW Copy", 9000i64) else { assert false; return }
+        let .Ok(copies) = c.list_edit_copies(p1) else { assert false; return }
+        assert copies.len() == 1u64 && copies[0u64].id == pc
+        assert c.get_develop(pc) is .Ok(.Some(_))
+        let .Ok(kw_hits) = c.list_keyword_photo_ids(kw_top, true) else { assert false; return }
+        assert kw_hits.len() == 2u64
+
+        // Quick Album singleton role.
+        let .Ok(qa1) = c.ensure_quick_album(9000i64) else { assert false; return }
+        let .Ok(qa2) = c.ensure_quick_album(9001i64) else { assert false; return }
+        assert qa1 == qa2
+        assert c.add_photo_to_album(qa1, p1, .Keep, "a") is .Ok(_)
+        let .Ok(qa_new) = c.create_album("Quick 2", .Regular, .Quick) else { assert false; return }
+        let .Ok(.Some(qa_old_rec)) = c.get_album(qa1) else { assert false; return }
+        assert qa_old_rec.role is .None
+        assert c.get_album_by_role(.Quick) is .Ok(.Some(qr)) && qr.id == qa_new
+
+        // Stacks denormalize stack_id & stack_top.
+        let .Ok(sid) = c.create_stack(.Folder, f_2026, [p1, p2], true) else { assert false; return }
+        assert c.hot_get(p1) is .Some(s1) && s1.stack_id == sid.to_u32() && s1.stack_top
+        assert c.hot_get(p2) is .Some(s2) && s2.stack_id == sid.to_u32() && !s2.stack_top
+        assert c.remove_from_stack(sid, p1) is .Ok(true)
+        assert c.hot_get(p2) is .Some(s2b) && s2b.stack_top
+
+        // Batches & batch_items.
+        let .Ok(bid) = c.create_batch("sync_develop", "Sync 2 photos", 9500i64) else { assert false; return }
+        let .Ok(_) = c.add_batch_item(BatchItemRecord {
+            batch_id: bid, seq: 0i64, photo_id: p1, before_digest: "a", after_digest: "b",
+            before_payload: .Some(copy_bytes(b"old")), after_payload: .Some(copy_bytes(b"new")),
+        }) else { assert false; return }
+        assert c.get_batch(bid) is .Ok(.Some(br)) && br.item_count == 1i64 && br.status is .Applied
+        assert c.set_batch_status(bid, .Undone, 9600i64) is .Ok(_)
+        assert c.list_batch_items(bid) is .Ok(bis) && bis.len() == 1u64
+
+        // Verify integrity + remove master cascades edit copy cleanly.
+        let .Ok(v1) = c.verify() else { assert false; return }
+        assert v1.ok && v1.orphan_pairs == 0u64 && v1.photo_count == 3u64
+        assert c.remove_photo(p1) is .Ok(true)
+        assert c.hot_get(p1) is .None && c.hot_get(pc) is .None
+        assert c.hot_len() == 1u64
+        let .Ok(v2) = c.verify() else { assert false; return }
+        assert v2.ok && v2.photo_count == 1u64
+    }
+}
+
+test "catalog.uuid_seq: durable reservation, unclean-close recovery, and distinct edit-copy names" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/u")
+        let _ = try std.sys.Fs.make_dir_all("/u/tmp")
+        let .Ok(c1) = Catalog.open("/u/cat.db", "/u/tmp", cat_test_sip(), OpenOptions { mode: .Rollback, catalog_uuid: "u1", now_ms: 100i64 }) else { assert false; return }
+        let .Ok(rid) = c1.add_root(RootRecord { name: "R" }) else { Catalog.close(move c1); assert false; return }
+        let .Ok((fid, _)) = c1.ensure_folder_path(rid, "") else { Catalog.close(move c1); assert false; return }
+        let .Ok(fl) = c1.add_file(FileRecord { folder_id: fid, filename: "sample.dng" }) else { Catalog.close(move c1); assert false; return }
+        let .Ok(p1) = c1.add_photo(PhotoRecord { file_id: fl, folder_id: fid, is_raw: true, import_ms: 100i64, updated_ms: 100i64 }) else { Catalog.close(move c1); assert false; return }
+        // Reservation must already be persisted in catalog_meta before close.
+        let .Ok(.Some(res_s)) = c1.get_meta("uuid_seq") else { Catalog.close(move c1); assert false; return }
+        let .Some(res_n) = meta.parse_i64_strict(res_s) else { Catalog.close(move c1); assert false; return }
+        assert res_n >= 3i64
+        Catalog.close(move c1)
+
+        // Simulate a legacy/unclean shutdown where uuid_seq stayed at 0 and clean_shutdown == 0.
+        let .Ok(rdb) = (try bsqlite.Database.open_writer_with_key("/u/cat.db", "/u/tmp", cat_test_sip())) else { assert false; return }
+        assert (try rdb.exec("UPDATE catalog_meta SET v = '0' WHERE k = 'uuid_seq'; UPDATE catalog_meta SET v = '0' WHERE k = 'clean_shutdown';")) is .Ok(_)
+        bsqlite.Database.close(move rdb)
+
+        let .Ok(c2) = Catalog.open("/u/cat.db", "/u/tmp", cat_test_sip(), OpenOptions { mode: .Rollback, now_ms: 200i64 }) else { assert false; return }
+        defer Catalog.close(move c2)
+        let .Ok(cp1) = c2.create_edit_copy(p1, "", 201i64) else { assert false; return }
+        let .Ok(cp2) = c2.create_edit_copy(p1, "", 202i64) else { assert false; return }
+        let .Ok(cp3) = c2.create_edit_copy(p1, "Proof", 203i64) else { assert false; return }
+        let .Ok(cp4) = c2.create_edit_copy(p1, "", 204i64) else { assert false; return }
+        assert c2.get_photo(cp1) is .Ok(.Some(a)) && a.copy_name == "Copy 1"
+        assert c2.get_photo(cp2) is .Ok(.Some(b)) && b.copy_name == "Copy 2"
+        assert c2.get_photo(cp3) is .Ok(.Some(d)) && d.copy_name == "Proof"
+        assert c2.get_photo(cp4) is .Ok(.Some(e)) && e.copy_name == "Copy 4"
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        assert svc_push_window_rows(mut c2, mut out, [p1, cp1, cp2, cp3], RedactionPolicy {}) is .Ok(_)
+        let js = std.bytes.Bytes.into_str_lossy(move out)
+        assert js.contains("\"copy_index\":0") && js.contains("\"copy_index\":1")
+        assert js.contains("\"copy_index\":2") && js.contains("\"copy_index\":3")
+    }
+}

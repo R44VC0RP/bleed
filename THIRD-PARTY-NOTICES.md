@@ -14,6 +14,15 @@ third-party components carry their own permissive licenses and notices:
   `data/models/LICENSES.txt` in built distributions.
 - **DNG specification notice (`pkg/raw/NOTICE`)**: This product includes DNG
   technology under license by Adobe.
+- **RAW container & MakerNote tag-ID references (`pkg/raw/`, see
+  `pkg/raw/PROVENANCE.md`)**: Numeric tag IDs, magic bytes, MakerNote header
+  offsets, and field indices/types referenced from
+  `drewnoakes/metadata-extractor` (no source code copied). Apache License 2.0 —
+  Drew Noakes, Kevin Mott, TSGames, and contributors. The full clean-room
+  specification and patent-triage ledger (including public TIFF, ISO, ITU-T,
+  CIPA, DNG, and Adobe Camera Model 1.0 references, and CIEDE2000 from Sharma,
+  Wu & Dalal 2005) lives in `pkg/raw/PROVENANCE.md`. No `.lcp`, lens-profile
+  XML, or `cameras.bin` data files are bundled.
 - **AgX tone mapper (`pkg/cms/tonemap.blood`)**: Derived from `mrdoob/three.js`
   (`src/renderers/shaders/ShaderChunk/tonemapping_pars_fragment.glsl.js`,
   6th-order polynomial fit and Rec. 2020 inset/outset matrices). MIT License —
@@ -65,7 +74,10 @@ SOFTWARE.
 ## Apache License, Version 2.0
 
 Applies to the Khronos PBR Neutral tone mapper (`KhronosGroup/ToneMapping`,
-The Khronos Group Inc.):
+The Khronos Group Inc.) and the referenced tag-ID directories in
+`drewnoakes/metadata-extractor` (Drew Noakes, Kevin Mott, TSGames, and
+contributors; factual tag IDs, magic bytes, and MakerNote offsets/indices only,
+no code copied):
 
 ```text
 

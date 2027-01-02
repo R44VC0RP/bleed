@@ -1,0 +1,1479 @@
+/// Opt-in `.xmp` sidecar pairing, 3-way conflict detection, and safe `O_NOFOLLOW`
+/// read/write sync via `pkg/meta`.
+///
+/// Hard invariants:
+/// - **Sidecars are OFF by default** (`SidecarOptions.enabled = false`,
+///   `RootRecord.write_sidecars = false`, `catalog_meta.write_sidecars = '0'`).
+///   Every write path refuses with `CatErrorKind.SidecarDisabled` unless
+///   explicitly opted in.
+/// - **Originals are strictly immutable**: only `.xmp` sidecar leaves matching
+///   `<stem>.xmp` or `<filename>.xmp` may ever be written; any image/RAW/other
+///   extension, same-name match, or hardlink sharing a `FileId` with the
+///   original is refused with `CatErrorKind.OriginalImmutable`.
+/// - **Deterministic pairing**: `name.xmp` > `name.EXT.xmp` (delegating to
+///   `meta.select_sidecar`), emitting `sidecar.duplicate` for losers and
+///   `sidecar.acr_skipped` for sibling `.acr` files.
+/// - **Privacy defaults**: `strip_xmp_history = true` by default; `Reject`
+///   encodes as `xmp:Rating = -1`, `Keep` as `bleed:Flag = "keep"`; unknown XMP
+///   properties are preserved via `pkg/meta` re-serialization.
+/// - **Safe filesystem I/O**: `lstat` + `OpenHow.ReadNonBlockNoFollow`
+///   (`O_NOFOLLOW`) + `fstat` identity check on read; symlink/hardlink refusal,
+///   POSIX permission-mode preservation, and atomic sibling-temp + rename
+///   (`std.sys.AtomicFile`) on write.
+namespace catalog
+
+@derive(Copy, Eq, Show)
+pub struct SidecarOptions {
+    /// Strictly `false` by default — callers must explicitly opt in to write `.xmp`.
+    pub enabled: bool = false
+    /// Strip `xmpMM:History`, `PreservedFileName`, and provenance lineage by default.
+    pub strip_xmp_history: bool = true
+    pub allow_gps: bool = true
+    pub allow_serial: bool = true
+    /// When `false` (and not rewriting an existing sibling in place), drops or
+    /// reduces path-bearing XMP properties carried over from existing/stored XMP.
+    pub allow_paths: bool = true
+    /// When `false` (and not rewriting an existing sibling in place), does not
+    /// carry over opaque existing/stored XMP extras (preventing embedded
+    /// `xmp:Thumbnails` and vendor preview variants from leaking pixels).
+    pub allow_pixels: bool = true
+    /// When `true` (rewriting an existing sibling `.xmp` on disk in place),
+    /// properties hidden by `!allow_gps`, `!allow_serial`, `!allow_paths`, or
+    /// `!allow_pixels` are left untouched in the existing packet instead of
+    /// stripped; catalog values for those fields are neither written nor
+    /// cleared. Keep `false` when writing to any other directory or when
+    /// creating a new file from stored `xmp_extras`.
+    pub preserve_redacted_in_place: bool = false
+    pub preserve_unknown_xmp: bool = true
+    /// Fallback POSIX permission mode when creating a brand-new `.xmp` file.
+    pub default_mode: u32 = 0o644u32
+    pub max_bytes: u64 = 16_777_216u64
+    pub sync_durable: bool = false
+    pub now_ms: i64 = 0i64
+}
+
+pub fn SidecarOptions.default() -> SidecarOptions {
+    SidecarOptions {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum SidecarResolution {
+    Skip
+    KeepCatalog
+    UseSidecar
+}
+
+@derive(Eq, Show)
+pub struct SidecarSelection {
+    pub winner: Option<str> = .None
+    pub duplicates: Vec<str> = []
+    pub issues: Vec<doc.ImportIssue> = []
+}
+
+@derive(Eq, Show)
+pub struct SidecarDiskInfo {
+    pub exists: bool = false
+    pub name: str = ""
+    pub mtime_ms: i64 = 0i64
+    pub size_bytes: u64 = 0u64
+    pub mode: u32 = 0u32
+    pub sha256: Option<Vec<u8>> = .None
+}
+
+@derive(Eq, Show)
+pub struct SidecarSyncOutcome {
+    pub file_id: i64 = 0i64
+    pub state: SyncStateKind = .Clean
+    pub sidecar_name: str = ""
+    pub wrote_bytes: u64 = 0u64
+    pub read_bytes: u64 = 0u64
+    pub preserved_mode: u32 = 0u32
+    pub issues: Vec<doc.ImportIssue> = []
+}
+
+// ---------------------------------------------------------------------------
+// Pairing & original-file immutability guard
+// ---------------------------------------------------------------------------
+
+/// Returns the canonical default sidecar leaf `<stem>.xmp` for `filename`.
+pub fn default_sidecar_name(filename: str) -> Result<str, CatError> {
+    if path_safe.validate_leaf(filename) is .Err(e) {
+        return .Err(cat_err_path(e, "original filename"))
+    }
+    if is_rules_json_name(filename) {
+        return .Err(cat_err(.PathRefused, "rules.json is refused"))
+    }
+    let (stem, ext) = split_stem_ext(filename)
+    if stem.is_empty() {
+        return .Err(cat_err(.InvalidInput, "filename has empty stem"))
+    }
+    if std.text.eq_ignore_ascii_case(ext, "xmp") {
+        return .Err(cat_err(.OriginalImmutable, "cannot create a sidecar for an .xmp file itself"))
+    }
+    let leaf = "${stem}.xmp"
+    if path_safe.validate_leaf(leaf) is .Err(e) {
+        return .Err(cat_err_path(e, "sidecar leaf"))
+    }
+    .Ok(move leaf)
+}
+
+/// Extra catalog-side state passed into `encode_photo_sidecar_xmp` and
+/// `compute_catalog_sidecar_digest` (explicit clear bits, keyword presence and
+/// hierarchy, and GPS coordinates).
+@derive(Eq, Show)
+pub struct SidecarPhotoExtras {
+    pub cleared: u32 = 0u32
+    pub has_keywords: bool = false
+    pub hierarchical_keywords: Vec<str> = []
+    pub gps: Option<meta.GpsData> = .None
+}
+
+/// Returns `true` when `filename` owns the bare `<stem>.xmp` sidecar among
+/// `sibling_names`. When multiple importable photo files share a stem
+/// (case-insensitive), `<stem>.xmp` belongs exclusively to the single RAW file;
+/// all other files (and ties with zero or multiple RAWs) use `<filename>.xmp`.
+pub fn sidecar_owns_primary_stem(filename: str, sibling_names: [str]) -> bool {
+    let self_leaf = svc_path_basename(filename)
+    let (stem, ext) = split_stem_ext(self_leaf)
+    if stem.is_empty() { return true }
+    let stem_l = std.text.ascii_lower_str(stem)
+    let self_l = std.text.ascii_lower_str(self_leaf)
+    let self_raw = FileFormat.from_ext(ext).is_raw()
+    let seen: Vec<str> = [self_l]
+    let raw_count: u64 = if self_raw { 1u64 } else { 0u64 }
+    for i in 0u64..sibling_names.len() {
+        let leaf = svc_path_basename(sibling_names[i])
+        if !svc_is_importable_photo_name(leaf) { continue }
+        let (ss, se) = split_stem_ext(leaf)
+        if std.text.ascii_lower_str(ss) != stem_l { continue }
+        let sl = std.text.ascii_lower_str(leaf)
+        let dup = false
+        for j in 0u64..seen.len() {
+            if seen[j] == sl { dup = true; break }
+        }
+        if dup { continue }
+        seen.push(move sl)
+        if FileFormat.from_ext(se).is_raw() { raw_count += 1u64 }
+    }
+    if seen.len() <= 1u64 { return true }
+    raw_count == 1u64 && self_raw
+}
+
+/// Returns the canonical default sidecar leaf for `filename` given its
+/// directory/catalog `sibling_names`: `<stem>.xmp` for the stem owner, or
+/// `<filename>.xmp` when another photo shares the stem and this file is not
+/// the sole RAW.
+pub fn default_sidecar_name_for_siblings(filename: str, sibling_names: [str]) -> Result<str, CatError> {
+    let primary = default_sidecar_name(filename)?
+    if sidecar_owns_primary_stem(filename, sibling_names) {
+        return .Ok(move primary)
+    }
+    let leaf = "${filename}.xmp"
+    if path_safe.validate_leaf(leaf) is .Err(e) {
+        return .Err(cat_err_path(e, "sidecar leaf"))
+    }
+    .Ok(move leaf)
+}
+
+/// Deterministically selects `name.xmp` over `name.EXT.xmp` from `sibling_names`
+/// when `filename` owns the bare stem, or only `name.EXT.xmp` when another
+/// photo shares the stem and `filename` is not the sole RAW.
+/// Emits `sidecar.duplicate` for losers and `sidecar.acr_skipped` for `.acr`.
+pub fn select_sidecar_for_file(filename: str, sibling_names: [str]) -> SidecarSelection {
+    let owns = sidecar_owns_primary_stem(filename, sibling_names)
+    let (winner, dups) = if owns {
+        meta.select_sidecar(filename, sibling_names)
+    } else {
+        let want_ext = std.text.ascii_lower_str("${svc_path_basename(filename)}.xmp")
+        let filtered: Vec<str> = []
+        for i in 0u64..sibling_names.len() {
+            if std.text.ascii_lower_str(svc_path_basename(sibling_names[i])) == want_ext {
+                filtered.push(sibling_names[i].clone())
+            }
+        }
+        meta.select_sidecar(filename, filtered.view_of())
+    }
+    let issues: Vec<doc.ImportIssue> = []
+    for i in 0u64..dups.len() {
+        push_import_issue(
+            mut issues,
+            MAX_IMPORT_ISSUES,
+            .Warning,
+            ISSUE_SIDECAR_DUPLICATE,
+            dups[i],
+            "ignored duplicate sidecar for ${filename}",
+        )
+    }
+    if owns {
+        let (stem, _) = split_stem_ext(filename)
+        let want_acr = std.text.ascii_lower_str("${stem}.acr")
+        for i in 0u64..sibling_names.len() {
+            if std.text.ascii_lower_str(sibling_names[i]) == want_acr {
+                push_import_issue(
+                    mut issues,
+                    MAX_IMPORT_ISSUES,
+                    .Skipped,
+                    ISSUE_SIDECAR_ACR_SKIPPED,
+                    sibling_names[i],
+                    "skipped unsupported .acr companion file",
+                )
+            }
+        }
+    }
+    SidecarSelection { winner, duplicates: move dups, issues: move issues }
+}
+
+/// Validates that `sidecar_leaf` is strictly a safe `.xmp` sidecar for
+/// `original_filename` and can never point at the original or any image/RAW file.
+pub fn validate_sidecar_target(original_filename: str, sidecar_leaf: str) -> Result<(), CatError> {
+    if path_safe.validate_leaf(original_filename) is .Err(e) {
+        return .Err(cat_err_path(e, "original filename"))
+    }
+    if path_safe.validate_leaf(sidecar_leaf) is .Err(e) {
+        return .Err(cat_err_path(e, "sidecar leaf"))
+    }
+    if is_rules_json_name(sidecar_leaf) || is_rules_json_name(original_filename) {
+        return .Err(cat_err(.PathRefused, "rules.json is refused"))
+    }
+    if std.text.eq_ignore_ascii_case(sidecar_leaf, original_filename) {
+        return .Err(cat_err(.OriginalImmutable, "refusing to overwrite original file '${original_filename}'"))
+    }
+    let (_, sc_ext) = split_stem_ext(sidecar_leaf)
+    if is_immutable_original_ext(sc_ext) || !std.text.eq_ignore_ascii_case(sc_ext, "xmp") {
+        return .Err(cat_err(.OriginalImmutable, "refusing to write non-.xmp file '${sidecar_leaf}'"))
+    }
+    let (orig_stem, _) = split_stem_ext(original_filename)
+    let want_primary = "${orig_stem}.xmp"
+    let want_ext = "${original_filename}.xmp"
+    if !std.text.eq_ignore_ascii_case(sidecar_leaf, want_primary)
+        && !std.text.eq_ignore_ascii_case(sidecar_leaf, want_ext) {
+        return .Err(cat_err(.PathRefused, "sidecar '${sidecar_leaf}' does not match '${original_filename}'"))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3-way conflict detection & catalog metadata digest
+// ---------------------------------------------------------------------------
+
+/// Computes a deterministic SHA-256 hex digest covering the photo's
+/// sidecar-visible catalog state (rating, flag, label, develop digest, IPTC,
+/// and sorted keywords).
+pub fn compute_catalog_sidecar_digest(
+    photo: PhotoRecord,
+    iptc: Option<PhotoIptc>,
+    keywords: [str],
+    extras: SidecarPhotoExtras = SidecarPhotoExtras {},
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("v2|r=${photo.rating}|f=${photo.flag.to_i64()}|c=${photo.color_label.to_i64()}|o=${photo.orientation}|ct=")
+    b.push_str(photo.color_label_text)
+    b.push_str("|d=")
+    b.push_str(photo.develop_digest)
+    if iptc is .Some(ip) {
+        b.push_str("|t="); b.push_str(ip.title)
+        b.push_str("|cap="); b.push_str(ip.caption)
+        b.push_str("|hl="); b.push_str(ip.headline)
+        b.push_str("|cr="); b.push_str(ip.creator)
+        b.push_str("|cp="); b.push_str(ip.copyright)
+        b.push_str("|cd="); b.push_str(ip.credit)
+        b.push_str("|sr="); b.push_str(ip.source)
+        b.push_str("|ci="); b.push_str(ip.city)
+        b.push_str("|sl="); b.push_str(ip.sublocation)
+        b.push_str("|st="); b.push_str(ip.state)
+        b.push_str("|co="); b.push_str(ip.country)
+        b.push_str("|cc="); b.push_str(ip.country_code)
+        b.push_str("|at="); b.push_str(ip.alt_text)
+    }
+    for i in 0u64..keywords.len() {
+        b.push_str("|k="); b.push_str(keywords[i])
+    }
+    for i in 0u64..extras.hierarchical_keywords.len() {
+        b.push_str("|hk="); b.push_str(extras.hierarchical_keywords[i])
+    }
+    let clr_sc = extras.cleared & 0x7FFFu32
+    if clr_sc != 0u32 { b.push_str("|clr=${clr_sc}") }
+    if extras.has_keywords && keywords.is_empty() { b.push_str("|kw0=1") }
+    if extras.gps is .Some(g) {
+        b.push_str("|g=")
+        if g.latitude is .Some(v) { b.push_str("la:"); doc.push_json_f64(mut b, v); b.push_byte(';') }
+        if g.longitude is .Some(v) { b.push_str("lo:"); doc.push_json_f64(mut b, v); b.push_byte(';') }
+        if g.altitude_m is .Some(v) { b.push_str("al:"); doc.push_json_f64(mut b, v); b.push_byte(';') }
+        if g.img_direction is .Some(v) { b.push_str("dr:"); doc.push_json_f64(mut b, v); b.push_byte(';') }
+    }
+    sha256_hex(b.view_of())
+}
+
+/// 3-way sidecar state classification using the last-synced baseline `prev`,
+/// current `catalog_digest`, and current `disk` info (SHA-256 takes precedence
+/// over `mtime_ms` when both are available).
+pub fn classify_sidecar_state(
+    prev: Option<SyncStateRecord>,
+    current_catalog_digest: str,
+    disk: SidecarDiskInfo,
+) -> SyncStateKind {
+    let .Some(base) = prev else {
+        if !disk.exists {
+            return if current_catalog_digest.is_empty() { .Clean } else { .CatalogNewer }
+        }
+        return if current_catalog_digest.is_empty() { .SidecarNewer } else { .BothChanged }
+    }
+    let cat_changed = current_catalog_digest != base.catalog_digest
+    let disk_changed = if !disk.exists {
+        base.sidecar_sha256 is .Some(_) || base.sidecar_mtime_ms != 0i64
+    } else if disk.sha256 is .Some(ds) && base.sidecar_sha256 is .Some(bs) {
+        !ds.view_of().eq(bs.view_of())
+    } else if base.sidecar_sha256 is .None && base.sidecar_mtime_ms == 0i64 {
+        // No baseline was recorded for this existing sidecar on disk; treat as changed.
+        true
+    } else {
+        disk.mtime_ms != base.sidecar_mtime_ms
+    }
+    if !cat_changed && !disk_changed { .Clean }
+    else if cat_changed && !disk_changed { .CatalogNewer }
+    else if !cat_changed && disk_changed { .SidecarNewer }
+    else { .BothChanged }
+}
+
+// ---------------------------------------------------------------------------
+// XMP encode / decode via `pkg/meta`
+// ---------------------------------------------------------------------------
+
+/// Encodes a photo's metadata and optional `DevelopSettings` into an XMP packet,
+/// preserving unknown properties from `existing_xmp` when enabled and stripping
+/// `xmpMM` history by default (`options.strip_xmp_history == true`).
+priv fn sc_opt_f64_near(a: Option<f64>, b: Option<f64>, eps: f64) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => std.f64.abs(x - y) <= eps,
+        _ => false,
+    }
+}
+
+priv fn sc_gps_matches(a: meta.GpsData, b: meta.GpsData) -> bool {
+    sc_opt_f64_near(a.latitude, b.latitude, 1.0e-6)
+        && sc_opt_f64_near(a.longitude, b.longitude, 1.0e-6)
+        && sc_opt_f64_near(a.altitude_m, b.altitude_m, 1.0e-3)
+        && sc_opt_f64_near(a.img_direction, b.img_direction, 1.0e-3)
+}
+
+priv fn apply_sidecar_clears_and_gps(
+    mut xd: meta.XmpDoc,
+    sm: meta.SidecarMeta,
+    extras: SidecarPhotoExtras,
+    allow_gps: bool,
+) {
+    let clr = extras.cleared
+    if (clr & META_CLR_TITLE) != 0u32 && sm.doc_meta.title.is_empty() {
+        let _ = xd.remove(meta.NS_DC, "title")
+    }
+    if (clr & META_CLR_CAPTION) != 0u32 && sm.doc_meta.description.is_empty() {
+        let _ = xd.remove(meta.NS_DC, "description")
+        let _ = xd.remove(meta.NS_TIFF, "ImageDescription")
+    }
+    if (clr & META_CLR_HEADLINE) != 0u32 && sm.headline.is_empty() {
+        let _ = xd.remove(meta.NS_PS, "Headline")
+    }
+    if (clr & META_CLR_CREATOR) != 0u32 && sm.doc_meta.creator.is_empty() {
+        let _ = xd.remove(meta.NS_DC, "creator")
+        let _ = xd.remove(meta.NS_TIFF, "Artist")
+    }
+    if (clr & META_CLR_COPYRIGHT) != 0u32 && sm.doc_meta.copyright.is_empty() {
+        let _ = xd.remove(meta.NS_DC, "rights")
+        let _ = xd.remove(meta.NS_TIFF, "Copyright")
+    }
+    if (clr & META_CLR_CREDIT) != 0u32 && sm.doc_meta.credit.is_empty() {
+        let _ = xd.remove(meta.NS_PS, "Credit")
+    }
+    if (clr & META_CLR_SOURCE) != 0u32 && sm.source.is_empty() {
+        let _ = xd.remove(meta.NS_PS, "Source")
+    }
+    if (clr & META_CLR_ALT_TEXT) != 0u32 && sm.alt_text.is_empty() {
+        let _ = xd.remove(meta.NS_IPTC_CORE, "AltTextAccessibility")
+    }
+    // Callers without GPS/location access neither write nor remove location
+    // fields during an in-place rewrite (non-sibling writes strip via policy).
+    if !allow_gps { return }
+    if (clr & META_CLR_CITY) != 0u32 && sm.city.is_empty() {
+        let _ = xd.remove(meta.NS_PS, "City")
+    }
+    if (clr & META_CLR_SUBLOCATION) != 0u32 && sm.sublocation.is_empty() {
+        let _ = xd.remove(meta.NS_IPTC_CORE, "Location")
+    }
+    if (clr & META_CLR_STATE) != 0u32 && sm.state.is_empty() {
+        let _ = xd.remove(meta.NS_PS, "State")
+    }
+    if (clr & META_CLR_COUNTRY) != 0u32 && sm.country.is_empty() {
+        let _ = xd.remove(meta.NS_PS, "Country")
+    }
+    if (clr & META_CLR_COUNTRY_CODE) != 0u32 && sm.country_code.is_empty() {
+        let _ = xd.remove(meta.NS_IPTC_CORE, "CountryCode")
+    }
+    if extras.gps is .Some(g) && !g.is_empty() {
+        let ign: Vec<meta.MetaIssue> = []
+        let same = match meta.extract_gps_from_xmp(xd, mut ign, 8u64) {
+            .Some(cur) => sc_gps_matches(cur, g),
+            .None => false,
+        }
+        if !same {
+            meta.strip_xmp_gps(mut xd, true, false)
+            let _ = meta.apply_gps_to_xmp(mut xd, g)
+        }
+    } else if (clr & META_CLR_GPS) != 0u32 {
+        meta.strip_xmp_gps(mut xd, true, false)
+    }
+}
+
+pub fn encode_photo_sidecar_xmp(
+    original_filename: str,
+    photo: PhotoRecord,
+    iptc: Option<PhotoIptc>,
+    keywords: [str],
+    develop: Option<DevelopRecord>,
+    existing_xmp: Option<Vec<u8>> = .None,
+    options: SidecarOptions = SidecarOptions {},
+    extras: SidecarPhotoExtras = SidecarPhotoExtras {},
+) -> Result<Vec<u8>, CatError> {
+    let lim = meta.MetaLimits.default()
+    let keep_red = options.preserve_redacted_in_place
+    let carry_existing = options.preserve_unknown_xmp && (options.allow_pixels || keep_red)
+    let xd = if carry_existing && existing_xmp is .Some(raw) && !raw.is_empty() {
+        match meta.parse_xmp(raw.view_of(), lim) {
+            .Ok(d) => d,
+            .Err(_) => meta.XmpDoc.new(),
+        }
+    } else {
+        meta.XmpDoc.new()
+    }
+    if !options.allow_paths && !keep_red {
+        let _ = xd.remove(meta.NS_CRS, "RawFileName")
+        meta.strip_xmp_paths(mut xd)
+    }
+
+    let sm = build_photo_sidecar_meta(photo, iptc, keywords, options.allow_gps)
+    sm.clear_label = true
+    sm.replace_keywords = extras.has_keywords || !keywords.is_empty() || (extras.cleared & META_CLR_KEYWORDS) != 0u32
+    sm.hierarchical_keywords = extras.hierarchical_keywords.clone()
+    meta.apply_sidecar_meta_to_xmp(mut xd, sm)
+    apply_sidecar_clears_and_gps(mut xd, sm, extras, options.allow_gps)
+
+    if develop is .Some(dr) {
+        let pv = match dr.process_ver {
+            1i64 => "5.0",
+            2i64 => "5.7",
+            3i64 => "6.7",
+            4i64 => "10.0",
+            5i64 => "11.0",
+            _ => "15.4",
+        }
+        meta.apply_develop_to_xmp(mut xd, dr.settings, meta.XmpDevelopWriteOptions {
+            process_ver: pv,
+            already_applied: false,
+            raw_file_name: original_filename.clone(),
+            include_crop: true,
+        })
+    }
+
+    let policy = meta.MetaExportPolicy {
+        preset: .All,
+        strip_gps: !options.allow_gps && !keep_red,
+        strip_iptc_location: !options.allow_gps && !keep_red,
+        strip_serials: !options.allow_serial && !keep_red,
+        strip_makernote: false,
+        strip_thumbnail: !options.allow_pixels && !keep_red,
+        strip_xmp_history: options.strip_xmp_history || (!options.allow_paths && !keep_red),
+        strip_paths: !options.allow_paths && !keep_red,
+        strip_develop: false,
+        keep_icc: true,
+        keep_c2pa: true,
+        bake_orientation: false,
+    }
+    meta.filter_xmp_for_export(mut xd, policy)
+
+    let wopts = meta.XmpWriteOptions {
+        include_packet: true,
+        pad_bytes: 0u32,
+        writable: true,
+        compact_attrs: true,
+    }
+    let out = match meta.write_xmp_with(xd, wopts, lim) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(cat_err_meta(e, "write sidecar XMP")),
+    }
+    let cap = if options.max_bytes > MAX_SIDECAR_BYTES { MAX_SIDECAR_BYTES } else { options.max_bytes }
+    if out.len() > cap {
+        return .Err(cat_err(.LimitExceeded, "encoded XMP sidecar exceeds ${cap} bytes"))
+    }
+    .Ok(move out)
+}
+
+/// Parses an `.xmp` sidecar byte slice via `pkg/meta` with bounded size.
+pub fn decode_sidecar_xmp(
+    bytes: [u8],
+    is_raw: bool,
+    max_bytes: u64 = 16_777_216u64,
+) -> Result<meta.ParsedDevelop, CatError> {
+    let cap = if max_bytes > MAX_SIDECAR_BYTES { MAX_SIDECAR_BYTES } else { max_bytes }
+    if bytes.len() > cap {
+        return .Err(cat_err(.LimitExceeded, "XMP sidecar exceeds ${cap} bytes"))
+    }
+    let lim = meta.MetaLimits.default()
+    let xd = match meta.parse_xmp(bytes, lim) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(cat_err_meta(e, "parse sidecar XMP")),
+    }
+    match meta.extract_develop_from_xmp(xd, meta.XmpDevelopReadOptions {
+        is_raw,
+        decode_tables: true,
+        limits: lim,
+    }) {
+        .Ok(pd) => .Ok(move pd),
+        .Err(e) => .Err(cat_err_meta(e, "extract sidecar develop")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe `O_NOFOLLOW` filesystem read & mode-preserving atomic write
+// ---------------------------------------------------------------------------
+
+/// Reads a regular `.xmp` sidecar file with `lstat` + `ReadNonBlockNoFollow`
+/// (`O_NOFOLLOW`) + `fstat` identity verification and strict byte cap.
+pub fn read_sidecar_nofollow(
+    dir_path: str,
+    sidecar_leaf: str,
+    max_bytes: u64 = 16_777_216u64,
+) -> Result<(Vec<u8>, SidecarDiskInfo), CatError> needs { std.sys.Fs } {
+    if path_safe.validate_leaf(sidecar_leaf) is .Err(e) {
+        return .Err(cat_err_path(e, "sidecar leaf"))
+    }
+    if is_rules_json_name(sidecar_leaf) {
+        return .Err(cat_err(.PathRefused, "rules.json is refused"))
+    }
+    let (_, ext) = split_stem_ext(sidecar_leaf)
+    if !std.text.eq_ignore_ascii_case(ext, "xmp") {
+        return .Err(cat_err(.PathRefused, "sidecar read only accepts .xmp files"))
+    }
+    let dst = match (try std.sys.Fs.stat(dir_path)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cat_err_io(e, "stat sidecar dir")),
+    }
+    if dst.kind is .Symlink { return .Err(cat_err(.PathRefused, "sidecar directory is a symlink")) }
+    if !(dst.kind is .Dir) { return .Err(cat_err(.InvalidInput, "sidecar directory is not a directory")) }
+
+    let cap = if max_bytes > MAX_SIDECAR_BYTES { MAX_SIDECAR_BYTES } else { max_bytes }
+    let full = join_dir_leaf(dir_path, sidecar_leaf)
+    let pre = match (try std.sys.Fs.stat(full)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cat_err_io(e, "stat sidecar")),
+    }
+    if pre.kind is .Symlink { return .Err(cat_err(.PathRefused, "sidecar is a symlink")) }
+    if !(pre.kind is .File) { return .Err(cat_err(.InvalidInput, "sidecar is not a regular file")) }
+    if pre.len > cap { return .Err(cat_err(.LimitExceeded, "sidecar exceeds ${cap} bytes")) }
+
+    let fd = match (try std.sys.Fs.open(full, .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(cat_err_io(e, "open sidecar nofollow")),
+    }
+    let post = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(cat_err_io(e, "fstat sidecar")) },
+    }
+    if !(post.kind is .File) || post.len > cap {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.LimitExceeded, "sidecar changed or exceeded limit"))
+    }
+    if pre.file_id() is .Some(a) && post.file_id() is .Some(b) && a != b {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.PathRefused, "sidecar identity changed during open"))
+    }
+    let buf = std.bytes.Bytes.with_capacity(post.len)
+    let off: u64 = 0u64
+    while off < post.len {
+        let rem = post.len - off
+        let take = if rem > 262_144u64 { 262_144u64 } else { rem }
+        match (try std.sys.Fs.read_at(fd, off, take, mut buf)) {
+            .Ok(got) => {
+                if got == 0u64 { break }
+                off += got
+            },
+            .Err(e) => {
+                std.sys.close_quiet(move fd)
+                return .Err(cat_err_io(e, "read sidecar"))
+            },
+        }
+    }
+    std.sys.close_quiet(move fd)
+    let data = std.bytes.Bytes.into_vec(move buf)
+    let hash = sha256_vec(data.view_of())
+    let mode = (post.mode & 0o777u16).to_u32()
+    let info = SidecarDiskInfo {
+        exists: true,
+        name: sidecar_leaf.clone(),
+        mtime_ms: post.modified.ns / 1_000_000i64,
+        size_bytes: data.len(),
+        mode,
+        sha256: .Some(move hash),
+    }
+    .Ok((move data, move info))
+}
+
+/// Atomically writes an `.xmp` sidecar via an exclusive sibling temp file +
+/// rename (`std.sys.AtomicFile`), refusing when `options.enabled == false`,
+/// refusing any non-`.xmp` / original / symlink / hardlink-aliased target, and
+/// preserving the existing `.xmp` file's POSIX permission mode bits (`0o777`).
+pub fn write_sidecar_atomic_nofollow(
+    dir_path: str,
+    original_filename: str,
+    sidecar_leaf: str,
+    bytes: [u8],
+    options: SidecarOptions = SidecarOptions {},
+) -> Result<SidecarDiskInfo, CatError> needs { std.sys.Fs } {
+    if !options.enabled {
+        return .Err(cat_err(.SidecarDisabled, SIDECAR_DEFAULT_COPY))
+    }
+    validate_sidecar_target(original_filename, sidecar_leaf)?
+    let cap = if options.max_bytes > MAX_SIDECAR_BYTES { MAX_SIDECAR_BYTES } else { options.max_bytes }
+    if bytes.len() > cap {
+        return .Err(cat_err(.LimitExceeded, "sidecar write exceeds ${cap} bytes"))
+    }
+    let dst = match (try std.sys.Fs.stat(dir_path)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cat_err_io(e, "stat sidecar dir")),
+    }
+    if dst.kind is .Symlink { return .Err(cat_err(.PathRefused, "sidecar directory is a symlink")) }
+    if !(dst.kind is .Dir) { return .Err(cat_err(.InvalidInput, "sidecar directory is not a directory")) }
+
+    let orig_path = join_dir_leaf(dir_path, original_filename)
+    let orig_stat: Option<std.sys.Stat> = match (try std.sys.Fs.stat(orig_path)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+
+    let target_path = join_dir_leaf(dir_path, sidecar_leaf)
+    let mode: u32 = if options.default_mode != 0u32 { options.default_mode & 0o777u32 } else { 0o644u32 }
+    match (try std.sys.Fs.stat(target_path)) {
+        .Ok(ts) => {
+            if ts.kind is .Symlink {
+                return .Err(cat_err(.PathRefused, "refusing to replace symlink sidecar '${sidecar_leaf}'"))
+            }
+            if !(ts.kind is .File) {
+                return .Err(cat_err(.InvalidInput, "sidecar target is not a regular file"))
+            }
+            if orig_stat is .Some(os) {
+                if os.file_id() is .Some(oid) && ts.file_id() is .Some(tid) && oid == tid {
+                    return .Err(cat_err(.OriginalImmutable, "sidecar target aliases original file"))
+                }
+            }
+            if ts.nlink > 1u64 {
+                return .Err(cat_err(.PathRefused, "refusing to overwrite hardlinked sidecar"))
+            }
+            let existing_mode = (ts.mode & 0o777u16).to_u32()
+            if existing_mode != 0u32 {
+                mode = existing_mode
+            }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                return .Err(cat_err_io(e, "stat sidecar target"))
+            }
+            // For a brand-new sidecar, inherit the original's non-exec rw bits if available.
+            if orig_stat is .Some(os) {
+                let om = (os.mode & 0o666u16).to_u32()
+                if om != 0u32 {
+                    mode = om | 0o600u32
+                }
+            }
+        },
+    }
+
+    // Ensure owner can write the temp file we are about to populate.
+    let create_mode = mode | 0o600u32
+    let staged = match (try std.sys.AtomicFile.create(target_path, create_mode)) {
+        .Ok(af) => move af,
+        .Err(e) => return .Err(cat_err_io(e, "create temp sidecar")),
+    }
+    if (try staged.write_all(bytes)) is .Err(e) {
+        std.sys.AtomicFile.abort(move staged)
+        return .Err(cat_err_io(e, "write temp sidecar"))
+    }
+    let commit_res = if options.sync_durable {
+        try std.sys.AtomicFile.commit_durable(move staged, .Stable)
+    } else {
+        try std.sys.AtomicFile.commit(move staged)
+    }
+    if commit_res is .Err(e) {
+        return .Err(cat_err_io(e, "commit sidecar rename"))
+    }
+
+    let after = match (try std.sys.Fs.stat(target_path)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cat_err_io(e, "stat written sidecar")),
+    }
+    let actual_mode = (after.mode & 0o777u16).to_u32()
+    .Ok(SidecarDiskInfo {
+        exists: true,
+        name: sidecar_leaf.clone(),
+        mtime_ms: after.modified.ns / 1_000_000i64,
+        size_bytes: bytes.len(),
+        mode: if actual_mode != 0u32 { actual_mode } else { create_mode },
+        sha256: .Some(sha256_vec(bytes)),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `Catalog` integration (check / write / import / sync)
+// ---------------------------------------------------------------------------
+
+priv fn list_dir_leaf_names(dir_path: str) -> Result<Vec<str>, CatError> needs { std.sys.Fs } {
+    let dst = match (try std.sys.Fs.stat(dir_path)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cat_err_io(e, "stat dir")),
+    }
+    if dst.kind is .Symlink { return .Err(cat_err(.PathRefused, "directory is a symlink")) }
+    if !(dst.kind is .Dir) { return .Err(cat_err(.InvalidInput, "path is not a directory")) }
+    let ents = match (try std.sys.Fs.list(dir_path)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(cat_err_io(e, "list dir")),
+    }
+    let out: Vec<str> = Vec.with_capacity(ents.len())
+    for i in 0u64..ents.len() {
+        out.push(ents[i].name.clone())
+    }
+    .Ok(move out)
+}
+
+/// Canonical mapping from a catalog photo, its IPTC row, and exportable
+/// keywords to `meta.SidecarMeta` (shared by `catalog.sidecar` and
+/// `meta.sidecar.{export,save}`).
+/// Appends catalog-known filenames in `folder_id` to `siblings` so shared-stem
+/// ownership stays consistent even when a sibling file is offline or a host
+/// cannot list the directory.
+priv fn append_catalog_folder_siblings(mut c: Catalog, folder_id: i64, mut siblings: Vec<str>) needs { std.sys.Fs } {
+    if folder_id <= 0i64 { return }
+    if c.list_files_in_folder(folder_id) is .Ok(files) {
+        for i in 0u64..files.len() {
+            if !files[i].filename.is_empty() {
+                siblings.push(files[i].filename.clone())
+            }
+        }
+    }
+}
+
+/// Builds exportable `Ancestor|...|Leaf` paths for hierarchical keywords in
+/// `kw_recs`, skipping any keyword or ancestor with `include_export == false`.
+priv fn build_export_hierarchical_keywords(mut c: Catalog, kw_recs: [KeywordRecord]) -> Vec<str> needs { std.sys.Fs } {
+    let any_hier = false
+    for i in 0u64..kw_recs.len() {
+        if kw_recs[i].include_export && kw_recs[i].include_parents && kw_recs[i].parent_id is .Some(_) {
+            any_hier = true
+            break
+        }
+    }
+    if !any_hier { return [] }
+    let .Ok(all) = c.list_keywords() else { return [] }
+    let by_id: Map<i64, u64> = Map.with_capacity(all.len())
+    for i in 0u64..all.len() { by_id.insert(all[i].id, i) }
+    let out: Vec<str> = []
+    for i in 0u64..kw_recs.len() {
+        let kw = kw_recs[i]
+        if !kw.include_export || !kw.include_parents || kw.name.is_empty() { continue }
+        let .Some(first_pid) = kw.parent_id else { continue }
+        let chain: Vec<str> = [kw.name.clone()]
+        let seen_ids: Vec<i64> = [kw.id]
+        let cur_opt: Option<i64> = .Some(first_pid)
+        let depth: u32 = 0u32
+        while depth < MAX_HIERARCHY_DEPTH {
+            let .Some(pid) = cur_opt else { break }
+            let cyc = false
+            for si in 0u64..seen_ids.len() { if seen_ids[si] == pid { cyc = true; break } }
+            if cyc { break }
+            seen_ids.push(pid)
+            let .Some(idx) = by_id.lookup(pid) else { break }
+            let anc = all[idx]
+            if anc.include_export && !anc.name.is_empty() {
+                chain.push(anc.name.clone())
+            }
+            if !anc.include_parents { break }
+            cur_opt = anc.parent_id
+            depth += 1u32
+        }
+        if chain.len() < 2u64 { continue }
+        let path = ""
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            if !path.is_empty() { path.push("|") }
+            path.push(chain[k])
+        }
+        let dup = false
+        for oi in 0u64..out.len() { if out[oi] == path { dup = true; break } }
+        if !dup { out.push(move path) }
+    }
+    out
+}
+
+/// Applies sidecar `tiff:Orientation` and `exif:GPS*` (when present) to
+/// `photo_id`, clearing `META_CLR_GPS` when coordinates are imported.
+priv fn apply_sidecar_gps_and_orientation(
+    mut c: Catalog,
+    photo_id: i64,
+    sm: meta.SidecarMeta,
+    now_ms: i64,
+    mut next_clr: u32,
+) -> Result<(), CatError> needs { std.sys.Fs } {
+    if sm.orientation is .Some(o) && o >= 1u8 && o <= 8u8 {
+        c.set_orientation(photo_id, o, now_ms)?
+    }
+    if sm.gps is .Some(g) && (g.latitude is .Some(_) || g.longitude is .Some(_) || g.altitude_m is .Some(_)) {
+        let ex = c.get_exif(photo_id, RedactionPolicy.allow_all())? ?? PhotoExif { photo_id }
+        ex.gps_lat = g.latitude
+        ex.gps_lon = g.longitude
+        ex.gps_alt_m = g.altitude_m
+        ex.gps_dir = g.img_direction
+        c.set_exif(ex)?
+        bt_set_has_gps_flag(mut c, photo_id, true)?
+        next_clr = bt_set_clr_bit(next_clr, META_CLR_GPS, false)
+    }
+    .Ok(())
+}
+
+/// Returns `true` when `dir_path` is the original file's own sibling directory
+/// (used to restrict `preserve_redacted_in_place` to in-place sibling rewrites).
+priv fn is_file_sibling_dir(mut c: Catalog, file: FileRecord, dir_path: str) -> bool needs { std.sys.Fs } {
+    let src_dir = ""
+    if c.get_folder(file.folder_id) is .Ok(.Some(fl)) {
+        if c.get_root(fl.root_id) is .Ok(.Some(rt)) && !rt.legacy_abs_path.is_empty() {
+            src_dir = if fl.rel_path.is_empty() {
+                rt.legacy_abs_path.clone()
+            } else {
+                join_dir_leaf(rt.legacy_abs_path, fl.rel_path)
+            }
+        }
+    }
+    if !src_dir.is_empty() {
+        if normalize_slashes(src_dir) == normalize_slashes(dir_path) { return true }
+        if (try std.sys.Fs.stat(src_dir)) is .Ok(sa) && (try std.sys.Fs.stat(dir_path)) is .Ok(sb) {
+            if sa.file_id() is .Some(ia) && sb.file_id() is .Some(ib) { return ia == ib }
+        }
+        return false
+    }
+    // Root has no stored path (e.g. unit-test memory catalog): treat as sibling
+    // only when the original file itself sits in `dir_path`.
+    let orig = join_dir_leaf(dir_path, file.filename)
+    (try std.sys.Fs.stat(orig)) is .Ok(st) && (st.kind is .File)
+}
+
+priv fn build_photo_sidecar_meta(
+    photo: PhotoRecord,
+    iptc: Option<PhotoIptc>,
+    keywords: [str],
+    include_location: bool = true,
+) -> meta.SidecarMeta {
+    let sm = meta.SidecarMeta {}
+    sm.flag = photo.flag.to_sidecar()
+    sm.has_rating = true
+    sm.doc_meta.rating = if photo.flag is .Reject { -1i8 } else { photo.rating.to_i8() }
+    sm.doc_meta.label = photo.color_label.xmp_label(photo.color_label_text)
+    if photo.orientation >= 1u8 && photo.orientation <= 8u8 {
+        sm.orientation = .Some(photo.orientation)
+    }
+    for i in 0u64..keywords.len() {
+        sm.doc_meta.keywords.push(keywords[i].clone())
+    }
+    if iptc is .Some(ip) {
+        sm.doc_meta.title = ip.title.clone()
+        sm.doc_meta.description = ip.caption.clone()
+        sm.doc_meta.creator = ip.creator.clone()
+        if !ip.creator.is_empty() {
+            sm.creators.push(ip.creator.clone())
+        }
+        sm.doc_meta.copyright = ip.copyright.clone()
+        sm.doc_meta.credit = ip.credit.clone()
+        sm.headline = ip.headline.clone()
+        sm.source = ip.source.clone()
+        sm.authors_position = ip.creator_title.clone()
+        sm.alt_text = ip.alt_text.clone()
+        if include_location {
+            sm.city = ip.city.clone()
+            sm.sublocation = ip.sublocation.clone()
+            sm.state = ip.state.clone()
+            sm.country = ip.country.clone()
+            sm.country_code = ip.country_code.clone()
+        }
+    }
+    sm
+}
+
+priv struct SidecarLoadedState {
+    file: FileRecord
+    photo: PhotoRecord
+    iptc: Option<PhotoIptc>
+    keywords: Vec<str>
+    develop: Option<DevelopRecord>
+    extras: SidecarPhotoExtras
+    digest: str
+}
+
+priv fn load_sidecar_photo_state_full(
+    mut c: Catalog,
+    photo_id: i64,
+) -> Result<SidecarLoadedState, CatError> needs { std.sys.Fs } {
+    let .Some(photo) = c.get_photo(photo_id)? else {
+        return .Err(cat_err(.NotFound, "photo ${photo_id} not found"))
+    }
+    let .Some(file) = c.get_file(photo.file_id)? else {
+        return .Err(cat_err(.NotFound, "file ${photo.file_id} not found"))
+    }
+    let iptc = c.get_iptc(photo.id, RedactionPolicy.allow_all())?
+    let kw_recs = c.list_photo_keywords(photo.id)?
+    let kws: Vec<str> = Vec.with_capacity(kw_recs.len())
+    for i in 0u64..kw_recs.len() {
+        if !kw_recs[i].include_export || kw_recs[i].name.is_empty() { continue }
+        let dup = false
+        for j in 0u64..kws.len() { if kws[j] == kw_recs[i].name { dup = true; break } }
+        if !dup { kws.push(kw_recs[i].name.clone()) }
+    }
+    let hkws = build_export_hierarchical_keywords(mut c, kw_recs.view_of())
+    let cleared = c.get_meta_cleared(photo.id)?
+    let gps_opt: Option<meta.GpsData> = match c.get_exif(photo.id, RedactionPolicy.allow_all())? {
+        .Some(ex) if ex.gps_lat is .Some(_) || ex.gps_lon is .Some(_) || ex.gps_alt_m is .Some(_) => {
+            .Some(meta.GpsData {
+                latitude: ex.gps_lat,
+                longitude: ex.gps_lon,
+                altitude_m: ex.gps_alt_m,
+                img_direction: ex.gps_dir,
+            })
+        },
+        _ => .None,
+    }
+    let extras = SidecarPhotoExtras {
+        cleared,
+        has_keywords: !kw_recs.is_empty(),
+        hierarchical_keywords: move hkws,
+        gps: gps_opt,
+    }
+    let dev = c.get_develop(photo.id)?
+    let digest = compute_catalog_sidecar_digest(photo, iptc, kws.view_of(), extras)
+    .Ok(SidecarLoadedState {
+        file: move file,
+        photo: move photo,
+        iptc: move iptc,
+        keywords: move kws,
+        develop: move dev,
+        extras: move extras,
+        digest: move digest,
+    })
+}
+
+priv fn load_sidecar_photo_state(
+    mut c: Catalog,
+    photo_id: i64,
+) -> Result<(FileRecord, PhotoRecord, Option<PhotoIptc>, Vec<str>, Option<DevelopRecord>, str), CatError> needs { std.sys.Fs } {
+    let st = load_sidecar_photo_state_full(mut c, photo_id)?
+    .Ok((st.file, st.photo, st.iptc, st.keywords, st.develop, st.digest))
+}
+
+priv fn load_sidecar_catalog_state_full(
+    mut c: Catalog,
+    file_id: i64,
+) -> Result<SidecarLoadedState, CatError> needs { std.sys.Fs } {
+    if c.get_file(file_id)? is .None {
+        return .Err(cat_err(.NotFound, "file ${file_id} not found"))
+    }
+    let .Some(photo) = c.find_master_photo_for_file(file_id)? else {
+        return .Err(cat_err(.NotFound, "no master photo for file ${file_id}"))
+    }
+    load_sidecar_photo_state_full(mut c, photo.id)
+}
+
+priv fn load_sidecar_catalog_state(
+    mut c: Catalog,
+    file_id: i64,
+) -> Result<(FileRecord, PhotoRecord, Option<PhotoIptc>, Vec<str>, Option<DevelopRecord>, str), CatError> needs { std.sys.Fs } {
+    let st = load_sidecar_catalog_state_full(mut c, file_id)?
+    .Ok((st.file, st.photo, st.iptc, st.keywords, st.develop, st.digest))
+}
+
+/// Checks whether a root has explicitly opted in to automatic sidecar writes.
+pub fn Catalog.should_write_sidecars(mut c: Catalog, root_id: i64) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let .Some(r) = c.get_root(root_id)? else {
+        return .Err(cat_err(.NotFound, "root ${root_id} not found"))
+    }
+    .Ok(r.write_sidecars || c.sidecars_enabled())
+}
+
+/// Read-only status check for one file's `.xmp` sidecar (never writes to disk).
+pub fn check_file_sidecar(
+    mut c: Catalog,
+    file_id: i64,
+    dir_path: str,
+    max_bytes: u64 = 16_777_216u64,
+) -> Result<SidecarSyncOutcome, CatError> needs { std.sys.Fs } {
+    let (file, _, _, _, _, digest) = load_sidecar_catalog_state(mut c, file_id)?
+    let prev = c.get_sync_state(file_id)?
+    let siblings = list_dir_leaf_names(dir_path)?
+    append_catalog_folder_siblings(mut c, file.folder_id, mut siblings)
+    let sel = select_sidecar_for_file(file.filename, siblings.view_of())
+    let disk = SidecarDiskInfo {}
+    let sc_name = match sel.winner {
+        .Some(w) => {
+            let (_, info) = read_sidecar_nofollow(dir_path, w, max_bytes)?
+            disk = info
+            w
+        },
+        .None => default_sidecar_name_for_siblings(file.filename, siblings.view_of())?,
+    }
+    let st = classify_sidecar_state(prev, digest, disk)
+    let issues = sel.issues
+    if st is .BothChanged {
+        push_import_issue(mut issues, MAX_IMPORT_ISSUES, .Warning, ISSUE_SIDECAR_CONFLICT, sc_name, "both catalog and sidecar changed since last sync")
+    }
+    .Ok(SidecarSyncOutcome {
+        file_id,
+        state: st,
+        sidecar_name: move sc_name,
+        read_bytes: disk.size_bytes,
+        preserved_mode: disk.mode,
+        issues: move issues,
+    })
+}
+
+/// Writes the catalog's master-photo metadata and `DevelopSettings` to its
+/// `.xmp` sidecar. Refuses with `SidecarDisabled` unless `options.enabled == true`.
+pub fn write_file_sidecar(
+    mut c: Catalog,
+    file_id: i64,
+    dir_path: str,
+    options: SidecarOptions = SidecarOptions {},
+) -> Result<SidecarSyncOutcome, CatError> needs { std.sys.Fs } {
+    if !options.enabled {
+        return .Err(cat_err(.SidecarDisabled, SIDECAR_DEFAULT_COPY))
+    }
+    let ls = load_sidecar_catalog_state_full(mut c, file_id)?
+    let file = ls.file
+    let digest = ls.digest
+    let siblings = list_dir_leaf_names(dir_path)?
+    append_catalog_folder_siblings(mut c, file.folder_id, mut siblings)
+    let sel = select_sidecar_for_file(file.filename, siblings.view_of())
+    let existing_bytes: Option<Vec<u8>> = .None
+    let from_disk = false
+    let sc_name = match sel.winner {
+        .Some(w) => {
+            let (raw, _) = read_sidecar_nofollow(dir_path, w, options.max_bytes)?
+            if !raw.is_empty() {
+                existing_bytes = .Some(move raw)
+                from_disk = true
+            }
+            w
+        },
+        .None => {
+            if options.allow_pixels && ls.develop is .Some(dr) && dr.xmp_extras is .Some(ex) {
+                existing_bytes = .Some(ex.clone())
+            }
+            default_sidecar_name_for_siblings(file.filename, siblings.view_of())?
+        },
+    }
+    let eff_opts = options
+    eff_opts.preserve_redacted_in_place = from_disk && is_file_sibling_dir(mut c, file, dir_path)
+    let encoded = encode_photo_sidecar_xmp(
+        file.filename, ls.photo, ls.iptc, ls.keywords.view_of(), ls.develop, existing_bytes, eff_opts, ls.extras,
+    )?
+    let info = write_sidecar_atomic_nofollow(
+        dir_path, file.filename, sc_name, encoded.view_of(), options,
+    )?
+    c.put_sync_state(SyncStateRecord {
+        file_id,
+        sidecar_name: sc_name.clone(),
+        sidecar_mtime_ms: info.mtime_ms,
+        sidecar_sha256: info.sha256.clone(),
+        sidecar_mode: info.mode,
+        catalog_digest: digest,
+        state: .Clean,
+        last_sync_ms: options.now_ms,
+    })?
+    .Ok(SidecarSyncOutcome {
+        file_id,
+        state: .Clean,
+        sidecar_name: move sc_name,
+        wrote_bytes: encoded.len(),
+        preserved_mode: info.mode,
+        issues: sel.issues,
+    })
+}
+
+/// Reads a file's winning `.xmp` sidecar (strictly read-only on disk) and
+/// applies its rating/flag/label/IPTC/keywords/`DevelopSettings` into the
+/// catalog, updating `sync_state` to `Clean`.
+pub fn import_file_sidecar(
+    mut c: Catalog,
+    file_id: i64,
+    dir_path: str,
+    options: SidecarOptions = SidecarOptions {},
+) -> Result<SidecarSyncOutcome, CatError> needs { std.sys.Fs } {
+    let .Some(file) = c.get_file(file_id)? else {
+        return .Err(cat_err(.NotFound, "file ${file_id} not found"))
+    }
+    let .Some(photo) = c.find_master_photo_for_file(file_id)? else {
+        return .Err(cat_err(.NotFound, "no master photo for file ${file_id}"))
+    }
+    let siblings = list_dir_leaf_names(dir_path)?
+    append_catalog_folder_siblings(mut c, file.folder_id, mut siblings)
+    let sel = select_sidecar_for_file(file.filename, siblings.view_of())
+    let .Some(sc_name) = sel.winner else {
+        return .Err(cat_err(.NotFound, "no .xmp sidecar found for '${file.filename}'"))
+    }
+    let (raw, info) = read_sidecar_nofollow(dir_path, sc_name, options.max_bytes)?
+    let pd = decode_sidecar_xmp(raw.view_of(), photo.is_raw, options.max_bytes)?
+
+    let sm = pd.sidecar
+    let cur_clr = c.get_meta_cleared(photo.id)?
+    let next_clr = cur_clr
+    let flag = ReviewFlag.from_sidecar(sm.flag)
+    if sm.has_rating {
+        if sm.doc_meta.rating < 0i8 {
+            c.set_flag(photo.id, .Reject, options.now_ms)?
+        } else {
+            let r = if sm.doc_meta.rating > 5i8 { 5u8 } else { sm.doc_meta.rating.to_u8() }
+            c.set_rating(photo.id, r, options.now_ms)?
+            c.set_flag(photo.id, flag, options.now_ms)?
+        }
+        next_clr = bt_set_clr_bit(next_clr, META_OVR_RATING, true)
+    } else if !(flag is .Unflagged) {
+        c.set_flag(photo.id, flag, options.now_ms)?
+        if flag is .Reject { next_clr = bt_set_clr_bit(next_clr, META_OVR_RATING, true) }
+    }
+    if !sm.doc_meta.label.is_empty() {
+        let (cl, ct) = ColorLabel.parse_text(sm.doc_meta.label)
+        c.set_color_label(photo.id, cl, ct, options.now_ms)?
+        next_clr = bt_set_clr_bit(next_clr, META_OVR_LABEL, true)
+    }
+    let ip = c.get_iptc(photo.id, RedactionPolicy.allow_all())? ?? PhotoIptc { photo_id: photo.id }
+    if !sm.doc_meta.title.is_empty() { ip.title = sm.doc_meta.title.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_TITLE, false) }
+    if !sm.doc_meta.description.is_empty() { ip.caption = sm.doc_meta.description.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_CAPTION, false) }
+    if !sm.doc_meta.creator.is_empty() { ip.creator = sm.doc_meta.creator.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_CREATOR, false) }
+    if !sm.doc_meta.copyright.is_empty() { ip.copyright = sm.doc_meta.copyright.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_COPYRIGHT, false) }
+    if !sm.doc_meta.credit.is_empty() { ip.credit = sm.doc_meta.credit.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_CREDIT, false) }
+    if !sm.headline.is_empty() { ip.headline = sm.headline.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_HEADLINE, false) }
+    if !sm.source.is_empty() { ip.source = sm.source.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_SOURCE, false) }
+    if !sm.authors_position.is_empty() { ip.creator_title = sm.authors_position.clone() }
+    if !sm.city.is_empty() { ip.city = sm.city.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_CITY, false) }
+    if !sm.sublocation.is_empty() { ip.sublocation = sm.sublocation.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_SUBLOCATION, false) }
+    if !sm.state.is_empty() { ip.state = sm.state.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_STATE, false) }
+    if !sm.country.is_empty() { ip.country = sm.country.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_COUNTRY, false) }
+    if !sm.country_code.is_empty() { ip.country_code = sm.country_code.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_COUNTRY_CODE, false) }
+    if !sm.alt_text.is_empty() { ip.alt_text = sm.alt_text.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_ALT_TEXT, false) }
+    c.set_iptc(ip, false)?
+
+    apply_sidecar_gps_and_orientation(mut c, photo.id, sm, options.now_ms, mut next_clr)?
+
+    let added_kw = false
+    for i in 0u64..sm.doc_meta.keywords.len() {
+        let kn = meta.ascii_trim(sm.doc_meta.keywords[i])
+        if kn.is_empty() { continue }
+        let kid = match c.find_keyword_by_name(kn, .None)? {
+            .Some(k) => k.id,
+            .None => c.add_keyword(kn)?,
+        }
+        c.assign_keyword(photo.id, kid, false)?
+        added_kw = true
+    }
+    for i in 0u64..sm.hierarchical_keywords.len() {
+        if svc_ensure_keyword(mut c, sm.hierarchical_keywords[i], .None, KeywordOptions {}, true) is .Ok(.Some(kid)) {
+            c.assign_keyword(photo.id, kid, false)?
+            added_kw = true
+        }
+    }
+    if added_kw { next_clr = bt_set_clr_bit(next_clr, META_CLR_KEYWORDS, false) }
+    if next_clr != cur_clr { c.set_meta_cleared(photo.id, next_clr)? }
+    if pd.has_settings || !pd.delta.is_empty() {
+        let pv: i64 = match pd.process_ver {
+            .V1 => 1i64, .V2 => 2i64, .V3 => 3i64, .V4 => 4i64, .V5 => 5i64, .V6 => 6i64,
+        }
+        let _ = c.set_develop(photo.id, pd.settings, .Some(raw.clone()), "Import XMP sidecar", options.now_ms, true, pv)?
+    }
+    fts_rebuild_photo(mut c.db, photo.id)?
+
+    let (_, _, _, _, _, new_digest) = load_sidecar_catalog_state(mut c, file_id)?
+    c.put_sync_state(SyncStateRecord {
+        file_id,
+        sidecar_name: sc_name.clone(),
+        sidecar_mtime_ms: info.mtime_ms,
+        sidecar_sha256: info.sha256.clone(),
+        sidecar_mode: info.mode,
+        catalog_digest: new_digest,
+        state: .Clean,
+        last_sync_ms: options.now_ms,
+    })?
+
+    let issues = sel.issues
+    for i in 0u64..pd.issues.len() {
+        let ii = pd.issues[i].to_import_issue()
+        push_import_issue(mut issues, MAX_IMPORT_ISSUES, ii.severity, ii.code, sc_name, if ii.args.is_empty() { "" } else { ii.args[0u64] })
+    }
+    .Ok(SidecarSyncOutcome {
+        file_id,
+        state: .Clean,
+        sidecar_name: move sc_name,
+        read_bytes: raw.len(),
+        preserved_mode: info.mode,
+        issues: move issues,
+    })
+}
+
+/// Performs a 3-way sync for one file's `.xmp` sidecar.
+/// - Refuses writes when `options.enabled == false` (returns `SidecarDisabled`
+///   whenever a write would be performed).
+/// - On `BothChanged`, obeys `resolution` (`Skip` records the conflict and
+///   leaves both sides untouched).
+pub fn sync_file_sidecar(
+    mut c: Catalog,
+    file_id: i64,
+    dir_path: str,
+    options: SidecarOptions = SidecarOptions {},
+    resolution: SidecarResolution = .Skip,
+) -> Result<SidecarSyncOutcome, CatError> needs { std.sys.Fs } {
+    if !options.enabled {
+        return .Err(cat_err(.SidecarDisabled, SIDECAR_DEFAULT_COPY))
+    }
+    let chk = check_file_sidecar(mut c, file_id, dir_path, options.max_bytes)?
+    match chk.state {
+        .Clean => .Ok(chk),
+        .CatalogNewer => write_file_sidecar(mut c, file_id, dir_path, options),
+        .SidecarNewer => import_file_sidecar(mut c, file_id, dir_path, options),
+        .BothChanged => {
+            match resolution {
+                .KeepCatalog => write_file_sidecar(mut c, file_id, dir_path, options),
+                .UseSidecar => import_file_sidecar(mut c, file_id, dir_path, options),
+                .Skip => {
+                    let prev = c.get_sync_state(file_id)? ?? SyncStateRecord { file_id }
+                    prev.sidecar_name = chk.sidecar_name.clone()
+                    prev.state = .BothChanged
+                    c.put_sync_state(prev)?
+                    .Ok(chk)
+                },
+            }
+        },
+        .Error => .Ok(chk),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "catalog.sidecar: off-by-default, name.xmp > name.EXT.xmp, 3-way conflict, strip_xmp_history, original immutability" {
+    // Pairing precedence: name.xmp > name.EXT.xmp + .acr skipped.
+    let sel = select_sidecar_for_file("IMG_0001.CR3", [
+        "IMG_0001.CR3", "IMG_0001.CR3.xmp", "IMG_0001.xmp", "IMG_0001.acr", "OTHER.xmp",
+    ])
+    assert sel.winner == .Some("IMG_0001.xmp")
+    assert sel.duplicates == ["IMG_0001.CR3.xmp"]
+    assert has_issue(sel.issues.view_of(), ISSUE_SIDECAR_DUPLICATE)
+    assert has_issue(sel.issues.view_of(), ISSUE_SIDECAR_ACR_SKIPPED)
+
+    let sel2 = select_sidecar_for_file("IMG_0002.CR3", ["IMG_0002.CR3.xmp"])
+    assert sel2.winner == .Some("IMG_0002.CR3.xmp")
+    assert sel2.duplicates.is_empty()
+
+    // R2A-M3: shared-stem ownership gives `name.xmp` to the sole RAW; others use `name.EXT.xmp`.
+    let shared = ["IMG.dng", "IMG.jpg", "IMG.xmp", "IMG.acr"]
+    assert sidecar_owns_primary_stem("IMG.dng", shared)
+    assert !sidecar_owns_primary_stem("IMG.jpg", shared)
+    assert select_sidecar_for_file("IMG.dng", shared).winner == .Some("IMG.xmp")
+    let jpg_sel = select_sidecar_for_file("IMG.jpg", shared)
+    assert jpg_sel.winner is .None && jpg_sel.duplicates.is_empty() && jpg_sel.issues.is_empty()
+    assert default_sidecar_name_for_siblings("IMG.dng", shared) == .Ok("IMG.xmp")
+    assert default_sidecar_name_for_siblings("IMG.jpg", shared) == .Ok("IMG.jpg.xmp")
+    assert select_sidecar_for_file("IMG.jpg", ["IMG.dng", "IMG.jpg", "IMG.xmp", "IMG.jpg.xmp"]).winner == .Some("IMG.jpg.xmp")
+    assert !sidecar_owns_primary_stem("IMG.jpg", ["IMG.jpg", "IMG.png"])
+    assert !sidecar_owns_primary_stem("IMG.png", ["IMG.jpg", "IMG.png"])
+    assert !sidecar_owns_primary_stem("IMG.nef", ["IMG.nef", "IMG.dng"])
+    assert default_sidecar_name_for_siblings("IMG.jpg", ["IMG.jpg", "IMG.png"]) == .Ok("IMG.jpg.xmp")
+    // Untracked existing sidecar on disk (no baseline, even with mtime 0) is a conflict.
+    let no_base = SyncStateRecord { file_id: 1i64, state: .CatalogNewer }
+    assert classify_sidecar_state(.Some(no_base), "d1", SidecarDiskInfo { exists: true, mtime_ms: 0i64, sha256: .Some(sha256_vec(b"x")) }) is .BothChanged
+
+    // Original immutability validation.
+    assert validate_sidecar_target("IMG_0001.CR3", "IMG_0001.CR3") is .Err(e1) && e1.kind is .OriginalImmutable
+    assert validate_sidecar_target("IMG_0001.CR3", "IMG_0001.JPG") is .Err(e2) && e2.kind is .OriginalImmutable
+    assert validate_sidecar_target("IMG_0001.CR3", "IMG_0001.DNG") is .Err(e3) && e3.kind is .OriginalImmutable
+    assert validate_sidecar_target("IMG_0001.CR3", "rules.json") is .Err(e4) && e4.kind is .PathRefused
+    assert validate_sidecar_target("IMG_0001.CR3", "../IMG_0001.xmp") is .Err(e5) && e5.kind is .PathRefused
+    assert validate_sidecar_target("IMG_0001.CR3", "OTHER.xmp") is .Err(e6) && e6.kind is .PathRefused
+    assert validate_sidecar_target("IMG_0001.CR3", "IMG_0001.xmp") is .Ok(_)
+    assert validate_sidecar_target("IMG_0001.CR3", "IMG_0001.CR3.xmp") is .Ok(_)
+
+    // Default options strictly off + strip_xmp_history = true.
+    let def = SidecarOptions.default()
+    assert !def.enabled
+    assert def.strip_xmp_history
+
+    // 3-way classification.
+    let h_a = sha256_vec(b"a")
+    let h_b = sha256_vec(b"b")
+    let base = SyncStateRecord { file_id: 1i64, sidecar_mtime_ms: 100i64, sidecar_sha256: .Some(h_a.clone()), catalog_digest: "d1" }
+    assert classify_sidecar_state(.Some(base.clone()), "d1", SidecarDiskInfo { exists: true, mtime_ms: 999i64, sha256: .Some(h_a.clone()) }) is .Clean
+    assert classify_sidecar_state(.Some(base.clone()), "d2", SidecarDiskInfo { exists: true, mtime_ms: 100i64, sha256: .Some(h_a.clone()) }) is .CatalogNewer
+    assert classify_sidecar_state(.Some(base.clone()), "d1", SidecarDiskInfo { exists: true, mtime_ms: 200i64, sha256: .Some(h_b.clone()) }) is .SidecarNewer
+    assert classify_sidecar_state(.Some(base), "d2", SidecarDiskInfo { exists: true, mtime_ms: 200i64, sha256: .Some(h_b) }) is .BothChanged
+
+    // Real SystemFs test: off-by-default, mode preservation, symlink refusal,
+    // unknown XMP preservation, strip_xmp_history, and original immutability.
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs } {
+        let (pid, seed) = std.sys.Fs.temp_seed("cat_sc")
+        let dir = if std.os.macos() { "/private/tmp/bleed_cat_sc_${pid}_${seed}" } else { "/tmp/bleed_cat_sc_${pid}_${seed}" }
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ok = match (try std.sys.Fs.remove_tree(dir)) { .Ok(_) => true, .Err(_) => false } }
+
+        let orig_bytes = copy_bytes(b"RAW-SENSOR-BYTES-MUST-NEVER-CHANGE")
+        let orig_path = "${dir}/IMG_0001.CR3"
+        std.sys.Fs.write(orig_path, orig_bytes)?
+
+        // Seed an existing sidecar with mode 0600, custom unknown namespace, and xmpMM:PreservedFileName.
+        let seed_doc = meta.XmpDoc.new()
+        seed_doc.set_text("https://example.org/custom/1.0/", "custom", "Note", "keep-me")
+        seed_doc.set_text(meta.NS_XMP_MM, "xmpMM", "PreservedFileName", "secret_orig.cr3")
+        let .Ok(seed_xmp_vec) = meta.write_xmp(seed_doc) else { assert false; return }
+        let seed_xmp = seed_xmp_vec.view_of()
+        let sc_path = "${dir}/IMG_0001.xmp"
+        {
+            let af = std.sys.AtomicFile.create(sc_path, 0o600u32)?
+            if (try af.write_all(seed_xmp)) is .Err(_) {
+                std.sys.AtomicFile.abort(move af)
+                assert false
+                return
+            }
+            std.sys.AtomicFile.commit(move af)?
+        }
+
+        let .Ok(c) = Catalog.open_memory(cat_test_sip()) else { assert false; return }
+        defer Catalog.close(move c)
+        let .Ok(rid) = c.add_root(RootRecord { name: "R" }) else { assert false; return }
+        let .Ok((fid_dir, _)) = c.ensure_folder_path(rid, "") else { assert false; return }
+        let .Ok(fid) = c.add_file(FileRecord { folder_id: fid_dir, filename: "IMG_0001.CR3" }) else { assert false; return }
+        let .Ok(ph) = c.add_photo(PhotoRecord { file_id: fid, rating: 4u8, flag: .Keep, color_label: .Green }) else { assert false; return }
+        let ds = doc.DevelopSettings.for_raw()
+        ds.exposure = 0.75f32
+        let .Ok(_) = c.set_develop(ph, ds, .None, "Exp", 100i64, false) else { assert false; return }
+
+        // OFF by default!
+        assert write_file_sidecar(mut c, fid, dir) is .Err(sd) && sd.kind is .SidecarDisabled
+        assert sync_file_sidecar(mut c, fid, dir) is .Err(sd2) && sd2.kind is .SidecarDisabled
+        assert std.sys.Fs.read(sc_path)?.view_of().eq(seed_xmp)
+
+        // Direct write attempting to target original RAW is refused even when enabled!
+        let on = SidecarOptions { enabled: true, now_ms: 200i64 }
+        assert write_sidecar_atomic_nofollow(dir, "IMG_0001.CR3", "IMG_0001.CR3", b"bad", on) is .Err(oi) && oi.kind is .OriginalImmutable
+
+        // Explicit opt-in writes atomically, preserves mode 0600 & unknown prop, strips xmpMM history.
+        let .Ok(wo) = write_file_sidecar(mut c, fid, dir, on) else { assert false; return }
+        assert wo.state is .Clean && wo.sidecar_name == "IMG_0001.xmp" && wo.wrote_bytes > 0u64
+        let after_st = std.sys.Fs.stat(sc_path)?
+        assert (after_st.mode & 0o777u16) == 0o600u16
+        let written = std.text.from_utf8_lossy(std.sys.Fs.read(sc_path)?.view_of())
+        assert written.contains("keep-me")
+        assert !written.contains("secret_orig.cr3")
+        assert !written.contains("PreservedFileName")
+
+        // Check is now Clean.
+        let .Ok(ck0) = check_file_sidecar(mut c, fid, dir) else { assert false; return }
+        assert ck0.state is .Clean
+
+        // Mutate catalog -> CatalogNewer; also mutate sidecar -> BothChanged; Skip leaves both!
+        assert c.set_rating(ph, 5u8, 300i64) is .Ok(_)
+        let .Ok(ck1) = check_file_sidecar(mut c, fid, dir) else { assert false; return }
+        assert ck1.state is .CatalogNewer
+
+        let ext_doc = meta.XmpDoc.new()
+        ext_doc.set_text(meta.NS_XMP, "xmp", "Rating", "-1")
+        let .Ok(ext_xmp_vec) = meta.write_xmp(ext_doc) else { assert false; return }
+        let ext_xmp = ext_xmp_vec.view_of()
+        std.sys.Fs.write(sc_path, copy_bytes(ext_xmp))?
+        let .Ok(ck2) = sync_file_sidecar(mut c, fid, dir, on, .Skip) else { assert false; return }
+        assert ck2.state is .BothChanged
+        assert c.get_photo(ph) is .Ok(.Some(still5)) && still5.rating == 5u8
+
+        // Resolve using sidecar: xmp:Rating = -1 -> ReviewFlag.Reject!
+        let .Ok(res_sc) = sync_file_sidecar(mut c, fid, dir, on, .UseSidecar) else { assert false; return }
+        assert res_sc.state is .Clean
+        assert c.get_photo(ph) is .Ok(.Some(rej)) && rej.flag is .Reject
+
+        // Symlink sidecar is refused on both read and write.
+        let sym_path = "${dir}/IMG_0001.CR3.xmp"
+        if (try std.sys.Fs.symlink(orig_path, sym_path)) is .Ok(_) {
+            assert read_sidecar_nofollow(dir, "IMG_0001.CR3.xmp") is .Err(sr) && sr.kind is .PathRefused
+            assert write_sidecar_atomic_nofollow(dir, "IMG_0001.CR3", "IMG_0001.CR3.xmp", b"x", on) is .Err(sw) && sw.kind is .PathRefused
+        }
+
+        // R2A-C2: in-place sibling rewrite with redacted caller keeps existing
+        // GPS/location/serial untouched and neither writes nor clears them;
+        // writing to a different directory still strips them.
+        let red_seed = meta.XmpDoc.new()
+        red_seed.set_text(meta.NS_EXIF, "exif", "GPSLatitude", "37,30.0N")
+        red_seed.set_text(meta.NS_EXIF, "exif", "GPSLongitude", "122,15.0W")
+        red_seed.set_text(meta.NS_PS, meta.PREFIX_PS, "City", "Zurich")
+        red_seed.set_text(meta.NS_IPTC_CORE, "Iptc4xmpCore", "Location", "OldTown")
+        red_seed.set_text(meta.NS_AUX, "aux", "SerialNumber", "SN-KEEP")
+        red_seed.set_text(meta.NS_TIFF, "tiff", "Orientation", "6")
+        let .Ok(rs_vec) = meta.write_xmp(red_seed) else { assert false; return }
+        std.sys.Fs.write(sc_path, rs_vec.clone())?
+        assert import_file_sidecar(mut c, fid, dir, on) is .Ok(_)
+        assert c.get_photo(ph) is .Ok(.Some(p_ori)) && p_ori.orientation == 6u8
+        assert c.get_exif(ph, RedactionPolicy.allow_all()) is .Ok(.Some(ex_g)) && ex_g.gps_lat is .Some(la) && std.f64.abs(la - 37.5) < 1.0e-4
+        // Even if catalog city changed to Berlin, a redacted caller must not overwrite Zurich or erase GPS/serial.
+        assert c.set_iptc(PhotoIptc { photo_id: ph, title: "NewT", city: "Berlin" }, false) is .Ok(_)
+        let red_opts = SidecarOptions { enabled: true, allow_gps: false, allow_serial: false, now_ms: 400i64 }
+        assert write_file_sidecar(mut c, fid, dir, red_opts) is .Ok(_)
+        let rw_txt = std.text.from_utf8_lossy(std.sys.Fs.read(sc_path)?.view_of())
+        assert rw_txt.contains("NewT") && rw_txt.contains("37,30.0N") && rw_txt.contains("Zurich") && !rw_txt.contains("Berlin") && rw_txt.contains("OldTown") && rw_txt.contains("SN-KEEP")
+        let other_dir = "${dir}/other"
+        std.sys.Fs.make_dir_all(other_dir)?
+        std.sys.Fs.write("${other_dir}/IMG_0001.xmp", rs_vec)?
+        assert write_file_sidecar(mut c, fid, other_dir, red_opts) is .Ok(_)
+        let ot_txt = std.text.from_utf8_lossy(std.sys.Fs.read("${other_dir}/IMG_0001.xmp")?.view_of())
+        assert ot_txt.contains("NewT") && !ot_txt.contains("37,30.0N") && !ot_txt.contains("Zurich") && !ot_txt.contains("Berlin") && !ot_txt.contains("OldTown") && !ot_txt.contains("SN-KEEP")
+
+        // R2A-M2: allowed caller clears title/city/label/GPS and updates orientation on rewrite.
+        assert c.set_iptc(PhotoIptc { photo_id: ph }, false) is .Ok(_)
+        assert c.set_color_label(ph, .None, "", 500i64) is .Ok(_)
+        assert c.set_orientation(ph, 8u8, 500i64) is .Ok(_)
+        assert c.set_exif(PhotoExif { photo_id: ph }) is .Ok(_)
+        assert c.set_meta_cleared(ph, META_CLR_TITLE | META_CLR_CITY | META_CLR_GPS) is .Ok(_)
+        assert write_file_sidecar(mut c, fid, dir, SidecarOptions { enabled: true, now_ms: 500i64 }) is .Ok(_)
+        let cl_txt = std.text.from_utf8_lossy(std.sys.Fs.read(sc_path)?.view_of())
+        assert !cl_txt.contains("NewT") && !cl_txt.contains("Zurich") && !cl_txt.contains("GPSLatitude") && !cl_txt.contains("xmp:Label") && cl_txt.contains("Orientation=\"8\"") && cl_txt.contains("SN-KEEP")
+
+        // SEC6-M3 + SEC6R2-3: stored xmp_extras with thumbnails/vendor blobs and path properties.
+        let px_seed = meta.XmpDoc.new()
+        px_seed.set_text(meta.NS_XMP, "xmp", "Thumbnails", "THUMB_B64_SECRET")
+        px_seed.set_text("http://example.invalid/v/", "v", "PreviewBlob", "VENDOR_PX_SECRET")
+        px_seed.set_text(meta.NS_PS, meta.PREFIX_PS, "DocumentAncestors", "ANC_PATH_SECRET")
+        px_seed.set_text(meta.NS_ST_REF, "stRef", "filePath", "/home/client/Embargoed/ref.tif")
+        px_seed.set_text(meta.NS_CRS, "crs", "LensProfileFilename", "/home/client/Embargoed/lens.lcp")
+        let .Ok(px_vec) = meta.write_xmp(px_seed) else { assert false; return }
+        let ds_px = doc.DevelopSettings.for_raw()
+        ds_px.lens_profile_id = "/home/client/Embargoed/lens.lcp"
+        assert c.set_develop(ph, ds_px, .Some(px_vec.clone()), "seed", 600i64) is .Ok(_)
+        // Synthesized to alternate dir without allow_pixels drops all opaque extras.
+        let nopx_dir = "${dir}/nopx"
+        std.sys.Fs.make_dir_all(nopx_dir)?
+        assert write_file_sidecar(mut c, fid, nopx_dir, SidecarOptions { enabled: true, allow_pixels: false, now_ms: 601i64 }) is .Ok(_)
+        let np_sc = std.text.from_utf8_lossy(std.sys.Fs.read("${nopx_dir}/IMG_0001.xmp")?.view_of())
+        assert !np_sc.contains("THUMB_B64_SECRET") && !np_sc.contains("VENDOR_PX_SECRET") && !np_sc.contains("Embargoed") && np_sc.contains("lens.lcp")
+        // Synthesized to alternate dir with allow_pixels=true, allow_paths=false drops path props but keeps non-path extras.
+        let nopath_dir = "${dir}/nopath"
+        std.sys.Fs.make_dir_all(nopath_dir)?
+        assert write_file_sidecar(mut c, fid, nopath_dir, SidecarOptions { enabled: true, allow_paths: false, allow_pixels: true, now_ms: 602i64 }) is .Ok(_)
+        let npt_sc = std.text.from_utf8_lossy(std.sys.Fs.read("${nopath_dir}/IMG_0001.xmp")?.view_of())
+        assert npt_sc.contains("VENDOR_PX_SECRET") && !npt_sc.contains("ANC_PATH_SECRET") && !npt_sc.contains("Embargoed") && npt_sc.contains("lens.lcp")
+        // In-place rewrite of an existing sibling keeps what is already on disk even with !allow_pixels.
+        std.sys.Fs.write(sc_path, px_vec)?
+        assert write_file_sidecar(mut c, fid, dir, SidecarOptions { enabled: true, allow_paths: false, allow_pixels: false, now_ms: 603i64 }) is .Ok(_)
+        let ip_sc = std.text.from_utf8_lossy(std.sys.Fs.read(sc_path)?.view_of())
+        assert ip_sc.contains("THUMB_B64_SECRET") && ip_sc.contains("VENDOR_PX_SECRET") && ip_sc.contains("ANC_PATH_SECRET")
+
+        // Original RAW file is byte-for-byte untouched!
+        assert std.sys.Fs.read(orig_path)?.view_of().eq(orig_bytes.view_of())
+    }
+}

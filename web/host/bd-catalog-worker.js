@@ -173,11 +173,21 @@ export const SAH_STATE_LIVE = 1;
 export const SAH_FLAG_SCRATCH = 1;
 
 export const DEFAULT_POOL_DIR = Object.freeze(["blood-design", "v1", "catalog", "pool"]);
-export const DEFAULT_INITIAL_SLOTS = 12;
-export const DEFAULT_MIN_FREE_SLOTS = 6;
+export const DEFAULT_INITIAL_SLOTS = 24;
+export const DEFAULT_MIN_FREE_SLOTS = 12;
+export const DEFAULT_MAX_FREE_SLOTS = 32;
 export const DEFAULT_RESERVED_CORE_SLOTS = 2;
 export const DEFAULT_RESERVED_SCRATCH_SLOTS = 3;
-export const DEFAULT_MAX_SLOTS = 64;
+export const DEFAULT_MAX_SLOTS = 1024;
+export const DEFAULT_MAX_MEM_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_MAX_MEM_FILES = 2048;
+const MEM_CHUNK_BYTES = 256 * 1024;
+const SAH_BATCH_CONCURRENCY = 16;
+const CORE_DB_RE = /^\/cat\/[^/]+\.db$/;
+const CATALOG_FAMILY_RE = /^(\/cat\/[^/]+\.db)(?:$|-(?:wal|journal|shm)$|\.(?:thumbs|proxies|masks|presets)\/)/;
+const CATALOG_DIR_RE = /^(\/cat\/[^/]+\.db)\.(?:thumbs|proxies|masks|presets)(?:$|\/)/;
+const RO_FD_BASE = 1_000_000;
+const RO_PATH_RE = /^\/cat\/ro\/([1-9]\d{0,9})(?:\.(?:lrcat|bleedcat|db|sqlite|xmp))?$/i;
 export const DEFAULT_STEP_BUDGET_MS = 40;
 export const DEFAULT_HEARTBEAT_MS = 500;
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
@@ -340,13 +350,14 @@ function mapFileError(err) {
 export function mapTaggedErrStatus(payload) {
   if (!(payload instanceof Uint8Array) || payload.byteLength === 0) return WORKER_STATUS.ERR;
   const head = td.decode(payload.subarray(0, Math.min(24, payload.byteLength)));
-  if (head.startsWith("FULL:")) return WORKER_STATUS.QUOTA;
+  if (head.startsWith("FULL:") || head.startsWith("QUOTA:")) return WORKER_STATUS.QUOTA;
   if (head.startsWith("BAD_ARG:")) return WORKER_STATUS.BAD_ARG;
   if (head.startsWith("CLOSED:")) return WORKER_STATUS.CLOSED;
   if (head.startsWith("NOT_FOUND:")) return WORKER_STATUS.NOT_FOUND;
-  if (head.startsWith("IO:")) return WORKER_STATUS.IO;
+  if (head.startsWith("IO:") || head.startsWith("POISONED:")) return WORKER_STATUS.IO;
   if (head.startsWith("TOO_LARGE:")) return WORKER_STATUS.TOO_LARGE;
   if (head.startsWith("OOM:")) return WORKER_STATUS.OOM;
+  if (head.startsWith("CANCELLED:")) return WORKER_STATUS.CANCELLED;
   return WORKER_STATUS.ERR;
 }
 
@@ -457,7 +468,22 @@ function isScratchPath(normPath) {
 }
 
 function isCorePath(normPath) {
-  return normPath === "/cat/catalog.db" || normPath.endsWith("-wal") || normPath.endsWith("-journal");
+  return CORE_DB_RE.test(normPath) || normPath.endsWith("-wal") || normPath.endsWith("-journal");
+}
+
+function persistPriority(normPath) {
+  if (isCorePath(normPath)) return 0;
+  // Persist packfile indexes and proxy manifests after their payload files so a
+  // failed flush never leaves an index referencing an unpersisted shard.
+  if (normPath.endsWith("/index.bcti") || normPath.endsWith("/manifest.bdpm")) return 2;
+  return 1;
+}
+
+function nextChunkCap(curCap, needEnd) {
+  if (needEnd >= MEM_CHUNK_BYTES) return MEM_CHUNK_BYTES;
+  let cap = curCap > 0 ? curCap : 1024;
+  while (cap < needEnd && cap < MEM_CHUNK_BYTES) cap <<= 1;
+  return cap > MEM_CHUNK_BYTES ? MEM_CHUNK_BYTES : cap;
 }
 
 function openHowInfo(how) {
@@ -604,9 +630,12 @@ export function createUnavailableCatFsImports() {
 export function createSahPool(opts = {}) {
   const initialSlots = Math.max(2, Math.trunc(Number(opts.initialSlots ?? DEFAULT_INITIAL_SLOTS)));
   const minFreeSlots = Math.max(1, Math.trunc(Number(opts.minFreeSlots ?? DEFAULT_MIN_FREE_SLOTS)));
+  const maxFreeSlots = Math.max(minFreeSlots, Math.trunc(Number(opts.maxFreeSlots ?? DEFAULT_MAX_FREE_SLOTS)));
   const reservedCoreSlots = Math.max(0, Math.trunc(Number(opts.reservedCoreSlots ?? DEFAULT_RESERVED_CORE_SLOTS)));
   const reservedScratchSlots = Math.max(0, Math.trunc(Number(opts.reservedScratchSlots ?? DEFAULT_RESERVED_SCRATCH_SLOTS)));
   const maxSlots = Math.max(initialSlots, Math.trunc(Number(opts.maxSlots ?? DEFAULT_MAX_SLOTS)));
+  const maxMemBytes = Math.max(0, Math.trunc(Number(opts.maxMemBytes ?? DEFAULT_MAX_MEM_BYTES)));
+  const maxMemFiles = Math.max(0, Math.trunc(Number(opts.maxMemFiles ?? DEFAULT_MAX_MEM_FILES)));
   const openRetries = Math.max(0, Math.trunc(Number(opts.openRetries ?? 6)));
   const openRetryDelayMs = Math.max(1, Math.trunc(Number(opts.openRetryDelayMs ?? 20)));
   const nowNs = typeof opts.nowNs === "function"
@@ -623,12 +652,19 @@ export function createSahPool(opts = {}) {
   let initialized = false;
   let closed = false;
   let needsReplenish = false;
-  let replenishing = null;
+  let replenishBlocked = false;
+  let persistBlocked = false;
+  let pendingDirtySeq = 0;
+  let inFlightAdds = 0;
+  let memBytes = 0;
+  let poolOp = null;
 
-  const slots = []; // all slot objects
+  const slots = []; // all SAH-backed slot objects
   const usedIndices = new Set();
-  const freeSlots = []; // state === FREE && refcount === 0 && !unlinked
-  const pathToSlot = new Map(); // normPath -> slot
+  const freeSlots = []; // SAH-backed slots with state === FREE && refcount === 0 && !unlinked
+  const memSlots = new Set(); // memory-backed slots (scratch + pending overflow + unlinked-open)
+  const pendingPersist = new Set(); // live non-scratch memory-backed slots awaiting SAH promotion
+  const pathToSlot = new Map(); // normPath -> slot (SAH or memory-backed)
   const dirs = new Map(); // normPath -> synthetic dir inode (high bit set so never collides)
   const fds = new Map(); // fd -> { fd, slot, how, info, isDir, path }
   const wholeLocks = new Map(); // fd -> { inode, mode }
@@ -644,7 +680,23 @@ export function createSahPool(opts = {}) {
     tmpFilesCreated: 0,
     purgedStaleTmp: 0,
     corruptSlotsReset: 0,
+    memOverflowCreated: 0,
+    promotedSlots: 0,
+    spilledSlots: 0,
+    trimmedSlots: 0,
+    prunedSlots: 0,
+    persistErrors: 0,
+    peakMemBytes: 0,
   };
+
+  function runSerialized(fn) {
+    const prev = poolOp || Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tracked = next.then(() => {}, () => {});
+    poolOp = tracked;
+    tracked.then(() => { if (poolOp === tracked) poolOp = null; });
+    return next;
+  }
 
   function ensureDir(normPath) {
     if (!dirs.has(normPath)) {
@@ -700,6 +752,7 @@ export function createSahPool(opts = {}) {
     }
     slot.state = SAH_STATE_FREE;
     slot.flags = 0;
+    slot.scratch = false;
     slot.inode = 0n;
     slot.path = "";
     slot.unlinked = false;
@@ -730,43 +783,293 @@ export function createSahPool(opts = {}) {
   }
 
   function updateReplenishFlag() {
-    needsReplenish = freeSlots.length < minFreeSlots && slots.length < maxSlots;
+    needsReplenish = !replenishBlocked && freeSlots.length < minFreeSlots && (slots.length + inFlightAdds) < maxSlots;
   }
 
   function slotLogicalLen(slot) {
+    if (slot.mem) return slot.mem.len;
     const sz = Number(slot.sah.getSize());
     return sz > SAH_HEADER_BYTES ? sz - SAH_HEADER_BYTES : 0;
+  }
+
+  function releaseMemSlot(slot) {
+    if (slot.mem) {
+      memBytes = Math.max(0, memBytes - slot.mem.allocBytes);
+      slot.mem.chunks.length = 0;
+      slot.mem.allocBytes = 0;
+      slot.mem.len = 0;
+      slot.mem = null;
+    }
+    memSlots.delete(slot);
+    pendingPersist.delete(slot);
+    slot.state = SAH_STATE_FREE;
+    slot.flags = 0;
+    slot.scratch = false;
+    slot.inode = 0n;
+    slot.path = "";
+    slot.unlinked = false;
+    slot.mtimeNs = 0n;
+    slot.headerDirty = false;
+  }
+
+  function memWriteDelta(mem, at, len) {
+    let delta = 0;
+    let pos = at;
+    const end = at + len;
+    while (pos < end) {
+      const ci = Math.floor(pos / MEM_CHUNK_BYTES);
+      const co = pos - ci * MEM_CHUNK_BYTES;
+      const take = Math.min(end - pos, MEM_CHUNK_BYTES - co);
+      const needEnd = co + take;
+      const ch = mem.chunks[ci];
+      const curCap = ch ? ch.byteLength : 0;
+      if (curCap < needEnd) {
+        delta += nextChunkCap(curCap, needEnd) - curCap;
+      }
+      pos += take;
+    }
+    return delta;
+  }
+
+  function memWriteInto(mem, at, src) {
+    let done = 0;
+    let pos = at;
+    const total = src.byteLength;
+    while (done < total) {
+      const ci = Math.floor(pos / MEM_CHUNK_BYTES);
+      const co = pos - ci * MEM_CHUNK_BYTES;
+      const take = Math.min(total - done, MEM_CHUNK_BYTES - co);
+      const needEnd = co + take;
+      let ch = mem.chunks[ci];
+      const curCap = ch ? ch.byteLength : 0;
+      if (curCap < needEnd) {
+        const newCap = nextChunkCap(curCap, needEnd);
+        const grown = new Uint8Array(newCap);
+        if (ch) grown.set(ch);
+        mem.chunks[ci] = grown;
+        const add = newCap - curCap;
+        mem.allocBytes += add;
+        memBytes += add;
+        if (memBytes > counters.peakMemBytes) counters.peakMemBytes = memBytes;
+        ch = grown;
+      }
+      ch.set(src.subarray(done, done + take), co);
+      done += take;
+      pos += take;
+    }
+    const end = at + total;
+    if (end > mem.len) mem.len = end;
+  }
+
+  function memReadInto(mem, at, dst) {
+    if (at >= mem.len) return 0;
+    const want = Math.min(dst.byteLength, mem.len - at);
+    let done = 0;
+    let pos = at;
+    while (done < want) {
+      const ci = Math.floor(pos / MEM_CHUNK_BYTES);
+      const co = pos - ci * MEM_CHUNK_BYTES;
+      const take = Math.min(want - done, MEM_CHUNK_BYTES - co);
+      const ch = mem.chunks[ci];
+      if (!ch || co >= ch.byteLength) {
+        dst.fill(0, done, done + take);
+      } else {
+        const avail = Math.min(take, ch.byteLength - co);
+        dst.set(ch.subarray(co, co + avail), done);
+        if (avail < take) dst.fill(0, done + avail, done + take);
+      }
+      done += take;
+      pos += take;
+    }
+    return want;
+  }
+
+  function memTruncate(slot, newLen) {
+    const mem = slot.mem;
+    if (newLen === mem.len) return;
+    if (newLen < mem.len) {
+      const keepChunks = newLen === 0 ? 0 : Math.floor((newLen - 1) / MEM_CHUNK_BYTES) + 1;
+      for (let ci = keepChunks; ci < mem.chunks.length; ci++) {
+        const ch = mem.chunks[ci];
+        if (ch) {
+          mem.allocBytes = Math.max(0, mem.allocBytes - ch.byteLength);
+          memBytes = Math.max(0, memBytes - ch.byteLength);
+          mem.chunks[ci] = undefined;
+        }
+      }
+      if (mem.chunks.length > keepChunks) mem.chunks.length = keepChunks;
+      if (keepChunks > 0) {
+        const last = mem.chunks[keepChunks - 1];
+        const tailOff = newLen - (keepChunks - 1) * MEM_CHUNK_BYTES;
+        if (last && tailOff < last.byteLength) last.fill(0, tailOff);
+      }
+    }
+    mem.len = newLen;
+  }
+
+  /// Promotes a live memory-backed slot into a free SAH `donor` in place so
+  /// existing open `fd`s, `pathToSlot`, and inode-keyed locks stay bound.
+  /// Payload is written and flushed while the header is still FREE for crash safety.
+  function promoteSlotSync(slot, donor) {
+    const mem = slot.mem;
+    if (!mem) {
+      freeSlots.push(donor);
+      return;
+    }
+    try {
+      if (metaDirty) persistMeta(nextInode);
+      if (Number(donor.sah.getSize()) !== SAH_HEADER_BYTES) {
+        donor.sah.truncate(SAH_HEADER_BYTES);
+      }
+      if (mem.len > 0) {
+        donor.sah.truncate(SAH_HEADER_BYTES + mem.len);
+        for (let ci = 0; ci < mem.chunks.length; ci++) {
+          const ch = mem.chunks[ci];
+          if (!ch) continue;
+          const base = ci * MEM_CHUNK_BYTES;
+          if (base >= mem.len) break;
+          const take = Math.min(ch.byteLength, mem.len - base);
+          if (take > 0) {
+            writeFullSah(donor.sah, take === ch.byteLength ? ch : ch.subarray(0, take), SAH_HEADER_BYTES + base);
+          }
+        }
+        donor.sah.flush();
+        counters.flushes++;
+      }
+      const hdr = encodeSlotHeader(SAH_STATE_LIVE, slot.flags, slot.inode, slot.path);
+      writeFullSah(donor.sah, hdr, 0);
+      donor.sah.flush();
+      counters.flushes++;
+    } catch (err) {
+      try { resetSlotToFree(donor, false); } catch {}
+      freeSlots.push(donor);
+      updateReplenishFlag();
+      throw err;
+    }
+    const pos = slots.indexOf(donor);
+    if (pos >= 0) slots[pos] = slot;
+    else slots.push(slot);
+    slot.index = donor.index;
+    slot.name = donor.name;
+    slot.sah = donor.sah;
+    donor.sah = null;
+    memBytes = Math.max(0, memBytes - mem.allocBytes);
+    mem.chunks.length = 0;
+    mem.allocBytes = 0;
+    slot.mem = null;
+    memSlots.delete(slot);
+    pendingPersist.delete(slot);
+    counters.promotedSlots++;
+    updateReplenishFlag();
+  }
+
+  function spillSlotToFreeSah(slot) {
+    if (!slot.mem || slot.unlinked || slot.state !== SAH_STATE_LIVE) return 0;
+    const core = !slot.scratch && isCorePath(slot.path);
+    const reserve = core ? 0 : reservedCoreSlots;
+    if (freeSlots.length <= reserve) return 0;
+    const donor = freeSlots.pop();
+    try {
+      promoteSlotSync(slot, donor);
+      counters.spilledSlots++;
+      return 1;
+    } catch (err) {
+      return -noteError(err);
+    }
+  }
+
+  function spillUntilFits(targetSlot, delta) {
+    while (targetSlot.mem && memBytes + delta > maxMemBytes) {
+      let best = null;
+      let bestScore = -1;
+      for (const s of memSlots) {
+        if (!s.mem || s.unlinked || s.state !== SAH_STATE_LIVE) continue;
+        const core = !s.scratch && isCorePath(s.path);
+        if (freeSlots.length <= (core ? 0 : reservedCoreSlots)) continue;
+        const score = s === targetSlot ? s.mem.allocBytes + delta : s.mem.allocBytes;
+        if (score > bestScore && (s === targetSlot || s.mem.allocBytes > 0)) {
+          best = s;
+          bestScore = score;
+        }
+      }
+      if (!best) break;
+      const rc = spillSlotToFreeSah(best);
+      if (rc < 0) return rc;
+      if (rc === 0) break;
+    }
+    return 0;
   }
 
   async function addFreshSlot() {
     while (usedIndices.has(nextSlotIndex)) nextSlotIndex++;
     const idx = nextSlotIndex++;
-    const name = slotFileName(idx);
-    const fh = await dirHandle.getFileHandle(name, { create: true });
-    const sah = await openSahWithRetry(fh, openRetries, openRetryDelayMs);
-    const slot = {
-      index: idx,
-      name,
-      sah,
-      state: SAH_STATE_FREE,
-      flags: 0,
-      inode: 0n,
-      path: "",
-      refcount: 0,
-      unlinked: false,
-      mtimeNs: 0n,
-      headerDirty: false,
-    };
-    try {
-      resetSlotToFree(slot, true);
-    } catch (err) {
-      try { sah.close(); } catch {}
-      throw err;
-    }
     usedIndices.add(idx);
-    slots.push(slot);
-    freeSlots.push(slot);
-    return slot;
+    inFlightAdds++;
+    const name = slotFileName(idx);
+    const dir = dirHandle;
+    let sah = null;
+    let created = false;
+    try {
+      const fh = await dir.getFileHandle(name, { create: true });
+      created = true;
+      sah = await openSahWithRetry(fh, openRetries, openRetryDelayMs);
+      if (closed) {
+        try { sah.close(); } catch {}
+        if (typeof dir.removeEntry === "function") {
+          try { await dir.removeEntry(name); } catch {}
+        }
+        usedIndices.delete(idx);
+        if (idx < nextSlotIndex) nextSlotIndex = idx;
+        return null;
+      }
+      const slot = {
+        index: idx,
+        name,
+        sah,
+        mem: null,
+        scratch: false,
+        state: SAH_STATE_FREE,
+        flags: 0,
+        inode: 0n,
+        path: "",
+        refcount: 0,
+        unlinked: false,
+        mtimeNs: 0n,
+        headerDirty: false,
+      };
+      resetSlotToFree(slot, true);
+      slots.push(slot);
+      freeSlots.push(slot);
+      return slot;
+    } catch (err) {
+      if (sah) { try { sah.close(); } catch {} }
+      if (created && typeof dir?.removeEntry === "function") {
+        try { await dir.removeEntry(name); } catch {}
+      }
+      usedIndices.delete(idx);
+      if (idx < nextSlotIndex) nextSlotIndex = idx;
+      throw err;
+    } finally {
+      inFlightAdds = Math.max(0, inFlightAdds - 1);
+    }
+  }
+
+  async function addFreshSlotBatch(count) {
+    const n = Math.max(0, Math.min(count, maxSlots - (slots.length + inFlightAdds)));
+    if (n === 0 || closed) return { added: 0, firstErr: null };
+    const tasks = [];
+    for (let i = 0; i < n; i++) tasks.push(addFreshSlot());
+    const results = await Promise.allSettled(tasks);
+    let added = 0;
+    let firstErr = null;
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        if (r.value) added++;
+      } else if (!firstErr) {
+        firstErr = r.reason;
+      }
+    }
+    return { added, firstErr };
   }
 
   async function init(rootDir) {
@@ -809,71 +1112,95 @@ export function createSahPool(opts = {}) {
       let maxInode = 0n;
       const hdrBuf = new Uint8Array(SAH_HEADER_BYTES);
 
-      for (const name of names) {
-        const idx = Number(name.slice(1));
-        const fh = await dirHandle.getFileHandle(name, { create: false });
-        const sah = await openSahWithRetry(fh, openRetries, openRetryDelayMs);
-        const slot = {
-          index: idx,
-          name,
-          sah,
-          state: SAH_STATE_FREE,
-          flags: 0,
-          inode: 0n,
-          path: "",
-          refcount: 0,
-          unlinked: false,
-          mtimeNs: nowNs(),
-          headerDirty: false,
-        };
-        usedIndices.add(idx);
-        slots.push(slot);
-        if (idx >= nextSlotIndex) nextSlotIndex = idx + 1;
-
-        hdrBuf.fill(0);
-        const sz = Number(sah.getSize());
-        const got = sz >= SAH_HEADER_BYTES ? readFullSah(sah, hdrBuf, 0) : 0;
-        const parsed = got === SAH_HEADER_BYTES ? decodeSlotHeader(hdrBuf) : null;
-        if (!parsed) {
-          if (sz > 0) counters.corruptSlotsReset++;
-          resetSlotToFree(slot, true);
-          freeSlots.push(slot);
-          continue;
+      for (let bi = 0; bi < names.length; bi += SAH_BATCH_CONCURRENCY) {
+        const chunk = names.slice(bi, bi + SAH_BATCH_CONCURRENCY);
+        const opened = await Promise.allSettled(chunk.map(async (name) => {
+          const fh = await dirHandle.getFileHandle(name, { create: false });
+          const sah = await openSahWithRetry(fh, openRetries, openRetryDelayMs);
+          return { name, sah };
+        }));
+        let openErr = null;
+        for (const r of opened) {
+          if (r.status === "rejected" && !openErr) openErr = r.reason;
         }
-        if (parsed.inode > maxInode) maxInode = parsed.inode;
-        if (parsed.state === SAH_STATE_FREE) {
-          if (sz !== SAH_HEADER_BYTES) {
-            sah.truncate(SAH_HEADER_BYTES);
-            sah.flush();
-            counters.flushes++;
+        if (openErr) {
+          for (const r of opened) {
+            if (r.status === "fulfilled") { try { r.value.sah.close(); } catch {} }
           }
-          freeSlots.push(slot);
-          continue;
+          throw openErr;
         }
-        if (isScratchPath(parsed.path) || (parsed.flags & SAH_FLAG_SCRATCH) !== 0) {
-          counters.purgedStaleTmp++;
-          resetSlotToFree(slot, true);
-          freeSlots.push(slot);
-          continue;
+        // Register every opened handle before inspecting headers so close() frees all on error.
+        const batchSlots = [];
+        for (const r of opened) {
+          const { name, sah } = r.value;
+          const idx = Number(name.slice(1));
+          const slot = {
+            index: idx,
+            name,
+            sah,
+            mem: null,
+            scratch: false,
+            state: SAH_STATE_FREE,
+            flags: 0,
+            inode: 0n,
+            path: "",
+            refcount: 0,
+            unlinked: false,
+            mtimeNs: nowNs(),
+            headerDirty: false,
+          };
+          usedIndices.add(idx);
+          slots.push(slot);
+          batchSlots.push(slot);
         }
-        const prev = pathToSlot.get(parsed.path);
-        if (prev) {
-          if (parsed.inode > prev.inode) {
-            resetSlotToFree(prev, true);
-            freeSlots.push(prev);
-          } else {
+        for (const slot of batchSlots) {
+          const sah = slot.sah;
+          hdrBuf.fill(0);
+          const sz = Number(sah.getSize());
+          const got = sz >= SAH_HEADER_BYTES ? readFullSah(sah, hdrBuf, 0) : 0;
+          const parsed = got === SAH_HEADER_BYTES ? decodeSlotHeader(hdrBuf) : null;
+          if (!parsed) {
+            if (sz > 0) counters.corruptSlotsReset++;
             resetSlotToFree(slot, true);
             freeSlots.push(slot);
             continue;
           }
+          if (parsed.inode > maxInode) maxInode = parsed.inode;
+          if (parsed.state === SAH_STATE_FREE) {
+            if (sz !== SAH_HEADER_BYTES) {
+              sah.truncate(SAH_HEADER_BYTES);
+              sah.flush();
+              counters.flushes++;
+            }
+            freeSlots.push(slot);
+            continue;
+          }
+          if (isScratchPath(parsed.path) || (parsed.flags & SAH_FLAG_SCRATCH) !== 0) {
+            counters.purgedStaleTmp++;
+            resetSlotToFree(slot, true);
+            freeSlots.push(slot);
+            continue;
+          }
+          const prev = pathToSlot.get(parsed.path);
+          if (prev) {
+            if (parsed.inode > prev.inode) {
+              resetSlotToFree(prev, true);
+              freeSlots.push(prev);
+            } else {
+              resetSlotToFree(slot, true);
+              freeSlots.push(slot);
+              continue;
+            }
+          }
+          slot.state = SAH_STATE_LIVE;
+          slot.flags = parsed.flags;
+          slot.inode = parsed.inode;
+          slot.path = parsed.path;
+          pathToSlot.set(parsed.path, slot);
+          ensureParentDirs(parsed.path);
         }
-        slot.state = SAH_STATE_LIVE;
-        slot.flags = parsed.flags;
-        slot.inode = parsed.inode;
-        slot.path = parsed.path;
-        pathToSlot.set(parsed.path, slot);
-        ensureParentDirs(parsed.path);
       }
+      nextSlotIndex = 0;
 
       // 3. Reconcile and persist next_inode.
       const wantNext = maxInode + 1n > metaNext ? maxInode + 1n : metaNext;
@@ -884,8 +1211,18 @@ export function createSahPool(opts = {}) {
 
       // 4. Pre-open up to initialSlots and ensure minFreeSlots free (bounded by maxSlots).
       while ((slots.length < initialSlots || freeSlots.length < minFreeSlots) && slots.length < maxSlots) {
-        await addFreshSlot();
+        const need = Math.max(initialSlots - slots.length, minFreeSlots - freeSlots.length);
+        const want = Math.min(SAH_BATCH_CONCURRENCY, need, maxSlots - slots.length);
+        const { added, firstErr } = await addFreshSlotBatch(want);
+        if (firstErr) throw firstErr;
+        if (added === 0) break;
       }
+      // Trim excess leftover free slots (e.g. from a crash before post-prune trim).
+      if (freeSlots.length > maxFreeSlots && slots.length > initialSlots) {
+        await trimFreeSlotsInner();
+      }
+      replenishBlocked = false;
+      persistBlocked = false;
       updateReplenishFlag();
       initialized = true;
     } catch (err) {
@@ -894,29 +1231,279 @@ export function createSahPool(opts = {}) {
     }
   }
 
-  async function replenish() {
+  async function trimFreeSlotsInner() {
+    if (closed || !dirHandle || typeof dirHandle.removeEntry !== "function") return 0;
+    const keepFree = Math.max(minFreeSlots, maxFreeSlots);
+    let trimmed = 0;
+    while (!closed && freeSlots.length > keepFree && slots.length > initialSlots) {
+      const want = Math.min(SAH_BATCH_CONCURRENCY, freeSlots.length - keepFree, slots.length - initialSlots);
+      // Prefer dropping highest-index free slots so remaining filenames stay compact.
+      freeSlots.sort((a, b) => a.index - b.index);
+      const victims = [];
+      for (let i = 0; i < want; i++) {
+        const s = freeSlots.pop();
+        if (!s) break;
+        const pos = slots.indexOf(s);
+        if (pos >= 0) slots.splice(pos, 1);
+        if (s.sah) {
+          try { s.sah.close(); } catch {}
+          s.sah = null;
+        }
+        victims.push(s);
+      }
+      const dir = dirHandle;
+      const results = await Promise.allSettled(victims.map((s) => dir.removeEntry(s.name)));
+      for (let i = 0; i < victims.length; i++) {
+        if (results[i].status === "fulfilled") {
+          usedIndices.delete(victims[i].index);
+          if (victims[i].index < nextSlotIndex) nextSlotIndex = victims[i].index;
+          trimmed++;
+          counters.trimmedSlots++;
+        }
+      }
+    }
+    updateReplenishFlag();
+    return trimmed;
+  }
+
+  async function flushPendingInner(onBatch) {
+    if (!initialized || closed || !dirHandle) {
+      return {
+        ok: pendingPersist.size === 0,
+        promoted: 0,
+        status: WORKER_STATUS.CLOSED,
+        errno: CAT_ERRNO.ENOSYS,
+        message: "CLOSED: catalog pool closed",
+      };
+    }
+    let promoted = 0;
+    let lastAddErr = null;
+    while (pendingPersist.size > 0 && !closed) {
+      const batch = [];
+      for (const s of [...pendingPersist]) {
+        if (s.mem && !s.unlinked && s.state === SAH_STATE_LIVE) batch.push(s);
+        else pendingPersist.delete(s);
+      }
+      if (batch.length === 0) break;
+      batch.sort((a, b) => persistPriority(a.path) - persistPriority(b.path));
+
+      if (freeSlots.length === 0) {
+        if (lastAddErr && isQuotaError(lastAddErr)) {
+          const errno = noteError(lastAddErr);
+          persistBlocked = true;
+          replenishBlocked = true;
+          counters.persistErrors++;
+          updateReplenishFlag();
+          return {
+            ok: false,
+            promoted,
+            status: WORKER_STATUS.QUOTA,
+            errno,
+            message: `QUOTA: ${String(lastAddErr?.message || lastAddErr)}`,
+          };
+        }
+        const room = maxSlots - (slots.length + inFlightAdds);
+        if (room <= 0) {
+          persistBlocked = true;
+          counters.persistErrors++;
+          updateReplenishFlag();
+          return {
+            ok: false,
+            promoted,
+            status: WORKER_STATUS.QUOTA,
+            errno: CAT_ERRNO.ENOSPC,
+            message: `FULL: catalog storage slot limit (${maxSlots}) reached`,
+          };
+        }
+        const want = Math.min(SAH_BATCH_CONCURRENCY, batch.length, room);
+        const { added, firstErr } = await addFreshSlotBatch(want);
+        if (closed) {
+          return {
+            ok: false,
+            promoted,
+            status: WORKER_STATUS.CLOSED,
+            errno: CAT_ERRNO.ENOSYS,
+            message: "CLOSED: catalog pool closed",
+          };
+        }
+        if (firstErr) lastAddErr = firstErr;
+        if (added === 0 && freeSlots.length === 0) {
+          const err = lastAddErr || new Error("failed to allocate catalog storage slot");
+          const errno = noteError(err);
+          const isQ = errno === CAT_ERRNO.EDQUOT || errno === CAT_ERRNO.ENOSPC;
+          persistBlocked = true;
+          if (isQ) replenishBlocked = true;
+          counters.persistErrors++;
+          updateReplenishFlag();
+          return {
+            ok: false,
+            promoted,
+            status: isQ ? WORKER_STATUS.QUOTA : WORKER_STATUS.IO,
+            errno,
+            message: `${isQ ? "QUOTA" : "IO"}: ${String(err?.message || err)}`,
+          };
+        }
+        if (typeof onBatch === "function") { try { onBatch(); } catch {} }
+        continue;
+      }
+
+      for (let i = 0; i < batch.length && freeSlots.length > 0; i++) {
+        const slot = batch[i];
+        if (!slot.mem || slot.unlinked || slot.state !== SAH_STATE_LIVE) {
+          pendingPersist.delete(slot);
+          continue;
+        }
+        const donor = freeSlots.pop();
+        try {
+          promoteSlotSync(slot, donor);
+          promoted++;
+        } catch (err) {
+          const errno = noteError(err);
+          const isQ = errno === CAT_ERRNO.EDQUOT || errno === CAT_ERRNO.ENOSPC;
+          persistBlocked = true;
+          if (isQ) replenishBlocked = true;
+          counters.persistErrors++;
+          updateReplenishFlag();
+          return {
+            ok: false,
+            promoted,
+            status: isQ ? WORKER_STATUS.QUOTA : WORKER_STATUS.IO,
+            errno,
+            message: `${isQ ? "QUOTA" : "IO"}: ${String(err?.message || err || "failed to persist catalog file")}`,
+          };
+        }
+      }
+      if (typeof onBatch === "function") { try { onBatch(); } catch {} }
+    }
+    if (closed && pendingPersist.size > 0) {
+      return {
+        ok: false,
+        promoted,
+        status: WORKER_STATUS.CLOSED,
+        errno: CAT_ERRNO.ENOSYS,
+        message: "CLOSED: catalog pool closed",
+      };
+    }
+    persistBlocked = false;
+    if (promoted > 0) replenishBlocked = false;
+    updateReplenishFlag();
+    return { ok: true, promoted, status: WORKER_STATUS.OK, errno: 0, message: "" };
+  }
+
+  /// Moves all live non-scratch memory-backed overflow files into real OPFS SAH slots.
+  function flushPending({ onBatch = null } = {}) {
+    if (!initialized || closed || !dirHandle) {
+      return Promise.resolve({
+        ok: pendingPersist.size === 0,
+        promoted: 0,
+        status: WORKER_STATUS.CLOSED,
+        errno: CAT_ERRNO.ENOSYS,
+        message: "CLOSED: catalog pool closed",
+      });
+    }
+    if (pendingPersist.size === 0 && !poolOp) {
+      persistBlocked = false;
+      return Promise.resolve({ ok: true, promoted: 0, status: WORKER_STATUS.OK, errno: 0, message: "" });
+    }
+    return runSerialized(() => flushPendingInner(onBatch));
+  }
+
+  async function replenishInner(force) {
     if (!initialized || closed || !dirHandle) return 0;
-    if (freeSlots.length >= minFreeSlots || slots.length >= maxSlots) {
-      needsReplenish = false;
+    if (force) replenishBlocked = false;
+    if (replenishBlocked || freeSlots.length >= minFreeSlots || (slots.length + inFlightAdds) >= maxSlots) {
+      updateReplenishFlag();
       return 0;
     }
-    if (replenishing) return replenishing;
-    replenishing = (async () => {
-      let added = 0;
-      try {
-        while (!closed && freeSlots.length < minFreeSlots && slots.length < maxSlots) {
-          await addFreshSlot();
-          added++;
+    let added = 0;
+    try {
+      while (!closed && freeSlots.length < minFreeSlots && (slots.length + inFlightAdds) < maxSlots) {
+        const want = Math.min(SAH_BATCH_CONCURRENCY, minFreeSlots - freeSlots.length, maxSlots - (slots.length + inFlightAdds));
+        const res = await addFreshSlotBatch(want);
+        added += res.added;
+        if (res.firstErr) {
+          if (isQuotaError(res.firstErr)) counters.quotaErrors++;
+          replenishBlocked = true;
+          break;
         }
-      } catch (err) {
-        if (isQuotaError(err)) counters.quotaErrors++;
-      } finally {
-        updateReplenishFlag();
-        replenishing = null;
+        if (res.added === 0) break;
       }
-      return added;
-    })();
-    return replenishing;
+    } finally {
+      updateReplenishFlag();
+    }
+    return added;
+  }
+
+  function replenish({ force = false } = {}) {
+    if (!initialized || closed || !dirHandle) return Promise.resolve(0);
+    if (!force && (replenishBlocked || freeSlots.length >= minFreeSlots || (slots.length + inFlightAdds) >= maxSlots)) {
+      updateReplenishFlag();
+      return Promise.resolve(0);
+    }
+    return runSerialized(() => replenishInner(force));
+  }
+
+  function trimFreeSlots() {
+    if (!initialized || closed || !dirHandle) return Promise.resolve(0);
+    return runSerialized(() => trimFreeSlotsInner());
+  }
+
+  /// Reclaims SAH and memory slots belonging to replaced `/cat/<name>.db` catalog
+  /// families other than `keepDbPath`, skipping any family with an open fd and
+  /// never touching `/cat/tmp/*`. Trims excess free SAH slots afterward.
+  function pruneCatalogs(rawKeepDbPath) {
+    if (!initialized || closed || !dirHandle) return Promise.resolve({ removed: 0, trimmed: 0 });
+    const np = normalizePath(rawKeepDbPath);
+    if (np.err || !CORE_DB_RE.test(np.path)) return Promise.resolve({ removed: 0, trimmed: 0 });
+    const keepDbPath = np.path;
+    return runSerialized(async () => {
+      if (!initialized || closed || !pathToSlot.has(keepDbPath)) {
+        return { removed: 0, trimmed: 0 };
+      }
+      const families = new Map(); // dbPath -> { paths: string[], busy: boolean }
+      for (const [p, slot] of pathToSlot.entries()) {
+        const m = CATALOG_FAMILY_RE.exec(p);
+        if (!m) continue;
+        const dbPath = m[1];
+        if (dbPath === keepDbPath) continue;
+        let fam = families.get(dbPath);
+        if (!fam) {
+          fam = { paths: [], busy: false };
+          families.set(dbPath, fam);
+        }
+        if (slot.refcount > 0) fam.busy = true;
+        fam.paths.push(p);
+      }
+      let removed = 0;
+      const busyDbs = new Set();
+      for (const [dbPath, fam] of families.entries()) {
+        if (fam.busy) {
+          busyDbs.add(dbPath);
+          continue;
+        }
+        for (const p of fam.paths) {
+          if (fsRemove(p) === 0) {
+            removed++;
+            counters.prunedSlots++;
+          }
+        }
+      }
+      // Remove now-empty per-DB asset directories (deepest first).
+      const candDirs = [];
+      for (const d of dirs.keys()) {
+        const m = CATALOG_DIR_RE.exec(d);
+        if (m && m[1] !== keepDbPath && !busyDbs.has(m[1])) candDirs.push(d);
+      }
+      candDirs.sort((a, b) => b.length - a.length);
+      for (const d of candDirs) fsRemove(d);
+      if (removed > 0) {
+        persistBlocked = false;
+        replenishBlocked = false;
+      }
+      const trimmed = await trimFreeSlotsInner();
+      updateReplenishFlag();
+      return { removed, trimmed };
+    });
   }
 
   function fsOpen(rawPath, how, _mode = 0o644) {
@@ -944,11 +1531,17 @@ export function createSahPool(opts = {}) {
       const fd = allocFd();
       if (fd < 0) return fd;
       if (info.trunc) {
-        try {
-          slot.sah.truncate(SAH_HEADER_BYTES);
+        if (slot.mem) {
+          memTruncate(slot, 0);
+          if (!slot.scratch && !slot.unlinked) pendingDirtySeq++;
           slot.mtimeNs = nowNs();
-        } catch (err) {
-          return -noteError(err);
+        } else {
+          try {
+            slot.sah.truncate(SAH_HEADER_BYTES);
+            slot.mtimeNs = nowNs();
+          } catch (err) {
+            return -noteError(err);
+          }
         }
       }
       slot.refcount++;
@@ -958,19 +1551,70 @@ export function createSahPool(opts = {}) {
 
     if (!info.create) return -CAT_ERRNO.ENOENT;
 
-    // Enforce slot reservations so scratch and sidecars cannot starve each other.
+    // Keep `/cat/tmp/*` scratch files in bounded memory (spilling to a free SAH
+    // slot only if the memory budget fills). For persistent files, claim a free
+    // SAH slot when above the reservation; when the pre-opened pool runs dry
+    // mid-step, stage in bounded memory and promote in `flushPending()` before
+    // delivering the job's result.
     const scratch = isScratchPath(path);
-    const core = isCorePath(path);
+    const core = !scratch && isCorePath(path);
     const reserve = core ? 0 : (scratch ? reservedCoreSlots : reservedCoreSlots + reservedScratchSlots);
-    if (freeSlots.length <= reserve) {
-      needsReplenish = true;
-      return -CAT_ERRNO.ENOSPC;
+    const flags = scratch ? SAH_FLAG_SCRATCH : 0;
+
+    let useMem = false;
+    if (scratch) {
+      if (memSlots.size < maxMemFiles) {
+        useMem = true;
+      } else if (freeSlots.length <= reserve) {
+        updateReplenishFlag();
+        return -CAT_ERRNO.ENOSPC;
+      }
+    } else if (freeSlots.length <= reserve) {
+      const liveNonFree = slots.length - freeSlots.length;
+      const maxAllowed = core ? maxSlots : Math.max(0, maxSlots - reservedCoreSlots);
+      if (liveNonFree + pendingPersist.size >= maxAllowed || memSlots.size >= maxMemFiles) {
+        updateReplenishFlag();
+        return -CAT_ERRNO.ENOSPC;
+      }
+      useMem = true;
     }
 
     const fd = allocFd();
     if (fd < 0) return fd;
 
     const inode = nextInode;
+    if (useMem) {
+      nextInode = inode + 1n;
+      metaDirty = true;
+      slot = {
+        index: -1,
+        name: "",
+        sah: null,
+        mem: { len: 0, chunks: [], allocBytes: 0 },
+        scratch,
+        state: SAH_STATE_LIVE,
+        flags,
+        inode,
+        path,
+        refcount: 1,
+        unlinked: false,
+        mtimeNs: nowNs(),
+        headerDirty: false,
+      };
+      memSlots.add(slot);
+      if (!scratch) {
+        pendingPersist.add(slot);
+        pendingDirtySeq++;
+        counters.memOverflowCreated++;
+      } else {
+        counters.tmpFilesCreated++;
+      }
+      pathToSlot.set(path, slot);
+      updateReplenishFlag();
+      fds.set(fd, { fd, slot, how: how >>> 0, info, isDir: false, path });
+      return fd;
+    }
+
     // Persist next_inode + 1 BEFORE claiming the slot so a crash never reuses an inode.
     try {
       persistMeta(inode + 1n);
@@ -979,7 +1623,6 @@ export function createSahPool(opts = {}) {
     }
 
     slot = freeSlots.pop();
-    const flags = scratch ? SAH_FLAG_SCRATCH : 0;
     try {
       const hdr = encodeSlotHeader(SAH_STATE_LIVE, flags, inode, path);
       writeFullSah(slot.sah, hdr, 0);
@@ -998,6 +1641,7 @@ export function createSahPool(opts = {}) {
 
     slot.state = SAH_STATE_LIVE;
     slot.flags = flags;
+    slot.scratch = scratch;
     slot.inode = inode;
     slot.path = path;
     slot.unlinked = false;
@@ -1022,6 +1666,11 @@ export function createSahPool(opts = {}) {
     const slot = ent.slot;
     slot.refcount = Math.max(0, slot.refcount - 1);
     if (slot.refcount === 0 && slot.unlinked) {
+      if (slot.mem) {
+        releaseMemSlot(slot);
+        updateReplenishFlag();
+        return 0;
+      }
       // fsRemove already persisted state=0 and flushed; only shrink data back to the header.
       try {
         if (slot.sah.getSize() !== SAH_HEADER_BYTES) {
@@ -1034,12 +1683,15 @@ export function createSahPool(opts = {}) {
       }
       slot.state = SAH_STATE_FREE;
       slot.flags = 0;
+      slot.scratch = false;
       slot.inode = 0n;
       slot.path = "";
       slot.unlinked = false;
       slot.mtimeNs = 0n;
       slot.headerDirty = false;
       freeSlots.push(slot);
+      persistBlocked = false;
+      replenishBlocked = false;
       updateReplenishFlag();
     }
     return 0;
@@ -1117,6 +1769,23 @@ export function createSahPool(opts = {}) {
     const slot = pathToSlot.get(path);
     if (!slot) return -CAT_ERRNO.ENOENT;
 
+    if (slot.mem) {
+      pathToSlot.delete(path);
+      pendingPersist.delete(slot);
+      slot.state = SAH_STATE_FREE;
+      slot.path = "";
+      if (slot.refcount > 0) {
+        slot.unlinked = true;
+        counters.unlinkedWhileOpen++;
+        updateReplenishFlag();
+        return 0;
+      }
+      releaseMemSlot(slot);
+      if (pendingPersist.size === 0) persistBlocked = false;
+      updateReplenishFlag();
+      return 0;
+    }
+
     // Crash-safe unlink: write state=0 header and flush immediately.
     try {
       const hdr = encodeSlotHeader(SAH_STATE_FREE, 0, 0n, "");
@@ -1145,9 +1814,12 @@ export function createSahPool(opts = {}) {
     }
     slot.inode = 0n;
     slot.flags = 0;
+    slot.scratch = false;
     slot.unlinked = false;
     slot.mtimeNs = 0n;
     freeSlots.push(slot);
+    persistBlocked = false;
+    replenishBlocked = false;
     updateReplenishFlag();
     return 0;
   }
@@ -1181,6 +1853,11 @@ export function createSahPool(opts = {}) {
     if (atU64 > MAX_FILE_LEN_U64) return -BigInt(CAT_ERRNO.EINVAL);
     if (dst.byteLength === 0) return 0n;
     if (atU64 > MAX_SAFE_LOGICAL_U64) return 0n;
+    if (ent.slot.mem) {
+      const got = memReadInto(ent.slot.mem, Number(atU64), dst);
+      if (got > 0) counters.reads++;
+      return BigInt(got);
+    }
     try {
       const len = slotLogicalLen(ent.slot);
       const at = Number(atU64);
@@ -1208,14 +1885,37 @@ export function createSahPool(opts = {}) {
       return -BigInt(CAT_ERRNO.EFBIG);
     }
     if (src.byteLength === 0) return 0n;
-    try {
-      const at = Number(atU64);
-      const curSize = Number(ent.slot.sah.getSize());
-      if (curSize < SAH_HEADER_BYTES) {
-        ent.slot.sah.truncate(SAH_HEADER_BYTES);
+    const at = Number(atU64);
+    const slot = ent.slot;
+    if (slot.mem) {
+      const end = at + src.byteLength;
+      if (end > maxMemBytes) {
+        const sp = spillSlotToFreeSah(slot);
+        if (sp < 0) return BigInt(sp);
+        if (slot.mem) return -BigInt(CAT_ERRNO.ENOSPC);
+      } else {
+        const delta = memWriteDelta(slot.mem, at, src.byteLength);
+        if (memBytes + delta > maxMemBytes) {
+          const sp = spillUntilFits(slot, delta);
+          if (sp < 0) return BigInt(sp);
+        }
+        if (slot.mem) {
+          if (memBytes + delta > maxMemBytes) return -BigInt(CAT_ERRNO.ENOSPC);
+          memWriteInto(slot.mem, at, src);
+          if (!slot.scratch && !slot.unlinked) pendingDirtySeq++;
+          slot.mtimeNs = nowNs();
+          counters.writes++;
+          return srcLen;
+        }
       }
-      writeFullSah(ent.slot.sah, src, SAH_HEADER_BYTES + at);
-      ent.slot.mtimeNs = nowNs();
+    }
+    try {
+      const curSize = Number(slot.sah.getSize());
+      if (curSize < SAH_HEADER_BYTES) {
+        slot.sah.truncate(SAH_HEADER_BYTES);
+      }
+      writeFullSah(slot.sah, src, SAH_HEADER_BYTES + at);
+      slot.mtimeNs = nowNs();
       counters.writes++;
       return srcLen;
     } catch (err) {
@@ -1231,9 +1931,23 @@ export function createSahPool(opts = {}) {
     if (!ent.info.writable) return -CAT_ERRNO.EBADF;
     if (lenU64 > MAX_FILE_LEN_U64) return -CAT_ERRNO.EINVAL;
     if (lenU64 > MAX_SAFE_LOGICAL_U64) return -CAT_ERRNO.EFBIG;
+    const newLen = Number(lenU64);
+    const slot = ent.slot;
+    if (slot.mem) {
+      if (newLen > slot.mem.len && newLen > maxMemBytes) {
+        const sp = spillSlotToFreeSah(slot);
+        if (sp < 0) return sp;
+        if (slot.mem) return -CAT_ERRNO.ENOSPC;
+      } else {
+        memTruncate(slot, newLen);
+        if (!slot.scratch && !slot.unlinked) pendingDirtySeq++;
+        slot.mtimeNs = nowNs();
+        return 0;
+      }
+    }
     try {
-      ent.slot.sah.truncate(SAH_HEADER_BYTES + Number(lenU64));
-      ent.slot.mtimeNs = nowNs();
+      slot.sah.truncate(SAH_HEADER_BYTES + newLen);
+      slot.mtimeNs = nowNs();
       return 0;
     } catch (err) {
       return -noteError(err);
@@ -1258,6 +1972,11 @@ export function createSahPool(opts = {}) {
     const ent = fds.get(fd | 0);
     if (!ent) return -CAT_ERRNO.EBADF;
     if (ent.isDir) return 0;
+    if (ent.slot.mem) {
+      // Non-scratch memory slots are flushed to real SAH slots in flushPending()
+      // before the job's result is delivered.
+      return 0;
+    }
     try {
       ent.slot.sah.flush();
       counters.flushes++;
@@ -1338,12 +2057,40 @@ export function createSahPool(opts = {}) {
         try { slot.sah.flush(); counters.flushes++; } catch {}
       }
     }
+    for (const slot of [...memSlots]) {
+      slot.refcount = 0;
+      if (flush && !slot.unlinked && !slot.scratch && slot.state === SAH_STATE_LIVE && freeSlots.length > 0) {
+        const donor = freeSlots.pop();
+        try {
+          promoteSlotSync(slot, donor);
+          continue;
+        } catch {}
+      }
+      if (slot.unlinked || slot.scratch || !flush) {
+        if (slot.path) pathToSlot.delete(slot.path);
+        releaseMemSlot(slot);
+      }
+    }
+    if (flush && metaSah && metaDirty) {
+      try { persistMeta(nextInode); } catch {}
+    }
+    if (pendingPersist.size === 0) persistBlocked = false;
+    replenishBlocked = false;
     updateReplenishFlag();
   }
 
   /// Closes every underlying OPFS SyncAccessHandle and marks the pool closed.
   function close({ flush = true } = {}) {
-    if (closed && !metaSah && slots.length === 0) return;
+    if (closed && !metaSah && slots.length === 0 && memSlots.size === 0) return;
+    if (flush && pendingPersist.size > 0 && freeSlots.length > 0) {
+      const batch = [...pendingPersist].sort((a, b) => persistPriority(a.path) - persistPriority(b.path));
+      for (const slot of batch) {
+        if (freeSlots.length === 0) break;
+        if (!slot.mem || slot.unlinked || slot.state !== SAH_STATE_LIVE) continue;
+        const donor = freeSlots.pop();
+        try { promoteSlotSync(slot, donor); } catch { break; }
+      }
+    }
     closed = true;
     initialized = false;
     fds.clear();
@@ -1351,6 +2098,10 @@ export function createSahPool(opts = {}) {
     rangeLocks = [];
     pathToSlot.clear();
     freeSlots.length = 0;
+    for (const slot of [...memSlots]) releaseMemSlot(slot);
+    memSlots.clear();
+    pendingPersist.clear();
+    memBytes = 0;
     for (const slot of slots) {
       if (slot.sah) {
         if (flush) {
@@ -1367,12 +2118,17 @@ export function createSahPool(opts = {}) {
     usedIndices.clear();
     if (metaSah) {
       if (flush) {
-        try { metaSah.flush(); } catch {}
+        try {
+          if (metaDirty) persistMeta(nextInode);
+          else metaSah.flush();
+        } catch {}
       }
       try { metaSah.close(); } catch {}
       metaSah = null;
     }
     needsReplenish = false;
+    persistBlocked = false;
+    replenishBlocked = false;
   }
 
   function readPathArg(getExports, ptr, len) {
@@ -1474,16 +2230,29 @@ export function createSahPool(opts = {}) {
 
   function stats() {
     let unlinkedOpenSlots = 0;
+    let liveSahSlots = 0;
     for (const s of slots) {
       if (s.unlinked) unlinkedOpenSlots++;
+      else if (s.state === SAH_STATE_LIVE) liveSahSlots++;
+    }
+    let scratchMemSlots = 0;
+    for (const s of memSlots) {
+      if (s.scratch && !s.unlinked) scratchMemSlots++;
     }
     return {
       available: initialized && !closed,
       totalSlots: slots.length,
+      maxSlots,
       liveSlots: pathToSlot.size,
+      liveSahSlots,
       livePaths: [...pathToSlot.keys()].sort(),
       unlinkedOpenSlots,
       freeSlots: freeSlots.length,
+      memSlots: memSlots.size,
+      scratchMemSlots,
+      memBytes,
+      pendingPersist: pendingPersist.size,
+      persistBlocked,
       openFds: fds.size,
       nextInode: nextInode.toString(),
       metaGen: metaGen.toString(),
@@ -1497,6 +2266,9 @@ export function createSahPool(opts = {}) {
   return {
     init,
     replenish,
+    flushPending,
+    trimFreeSlots,
+    pruneCatalogs,
     resetSession,
     close,
     makeImports,
@@ -1514,6 +2286,9 @@ export function createSahPool(opts = {}) {
     fsLock,
     get initialized() { return initialized && !closed; },
     get needsReplenish() { return needsReplenish; },
+    get hasPendingPersist() { return pendingPersist.size > 0; },
+    get pendingDirtySeq() { return pendingDirtySeq; },
+    get persistBlocked() { return persistBlocked; },
     get nextInode() { return nextInode; },
   };
 }
@@ -1567,16 +2342,20 @@ export function createCatalogWorkerCore(post, opts = {}) {
   let ready = false;
   let trapped = false;
   let destroyed = false;
+  let closing = false;
   let initGen = 0;
   let lastLiveBytes = 0;
   let lastHeartbeatAt = -Infinity;
   let pumpScheduled = false;
   let pumping = false;
   let waitingReplenish = false;
+  let pendingPrune = null; // { keepDbPath, reqIds: number[] }
 
   const jobs = new Map();
   const runOrder = [];
   const files = new Map();
+  const roFds = new Map(); // fd >= RO_FD_BASE -> { fileId, inode, isDir }
+  let nextRoFd = RO_FD_BASE;
   const randBuf = new Uint8Array(8);
   const randDv = new DataView(randBuf.buffer);
 
@@ -1592,7 +2371,7 @@ export function createCatalogWorkerCore(post, opts = {}) {
   }
 
   function schedulePump() {
-    if (destroyed || !ready || trapped || pumpScheduled || waitingReplenish || runOrder.length === 0) return;
+    if (destroyed || closing || !ready || trapped || pumpScheduled || waitingReplenish || runOrder.length === 0) return;
     pumpScheduled = true;
     if (yieldCh) {
       yieldCh.port2.postMessage(0);
@@ -1632,8 +2411,269 @@ export function createCatalogWorkerCore(post, opts = {}) {
     }
   }
 
+  function closeJobFiles(jobId, flush = true) {
+    for (const [fid, ent] of [...files.entries()]) {
+      if (ent.closeOnDone && ent.ownerJobId === jobId) {
+        closeFileEntry(fid, flush);
+      }
+    }
+  }
+
   function closeAllFiles(flush = false) {
+    roFds.clear();
     for (const fid of [...files.keys()]) closeFileEntry(fid, flush);
+  }
+
+  function filesNeedAsync(list) {
+    if (!Array.isArray(list)) return false;
+    for (const pair of list) {
+      const desc = Array.isArray(pair) ? pair[1] : null;
+      if (!desc) continue;
+      if (typeof desc.createSyncAccessHandle === "function" || typeof desc.getFile === "function") return true;
+      if (desc.handle && !desc.file && !desc.sah) return true;
+      if (desc.writable && desc.handle && !desc.sah) return true;
+    }
+    return false;
+  }
+
+  function bindFilesSync(jobId, list) {
+    if (!Array.isArray(list)) return;
+    for (const pair of list) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const fid = pair[0] >>> 0;
+      const desc = pair[1];
+      if (!fid || !desc) continue;
+      if (files.has(fid)) closeFileEntry(fid, true);
+      if (typeof desc.slice === "function" && typeof desc.size === "number") {
+        files.set(fid, { file: desc, sah: null, handle: null, writable: false, closeOnDone: false, ownerJobId: jobId });
+      } else if (desc instanceof Uint8Array || desc instanceof ArrayBuffer) {
+        const blob = new Blob([desc]);
+        files.set(fid, { file: blob, sah: null, handle: null, writable: false, closeOnDone: true, ownerJobId: jobId });
+      } else if (desc.sah) {
+        const writable = Boolean(desc.writable || desc.mode === "readwrite");
+        const closeOnDone = desc.closeOnDone !== undefined ? Boolean(desc.closeOnDone) : writable;
+        files.set(fid, { file: desc.file || null, sah: desc.sah, handle: desc.handle || null, writable, closeOnDone, ownerJobId: jobId });
+      } else if (desc.file) {
+        const closeOnDone = desc.closeOnDone !== undefined ? Boolean(desc.closeOnDone) : false;
+        files.set(fid, { file: desc.file, sah: null, handle: desc.handle || null, writable: false, closeOnDone, ownerJobId: jobId });
+      }
+    }
+  }
+
+  async function bindFilesAsync(jobId, list) {
+    const opened = [];
+    try {
+      for (const pair of list) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const fid = pair[0] >>> 0;
+        const desc = pair[1];
+        if (!fid || !desc) continue;
+        if (files.has(fid)) closeFileEntry(fid, true);
+        if (typeof desc.slice === "function" && typeof desc.size === "number") {
+          files.set(fid, { file: desc, sah: null, handle: null, writable: false, closeOnDone: false, ownerJobId: jobId });
+          opened.push(fid);
+        } else if (typeof desc.getFile === "function" && !desc.handle) {
+          const file = await desc.getFile();
+          files.set(fid, { file, sah: null, handle: desc, writable: false, closeOnDone: false, ownerJobId: jobId });
+          opened.push(fid);
+        } else if (typeof desc === "object") {
+          const writable = Boolean(desc.writable || desc.mode === "readwrite");
+          const closeOnDone = desc.closeOnDone !== undefined ? Boolean(desc.closeOnDone) : writable;
+          if (desc.sah) {
+            files.set(fid, { file: desc.file || null, sah: desc.sah, handle: desc.handle || null, writable, closeOnDone, ownerJobId: jobId });
+            opened.push(fid);
+          } else if (writable && desc.handle && typeof desc.handle.createSyncAccessHandle === "function") {
+            const sah = await desc.handle.createSyncAccessHandle();
+            files.set(fid, { file: null, sah, handle: desc.handle, writable: true, closeOnDone, ownerJobId: jobId });
+            opened.push(fid);
+          } else if (desc.file) {
+            files.set(fid, { file: desc.file, sah: null, handle: desc.handle || null, writable: false, closeOnDone, ownerJobId: jobId });
+            opened.push(fid);
+          } else if (desc.handle && typeof desc.handle.getFile === "function") {
+            const file = await desc.handle.getFile();
+            files.set(fid, { file, sah: null, handle: desc.handle, writable: false, closeOnDone, ownerJobId: jobId });
+            opened.push(fid);
+          } else {
+            throw new Error(`unsupported file descriptor for file_id ${fid}`);
+          }
+        }
+      }
+      return opened;
+    } catch (err) {
+      for (const fid of opened) closeFileEntry(fid, false);
+      throw err;
+    }
+  }
+
+  function readFileEntryIntoWasm(ent, off, ptr, len) {
+    if (ent.sah) {
+      return readFullSah(ent.sah, new Uint8Array(ex.memory.buffer, ptr, len), off);
+    }
+    if (ent.file && readerSync) {
+      const size = Number(ent.file.size) || 0;
+      if (off >= size) return 0;
+      const want = Math.min(len, size - off);
+      let total = 0;
+      while (total < want) {
+        const take = Math.min(want - total, MAX_IO_CHUNK_BYTES);
+        const ab = readerSync.readAsArrayBuffer(ent.file.slice(off + total, off + total + take));
+        const got = ab ? Math.min(ab.byteLength, take) : 0;
+        if (got <= 0) break;
+        new Uint8Array(ex.memory.buffer, ptr + total, got).set(new Uint8Array(ab, 0, got));
+        total += got;
+        if (got < take) break;
+      }
+      return total;
+    }
+    return -1;
+  }
+
+  function readWasmPath(ptr, len) {
+    const p = ptr >>> 0;
+    const n = len >>> 0;
+    if (n === 0 || n > CAT_MAX_PATH_BYTES) return null;
+    const buf = ex?.memory?.buffer;
+    if (!buf || p + n > buf.byteLength) return null;
+    try {
+      return tdFatal.decode(new Uint8Array(buf, p, n));
+    } catch {
+      return null;
+    }
+  }
+
+  function isRoMountPath(s) {
+    return typeof s === "string" && (s === "/cat/ro" || s.startsWith("/cat/ro/"));
+  }
+
+  function resolveRoEntry(s) {
+    if (s === "/cat/ro") return { isDir: true, fileId: 0, ent: null, inode: 0x7000_0000_0000_0000n };
+    // Strictly hides -shm, -wal, -journal, .lock, and nested/traversal paths.
+    const m = RO_PATH_RE.exec(s);
+    if (!m) return null;
+    const fileId = Number(m[1]) >>> 0;
+    const ent = files.get(fileId);
+    if (!ent) return null;
+    return { isDir: false, fileId, ent, inode: 0x7000_0000_0000_0000n + BigInt(fileId) };
+  }
+
+  function roEntrySize(ent) {
+    return BigInt(Math.max(0, Math.trunc(Number(ent.sah ? ent.sah.getSize() : (ent.file ? ent.file.size : 0)) || 0)));
+  }
+
+  function wrapCatFsWithRoMount(base) {
+    return {
+      cat_fs_open(pathPtr, pathLen, how, mode) {
+        const s = readWasmPath(pathPtr, pathLen);
+        if (isRoMountPath(s)) {
+          if ((how >>> 0) !== CAT_OPEN.READ) return -CAT_ERRNO.EROFS;
+          const r = resolveRoEntry(s);
+          if (!r) return -CAT_ERRNO.ENOENT;
+          const fd = nextRoFd++;
+          if (nextRoFd > 0x7fff_0000) nextRoFd = RO_FD_BASE;
+          roFds.set(fd, { fileId: r.fileId, inode: r.inode, isDir: r.isDir });
+          return fd;
+        }
+        return base.cat_fs_open(pathPtr, pathLen, how, mode);
+      },
+      cat_fs_close(fd) {
+        if ((fd | 0) >= RO_FD_BASE) {
+          return roFds.delete(fd | 0) ? 0 : -CAT_ERRNO.EBADF;
+        }
+        return base.cat_fs_close(fd);
+      },
+      cat_fs_stat(pathPtr, pathLen, outPtr, outLen) {
+        const s = readWasmPath(pathPtr, pathLen);
+        if (isRoMountPath(s)) {
+          const p = outPtr >>> 0;
+          const n = outLen >>> 0;
+          const buf = ex?.memory?.buffer;
+          if (!buf || n < CAT_STAT_BYTES || p + CAT_STAT_BYTES > buf.byteLength) return -CAT_ERRNO.EINVAL;
+          const r = resolveRoEntry(s);
+          if (!r) return -CAT_ERRNO.ENOENT;
+          if (r.isDir) {
+            writeStat(buf, p, CAT_KIND.DIR, 2, 0n, r.inode, 0n);
+          } else {
+            const mt = r.ent.file && typeof r.ent.file.lastModified === "number"
+              ? BigInt(Math.trunc(r.ent.file.lastModified)) * 1_000_000n
+              : 0n;
+            writeStat(buf, p, CAT_KIND.FILE, 1, roEntrySize(r.ent), r.inode, mt);
+          }
+          return 0;
+        }
+        return base.cat_fs_stat(pathPtr, pathLen, outPtr, outLen);
+      },
+      cat_fs_stat_fd(fd, outPtr, outLen) {
+        if ((fd | 0) >= RO_FD_BASE) {
+          const rec = roFds.get(fd | 0);
+          if (!rec) return -CAT_ERRNO.EBADF;
+          const p = outPtr >>> 0;
+          const n = outLen >>> 0;
+          const buf = ex?.memory?.buffer;
+          if (!buf || n < CAT_STAT_BYTES || p + CAT_STAT_BYTES > buf.byteLength) return -CAT_ERRNO.EINVAL;
+          if (rec.isDir) {
+            writeStat(buf, p, CAT_KIND.DIR, 2, 0n, rec.inode, 0n);
+            return 0;
+          }
+          const ent = files.get(rec.fileId);
+          if (!ent) return -CAT_ERRNO.EBADF;
+          writeStat(buf, p, CAT_KIND.FILE, 1, roEntrySize(ent), rec.inode, 0n);
+          return 0;
+        }
+        return base.cat_fs_stat_fd(fd, outPtr, outLen);
+      },
+      cat_fs_remove(pathPtr, pathLen) {
+        if (isRoMountPath(readWasmPath(pathPtr, pathLen))) return -CAT_ERRNO.EROFS;
+        return base.cat_fs_remove(pathPtr, pathLen);
+      },
+      cat_fs_mkdir_all(pathPtr, pathLen) {
+        if (isRoMountPath(readWasmPath(pathPtr, pathLen))) return -CAT_ERRNO.EROFS;
+        return base.cat_fs_mkdir_all(pathPtr, pathLen);
+      },
+      cat_fs_read_at(fd, at, dstPtr, dstLen) {
+        if ((fd | 0) >= RO_FD_BASE) {
+          const rec = roFds.get(fd | 0);
+          if (!rec) return BigInt(-CAT_ERRNO.EBADF);
+          if (rec.isDir) return BigInt(-CAT_ERRNO.EISDIR);
+          const ent = files.get(rec.fileId);
+          if (!ent) return BigInt(-CAT_ERRNO.EBADF);
+          const offU64 = toU64(at);
+          if (offU64 === null || offU64 > MAX_SAFE_U64) return BigInt(-CAT_ERRNO.EINVAL);
+          const ptr = dstPtr >>> 0;
+          const len = dstLen >>> 0;
+          if (len === 0) return 0n;
+          const buf = ex?.memory?.buffer;
+          if (!buf || ptr === 0 || ptr + len > buf.byteLength) return BigInt(-CAT_ERRNO.EINVAL);
+          try {
+            const got = readFileEntryIntoWasm(ent, Number(offU64), ptr, len);
+            return got < 0 ? BigInt(-CAT_ERRNO.EIO) : BigInt(got);
+          } catch (err) {
+            return BigInt(-mapDomErrorToErrno(err));
+          }
+        }
+        return base.cat_fs_read_at(fd, at, dstPtr, dstLen);
+      },
+      cat_fs_write_at(fd, at, srcPtr, srcLen) {
+        if ((fd | 0) >= RO_FD_BASE) return BigInt(-CAT_ERRNO.EROFS);
+        return base.cat_fs_write_at(fd, at, srcPtr, srcLen);
+      },
+      cat_fs_truncate(fd, len) {
+        if ((fd | 0) >= RO_FD_BASE) return -CAT_ERRNO.EROFS;
+        return base.cat_fs_truncate(fd, len);
+      },
+      cat_fs_sync(fd, full) {
+        if ((fd | 0) >= RO_FD_BASE) return 0;
+        return base.cat_fs_sync(fd, full);
+      },
+      cat_fs_lock(fd, kind, start, len) {
+        if ((fd | 0) >= RO_FD_BASE) {
+          if (!roFds.has(fd | 0)) return -CAT_ERRNO.EBADF;
+          const k = kind >>> 0;
+          if (k === CAT_LOCK.EXCLUSIVE || k === CAT_LOCK.RANGE_EXCLUSIVE) return -CAT_ERRNO.EROFS;
+          return 0;
+        }
+        return base.cat_fs_lock(fd, kind, start, len);
+      },
+    };
   }
 
   function removeFromRunOrder(jobId) {
@@ -1646,6 +2686,7 @@ export function createCatalogWorkerCore(post, opts = {}) {
     job.finished = true;
     jobs.delete(job.jobId);
     removeFromRunOrder(job.jobId);
+    closeJobFiles(job.jobId, false);
     const payload = messageOrBytes instanceof Uint8Array
       ? messageOrBytes
       : te.encode(String(messageOrBytes || "catalog job failed"));
@@ -1661,6 +2702,7 @@ export function createCatalogWorkerCore(post, opts = {}) {
     job.finished = true;
     jobs.delete(job.jobId);
     removeFromRunOrder(job.jobId);
+    closeJobFiles(job.jobId, true);
     sendMain(BDWK_KIND.DONE, job.jobId, 0, job.donePayload || EMPTY_U8, BDWK_FLAG.LAST);
   }
 
@@ -1735,9 +2777,10 @@ export function createCatalogWorkerCore(post, opts = {}) {
   }
 
   function buildEnvImports() {
-    const catImports = opfsAvailable && pool && pool.initialized
+    const baseCatImports = opfsAvailable && pool && pool.initialized
       ? pool.makeImports(() => ex)
       : createUnavailableCatFsImports();
+    const catImports = wrapCatFsWithRoMount(baseCatImports);
     return {
       env: {
         bdw_now_ms() {
@@ -1866,6 +2909,10 @@ export function createCatalogWorkerCore(post, opts = {}) {
             case BDW_EMIT.LOG:
               sendMain(BDWK_KIND.LOG, jid, 0, view);
               return BDW_EMIT_RES.OK;
+            case BDW_EMIT.HOST_BUF_PUT:
+              if (!job) return BDW_EMIT_RES.ERR;
+              job.hostReqPayload = view.slice();
+              return BDW_EMIT_RES.OK;
             case BDW_EMIT.MEM_REPORT: {
               if (n < 8) return BDW_EMIT_RES.ERR;
               const live = new DataView(memBuf, p, n).getBigUint64(0, true);
@@ -1897,54 +2944,174 @@ export function createCatalogWorkerCore(post, opts = {}) {
     ready = false;
   }
 
+  function replyPendingPrune(entry, res) {
+    if (!entry || destroyed) return;
+    const stats = pool && pool.initialized ? pool.stats() : null;
+    for (const reqId of entry.reqIds) {
+      post({
+        type: "cat_prune",
+        reqId,
+        removed: res?.removed ?? 0,
+        trimmed: res?.trimmed ?? 0,
+        stats,
+      });
+    }
+  }
+
+  function flushPendingPruneEmpty() {
+    if (!pendingPrune) return;
+    const entry = pendingPrune;
+    pendingPrune = null;
+    replyPendingPrune(entry, { removed: 0, trimmed: 0 });
+  }
+
+  function applyStepResult(job, stepVal) {
+    if (!job || job.finished) return;
+    const jobId = job.jobId;
+    switch (stepVal) {
+      case BDW_STEP.DONE:
+        finishJobDone(job);
+        break;
+      case BDW_STEP.MORE:
+        break;
+      case BDW_STEP.CANCELLED:
+        finishJobErr(job, WORKER_STATUS.CANCELLED, "cancelled");
+        break;
+      case BDW_STEP.NEED_HOST_BUF: {
+        if (job.cancelRequested) {
+          finishJobErr(job, WORKER_STATUS.CANCELLED, "cancelled");
+          break;
+        }
+        job.waitingHost = true;
+        removeFromRunOrder(jobId);
+        const req = job.hostReqPayload || EMPTY_U8;
+        job.hostReqPayload = null;
+        sendMain(BDWK_KIND.PAUSED, jobId, 3, packU64Pair(0, committedBytes()));
+        sendMain(BDWK_KIND.EVENT, jobId, BDW_STEP.NEED_HOST_BUF, req);
+        break;
+      }
+      case BDW_STEP.ERR: {
+        const st = mapTaggedErrStatus(job.errPayload);
+        finishJobErr(job, st, job.errPayload || "catalog job failed");
+        break;
+      }
+      default:
+        finishJobErr(job, WORKER_STATUS.ERR, `unsupported bdw_step result ${stepVal}`);
+        break;
+    }
+  }
+
   function maybeReplenishThenPump() {
-    if (destroyed || !pool || !pool.initialized || !pool.needsReplenish || waitingReplenish) {
+    if (destroyed || closing || waitingReplenish) return;
+    if (pendingPrune && jobs.size === 0 && !pumping) {
+      const entry = pendingPrune;
+      pendingPrune = null;
+      if (!pool || !pool.initialized || typeof pool.pruneCatalogs !== "function") {
+        replyPendingPrune(entry, { removed: 0, trimmed: 0 });
+        if (runOrder.length > 0) schedulePump();
+        return;
+      }
+      waitingReplenish = true;
+      pool.pruneCatalogs(entry.keepDbPath).then(
+        (res) => replyPendingPrune(entry, res),
+        () => replyPendingPrune(entry, { removed: 0, trimmed: 0 }),
+      ).finally(() => {
+        waitingReplenish = false;
+        maybeReplenishThenPump();
+      });
+      return;
+    }
+    if (!pool || !pool.initialized || !pool.needsReplenish) {
       if (runOrder.length > 0) schedulePump();
       return;
     }
     waitingReplenish = true;
     pool.replenish().finally(() => {
       waitingReplenish = false;
-      if (!destroyed && ready && !trapped && runOrder.length > 0) schedulePump();
+      if (destroyed || closing) return;
+      if (pendingPrune && jobs.size === 0) {
+        maybeReplenishThenPump();
+      } else if (ready && !trapped && runOrder.length > 0) {
+        schedulePump();
+      }
     });
   }
 
   function pumpOnce() {
-    if (destroyed || !ready || trapped || pumping || waitingReplenish) return;
-    if (runOrder.length === 0) return;
+    if (destroyed || closing || !ready || trapped || pumping || waitingReplenish) return;
+    if (runOrder.length === 0) {
+      if (pendingPrune && jobs.size === 0) maybeReplenishThenPump();
+      return;
+    }
     pumping = true;
+    let deferredFlush = false;
     try {
       const jobId = runOrder.shift();
       const job = jobs.get(jobId);
-      if (!job || job.finished) return;
+      if (!job || job.finished || job.awaitingFlush) return;
       runOrder.push(jobId);
 
+      const beforeSeq = pool && pool.initialized ? pool.pendingDirtySeq : 0;
       const r = invokeWasm(jobId, () => ex.bdw_step(handle, jobId >>> 0, stepBudgetMs) >>> 0);
       if (!r.ok) return;
+      if (pool && pool.initialized && pool.pendingDirtySeq !== beforeSeq) {
+        job.touchedPending = true;
+      }
       sendHeartbeat(jobId, false);
 
-      switch (r.value) {
-        case BDW_STEP.DONE:
-          finishJobDone(job);
-          break;
-        case BDW_STEP.MORE:
-          break;
-        case BDW_STEP.CANCELLED:
-          finishJobErr(job, WORKER_STATUS.CANCELLED, "cancelled");
-          break;
-        case BDW_STEP.ERR: {
-          const st = mapTaggedErrStatus(job.errPayload);
-          finishJobErr(job, st, job.errPayload || "catalog job failed");
-          break;
-        }
-        default:
-          finishJobErr(job, WORKER_STATUS.ERR, `unsupported bdw_step result ${r.value}`);
-          break;
+      const stepVal = r.value;
+      const mustFlush = Boolean(
+        pool && pool.initialized && pool.hasPendingPersist
+        && (job.touchedPending || !pool.persistBlocked),
+      );
+      if (mustFlush) {
+        // Persist all memory-backed overflow files into real OPFS SAH slots
+        // before delivering the job result or advancing to the next step.
+        if (stepVal !== BDW_STEP.MORE) removeFromRunOrder(jobId);
+        job.awaitingFlush = true;
+        const gen = initGen;
+        waitingReplenish = true;
+        deferredFlush = true;
+        void pool.flushPending({ onBatch: () => sendHeartbeat(jobId, false) }).then(
+          (fres) => fres,
+          (err) => ({
+            ok: false,
+            status: isQuotaError(err) ? WORKER_STATUS.QUOTA : WORKER_STATUS.IO,
+            message: `${isQuotaError(err) ? "QUOTA" : "IO"}: ${String(err?.message || err || "failed to persist catalog files")}`,
+          }),
+        ).then((fres) => {
+          waitingReplenish = false;
+          job.awaitingFlush = false;
+          if (destroyed || gen !== initGen || trapped) {
+            flushPendingPruneEmpty();
+            return;
+          }
+          if (fres.ok) {
+            job.touchedPending = false;
+            applyStepResult(job, stepVal);
+          } else if (stepVal === BDW_STEP.ERR) {
+            const st = mapTaggedErrStatus(job.errPayload);
+            finishJobErr(job, st, job.errPayload || fres.message || "catalog job failed");
+          } else if (stepVal === BDW_STEP.CANCELLED) {
+            finishJobErr(job, WORKER_STATUS.CANCELLED, "cancelled");
+          } else if (job.touchedPending) {
+            if ((stepVal === BDW_STEP.MORE || stepVal === BDW_STEP.NEED_HOST_BUF) && ready && !trapped && !closing) {
+              invokeWasm(jobId, () => ex.bdw_cancel(handle, jobId) >>> 0);
+            }
+            finishJobErr(job, fres.status || WORKER_STATUS.IO, fres.message || "IO: failed to persist catalog files");
+          } else {
+            applyStepResult(job, stepVal);
+          }
+          maybeReplenishThenPump();
+        });
+        return;
       }
+
+      applyStepResult(job, stepVal);
     } finally {
       pumping = false;
     }
-    maybeReplenishThenPump();
+    if (!deferredFlush) maybeReplenishThenPump();
   }
 
   async function ensurePool(msg) {
@@ -1997,6 +3164,7 @@ export function createCatalogWorkerCore(post, opts = {}) {
 
   async function handleInit(frame, msg) {
     const gen = ++initGen;
+    flushPendingPruneEmpty();
     closeCurrentInstance();
     trapped = false;
     lastLiveBytes = 0;
@@ -2090,9 +3258,38 @@ export function createCatalogWorkerCore(post, opts = {}) {
     });
   }
 
-  function handleSubmit(frame) {
+  function submitPreparedJob(job, op, flags, payload) {
+    const jobId = job.jobId;
+    if (job.finished || destroyed) return;
+    if (job.cancelRequested) {
+      finishJobErr(job, WORKER_STATUS.CANCELLED, "cancelled");
+      return;
+    }
+    if (!ready || trapped || closing) {
+      finishJobErr(job, trapped ? WORKER_STATUS.TRAPPED : WORKER_STATUS.CLOSED, "catalog worker not ready");
+      return;
+    }
+    const alloc = allocCopy(jobId, payload);
+    if (alloc.trapped) return;
+    if (alloc.oom) {
+      finishJobErr(job, WORKER_STATUS.OOM, "worker out of memory during bdw_submit");
+      return;
+    }
+    const r = invokeWasm(jobId, () => ex.bdw_submit(handle, jobId, op >>> 0, flags >>> 0, alloc.ptr, alloc.len) >>> 0);
+    freeCopy(jobId, alloc);
+    if (!r.ok) return;
+    if (r.value !== WORKER_STATUS.OK) {
+      finishJobErr(job, r.value, job.errPayload || `bdw_submit failed (${r.value})`);
+      return;
+    }
+    job.submitted = true;
+    runOrder.push(jobId);
+    schedulePump();
+  }
+
+  function handleSubmit(frame, msg) {
     const jobId = frame.jobId >>> 0;
-    if (!ready || trapped) {
+    if (!ready || trapped || closing) {
       sendMain(
         BDWK_KIND.ERR,
         jobId,
@@ -2109,27 +3306,32 @@ export function createCatalogWorkerCore(post, opts = {}) {
     const job = {
       jobId,
       op: frame.op >>> 0,
+      submitted: false,
+      waitingHost: false,
+      awaitingFlush: false,
+      touchedPending: false,
       finished: false,
       cancelRequested: false,
       donePayload: null,
       errPayload: null,
+      hostReqPayload: null,
     };
     jobs.set(jobId, job);
-    const alloc = allocCopy(jobId, frame.payload);
-    if (alloc.trapped) return;
-    if (alloc.oom) {
-      finishJobErr(job, WORKER_STATUS.OOM, "worker out of memory during bdw_submit");
-      return;
+    const fileList = msg && Array.isArray(msg.files) ? msg.files : null;
+    if (fileList && fileList.length > 0) {
+      if (filesNeedAsync(fileList)) {
+        const payloadCopy = frame.payload.slice();
+        const op = frame.op >>> 0;
+        const flags = frame.flags >>> 0;
+        void bindFilesAsync(jobId, fileList).then(
+          () => submitPreparedJob(job, op, flags, payloadCopy),
+          (err) => finishJobErr(job, WORKER_STATUS.IO, String(err?.message || err || "failed to bind files")),
+        );
+        return;
+      }
+      bindFilesSync(jobId, fileList);
     }
-    const r = invokeWasm(jobId, () => ex.bdw_submit(handle, jobId, frame.op >>> 0, frame.flags >>> 0, alloc.ptr, alloc.len) >>> 0);
-    freeCopy(jobId, alloc);
-    if (!r.ok) return;
-    if (r.value !== WORKER_STATUS.OK) {
-      finishJobErr(job, r.value, job.errPayload || `bdw_submit failed (${r.value})`);
-      return;
-    }
-    runOrder.push(jobId);
-    schedulePump();
+    submitPreparedJob(job, frame.op >>> 0, frame.flags >>> 0, frame.payload);
   }
 
   function handleCancel(frame) {
@@ -2137,9 +3339,17 @@ export function createCatalogWorkerCore(post, opts = {}) {
     const job = jobs.get(jobId);
     if (!job || job.finished) return;
     job.cancelRequested = true;
+    if (!job.submitted) {
+      finishJobErr(job, WORKER_STATUS.CANCELLED, "cancelled");
+      return;
+    }
     if (ready && !trapped) {
       const r = invokeWasm(jobId, () => ex.bdw_cancel(handle, jobId) >>> 0);
       if (!r.ok) return;
+    }
+    if (job.waitingHost) {
+      job.waitingHost = false;
+      if (!runOrder.includes(jobId)) runOrder.push(jobId);
     }
     schedulePump();
   }
@@ -2159,11 +3369,19 @@ export function createCatalogWorkerCore(post, opts = {}) {
     if (!r.ok) return;
     if (r.value !== WORKER_STATUS.OK) {
       finishJobErr(job, r.value, job.errPayload || `bdw_feed failed (${r.value})`);
+      return;
+    }
+    if (job.waitingHost) {
+      job.waitingHost = false;
+      if (!runOrder.includes(jobId)) runOrder.push(jobId);
+      sendMain(BDWK_KIND.PAUSED, jobId, 0, packU64Pair(0, committedBytes()));
+      schedulePump();
     }
   }
 
   function destroy({ abrupt = false, closePool = true } = {}) {
     if (destroyed) return;
+    flushPendingPruneEmpty();
     destroyed = true;
     initGen++;
     if (yieldCh) {
@@ -2205,9 +3423,36 @@ export function createCatalogWorkerCore(post, opts = {}) {
         post({ type: "cat_replenish", reqId, added: 0 });
         return;
       }
-      void pool.replenish().then((added) => {
-        if (!destroyed) post({ type: "cat_replenish", reqId, added, stats: pool?.stats?.() || null });
-      });
+      void (async () => {
+        const fres = pool.hasPendingPersist ? await pool.flushPending() : null;
+        const added = await pool.replenish({ force: true });
+        if (!destroyed) {
+          post({
+            type: "cat_replenish",
+            reqId,
+            added,
+            promoted: fres?.promoted ?? 0,
+            flushOk: fres ? fres.ok : true,
+            stats: pool?.stats?.() || null,
+          });
+        }
+      })();
+      return;
+    }
+    if (msg.type === "cat_prune") {
+      const reqId = msg.reqId ?? 0;
+      const keepDbPath = typeof msg.keepDbPath === "string" ? msg.keepDbPath : "";
+      if (closing || !pool || !pool.initialized || !keepDbPath) {
+        post({ type: "cat_prune", reqId, removed: 0, trimmed: 0, stats: pool?.initialized ? pool.stats() : null });
+        return;
+      }
+      if (pendingPrune) {
+        pendingPrune.keepDbPath = keepDbPath;
+        pendingPrune.reqIds.push(reqId);
+      } else {
+        pendingPrune = { keepDbPath, reqIds: [reqId] };
+      }
+      maybeReplenishThenPump();
       return;
     }
     if (msg.type === "attach_scratch") return; // catalog worker does not use tile scratch
@@ -2220,7 +3465,7 @@ export function createCatalogWorkerCore(post, opts = {}) {
         void handleInit(frame, msg);
         break;
       case BDWK_KIND.SUBMIT:
-        handleSubmit(frame);
+        handleSubmit(frame, msg);
         break;
       case BDWK_KIND.CANCEL:
         handleCancel(frame);
@@ -2239,16 +3484,29 @@ export function createCatalogWorkerCore(post, opts = {}) {
         break;
       case BDWK_KIND.CLOSE: {
         const reqId = frame.jobId >>> 0;
-        closeCurrentInstance({ abrupt: false });
-        closeAllFiles(true);
-        if (pool && ownsPool) {
-          try { pool.close({ flush: true }); } catch {}
-          pool = null;
-        } else if (pool && pool.initialized) {
-          try { pool.resetSession({ flush: true }); } catch {}
-        }
-        post({ type: "cat_closed", reqId });
-        destroy({ abrupt: false, closePool: true });
+        if (closing) break;
+        closing = true;
+        flushPendingPruneEmpty();
+        void (async () => {
+          if (pool && pool.initialized && (waitingReplenish || pool.hasPendingPersist)) {
+            try { await pool.flushPending(); } catch {}
+          }
+          if (destroyed) return;
+          closeCurrentInstance({ abrupt: false });
+          closeAllFiles(true);
+          if (pool && pool.initialized && pool.hasPendingPersist) {
+            try { await pool.flushPending(); } catch {}
+          }
+          if (destroyed) return;
+          if (pool && ownsPool) {
+            try { pool.close({ flush: true }); } catch {}
+            pool = null;
+          } else if (pool && pool.initialized) {
+            try { pool.resetSession({ flush: true }); } catch {}
+          }
+          post({ type: "cat_closed", reqId });
+          destroy({ abrupt: false, closePool: true });
+        })();
         break;
       }
       default:

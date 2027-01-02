@@ -108,6 +108,7 @@ const TEX_FMTS = [
 const tf = (b, dim = "2d", st = "float") => ({ b, dim, st });
 // [hasScene, uboSize, vertVis, texSlots, sampBinding, hasVb, hasDepth] indexed by PK_0..22.
 // PK 0..11 are 100% unchanged from BDGP v1.
+const PIPE_CUSTOM_BASE = 256;
 const PK_SPEC = [
   [1, 0,   0, [], -1, 0, 0],                                                         // 0: PK_SHAPE
   [1, 16,  1, [], -1, 1, 0],                                                         // 1: PK_TRIS
@@ -753,7 +754,7 @@ export async function createWebGpuRhi(
       pipes.delete(id);
       const gen = ++nextGen;
       pipeGen.set(id, gen);
-      if (id < 100) pendingPipes.set(id, { kind: rec.kind, lay: rec.lay, blend: rec.blend, target: 1, formats: newFormats, wgsl: rec.wgsl, gen });
+      if (id < PIPE_CUSTOM_BASE) pendingPipes.set(id, { kind: rec.kind, lay: rec.lay, blend: rec.blend, target: 1, formats: newFormats, wgsl: rec.wgsl, gen });
       else startCustomCompile(id, rec.kind, rec.lay, rec.blend, 1, newFormats, rec.wgsl, gen);
     }
     for (const [id, rec] of pendingPipes) {
@@ -1562,7 +1563,7 @@ export async function createWebGpuRhi(
   const sameFormats = (a, b) => a && b && a.length === b.length && a.every((f, i) => f === b[i]);
 
   function getBuiltinMod(pipeId, wgsl) {
-    if (pipeId < 100) {
+    if (pipeId < PIPE_CUSTOM_BASE) {
       let m = modCache.get(wgsl);
       if (!m) { m = device.createShaderModule({ code: wgsl }); modCache.set(wgsl, m); }
       return m;
@@ -1593,28 +1594,28 @@ export async function createWebGpuRhi(
     } catch (err) {
       device.popErrorScope().catch(() => {});
       const p = Promise.resolve().then(() => fail(String(err?.message || err)));
-      if (submitChecks && pipeId >= 100) submitChecks.push(p);
+      if (submitChecks && pipeId >= PIPE_CUSTOM_BASE) submitChecks.push(p);
       return null;
     }
     const errP = device.popErrorScope().catch(() => null);
-    const infoP = pipeId >= 100 && mod?.getCompilationInfo ? mod.getCompilationInfo().catch(() => null) : Promise.resolve(null);
+    const infoP = pipeId >= PIPE_CUSTOM_BASE && mod?.getCompilationInfo ? mod.getCompilationInfo().catch(() => null) : Promise.resolve(null);
     const chk = Promise.all([infoP, errP]).then(([info, e]) => {
       if (!alive()) return;
       const msg = fmtCompileErr(info, e?.message);
       if (msg) { pipes.delete(pipeId); fail(msg); }
-      else if (pipeId >= 100) safe(() => onPipelineReady?.(pipeId));
+      else if (pipeId >= PIPE_CUSTOM_BASE) safe(() => onPipelineReady?.(pipeId));
     }).catch(() => {});
-    if (submitChecks && pipeId >= 100) submitChecks.push(chk);
+    if (submitChecks && pipeId >= PIPE_CUSTOM_BASE) submitChecks.push(chk);
     return out;
   }
 
-  // Custom pipelines (id >= 100) are NEVER compiled/returned synchronously before validation:
+  // Custom pipelines (id >= PIPE_CUSTOM_BASE) are NEVER compiled/returned synchronously before validation:
   // binding an invalid GPURenderPipeline poisons and drops the entire GPUCommandBuffer.
   const getPipe = (id) => {
     if (id === 0xffffffff) return null;
     const ready = pipes.get(id);
     if (ready) return ready;
-    if (id >= 100) return null;
+    if (id >= PIPE_CUSTOM_BASE) return null;
     return pendingPipes.has(id) ? compilePendingSync(id) : null;
   };
 
@@ -1681,7 +1682,7 @@ export async function createWebGpuRhi(
       dev.pushErrorScope("validation");
       const mod = getBuiltinMod(pipeId, wgsl);
       const pipeP = dev.createRenderPipelineAsync(makePipeDesc(lay, blend, formats, mod)).catch((e) => ({ __err: e }));
-      const infoP = pipeId >= 100 && mod?.getCompilationInfo ? mod.getCompilationInfo().catch(() => null) : Promise.resolve(null);
+      const infoP = pipeId >= PIPE_CUSTOM_BASE && mod?.getCompilationInfo ? mod.getCompilationInfo().catch(() => null) : Promise.resolve(null);
       Promise.all([pipeP, dev.popErrorScope(), infoP]).then(([res, err, info]) => {
         if (devEpoch === epoch) warmBusy = false;
         if (alive()) {
@@ -1690,7 +1691,7 @@ export async function createWebGpuRhi(
           if (msg) safe(() => onShaderError?.(pipeId, msg));
           else {
             pipes.set(pipeId, { pipe: res, kind, lay, blend, target, formats, wgsl });
-            if (pipeId >= 100) safe(() => onPipelineReady?.(pipeId));
+            if (pipeId >= PIPE_CUSTOM_BASE) safe(() => onPipelineReady?.(pipeId));
           }
         }
         scheduleWarm();
@@ -1708,7 +1709,7 @@ export async function createWebGpuRhi(
       return null;
     }
     const formats = tfRes.formats;
-    if (pipeId >= 100) {
+    if (pipeId >= PIPE_CUSTOM_BASE) {
       // Reuse an identical in-flight or already-validated custom pipeline (e.g. export promotion).
       const cur = validatingPipes.get(pipeId);
       if (cur && cur.kind === kind && cur.blend === blend && cur.target === target && sameFormats(cur.formats, formats) && cur.wgsl === wgsl) return cur.promise;
@@ -2056,7 +2057,7 @@ export async function createWebGpuRhi(
   }
 
   // Pre-scans a BDGP buffer: when an export/readback frame uses any unvalidated custom pipeline
-  // (id >= 100), starts its async validation so we can await it before encoding the command buffer.
+  // (id >= PIPE_CUSTOM_BASE), starts its async validation so we can await it before encoding the command buffer.
   // Invalid custom WGSL then reports onShaderError and falls back per-node instead of dropping the frame.
   function scanCustomWaits(cmdsU8, dv, opCnt, end) {
     let pos = 16, hasRead = false, created = null, freed = null, used = null;
@@ -2066,15 +2067,15 @@ export async function createWebGpuRhi(
       if (next < 0) break;
       if (op === 15) {
         const id = dv.getUint32(pos, true), fb = dv.getUint32(pos + 4, true);
-        if (id >= 100 && id !== 0xffffffff) (used ||= new Set()).add(id);
-        if (fb >= 100 && fb !== 0xffffffff) (used ||= new Set()).add(fb);
+        if (id >= PIPE_CUSTOM_BASE && id !== 0xffffffff) (used ||= new Set()).add(id);
+        if (fb >= PIPE_CUSTOM_BASE && fb !== 0xffffffff) (used ||= new Set()).add(fb);
       } else if (op === 2) {
         const id = dv.getUint32(pos, true), kind = cmdsU8[pos + 4], blend = cmdsU8[pos + 5], target = cmdsU8[pos + 6], isAsync = cmdsU8[pos + 7] === 1;
         const la = dv.getUint32(pos + 8, true), sa = pos + 12;
-        if (id >= 100) (created ||= new Map()).set(id, { opIdx: i, kind, blend, target, isAsync, sa, la, priorFree: freed?.get(id) });
+        if (id >= PIPE_CUSTOM_BASE) (created ||= new Map()).set(id, { opIdx: i, kind, blend, target, isAsync, sa, la, priorFree: freed?.get(id) });
       } else if (op === 3) {
         const id = dv.getUint32(pos, true);
-        if (id >= 100) (freed ||= new Map()).set(id, i);
+        if (id >= PIPE_CUSTOM_BASE) (freed ||= new Map()).set(id, i);
       } else if (op === 19 || op === 20 || op === 27 || op === 28 || op === 35) {
         hasRead = true;
       }

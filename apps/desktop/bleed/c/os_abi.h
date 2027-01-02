@@ -60,6 +60,8 @@ uint32_t bd_os_secret_sync(uint64_t ui_host, uint32_t req_id, float x, float y, 
 int32_t bd_os_secret_take(uint32_t req_id, uint8_t *out, size_t cap);
 #ifdef _WIN32
 uint32_t bd_os_replace(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n);
+// Like bd_os_replace, but fails atomically with 2 if leaf already exists (1 = ok, 0 = error).
+uint32_t bd_os_rename_noreplace(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n);
 uint32_t bd_os_make_private(uint64_t source);
 #endif
 #endif

@@ -717,7 +717,9 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       return u.protocol === "https:" && !u.username && !u.password && !u.port && FONT_BYTES_HOSTS.has(u.hostname);
     } catch { return false; }
   };
-  let scratch = null, workerPool = null, catalogShim = null, catalogShimP = null;
+  let scratch = null, workerPool = null, catalogShim = null, catalogShimP = null, libHost = null, libHostP = null;
+  let nextJsJobId = 0x6000_0001, nextJsFileId = 0x6000_0001;
+  const jsWorkerJobs = new Map();
   const iccInflight = new Set();
   const catalogJobs = new Set();
   const downloadIdsByFile = new Map(); // fileId -> downloadId[]
@@ -920,10 +922,31 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (!workerPool) {
       workerPool = createWorkerPool({
         manifestUrl,
-        registerHostBuf: (bytes) => allocHostBuf(bytes),
+        registerHostBuf: (bytes, jobId) => {
+          const jr = jsWorkerJobs.get(jobId);
+          if (jr) { jr.hostBufs.push(bytes); return 0xffff_fffe; }
+          return allocHostBuf(bytes);
+        },
         createScratchPort: (slotId) => getScratch()?.openWorkerPort(slotId),
         releaseScratchPort: (slotId) => scratch?.closeWorkerPort(slotId),
         onMessage: ({ jobId, kind, status, payload }) => {
+          const jr = jsWorkerJobs.get(jobId);
+          if (jr) {
+            if (kind === HI_WORKER_MSG.HOST_BUF_READY) return;
+            if (kind === HI_WORKER_MSG.DONE) {
+              jsWorkerJobs.delete(jobId);
+              jr.resolve({ payload: payload instanceof Uint8Array ? payload : new Uint8Array(0), hostBufs: jr.hostBufs });
+            } else if (kind === HI_WORKER_MSG.ERR || kind === HI_WORKER_MSG.TRAPPED) {
+              jsWorkerJobs.delete(jobId);
+              const rawTxt = payload instanceof Uint8Array ? new TextDecoder().decode(payload) : "";
+              const m = /^[A-Z_]+:\s*\[([a-z0-9_]+)\]\s*(.*)$/s.exec(rawTxt);
+              const err = new Error(m ? m[2] : status === WORKER_STATUS.TIMEOUT ? "This photo took too long to process" : (rawTxt || `worker error (${status})`));
+              err.code = m ? m[1] : (rawTxt.startsWith("UNSUPPORTED:") ? "unsupported" : "worker_err");
+              err.status = status;
+              jr.reject(err);
+            }
+            return;
+          }
           if (destroyed || app?.retired) return;
           const u8 = payload instanceof Uint8Array ? payload : new Uint8Array(0);
           if (u8.byteLength + 8 > MAX_V2_FRAME_BYTES) {
@@ -952,7 +975,9 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
         const catUrl = typeof entry === "string" ? entry : (entry?.url || "/wasm/catalog.wasm");
         catalogShim = createCatalogShim({
           wasmUrl: catUrl,
+          window: win,
           document: doc,
+          onRoleChange: (nextRole) => { if (!destroyed && !app?.retired) libHost?.onRoleChange?.(nextRole); },
           onEvent: (kind, data) => {
             if (destroyed || app?.retired) return;
             const code = (typeof kind === "number" ? kind : (CAT_EVENT_CODE[String(kind || "")] ?? 0)) & 0xffff;
@@ -971,6 +996,51 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       })().catch((err) => { catalogShimP = null; throw err; });
     }
     return catalogShimP;
+  }
+
+  async function runJsWorkerOp({ modId, op, payload, files = null }) {
+    const pool = getWorkerPool();
+    if (!pool || destroyed) throw new Error("worker pool unavailable");
+    const jobId = (nextJsJobId++) >>> 0;
+    const fids = [];
+    if (Array.isArray(files)) {
+      for (const pair of files) if (Array.isArray(pair) && pair[0]) fids.push(pair[0] >>> 0);
+    }
+    try {
+      return await new Promise((resolve, reject) => {
+        jsWorkerJobs.set(jobId, { resolve, reject, hostBufs: [] });
+        const ok = pool.submit({ modId, jobId, op, payload, files });
+        if (!ok && jsWorkerJobs.has(jobId)) {
+          jsWorkerJobs.delete(jobId);
+          reject(new Error(`worker submit rejected (mod=${modId}, op=0x${op.toString(16)})`));
+        }
+      });
+    } finally {
+      for (const fid of fids) { try { await pool.closeFile(fid); } catch {} }
+    }
+  }
+
+  function getLibHost() {
+    if (destroyed) return Promise.resolve(null);
+    if (libHost) return Promise.resolve(libHost);
+    if (!libHostP) {
+      libHostP = import("./bd-library.js").then(({ createLibraryHost }) => {
+        if (destroyed) return null;
+        libHost = createLibraryHost({
+          win,
+          doc,
+          getCatalogShim,
+          runWorkerOp: runJsWorkerOp,
+          allocFileId: () => (nextJsFileId++) >>> 0,
+          fileHost,
+          img,
+          storage,
+          sendExt: (obj) => { if (!destroyed && !app?.retired) sendExt(obj); },
+        });
+        return libHost;
+      }).catch((err) => { libHostP = null; throw err; });
+    }
+    return libHostP;
   }
 
   const sendScratchRes = (reqId, op, status, payload = null) => {
@@ -1542,7 +1612,21 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       } else fb();
     },
     "img.ensure": (m) => void img.ensure(m.hash, m.url || ""), "img.decode": (m) => img.decode(m), "img.cancel": (m) => img.cancel(m.reqIds), "img.clear": () => img.clear(),
-    "img.rgba": (m) => img.readRgba(m.reqId, m.hash, m.url || "", m.maxDim || 8192),
+    "img.rgba": (m) => img.readRgba(m.reqId, m.hash, m.url || "", m.maxDim || 8192, Boolean(m.toSrgb)),
+    "lib.call": (m) => {
+      const reqId = (m?.reqId || 0) >>> 0;
+      const fn = String(m?.fn || "");
+      if (libHost) { void libHost.handleCall(m); return; }
+      if (!libHostP && fn !== "open") {
+        sendExt({ op: "lib.res", reqId, ok: false, code: "failed", msg: "Library is not open" });
+        return;
+      }
+      void getLibHost().then((lh) => lh?.handleCall(m)).catch((err) => {
+        if (!destroyed && !app?.retired) {
+          sendExt({ op: "lib.res", reqId, ok: false, code: "failed", msg: String(err?.message || err || "Library failed to load").slice(0, 240) });
+        }
+      });
+    },
     "font.face": (m) => void trackFontOp(text.loadFontFace(m.family, m.url, m.weight, m.style, m.range || "").then((ok) => { if (m.reqKey) sendExt({ op: "font.loaded", family: m.family, weight: String(m.weight || "400"), style: String(m.style || "normal"), reqKey: String(m.reqKey), ok: !!ok }); })),
     "font.warm": (m) => { const key = String(m.key || ""), info = text.ensureFeatureFont(m.family, m.ot || "", "", true, m.va || ""), done = () => { if (key) sendExt({ op: "font.alias", key, loading: false }); }; if (info?.status === "loading" && info.promise) trackFontOp(info.promise).finally(done); else done(); },
     "font.fetch_css": (m) => void trackFontOp(text.fetchText(m.url).then((css) => sendExt({ op: "font.css", reqId: m.reqId, url: m.url, css }))),
@@ -1694,7 +1778,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
 
   const rhiOpts = {
     bitmaps: img.bitmaps,
-    onShaderError: (pipeId, msg) => { if (pipeId < 100) console.error(`Bleed shader ${pipeId}:`, msg); sendExt({ op: "shader.err", pipeId, msg: String(msg || "") }); },
+    onShaderError: (pipeId, msg) => { if (pipeId < 256) console.error(`Bleed shader ${pipeId}:`, msg); sendExt({ op: "shader.err", pipeId, msg: String(msg || "") }); },
     onPipelineReady: (pipeId) => sendExt({ op: "pipe.ready", pipeId }),
     onReadPixel: (reqId, r, g, b, a) => sendExt({ op: "pixel.read", reqId, r, g, b, a }),
     onCapsChange: (caps) => sendHostCaps(caps),
@@ -2057,6 +2141,11 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     const sx = e.clientX, sy = e.clientY, mods = modsOf(e);
     void Promise.resolve().then(() => captured.resolve()).then(async (items) => {
       if (!items?.length) { sendExt({ op: "drop.hover", on: false, alt: false }); return; }
+      if (doc.querySelector?.(".bd-lib")) {
+        sendExt({ op: "drop.hover", on: false, alt: false });
+        const lh = libHost || (libHostP ? await libHostP : null);
+        if (lh) { await lh.handleDrop(items); return; }
+      }
       await sendFiles(items, sx, sy, mods);
     }).catch((err) => {
       sendExt({ op: "drop.hover", on: false, alt: false });
@@ -2151,6 +2240,9 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     for (const buf of secrets.values()) buf.fill(0);
     secrets.clear();
     hostBufs.clear();
+    for (const jr of jsWorkerJobs.values()) jr.reject(new Error("destroyed"));
+    jsWorkerJobs.clear();
+    void libHost?.destroy?.();
     void catalogShim?.destroy?.();
     void fileHost?.destroy?.();
     hdrMql?.removeEventListener?.("change", onHdrMqlChange);

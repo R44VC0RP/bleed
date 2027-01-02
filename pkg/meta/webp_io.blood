@@ -1,0 +1,600 @@
+/// Lossless, export-only WebP (RFC 9649) metadata reader and splicer.
+///
+/// - Parses RIFF `WEBP` containers (`VP8 `, `VP8L`, and extended `VP8X`) with
+///   strict RIFF-size and even-byte padding checks.
+/// - Auto-promotes simple `VP8 ` / `VP8L` streams to extended `VP8X` when
+///   adding `EXIF` or `XMP `, accurately setting `I`/`L`/`E`/`X`/`A` flag bits
+///   and `u24 LE` `(w - 1, h - 1)` canvas dimensions.
+/// - Clears `E`/`X` (and `I` when `!keep_icc`) flag bits on strip, enforces
+///   RFC 9649 chunk order (`VP8X`, `ICCP`, `ANIM`, image/`ALPH`/`ANMF`, `EXIF`,
+///   `XMP `), pads odd-length chunks with 1 zero byte (counted in RIFF size,
+///   not chunk size), tolerates and strips stray `Exif\0\0` prefixes on read,
+///   and keeps image/alpha/anim/ICCP chunks bit-identical.
+///
+/// Strictly iterative (zero call-stack recursion) and pure (`caps: []`).
+namespace meta
+
+// ============================================================================
+// RFC 9649 VP8X flag bits & constants
+// ============================================================================
+
+pub const WEBP_FLAG_ICCP: u8 = 0x20u8
+pub const WEBP_FLAG_ALPHA: u8 = 0x10u8
+pub const WEBP_FLAG_EXIF: u8 = 0x08u8
+pub const WEBP_FLAG_XMP: u8 = 0x04u8
+pub const WEBP_FLAG_ANIM: u8 = 0x02u8
+
+/// Maximum RFC 9649 RIFF payload size (`2^32 - 2`, even).
+pub const WEBP_MAX_RIFF_SIZE: u64 = 0xFFFF_FFFEu64
+pub const WEBP_MAX_DIM: u32 = 0x0100_0000u32 // 2^24
+
+pub const ISSUE_WEBP_EXIF_PREFIX: str = "meta.webp_exif_prefix_stripped"
+
+// ============================================================================
+// Data model & scanner
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct WebpChunkInfo {
+    pub fourcc: [u8; 4]
+    pub start: u64
+    pub data_start: u64
+    pub data_len: u64
+    /// End of chunk including the optional 1-byte even-alignment pad.
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct WebpScan {
+    pub chunks: Vec<WebpChunkInfo> = []
+    pub has_vp8x: bool = false
+    pub vp8x_flags: u8 = 0u8
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub vp8l_has_alpha: bool = false
+}
+
+@inline
+priv fn wp_is(t: [u8; 4], a: u8, b: u8, c: u8, d: u8) -> bool {
+    t[0u64] == a && t[1u64] == b && t[2u64] == c && t[3u64] == d
+}
+
+/// Matches canonical `XMP ` and non-standard NUL-padded `XMP\0` chunks written
+/// by some encoders, so legacy XMP is parsed and never leaked unfiltered.
+@inline
+priv fn wp_is_xmp(t: [u8; 4]) -> bool {
+    wp_is(t, 'X', 'M', 'P', ' ') || wp_is(t, 'X', 'M', 'P', 0u8)
+}
+
+/// Parses canvas `(width, height)` from a `VP8 ` lossy keyframe chunk (RFC 6386 §9.1).
+pub fn parse_vp8_dims(payload: [u8]) -> Result<(u32, u32), Error> {
+    if payload.len() < 10u64 {
+        return .Err(meta_err(.Truncated, 0u64, "VP8 chunk shorter than 10 bytes"))
+    }
+    if (payload[0u64] & 1u8) != 0u8 {
+        return .Err(meta_err(.Malformed, 0u64, "VP8 chunk is not a keyframe"))
+    }
+    if payload[3u64] != 0x9Du8 || payload[4u64] != 0x01u8 || payload[5u64] != 0x2Au8 {
+        return .Err(meta_err(.Malformed, 3u64, "invalid VP8 keyframe start code"))
+    }
+    let w = (std.bytes.load_u16_le(payload, 6u64) & 0x3FFFu16).to_u32()
+    let h = (std.bytes.load_u16_le(payload, 8u64) & 0x3FFFu16).to_u32()
+    if w == 0u32 || h == 0u32 {
+        return .Err(meta_err(.Malformed, 6u64, "VP8 zero canvas dimension"))
+    }
+    .Ok((w, h))
+}
+
+/// Parses `(width, height, has_alpha)` from a `VP8L` lossless bitstream header.
+pub fn parse_vp8l_dims(payload: [u8]) -> Result<(u32, u32, bool), Error> {
+    if payload.len() < 5u64 {
+        return .Err(meta_err(.Truncated, 0u64, "VP8L chunk shorter than 5 bytes"))
+    }
+    if payload[0u64] != 0x2Fu8 {
+        return .Err(meta_err(.Malformed, 0u64, "invalid VP8L signature byte"))
+    }
+    let bits = std.bytes.load_u32_le(payload, 1u64)
+    let ver = (bits >> 29u32) & 7u32
+    if ver != 0u32 {
+        return .Err(meta_err(.Unsupported, 1u64, "unsupported VP8L version"))
+    }
+    let w = (bits & 0x3FFFu32) + 1u32
+    let h = ((bits >> 14u32) & 0x3FFFu32) + 1u32
+    let alpha = ((bits >> 28u32) & 1u32) != 0u32
+    .Ok((w, h, alpha))
+}
+
+/// Scans and validates a RIFF `WEBP` container.
+pub fn scan_webp_chunks(
+    data: [u8],
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<WebpScan, Error> {
+    let n = data.len()
+    if n > limits.max_container_bytes {
+        return .Err(meta_err_limit(.TooLarge, 0u64, limits.max_container_bytes, "WebP exceeds container limit"))
+    }
+    if n < 12u64 {
+        return .Err(meta_err(.Truncated, 0u64, "WebP shorter than 12-byte RIFF header"))
+    }
+    let riff: [u8] = "RIFF"
+    let webp: [u8] = "WEBP"
+    if !std.bytes.eq(data[0u64..4u64], riff) || !std.bytes.eq(data[8u64..12u64], webp) {
+        return .Err(meta_err(.Malformed, 0u64, "invalid RIFF/WEBP signature"))
+    }
+    let riff_size = std.bytes.load_u32_le(data, 4u64).to_u64()
+    if riff_size < 4u64 || riff_size > WEBP_MAX_RIFF_SIZE {
+        return .Err(meta_err(.Malformed, 4u64, "invalid WebP RIFF size"))
+    }
+    let riff_end = 8u64 + riff_size
+    if riff_end > n {
+        return .Err(meta_err(.Truncated, 4u64, "truncated WebP RIFF container"))
+    }
+    if riff_end < n {
+        return .Err(meta_err(.Malformed, riff_end, "trailing bytes after WebP RIFF container"))
+    }
+
+    let scan = WebpScan {}
+    let pos = 12u64
+    while pos < riff_end {
+        if riff_end - pos < 8u64 {
+            return .Err(meta_err(.Truncated, pos, "truncated WebP chunk header"))
+        }
+        if scan.chunks.len() >= limits.max_container_chunks {
+            return .Err(meta_err_limit(.NodeLimit, pos, limits.max_container_chunks, "too many WebP chunks"))
+        }
+        let fcc: [u8; 4] = [data[pos], data[pos + 1u64], data[pos + 2u64], data[pos + 3u64]]
+        let dlen = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        let dstart = pos + 8u64
+        let pad = dlen & 1u64
+        let .Some(dend) = codec_io.checked_add_u64(dstart, dlen) else {
+            return .Err(meta_err(.TooLarge, pos, "WebP chunk length overflow"))
+        }
+        let .Some(cend) = codec_io.checked_add_u64(dend, pad) else {
+            return .Err(meta_err(.TooLarge, pos, "WebP chunk pad overflow"))
+        }
+        if cend > riff_end {
+            return .Err(meta_err(.Truncated, pos, "truncated WebP chunk payload or pad byte"))
+        }
+        let p = data[dstart..dend]
+        if wp_is(fcc, 'V', 'P', '8', 'X') {
+            if !scan.chunks.is_empty() || scan.has_vp8x || dlen != 10u64 {
+                return .Err(meta_err(.Malformed, pos, "invalid or misplaced WebP VP8X chunk"))
+            }
+            let w = std.bytes.load_u24_le(p, 4u64) + 1u32
+            let h = std.bytes.load_u24_le(p, 7u64) + 1u32
+            if w.to_u64() * h.to_u64() > codec_io.U32_MAX_U64 {
+                return .Err(meta_err(.Malformed, pos, "WebP VP8X canvas pixel product exceeds u32"))
+            }
+            scan.has_vp8x = true
+            scan.vp8x_flags = p[0u64]
+            scan.width = w
+            scan.height = h
+        } else if !scan.has_vp8x && scan.width == 0u32 {
+            if wp_is(fcc, 'V', 'P', '8', ' ') {
+                let (w, h) = parse_vp8_dims(p)?
+                scan.width = w; scan.height = h
+            } else if wp_is(fcc, 'V', 'P', '8', 'L') {
+                let (w, h, a) = parse_vp8l_dims(p)?
+                scan.width = w; scan.height = h; scan.vp8l_has_alpha = a
+            }
+        }
+        scan.chunks.push(WebpChunkInfo { fourcc: fcc, start: pos, data_start: dstart, data_len: dlen, end: cend })
+        pos = cend
+    }
+    if scan.chunks.is_empty() {
+        return .Err(meta_err(.Malformed, 12u64, "empty WebP container"))
+    }
+    .Ok(move scan)
+}
+
+/// Reads raw metadata blocks (`EXIF`, `XMP `, `ICCP`) from a WebP container.
+pub fn read_webp_meta(
+    data: [u8],
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<RawContainerMeta, Error> {
+    let scan = scan_webp_chunks(data, limits)?
+    let out = RawContainerMeta { container: .WebP }
+    for i in 0u64..scan.chunks.len() {
+        let c = scan.chunks[i]
+        let p = data[c.data_start..c.data_start + c.data_len]
+        if wp_is(c.fourcc, 'E', 'X', 'I', 'F') {
+            if c.data_len > limits.max_exif_bytes {
+                return .Err(meta_err_limit(.TooLarge, c.start, limits.max_exif_bytes, "WebP EXIF exceeds limit"))
+            }
+            if out.exif is .None {
+                let pfx = exif_prefix_len(p)
+                if pfx > 0u64 {
+                    push_issue(mut out.issues, limits.max_issues, .Info, ISSUE_WEBP_EXIF_PREFIX, "EXIF", "stripped stray Exif prefix")
+                }
+                out.exif = .Some(copy_slice_vec(p[pfx..p.len()]))
+            }
+        } else if wp_is_xmp(c.fourcc) {
+            if c.data_len > limits.max_xmp_bytes {
+                return .Err(meta_err_limit(.TooLarge, c.start, limits.max_xmp_bytes, "WebP XMP exceeds limit"))
+            }
+            if out.xmp is .None {
+                out.xmp = .Some(copy_slice_vec(p))
+            }
+        } else if wp_is(c.fourcc, 'I', 'C', 'C', 'P') {
+            out.icc_present = true
+            out.icc_bytes_len = c.data_len
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn wp_push_chunk(mut out: Vec<u8>, fcc: [u8; 4], payload: [u8]) -> Result<(), Error> {
+    if payload.len() > WEBP_MAX_RIFF_SIZE {
+        return .Err(meta_err(.TooLarge, payload.len(), "WebP chunk exceeds RIFF limit"))
+    }
+    out.push_bytes(fcc[0u64..4u64])
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    if (payload.len() & 1u64) != 0u64 { out.push_byte(0u8) }
+    .Ok(())
+}
+
+/// Losslessly splices `EXIF` and `XMP ` into a WebP container (auto-promoting
+/// simple `VP8 `/`VP8L` to `VP8X` when needed, updating/clearing `VP8X` flags,
+/// preserving even-byte RIFF padding and keeping image/alpha/anim/ICCP chunks
+/// bit-identical).
+pub fn splice_webp_raw(
+    data: [u8],
+    exif: Option<Vec<u8>>,
+    xmp: Option<Vec<u8>>,
+    policy: MetaExportPolicy,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let scan = scan_webp_chunks(data, limits)?
+
+    let exif_clean: Vec<u8> = match exif {
+        .Some(eb) => {
+            let pfx = exif_prefix_len(eb.view_of())
+            copy_slice_vec(eb.view_of()[pfx..eb.len()])
+        },
+        .None => [],
+    }
+    let xmp_clean: Vec<u8> = match xmp {
+        .Some(xb) => xb.clone(),
+        .None => [],
+    }
+
+    let has_iccp = false
+    let has_alph = false
+    let has_anim = false
+    for i in 0u64..scan.chunks.len() {
+        let f = scan.chunks[i].fourcc
+        if wp_is(f, 'I', 'C', 'C', 'P') && policy.keep_icc { has_iccp = true }
+        if wp_is(f, 'A', 'L', 'P', 'H') { has_alph = true }
+        if wp_is(f, 'A', 'N', 'I', 'M') || wp_is(f, 'A', 'N', 'M', 'F') { has_anim = true }
+    }
+    let need_exif = !exif_clean.is_empty()
+    let need_xmp = !xmp_clean.is_empty()
+    let need_alpha = has_alph || scan.vp8l_has_alpha || (scan.has_vp8x && (scan.vp8x_flags & WEBP_FLAG_ALPHA) != 0u8)
+    let need_anim = has_anim || (scan.has_vp8x && (scan.vp8x_flags & WEBP_FLAG_ANIM) != 0u8)
+    let emit_vp8x = scan.has_vp8x || need_exif || need_xmp || has_iccp || has_alph || need_anim
+
+    if emit_vp8x && (scan.width == 0u32 || scan.height == 0u32 || scan.width > WEBP_MAX_DIM || scan.height > WEBP_MAX_DIM) {
+        return .Err(meta_err(.Malformed, 0u64, "cannot determine valid WebP canvas dimensions for VP8X"))
+    }
+
+    let out = std.Vec.with_capacity_u8(data.len() + exif_clean.len() + xmp_clean.len() + 64u64)
+    out.push_str("RIFF")
+    out.push_u32_le(0u32) // patched at end
+    out.push_str("WEBP")
+
+    // 1. VP8X
+    if emit_vp8x {
+        let flags = 0u8
+        if has_iccp { flags = flags | WEBP_FLAG_ICCP }
+        if need_alpha { flags = flags | WEBP_FLAG_ALPHA }
+        if need_exif { flags = flags | WEBP_FLAG_EXIF }
+        if need_xmp { flags = flags | WEBP_FLAG_XMP }
+        if need_anim { flags = flags | WEBP_FLAG_ANIM }
+        let vp8x = std.Vec.with_capacity_u8(10u64)
+        vp8x.push_byte(flags)
+        vp8x.push_byte(0u8); vp8x.push_byte(0u8); vp8x.push_byte(0u8)
+        vp8x.push_u24_le(scan.width - 1u32)
+        vp8x.push_u24_le(scan.height - 1u32)
+        wp_push_chunk(mut out, ['V', 'P', '8', 'X'], vp8x.view_of())?
+    }
+
+    // 2. ICCP (bit-identical)
+    if policy.keep_icc {
+        for i in 0u64..scan.chunks.len() {
+            let c = scan.chunks[i]
+            if wp_is(c.fourcc, 'I', 'C', 'C', 'P') {
+                out.push_bytes(data[c.start..c.end])
+            }
+        }
+    }
+
+    // 3. ANIM (bit-identical)
+    for i in 0u64..scan.chunks.len() {
+        let c = scan.chunks[i]
+        if wp_is(c.fourcc, 'A', 'N', 'I', 'M') {
+            out.push_bytes(data[c.start..c.end])
+        }
+    }
+
+    // 4. Image / alpha / animation-frame chunks in original order (bit-identical)
+    for i in 0u64..scan.chunks.len() {
+        let c = scan.chunks[i]
+        let f = c.fourcc
+        if wp_is(f, 'A', 'L', 'P', 'H') || wp_is(f, 'V', 'P', '8', ' ')
+            || wp_is(f, 'V', 'P', '8', 'L') || wp_is(f, 'A', 'N', 'M', 'F')
+        {
+            out.push_bytes(data[c.start..c.end])
+        }
+    }
+
+    // 5. EXIF (raw TIFF, max 1, even-padded)
+    if need_exif {
+        wp_push_chunk(mut out, ['E', 'X', 'I', 'F'], exif_clean.view_of())?
+    }
+
+    // 6. XMP  (trailing space, max 1, even-padded)
+    if need_xmp {
+        wp_push_chunk(mut out, ['X', 'M', 'P', ' '], xmp_clean.view_of())?
+    }
+
+    // 7. Unknown trailing chunks (dropped under any stripping policy).
+    if !jp_is_stripping_policy(policy) {
+        for i in 0u64..scan.chunks.len() {
+            let c = scan.chunks[i]
+            let f = c.fourcc
+            if wp_is(f, 'V', 'P', '8', 'X') || wp_is(f, 'I', 'C', 'C', 'P')
+                || wp_is(f, 'A', 'N', 'I', 'M') || wp_is(f, 'A', 'L', 'P', 'H')
+                || wp_is(f, 'V', 'P', '8', ' ') || wp_is(f, 'V', 'P', '8', 'L')
+                || wp_is(f, 'A', 'N', 'M', 'F') || wp_is(f, 'E', 'X', 'I', 'F')
+                || wp_is_xmp(f)
+            {
+                continue
+            }
+            out.push_bytes(data[c.start..c.end])
+        }
+    }
+
+    let riff_size = out.len() - 8u64
+    if riff_size > WEBP_MAX_RIFF_SIZE {
+        return .Err(meta_err(.TooLarge, riff_size, "WebP output exceeds max RIFF size"))
+    }
+    codec_io.ByteOrder.Little.put_u32(mut out, 4u64, riff_size.to_u32())
+    .Ok(move out)
+}
+
+/// Losslessly inserts or replaces the `ICCP` chunk in a WebP container (or
+/// removes it when `icc` is empty), auto-promoting simple `VP8 `/`VP8L` to
+/// `VP8X` and setting/clearing `WEBP_FLAG_ICCP` while keeping image, alpha,
+/// animation, `EXIF`, `XMP `, and trailing chunks bit-identical.
+pub fn splice_webp_icc(
+    data: [u8],
+    icc: [u8],
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let scan = scan_webp_chunks(data, limits)?
+    let has_iccp = !icc.is_empty()
+    let has_alph = false
+    let has_anim = false
+    let has_exif = false
+    let has_xmp = false
+    for i in 0u64..scan.chunks.len() {
+        let f = scan.chunks[i].fourcc
+        if wp_is(f, 'A', 'L', 'P', 'H') { has_alph = true }
+        if wp_is(f, 'A', 'N', 'I', 'M') || wp_is(f, 'A', 'N', 'M', 'F') { has_anim = true }
+        if wp_is(f, 'E', 'X', 'I', 'F') { has_exif = true }
+        if wp_is_xmp(f) { has_xmp = true }
+    }
+    let need_alpha = has_alph || scan.vp8l_has_alpha || (scan.has_vp8x && (scan.vp8x_flags & WEBP_FLAG_ALPHA) != 0u8)
+    let need_anim = has_anim || (scan.has_vp8x && (scan.vp8x_flags & WEBP_FLAG_ANIM) != 0u8)
+    let emit_vp8x = scan.has_vp8x || has_iccp || has_exif || has_xmp || has_alph || need_anim
+    if emit_vp8x && (scan.width == 0u32 || scan.height == 0u32 || scan.width > WEBP_MAX_DIM || scan.height > WEBP_MAX_DIM) {
+        return .Err(meta_err(.Malformed, 0u64, "cannot determine valid WebP canvas dimensions for VP8X"))
+    }
+    let out = std.Vec.with_capacity_u8(data.len() + icc.len() + 32u64)
+    out.push_str("RIFF")
+    out.push_u32_le(0u32)
+    out.push_str("WEBP")
+    if emit_vp8x {
+        let flags = 0u8
+        if has_iccp { flags = flags | WEBP_FLAG_ICCP }
+        if need_alpha { flags = flags | WEBP_FLAG_ALPHA }
+        if has_exif { flags = flags | WEBP_FLAG_EXIF }
+        if has_xmp { flags = flags | WEBP_FLAG_XMP }
+        if need_anim { flags = flags | WEBP_FLAG_ANIM }
+        let vp8x = std.Vec.with_capacity_u8(10u64)
+        vp8x.push_byte(flags)
+        vp8x.push_byte(0u8); vp8x.push_byte(0u8); vp8x.push_byte(0u8)
+        vp8x.push_u24_le(scan.width - 1u32)
+        vp8x.push_u24_le(scan.height - 1u32)
+        wp_push_chunk(mut out, ['V', 'P', '8', 'X'], vp8x.view_of())?
+    }
+    if has_iccp {
+        wp_push_chunk(mut out, ['I', 'C', 'C', 'P'], icc)?
+    }
+    for i in 0u64..scan.chunks.len() {
+        let c = scan.chunks[i]
+        if wp_is(c.fourcc, 'V', 'P', '8', 'X') || wp_is(c.fourcc, 'I', 'C', 'C', 'P') { continue }
+        out.push_bytes(data[c.start..c.end])
+    }
+    let riff_size = out.len() - 8u64
+    if riff_size > WEBP_MAX_RIFF_SIZE {
+        return .Err(meta_err(.TooLarge, riff_size, "WebP output exceeds max RIFF size"))
+    }
+    codec_io.ByteOrder.Little.put_u32(mut out, 4u64, riff_size.to_u32())
+    .Ok(move out)
+}
+/// Filters `meta` per `policy` and splices it into an exported copy of `data`.
+pub fn splice_webp_meta(
+    data: [u8],
+    meta: PhotoMeta,
+    policy: MetaExportPolicy,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let prep = prepare_export_payloads(meta, policy, limits)?
+    splice_webp_raw(data, prep.exif, prep.xmp, policy, limits)
+}
+
+/// Strips/filters existing metadata in a WebP according to `policy` (export-only).
+pub fn strip_webp_meta(
+    data: [u8],
+    policy: MetaExportPolicy,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let raw = read_webp_meta(data, limits)?
+    let prep = filter_raw_meta_for_export(raw, policy, limits)?
+    splice_webp_raw(data, prep.exif, prep.xmp, policy, limits)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "meta.webp_io: VP8/VP8L auto-promote to VP8X, odd padding, flag clear on strip & 0-orphan GPS" {
+    // Simple VP8L 320x240 with alpha=1 and odd-length payload (7 bytes -> +1 pad byte).
+    let w_m1 = 319u32
+    let h_m1 = 239u32
+    let bits = w_m1 | (h_m1 << 14u32) | (1u32 << 28u32)
+    let vp8l: Vec<u8> = []
+    vp8l.push_byte(0x2Fu8); vp8l.push_u32_le(bits); vp8l.push_byte(0xAAu8); vp8l.push_byte(0xBBu8)
+    let simple: Vec<u8> = []
+    simple.push_str("RIFF"); simple.push_u32_le(0u32); simple.push_str("WEBP")
+    assert wp_push_chunk(mut simple, ['V', 'P', '8', 'L'], vp8l.view_of()) is .Ok(_)
+    codec_io.ByteOrder.Little.put_u32(mut simple, 4u64, (simple.len() - 8u64).to_u32())
+
+    let .Ok(s0) = scan_webp_chunks(simple.view_of()) else { assert false; return }
+    assert !s0.has_vp8x && s0.width == 320u32 && s0.height == 240u32 && s0.vp8l_has_alpha
+
+    // Add EXIF (with stray Exif\0\0) + odd-length XMP -> auto-promote to VP8X!
+    let ex = ExifData {
+        make: "BleedWebP",
+        gps: .Some(GpsData { latitude: .Some(35.6762), longitude: .Some(139.6503), area_information: "WEBP_GPS_SECRET" }),
+    }
+    let .Ok(eb) = encode_exif(ex, ExifEncodeOptions { include_exif_prefix: true }) else { assert false; return }
+    let xd = XmpDoc.new()
+    xd.set_text(NS_EXIF, "exif", "GPSLatitude", "35,40.572N")
+    xd.set_lang_default(NS_DC, "dc", "title", "Odd")
+    let .Ok(xb) = write_xmp(xd) else { assert false; return }
+    let xb_odd = xb
+    if (xb_odd.len() & 1u64) == 0u64 { xb_odd.push_byte(' ') }
+
+    let .Ok(prom) = splice_webp_raw(simple.view_of(), .Some(eb), .Some(xb_odd), MetaExportPolicy.from_preset(.All)) else {
+        assert false; return
+    }
+    assert (prom.len() & 1u64) == 0u64
+    let .Ok(sp) = scan_webp_chunks(prom.view_of()) else { assert false; return }
+    assert sp.has_vp8x && sp.width == 320u32 && sp.height == 240u32
+    assert (sp.vp8x_flags & WEBP_FLAG_ALPHA) != 0u8
+    assert (sp.vp8x_flags & WEBP_FLAG_EXIF) != 0u8
+    assert (sp.vp8x_flags & WEBP_FLAG_XMP) != 0u8
+    // Verify VP8L chunk is bit-identical and EXIF has no Exif\0\0 prefix.
+    assert wp_is(sp.chunks[0u64].fourcc, 'V', 'P', '8', 'X')
+    assert wp_is(sp.chunks[1u64].fourcc, 'V', 'P', '8', 'L')
+    assert std.bytes.eq(prom.view_of()[sp.chunks[1u64].data_start..sp.chunks[1u64].data_start + sp.chunks[1u64].data_len], vp8l.view_of())
+    assert wp_is(sp.chunks[2u64].fourcc, 'E', 'X', 'I', 'F')
+    assert !has_exif_prefix(prom.view_of()[sp.chunks[2u64].data_start..sp.chunks[2u64].data_start + sp.chunks[2u64].data_len])
+    assert wp_is(sp.chunks[3u64].fourcc, 'X', 'M', 'P', ' ')
+
+    // Strip GPS (AllExceptLocation) -> 0 orphan GPS bytes.
+    let .Ok(no_gps) = strip_webp_meta(prom.view_of(), MetaExportPolicy.from_preset(.AllExceptLocation)) else {
+        assert false; return
+    }
+    let n1: [u8] = "WEBP_GPS_SECRET"
+    let n2: [u8] = "35,40.572N"
+    assert !bytes_contains_subslice(no_gps.view_of(), n1)
+    assert !bytes_contains_subslice(no_gps.view_of(), n2)
+
+    // Strip .None -> E and X flags cleared, alpha flag preserved, VP8L bit-identical.
+    let .Ok(none_w) = strip_webp_meta(prom.view_of(), MetaExportPolicy.from_preset(.None)) else {
+        assert false; return
+    }
+    let .Ok(sn) = scan_webp_chunks(none_w.view_of()) else { assert false; return }
+    assert sn.has_vp8x
+    assert (sn.vp8x_flags & WEBP_FLAG_EXIF) == 0u8
+    assert (sn.vp8x_flags & WEBP_FLAG_XMP) == 0u8
+    assert (sn.vp8x_flags & WEBP_FLAG_ALPHA) != 0u8
+    assert sn.chunks.len() == 2u64
+
+    // Simple lossy VP8 keyframe dim parse + promote.
+    let vp8: [u8; 10] = [0x10u8, 0x00u8, 0x00u8, 0x9Du8, 0x01u8, 0x2Au8, 0x80u8, 0x02u8, 0xE0u8, 0x01u8] // 640x480
+    let .Ok((vw, vh)) = parse_vp8_dims(vp8[0u64..10u64]) else { assert false; return }
+    assert vw == 640u32 && vh == 480u32
+
+    // Extended WebP with ICCP + ANIM + ANMF + stray Exif\0\0 prefix on read.
+    let .Ok(eb_pfx) = encode_exif(ExifData { make: "Stray" }, ExifEncodeOptions { include_exif_prefix: true }) else {
+        assert false; return
+    }
+    let ext_w: Vec<u8> = []
+    ext_w.push_str("RIFF"); ext_w.push_u32_le(0u32); ext_w.push_str("WEBP")
+    let vx: [u8; 10] = [WEBP_FLAG_ICCP | WEBP_FLAG_ANIM | WEBP_FLAG_EXIF, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 3u8, 0u8, 0u8]
+    assert wp_push_chunk(mut ext_w, ['V', 'P', '8', 'X'], vx[0u64..10u64]) is .Ok(_)
+    let icc_b: [u8] = "ICC_ODD"
+    let anim_b: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 1u8, 0u8]
+    let anmf_b: [u8] = "FRAME_DATA_1"
+    assert wp_push_chunk(mut ext_w, ['I', 'C', 'C', 'P'], icc_b) is .Ok(_)
+    assert wp_push_chunk(mut ext_w, ['A', 'N', 'I', 'M'], anim_b[0u64..6u64]) is .Ok(_)
+    assert wp_push_chunk(mut ext_w, ['A', 'N', 'M', 'F'], anmf_b) is .Ok(_)
+    assert wp_push_chunk(mut ext_w, ['E', 'X', 'I', 'F'], eb_pfx.view_of()) is .Ok(_)
+    codec_io.ByteOrder.Little.put_u32(mut ext_w, 4u64, (ext_w.len() - 8u64).to_u32())
+    let .Ok(em) = read_webp_meta(ext_w.view_of()) else { assert false; return }
+    assert has_issue_code(em.issues.view_of(), ISSUE_WEBP_EXIF_PREFIX)
+    assert em.icc_present && em.icc_bytes_len == 7u64
+    let .Ok(es) = strip_webp_meta(ext_w.view_of(), MetaExportPolicy.from_preset(.None)) else { assert false; return }
+    let .Ok(esc) = scan_webp_chunks(es.view_of()) else { assert false; return }
+    assert (esc.vp8x_flags & WEBP_FLAG_ICCP) != 0u8
+    assert (esc.vp8x_flags & WEBP_FLAG_ANIM) != 0u8
+    assert (esc.vp8x_flags & WEBP_FLAG_EXIF) == 0u8
+    assert bytes_contains_subslice(es.view_of(), icc_b)
+    assert bytes_contains_subslice(es.view_of(), anmf_b)
+
+    // Non-standard NUL-padded `XMP\0` chunk is parsed, GPS-stripped, and normalized to `XMP `.
+    let nx_doc = XmpDoc.new()
+    nx_doc.set_text(NS_EXIF, "exif", "GPSLatitude", "37,46.49574N")
+    nx_doc.set_lang_default(NS_DC, "dc", "rights", "2026 WebP")
+    let .Ok(nx_b) = write_xmp_with(nx_doc, XmpWriteOptions { include_packet: true }) else { assert false; return }
+    nx_b.push_byte(0u8) // trailing NUL terminator seen in real-world HEIC/WebP/TIFF XMP
+    let nw = ext_w.clone()
+    assert wp_push_chunk(mut nw, ['X', 'M', 'P', 0u8], nx_b.view_of()) is .Ok(_)
+    codec_io.ByteOrder.Little.put_u32(mut nw, 4u64, (nw.len() - 8u64).to_u32())
+    let .Ok(npm) = read_container_meta(nw.view_of(), .WebP) else { assert false; return }
+    assert npm.reconciled.gps is .Some(_)
+    let .Ok(nc) = strip_webp_meta(nw.view_of(), MetaExportPolicy.from_preset(.AllExceptLocation)) else {
+        assert false; return
+    }
+    let n_wgps: [u8] = "37,46.49574N"
+    let n_xnul: [u8; 4] = ['X', 'M', 'P', 0u8]
+    assert !bytes_contains_subslice(nc.view_of(), n_wgps)
+    assert !bytes_contains_subslice(nc.view_of(), n_xnul[0u64..4u64])
+    let .Ok(nsc) = scan_webp_chunks(nc.view_of()) else { assert false; return }
+    assert (nsc.vp8x_flags & WEBP_FLAG_XMP) != 0u8
+    let .Ok(npm2) = read_container_meta(nc.view_of(), .WebP) else { assert false; return }
+    assert npm2.reconciled.gps is .None && npm2.reconciled.copyright == "2026 WebP"
+}
+
+test "meta.webp_io: splice_webp_icc promotes VP8L to VP8X and survives splice_webp_meta" {
+    let bits = 3u32 | (3u32 << 14u32)
+    let vp8l: Vec<u8> = []
+    vp8l.push_byte(0x2Fu8); vp8l.push_u32_le(bits); vp8l.push_byte(0x11u8)
+    let simple: Vec<u8> = []
+    simple.push_str("RIFF"); simple.push_u32_le(0u32); simple.push_str("WEBP")
+    assert wp_push_chunk(mut simple, ['V', 'P', '8', 'L'], vp8l.view_of()) is .Ok(_)
+    codec_io.ByteOrder.Little.put_u32(mut simple, 4u64, (simple.len() - 8u64).to_u32())
+
+    let icc: [u8] = "ICC_ODD_9"
+    let .Ok(with_icc) = splice_webp_icc(simple.view_of(), icc) else { assert false; return }
+    let .Ok(sc) = scan_webp_chunks(with_icc.view_of()) else { assert false; return }
+    assert sc.has_vp8x && (sc.vp8x_flags & WEBP_FLAG_ICCP) != 0u8
+    assert sc.chunks.len() == 3u64 && wp_is(sc.chunks[1u64].fourcc, 'I', 'C', 'C', 'P')
+    let .Ok(rm) = read_webp_meta(with_icc.view_of()) else { assert false; return }
+    assert rm.icc_present && rm.icc_bytes_len == 9u64
+
+    let pol = MetaExportPolicy.from_preset(.AllExceptLocation)
+    pol.keep_icc = true
+    let .Ok(sp) = splice_webp_meta(with_icc.view_of(), PhotoMeta {}, pol) else { assert false; return }
+    let .Ok(rm2) = read_webp_meta(sp.view_of()) else { assert false; return }
+    assert rm2.icc_present && rm2.icc_bytes_len == 9u64
+
+    let .Ok(no_icc) = splice_webp_icc(sp.view_of(), []) else { assert false; return }
+    let .Ok(sc2) = scan_webp_chunks(no_icc.view_of()) else { assert false; return }
+    assert (sc2.vp8x_flags & WEBP_FLAG_ICCP) == 0u8
+}

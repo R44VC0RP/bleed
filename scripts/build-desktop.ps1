@@ -101,7 +101,7 @@ $env:BLOOD_PKG_ALLOW_LOCAL = '1'
 
 # Stage workspace.
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
-foreach ($sub in @('pkg', 'apps', 'workspace.blood', 'package.lock')) {
+foreach ($sub in @('pkg', 'apps', 'tools', 'workspace.blood', 'package.lock')) {
     $p = Join-Path $StageDir $sub
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
 }
@@ -115,6 +115,8 @@ foreach ($app in @('editor', 'server', 'site_build')) {
     Copy-Item -Path (Join-Path $Root "apps\$app\*.blood") -Destination $dst
 }
 Copy-Item -LiteralPath (Join-Path $Root 'apps\workers') -Destination (Join-Path $StageDir 'apps\workers') -Recurse
+New-Item -ItemType Directory -Force -Path (Join-Path $StageDir 'tools') | Out-Null
+Copy-Item -LiteralPath (Join-Path $Root 'tools\camdb_build') -Destination (Join-Path $StageDir 'tools\camdb_build') -Recurse
 Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\editor.package.blood') -Destination (Join-Path $StageDir 'apps\editor\package.blood') -Force
 Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\editor_desktop_api.blood') -Destination (Join-Path $StageDir 'apps\editor\editor_desktop_api.blood') -Force
 
@@ -140,7 +142,7 @@ Copy-Item -LiteralPath $cDir -Destination (Join-Path $bleedDst 'c') -Recurse
 Copy-Item -LiteralPath $DawnDir -Destination (Join-Path $bleedDst 'third_party\dawn') -Recurse
 
 $archTar = Join-Path $StageDir '.blood-pkgs.tar'
-& git -C $BloodSrc archive --output $archTar $BloodCommit pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui
+& git -C $BloodSrc archive --output $archTar $BloodCommit pkg/abi pkg/verify pkg/gpu pkg/svg pkg/walk pkg/watch pkg/ui
 if ($LASTEXITCODE -ne 0) { throw "build-desktop: git archive failed" }
 & (Join-Path $env:WINDIR 'System32\tar.exe') -xf $archTar -C $StageDir
 if ($LASTEXITCODE) { throw "build-desktop: cannot unpack UI packages" }
@@ -158,7 +160,9 @@ $patches = @(
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-startup.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-linux-trackpad.patch'),
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-a11y-roles.patch'),
-    (Join-Path $Root 'apps\desktop\patches\pkg-ui-pen.patch')
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-pen.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-max-images.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-file-drop.patch')
 )
 $stageAbs = [System.IO.Path]::GetFullPath($StageDir)
 $prevCeil = $env:GIT_CEILING_DIRECTORIES
@@ -208,6 +212,12 @@ if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\ui_host_abi
 }
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\ui_host_abi.h') -SimpleMatch 'UI_EV_PEN')) {
     throw 'build-desktop: UI pen patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\win\d3d12_win.c') -SimpleMatch 'MAX_IMAGES         1024u')) {
+    throw 'build-desktop: UI max-images patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\mac\shell_mac.m') -SimpleMatch 'registerForDraggedTypes')) {
+    throw 'build-desktop: UI file-drop patch was skipped'
 }
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)

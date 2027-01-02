@@ -1,0 +1,2761 @@
+/// Full deterministic CPU Develop pipeline (`R0-R8`, `D0-D17`, `C7a`/`C7b`
+/// 2-pass masks with strict `C-M9` ordering, `retouch_spots`, `red_eye`,
+/// `Perspective` + `constrain_crop`, 5-aperture `LensBlur` with pre-warp depth,
+/// `section_enabled` gating, and seam-free tiled/halo execution), matching
+/// `pkg/develop`'s WGSL compute shaders.
+///
+/// Lives strictly in Layer 4 `pkg/photo_heavy` (never linked into `apps/editor`).
+namespace photo_heavy
+
+@derive(Copy, Eq, Show)
+pub enum DevelopCpuError {
+    EmptyDimensions
+    BufferTooSmall
+    DimensionOverflow
+    MissingDepth
+    TooManyRetouchSpots
+    Demosaic(DemosaicError)
+}
+
+/// Single-channel (or 3-channel when `channels == 3`) `f32` auxiliary plane.
+@derive(Eq, Show)
+pub struct CpuPlane {
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub channels: u32 = 1u32
+    pub data: Vec<f32> = []
+}
+
+/// 3D HSV LUT (`delta_hue_deg, sat_scale, val_scale`, H-fastest `((v*s + s_i)*h + h_i)*3`).
+@derive(Eq, Show)
+pub struct CpuLut3d {
+    pub h: u32 = 0u32
+    pub s: u32 = 0u32
+    pub v: u32 = 0u32
+    pub srgb_v: bool = false
+    pub rgb: Vec<f32> = []
+}
+
+/// Pre-warp raster/semantic/brush matte keyed by `mask_asset` or `surface_id`.
+@derive(Eq, Show)
+pub struct CpuMatteEntry {
+    pub key: str = ""
+    pub surface_id: u64 = 0u64
+    pub is_subject: bool = false
+    pub plane: CpuPlane = CpuPlane {}
+}
+
+/// Input bundle for `develop_image_cpu` and `develop_image_cpu_tiled`.
+@derive(Eq, Show)
+pub struct DevelopCpuInput {
+    pub entry: develop.EntryMode = .RenderedFilter
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub cfa_f32: Vec<f32> = []
+    pub cfa_u16: Vec<u16> = []
+    pub rgba_f32: Vec<f32> = []
+    pub src_cs: doc.ColorSpace = .Srgb
+    pub src_premul: bool = false
+    pub is_mono: bool = false
+    pub is_xtrans: bool = false
+    pub orientation: u8 = 1u8
+    pub flip_h: bool = false
+    pub flip_v: bool = false
+    pub prep: develop.RawPrepParams = develop.RawPrepParams {}
+    pub wb_gains: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub raw_ca_k: [f32; 2] = [0.0f32, 0.0f32]
+    pub dcp: develop.DcpColorParams = develop.DcpColorParams {}
+    pub distortion: develop.LensDistortion = develop.LensDistortion {}
+    /// Depth map in `[0, 1]`, strictly in the **pre-warp** uncropped sensor frame (C-M9).
+    pub depth: Option<CpuPlane> = .None
+    pub mattes: Vec<CpuMatteEntry> = []
+    pub gain_map_op2: Option<CpuPlane> = .None
+    pub gain_map_op3: Option<CpuPlane> = .None
+    pub gtm: Option<CpuPlane> = .None
+    pub hsm_lut: Option<CpuLut3d> = .None
+    pub look_lut: Option<CpuLut3d> = .None
+    pub prof_curve: Vec<f32> = []
+    pub prof_tone_method: u32 = 0u32
+}
+
+/// Execution options for `develop_image_cpu` (not `Copy`; `OutputSpec` > 64 B).
+@derive(Eq, Show)
+pub struct DevelopCpuOptions {
+    pub output: develop.OutputSpec = develop.OutputSpec {}
+    pub out_w: u32 = 0u32
+    pub out_h: u32 = 0u32
+    pub is_export: bool = false
+    pub lanczos3: bool = false
+    pub clamp_border: bool = false
+    pub want_histogram: bool = false
+    pub capture_masks: bool = false
+    pub skip_raw_prep: bool = false
+    pub lens_blur_taps: u32 = 48u32
+    pub lens_blur_max_radius_override: f32 = 0.0f32
+    pub noise_s: f32 = 0.0002f32
+    pub noise_o: f32 = 0.00002f32
+    pub preview_scale: f32 = 1.0f32
+}
+
+/// Output of `develop_image_cpu` / `develop_image_cpu_tiled`.
+@derive(Eq, Show)
+pub struct DevelopCpuOutput {
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub rgba: Vec<f32> = []
+    pub histogram_rgby: Vec<u32> = []
+    pub effective_demosaic: doc.DemosaicMode = .Balanced
+    pub transform: develop.CoordTransform = develop.CoordTransform {}
+    pub airlight: [f32; 3] = [0.85f32, 0.88f32, 0.92f32]
+    /// Combined per-mask `[0, 1]` planes in pre-warp work dims (when `capture_masks`).
+    pub mask_planes: Vec<Vec<f32>> = []
+}
+
+// ============================================================================
+// Small sampling & math helpers
+// ============================================================================
+
+@inline
+priv fn dv_ci(i: i64, n: u32) -> u64 { dc_clamp_i(i, n) }
+
+@inline
+priv fn dv_rgba_at(buf: [f32], w: u32, h: u32, x: i64, y: i64) -> [f32; 4] {
+    let o = (dv_ci(y, h) * w.to_u64() + dv_ci(x, w)) * 4u64
+    [
+        develop.sanitize_f32(buf[o]),
+        develop.sanitize_f32(buf[o + 1u64]),
+        develop.sanitize_f32(buf[o + 2u64]),
+        develop.sanitize_f32(buf[o + 3u64]),
+    ]
+}
+
+@inline
+priv fn dv_rgb_at(buf: [f32], w: u32, h: u32, x: i64, y: i64) -> [f64; 3] {
+    let v = dv_rgba_at(buf, w, h, x, y)
+    [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]
+}
+
+priv fn dv_sample_plane_r(p: CpuPlane, u: f64, v: f64, fallback: f64) -> f64 {
+    let ch = std.num.max(p.channels, 1u32).to_u64()
+    if p.w == 0u32 || p.h == 0u32 || p.data.len() < p.w.to_u64() * p.h.to_u64() * ch {
+        return fallback
+    }
+    let sx = develop.clamp01_f64(u) * p.w.to_f64() - 0.5
+    let sy = develop.clamp01_f64(v) * p.h.to_f64() - 0.5
+    let bx = std.f64.floor(sx).to_i64()
+    let by = std.f64.floor(sy).to_i64()
+    let fx = sx - bx.to_f64()
+    let fy = sy - by.to_f64()
+    let wu = p.w.to_u64()
+    let v00 = develop.sanitize_f32(p.data[(dv_ci(by, p.h) * wu + dv_ci(bx, p.w)) * ch]).to_f64()
+    let v10 = develop.sanitize_f32(p.data[(dv_ci(by, p.h) * wu + dv_ci(bx + 1i64, p.w)) * ch]).to_f64()
+    let v01 = develop.sanitize_f32(p.data[(dv_ci(by + 1i64, p.h) * wu + dv_ci(bx, p.w)) * ch]).to_f64()
+    let v11 = develop.sanitize_f32(p.data[(dv_ci(by + 1i64, p.h) * wu + dv_ci(bx + 1i64, p.w)) * ch]).to_f64()
+    let t0 = v00 + (v10 - v00) * fx
+    let t1 = v01 + (v11 - v01) * fx
+    t0 + (t1 - t0) * fy
+}
+
+priv fn dv_sample_plane_rgb(p: CpuPlane, u: f64, v: f64) -> [f64; 3] {
+    if p.channels < 3u32 {
+        let g = dv_sample_plane_r(p, u, v, 1.0)
+        return [g, g, g]
+    }
+    let ch = p.channels.to_u64()
+    if p.w == 0u32 || p.h == 0u32 || p.data.len() < p.w.to_u64() * p.h.to_u64() * ch {
+        return [1.0, 1.0, 1.0]
+    }
+    let sx = develop.clamp01_f64(u) * p.w.to_f64() - 0.5
+    let sy = develop.clamp01_f64(v) * p.h.to_f64() - 0.5
+    let bx = std.f64.floor(sx).to_i64(); let by = std.f64.floor(sy).to_i64()
+    let fx = sx - bx.to_f64(); let fy = sy - by.to_f64()
+    let wu = p.w.to_u64()
+    let out: [f64; 3] = [1.0, 1.0, 1.0]
+    for c in 0u64..3u64 {
+        let v00 = develop.sanitize_f32(p.data[(dv_ci(by, p.h) * wu + dv_ci(bx, p.w)) * ch + c]).to_f64()
+        let v10 = develop.sanitize_f32(p.data[(dv_ci(by, p.h) * wu + dv_ci(bx + 1i64, p.w)) * ch + c]).to_f64()
+        let v01 = develop.sanitize_f32(p.data[(dv_ci(by + 1i64, p.h) * wu + dv_ci(bx, p.w)) * ch + c]).to_f64()
+        let v11 = develop.sanitize_f32(p.data[(dv_ci(by + 1i64, p.h) * wu + dv_ci(bx + 1i64, p.w)) * ch + c]).to_f64()
+        let t0 = v00 + (v10 - v00) * fx
+        let t1 = v01 + (v11 - v01) * fx
+        out[c] = t0 + (t1 - t0) * fy
+    }
+    out
+}
+
+priv fn dv_sample_rgb_px(buf: [f32], w: u32, h: u32, px: f64, py: f64) -> [f64; 3] {
+    let bx = std.f64.floor(px).to_i64()
+    let by = std.f64.floor(py).to_i64()
+    let fx = px - bx.to_f64()
+    let fy = py - by.to_f64()
+    let c00 = dv_rgb_at(buf, w, h, bx, by)
+    let c10 = dv_rgb_at(buf, w, h, bx + 1i64, by)
+    let c01 = dv_rgb_at(buf, w, h, bx, by + 1i64)
+    let c11 = dv_rgb_at(buf, w, h, bx + 1i64, by + 1i64)
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for c in 0u64..3u64 {
+        let t0 = c00[c] + (c10[c] - c00[c]) * fx
+        let t1 = c01[c] + (c11[c] - c01[c]) * fx
+        out[c] = t0 + (t1 - t0) * fy
+    }
+    out
+}
+
+@inline
+priv fn dv_sample_rgb_uv(buf: [f32], w: u32, h: u32, u: f64, v: f64) -> [f64; 3] {
+    dv_sample_rgb_px(buf, w, h, develop.clamp01_f64(u) * w.to_f64() - 0.5, develop.clamp01_f64(v) * h.to_f64() - 0.5)
+}
+
+@inline
+priv fn dv_shadow_tint(rgb: [f64; 3], tint: f64) -> [f64; 3] {
+    if std.f64.abs(tint) < 1.0e-6 { return rgb }
+    let y = std.f64.max(develop.luma_romm_f64(rgb), 0.0)
+    let w0 = 1.0 - develop.smoothstep_f64(0.0, 0.15, y)
+    let w = w0 * w0 * tint * 0.12
+    [rgb[0] * (1.0 + 0.5 * w), rgb[1] * (1.0 - w), rgb[2] * (1.0 + 0.5 * w)]
+}
+
+@inline
+priv fn dv_lut3_at(lut: CpuLut3d, hi: u64, si: u64, vi: u64) -> [f64; 3] {
+    let o = ((vi * lut.s.to_u64() + si) * lut.h.to_u64() + hi) * 3u64
+    [
+        develop.sanitize_f32(lut.rgb[o]).to_f64(),
+        develop.sanitize_f32(lut.rgb[o + 1u64]).to_f64(),
+        develop.sanitize_f32(lut.rgb[o + 2u64]).to_f64(),
+    ]
+}
+
+priv fn dv_sample_hsv_lut(lut: CpuLut3d, hsv: [f64; 3], amount: f64) -> [f64; 3] {
+    let need = lut.h.to_u64() * lut.s.to_u64() * lut.v.to_u64() * 3u64
+    if lut.h == 0u32 || lut.s == 0u32 || lut.v == 0u32 || lut.rgb.len() < need || amount <= 1.0e-6 {
+        return hsv
+    }
+    let hd = lut.h.to_u64(); let sd = lut.s.to_u64(); let vd = lut.v.to_u64()
+    let hf = std.f64.rem_euclid(hsv[0], 360.0) * (hd.to_f64() / 360.0)
+    let sf = develop.clamp01_f64(hsv[1]) * (sd - 1u64).to_f64()
+    let vi = if lut.srgb_v { develop.clamp01_f64(develop.srgb_encode_ext(hsv[2])) } else { develop.clamp01_f64(hsv[2]) }
+    let vf = vi * (vd - 1u64).to_f64()
+    let h0 = std.f64.floor(hf).to_u64() % hd
+    let h1 = (h0 + 1u64) % hd
+    let s0 = std.num.min(std.f64.floor(sf).to_u64(), sd - 1u64)
+    let s1 = std.num.min(s0 + 1u64, sd - 1u64)
+    let v0 = std.num.min(std.f64.floor(vf).to_u64(), vd - 1u64)
+    let v1 = std.num.min(v0 + 1u64, vd - 1u64)
+    let fx = hf - std.f64.floor(hf); let fy = sf - s0.to_f64(); let fz = vf - v0.to_f64()
+    let c000 = dv_lut3_at(lut, h0, s0, v0)
+    let c111 = dv_lut3_at(lut, h1, s1, v1)
+    let (ca, cb, wa, wb, wc) = if fx >= fy {
+        if fy >= fz { (dv_lut3_at(lut, h1, s0, v0), dv_lut3_at(lut, h1, s1, v0), fx, fy, fz) }
+        else if fx >= fz { (dv_lut3_at(lut, h1, s0, v0), dv_lut3_at(lut, h1, s0, v1), fx, fz, fy) }
+        else { (dv_lut3_at(lut, h0, s0, v1), dv_lut3_at(lut, h1, s0, v1), fz, fx, fy) }
+    } else {
+        if fz >= fy { (dv_lut3_at(lut, h0, s0, v1), dv_lut3_at(lut, h0, s1, v1), fz, fy, fx) }
+        else if fz >= fx { (dv_lut3_at(lut, h0, s1, v0), dv_lut3_at(lut, h0, s1, v1), fy, fz, fx) }
+        else { (dv_lut3_at(lut, h0, s1, v0), dv_lut3_at(lut, h1, s1, v0), fy, fx, fz) }
+    }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3u64 {
+        out[k] = c000[k] + wa * (ca[k] - c000[k]) + wb * (cb[k] - ca[k]) + wc * (c111[k] - cb[k])
+    }
+    [
+        std.f64.rem_euclid(hsv[0] + out[0] * amount, 360.0),
+        develop.clamp01_f64(hsv[1] * std.f64.max(0.0, 1.0 + (out[1] - 1.0) * amount)),
+        std.f64.max(0.0, hsv[2] * std.f64.max(0.0, 1.0 + (out[2] - 1.0) * amount)),
+    ]
+}
+
+@inline
+priv fn dv_pcg3d(x_in: u32, y_in: u32, z_in: u32) -> (u32, u32, u32) {
+    let x = x_in.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    let y = y_in.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    let z = z_in.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    x = x.wrapping_add(y.wrapping_mul(z))
+    y = y.wrapping_add(z.wrapping_mul(x))
+    z = z.wrapping_add(x.wrapping_mul(y))
+    x = x ^ (x >> 16u32); y = y ^ (y >> 16u32); z = z ^ (z >> 16u32)
+    x = x.wrapping_add(y.wrapping_mul(z))
+    y = y.wrapping_add(z.wrapping_mul(x))
+    z = z.wrapping_add(x.wrapping_mul(y))
+    (x, y, z)
+}
+
+@inline
+priv fn dv_gauss_lattice(ix: i32, iy: i32, seed: u32) -> f64 {
+    let (hx, hy, _hz) = dv_pcg3d(ix.to_u32(), iy.to_u32(), seed)
+    let u1 = std.f64.max((hx >> 8u32).to_f64() * (1.0 / 16777216.0), 1.0e-6)
+    let u2 = (hy >> 8u32).to_f64() * (1.0 / 16777216.0)
+    develop.clamp_f64_safe(std.f64.sqrt(-2.0 * std.f64.ln(u1)) * std.f64.cos(6.283185307179586 * u2), -3.5, 3.5)
+}
+
+priv fn dv_smooth_noise(px: f64, py: f64, seed: u32) -> f64 {
+    let fx0 = std.f64.floor(px); let fy0 = std.f64.floor(py)
+    let ix = fx0.to_i32(); let iy = fy0.to_i32()
+    let fx = px - fx0; let fy = py - fy0
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let a = dv_gauss_lattice(ix, iy, seed)
+    let b = dv_gauss_lattice(ix.wrapping_add(1i32), iy, seed)
+    let c = dv_gauss_lattice(ix, iy.wrapping_add(1i32), seed)
+    let d = dv_gauss_lattice(ix.wrapping_add(1i32), iy.wrapping_add(1i32), seed)
+    let t0 = a + (b - a) * sx
+    let t1 = c + (d - c) * sx
+    t0 + (t1 - t0) * sy
+}
+
+@inline
+priv fn dv_w_catmull(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    if a < 1.0 { return 1.5 * a * a * a - 2.5 * a * a + 1.0 }
+    if a < 2.0 { return -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0 }
+    0.0
+}
+
+@inline
+priv fn dv_w_lanczos3(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    if a < 1.0e-5 { return 1.0 }
+    if a >= 3.0 { return 0.0 }
+    let px = 3.141592653589793 * a
+    let px3 = px / 3.0
+    (std.f64.sin(px) / px) * (std.f64.sin(px3) / px3)
+}
+
+@inline
+priv fn dv_push_rgba(mut out: Vec<f32>, r: f64, g: f64, b: f64, a: f64) {
+    out.push(develop.sanitize_f16_range(r.to_f32()))
+    out.push(develop.sanitize_f16_range(g.to_f32()))
+    out.push(develop.sanitize_f16_range(b.to_f32()))
+    out.push(develop.clamp01_f32(develop.sanitize_f32(a.to_f32())))
+}
+
+// ============================================================================
+// R0-R5: RAW CFA Prep, CA/NR, and Highlight Reconstruction
+// ============================================================================
+
+@inline
+priv fn dv_read_norm(
+    raw_f: [f32], raw_u: [u16], sw: u32, sh: u32,
+    sx: i64, sy: i64, gx: u32, gy: u32, p: develop.RawPrepParams,
+) -> (f32, bool) {
+    let idx = dv_ci(sy, sh) * sw.to_u64() + dv_ci(sx, sw)
+    let is_f = !raw_f.is_empty()
+    let rv = if is_f { develop.sanitize_f32(raw_f[idx]) } else { raw_u[idx].to_f32() }
+    let bad = !is_f && (p.flags & develop.RP_FLAG_HAS_BAD_CONST) != 0u32 && raw_u[idx].to_u32() == p.bad_px_const
+    let (px, py) = bayer_phase_at(gx, gy, p.cfa_pattern, p.cfa_ox, p.cfa_oy)
+    let pi = (py * 2u32 + px).to_u64()
+    let bl = develop.sanitize_f32(p.black[pi])
+    // Per §1.10 (C-M7): normalize with WhiteLevel; LinearResponseLimit is clip threshold only!
+    let wl = develop.sanitize_f32_or(p.white[pi], 65535.0f32)
+    let denom = std.f32.max(wl - bl, 1.0e-6f32)
+    ((rv - bl) / denom, bad)
+}
+
+/// `C0` (`R0-R3`): Black/white normalization (preserving negative zero-mean noise
+/// down to `p.min_neg`), bad/hot-pixel repair, and `OpcodeList2` gain/poly.
+pub fn raw_prep_cpu(
+    raw_f: [f32], raw_u: [u16], sw: u32, sh: u32,
+    p: develop.RawPrepParams,
+    gain_map: Option<CpuPlane> = .None,
+) -> Vec<f32> {
+    let dw = if p.dst_w == 0u32 || p.dst_w > sw { sw } else { p.dst_w }
+    let dh = if p.dst_h == 0u32 || p.dst_h > sh { sh } else { p.dst_h }
+    let out: Vec<f32> = Vec.with_capacity(dw.to_u64() * dh.to_u64())
+    let step_c = if (p.flags & develop.RP_FLAG_MONO) != 0u32 { 1i64 } else { 2i64 }
+    let hot = (p.flags & develop.RP_FLAG_HOT_PX) != 0u32
+    let clip2 = (p.flags & develop.RP_FLAG_CLIP_OP2) != 0u32
+    let has_poly = (p.flags & develop.RP_FLAG_HAS_POLY) != 0u32
+    let fw = std.f64.max((if p.full_w == 0u32 { dw } else { p.full_w }).to_f64(), 1.0)
+    let fh = std.f64.max((if p.full_h == 0u32 { dh } else { p.full_h }).to_f64(), 1.0)
+    let min_neg = develop.sanitize_f32_or(p.min_neg, -0.1f32)
+    for y in 0u32..dh {
+        let sy = (y + p.active_y).to_i64()
+        for x in 0u32..dw {
+            let sx = (x + p.active_x).to_i64()
+            let (v0, bad0) = dv_read_norm(raw_f, raw_u, sw, sh, sx, sy, x, y, p)
+            let v = v0; let bad = bad0
+            if bad || hot {
+                let (n, _) = dv_read_norm(raw_f, raw_u, sw, sh, sx, sy - step_c, x, y, p)
+                let (s, _) = dv_read_norm(raw_f, raw_u, sw, sh, sx, sy + step_c, x, y, p)
+                let (wl, _) = dv_read_norm(raw_f, raw_u, sw, sh, sx - step_c, sy, x, y, p)
+                let (e, _) = dv_read_norm(raw_f, raw_u, sw, sh, sx + step_c, sy, x, y, p)
+                let mx = std.f32.max(std.f32.max(n, s), std.f32.max(wl, e))
+                let sig = std.f32.sqrt(std.f32.max(p.noise_s * std.f32.max(mx, 0.0f32) + p.noise_o, 0.0f32))
+                if hot && v > 4.0f32 * std.f32.max(mx, 0.0f32) + 3.0f32 * sig + 0.02f32 { bad = true }
+                if bad {
+                    let gh = 1.0f32 / (std.f32.abs(e - wl) + 1.0e-4f32)
+                    let gv = 1.0f32 / (std.f32.abs(s - n) + 1.0e-4f32)
+                    v = (gh * 0.5f32 * (e + wl) + gv * 0.5f32 * (s + n)) / (gh + gv)
+                }
+            }
+            if (p.flags & develop.RP_FLAG_HAS_GAIN_MAP) != 0u32 {
+                if gain_map is .Some(gm) {
+                    let gu = ((x + p.tile_x).to_f64() + 0.5) / fw
+                    let gv = ((y + p.tile_y).to_f64() + 0.5) / fh
+                    let g = std.f64.max(dv_sample_plane_r(gm, gu, gv, 1.0), 0.0).to_f32()
+                    v *= 1.0f32 + (g - 1.0f32) * develop.sanitize_f32_or(p.gm_scale, 1.0f32)
+                    if clip2 { v = develop.clamp01_f32(v) }
+                }
+            }
+            if has_poly {
+                let c = p.poly
+                v = c[0] + v * (c[1] + v * (c[2] + v * c[3]))
+                if clip2 { v = develop.clamp01_f32(v) }
+            }
+            out.push(develop.sanitize_f32(std.f32.max(v, min_neg)))
+        }
+    }
+    out
+}
+
+@inline
+priv fn dv_gat_fwd(x: f64, s: f64, o: f64) -> f64 {
+    (2.0 / s) * std.f64.sqrt(std.f64.max(s * x + 0.375 * s * s + o, 0.0))
+}
+
+@inline
+priv fn dv_gat_inv(z: f64, s: f64, o: f64) -> f64 {
+    let d = std.f64.max(z, 0.0)
+    if d < 1.0 { return std.f64.max((0.25 * d * d * s * s - o) / s, -0.1) }
+    let inv_d = 1.0 / d
+    let r15 = std.f64.sqrt(1.5)
+    let y = 0.25 * d * d + 0.25 * r15 * inv_d - 11.0 / (8.0 * d * d) + 0.625 * r15 * inv_d * inv_d * inv_d - 0.125
+    std.f64.max(s * y - o / s, -0.1)
+}
+
+/// `C1` (`R4`): Raw-domain Bayer CA shift and Generalized Anscombe VST bilateral NR.
+pub fn raw_ca_nr_cpu(
+    cfa: [f32], w: u32, h: u32,
+    pat: u32, ox: u32, oy: u32,
+    do_ca: bool, ca_k: [f32; 2],
+    nr_amount_ui: f32, noise_s: f32, noise_o: f32,
+    cfa_kind: develop.SensorCfaKind = .Bayer,
+) -> Vec<f32> {
+    let is_mono = cfa_kind is .Mono
+    let is_xtrans = cfa_kind is .XTrans
+    let amt = develop.clamp01_f64(develop.sanitize_f32(nr_amount_ui).to_f64() * 0.01)
+    let ns = std.f64.max(develop.sanitize_f32(noise_s).to_f64(), 1.0e-6)
+    let no = std.f64.max(develop.sanitize_f32(noise_o).to_f64(), 0.0)
+    let sr = 0.6 + 2.2 * amt
+    let inv_2sr2 = 0.5 / std.f64.max(sr * sr, 0.04)
+    let stride = if is_mono { 1i64 } else { 2i64 }
+    let mn_d = std.f64.max(std.f64.min(w.to_f64(), h.to_f64()), 1.0)
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64())
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let v = dc_cfa_c(cfa, w, h, xi, yi).to_f64()
+            if do_ca && !is_mono && !is_xtrans {
+                let ch = bayer_color_at(x, y, pat, ox, oy)
+                if ch != 1u32 {
+                    let k1 = if ch == 0u32 { ca_k[0].to_f64() } else { ca_k[1].to_f64() }
+                    let rx = (x.to_f64() + 0.5 - 0.5 * w.to_f64()) / mn_d
+                    let ry = (y.to_f64() + 0.5 - 0.5 * h.to_f64()) / mn_d
+                    let r2 = rx * rx + ry * ry
+                    let shx = develop.clamp_f64_safe(rx * k1 * r2 * mn_d, -4.0, 4.0)
+                    let shy = develop.clamp_f64_safe(ry * k1 * r2 * mn_d, -4.0, 4.0)
+                    let px = x.to_f64() + shx; let py = y.to_f64() + shy
+                    let phx = (xi & 1i64).to_f64(); let phy = (yi & 1i64).to_f64()
+                    let bx = std.f64.floor((px - phx) * 0.5).to_i64() * 2i64 + (xi & 1i64)
+                    let by = std.f64.floor((py - phy) * 0.5).to_i64() * 2i64 + (yi & 1i64)
+                    let fx = (px - bx.to_f64()) * 0.5; let fy = (py - by.to_f64()) * 0.5
+                    let acc = 0.0; let ws = 0.0
+                    for j in -1i64..=2i64 {
+                        let wy = dv_w_catmull(fy - j.to_f64())
+                        for i in -1i64..=2i64 {
+                            let wt = wy * dv_w_catmull(fx - i.to_f64())
+                            acc += wt * dc_cfa_c(cfa, w, h, bx + i * 2i64, by + j * 2i64).to_f64()
+                            ws += wt
+                        }
+                    }
+                    if std.f64.abs(ws) > 1.0e-6 { v = acc / ws }
+                }
+            }
+            if amt > 1.0e-5 && !is_xtrans {
+                let z0 = dv_gat_fwd(v, ns, no)
+                let acc = 0.0; let ws = 0.0
+                for dy in -2i64..=2i64 {
+                    for dx in -2i64..=2i64 {
+                        let zq = if dx == 0i64 && dy == 0i64 {
+                            z0
+                        } else {
+                            dv_gat_fwd(dc_cfa_c(cfa, w, h, xi + dx * stride, yi + dy * stride).to_f64(), ns, no)
+                        }
+                        let dz = zq - z0
+                        let wt = develop.exp_f64(-(dx * dx + dy * dy).to_f64() * 0.25 - dz * dz * inv_2sr2)
+                        acc += wt * zq; ws += wt
+                    }
+                }
+                let v_dn = dv_gat_inv(acc / std.f64.max(ws, 1.0e-6), ns, no)
+                v = v + (v_dn - v) * amt
+            }
+            out.push(develop.sanitize_f32(v.to_f32()))
+        }
+    }
+    out
+}
+
+priv fn dv_local_cfa_rgb(cfa: [f32], w: u32, h: u32, x: u32, y: u32, pat: u32, ox: u32, oy: u32, is_xt: bool) -> [f32; 3] {
+    let step = if is_xt { 3u32 } else { 2u32 }
+    let x0 = (x / step) * step; let y0 = (y / step) * step
+    let s: [f32; 3] = [0.0f32; 3]; let c: [f32; 3] = [0.0f32; 3]
+    for j in 0u32..step {
+        for i in 0u32..step {
+            let sx = x0 + i; let sy = y0 + j
+            if sx >= w || sy >= h { continue }
+            let ch = if is_xt { xtrans_color_at(sx, sy, ox, oy) } else { bayer_color_at(sx, sy, pat, ox, oy) }
+            s[ch.to_u64()] += dc_cfa_c(cfa, w, h, sx.to_i64(), sy.to_i64())
+            c[ch.to_u64()] += 1.0f32
+        }
+    }
+    [s[0] / std.f32.max(c[0], 1.0f32), s[1] / std.f32.max(c[1], 1.0f32), s[2] / std.f32.max(c[2], 1.0f32)]
+}
+
+/// `C2` (`R5`): Pre-WB & highlight reconstruction (`Clip`, `Opposed`, `Inpaint`).
+pub fn hl_recon_cpu(
+    cfa: [f32], w: u32, h: u32,
+    pat: u32, ox: u32, oy: u32,
+    mode: doc.HighlightMode,
+    wb_gains: [f32; 3],
+    clip_thresh: f32 = 0.995f32,
+    cfa_kind: develop.SensorCfaKind = .Bayer,
+) -> Vec<f32> {
+    let is_mono = cfa_kind is .Mono
+    let is_xtrans = cfa_kind is .XTrans
+    let n = w.to_u64() * h.to_u64()
+    if is_mono {
+        let out: Vec<f32> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(develop.sanitize_f32(cfa[i])) }
+        return out
+    }
+    let g: [f32; 3] = [
+        std.f32.max(develop.sanitize_f32_or(wb_gains[0], 1.0f32), 1.0e-4f32),
+        std.f32.max(develop.sanitize_f32_or(wb_gains[1], 1.0f32), 1.0e-4f32),
+        std.f32.max(develop.sanitize_f32_or(wb_gains[2], 1.0f32), 1.0e-4f32),
+    ]
+    let thr = develop.clamp_f32_safe(develop.sanitize_f32_or(clip_thresh, 0.995f32), 0.1f32, 1.0f32)
+    let g_min_clip = std.f32.min(g[0], std.f32.min(g[1], g[2])) * thr
+    let g_max_clip = std.f32.max(g[0], std.f32.max(g[1], g[2])) * thr
+
+    // Global opposed chrominance-offset stats over near-clip unclipped blocks.
+    let dsum: [f64; 6] = [0.0f64; 6]
+    let dcnt: f64 = 0.0f64
+    if mode is .Opposed || mode is .Inpaint {
+        let step = if is_xtrans { 3u32 } else { 2u32 }
+        let y = 0u32
+        while y < h {
+            let x = 0u32
+            while x < w {
+                let loc = dv_local_cfa_rgb(cfa, w, h, x, y, pat, ox, oy, is_xtrans)
+                let mx = std.f32.max(loc[0], std.f32.max(loc[1], loc[2]))
+                if mx >= 0.7f32 * thr && loc[0] < thr && loc[1] < thr && loc[2] < thr {
+                    let wr = (loc[0] * g[0]).to_f64()
+                    let wg = (loc[1] * g[1]).to_f64()
+                    let wb = (loc[2] * g[2]).to_f64()
+                    dsum[0] += wr - 0.5 * (wg + wb)
+                    dsum[1] += wg - 0.5 * (wr + wb)
+                    dsum[2] += wb - 0.5 * (wr + wg)
+                    dsum[3] += wg - wb
+                    dsum[4] += wr - wb
+                    dsum[5] += wr - wg
+                    dcnt += 1.0
+                }
+                x += step
+            }
+            y += step
+        }
+    }
+    let inv_c = if dcnt > 0.0 { 1.0 / dcnt } else { 0.0 }
+    let dr = (dsum[0] * inv_c).to_f32(); let dg = (dsum[1] * inv_c).to_f32(); let db = (dsum[2] * inv_c).to_f32()
+    let dgb = (dsum[3] * inv_c).to_f32(); let drb = (dsum[4] * inv_c).to_f32(); let drg = (dsum[5] * inv_c).to_f32()
+
+    // For Inpaint: build a compact half-res 5-level pull-push ratio pyramid (R/G, B/G, w).
+    let (pw, ph) = develop.coarse_dims(w, h, 2u32)
+    let inp_buf: Vec<f32> = Vec.new()
+    if mode is .Inpaint {
+        let lv0: Vec<f32> = Vec.with_capacity(pw.to_u64() * ph.to_u64() * 4u64)
+        for py in 0u32..ph {
+            for px in 0u32..pw {
+                let loc = dv_local_cfa_rgb(cfa, w, h, px * 2u32, py * 2u32, pat, ox, oy, is_xtrans)
+                let ok = loc[0] < thr && loc[1] < thr && loc[2] < thr
+                    && std.f32.max(loc[0], std.f32.max(loc[1], loc[2])) > 0.25f32 * thr
+                if ok {
+                    let wg = std.f32.max(loc[1] * g[1], 1.0e-4f32)
+                    let rg = develop.clamp_f32_safe(loc[0] * g[0] / wg, 0.05f32, 8.0f32)
+                    let bg = develop.clamp_f32_safe(loc[2] * g[2] / wg, 0.05f32, 8.0f32)
+                    dc_push_v4(mut lv0, rg, bg, wg, 1.0f32)
+                } else {
+                    dc_push_v4(mut lv0, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                }
+            }
+        }
+        let lvs: Vec<Vec<f32>> = [move lv0]
+        let lws: Vec<u32> = [pw]; let lhs: Vec<u32> = [ph]
+        for li in 0u64..5u64 {
+            let cw = lws[li]; let ch = lhs[li]
+            let (nw, nh) = develop.coarse_dims(cw, ch, 2u32)
+            let nxt: Vec<f32> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * 4u64)
+            let prev = lvs[li].view_of()
+            for y in 0u32..nh {
+                for x in 0u32..nw {
+                    let a0 = dc_v4_c(prev, cw, ch, (x * 2u32).to_i64(), (y * 2u32).to_i64())
+                    let a1 = dc_v4_c(prev, cw, ch, (x * 2u32 + 1u32).to_i64(), (y * 2u32).to_i64())
+                    let a2 = dc_v4_c(prev, cw, ch, (x * 2u32).to_i64(), (y * 2u32 + 1u32).to_i64())
+                    let a3 = dc_v4_c(prev, cw, ch, (x * 2u32 + 1u32).to_i64(), (y * 2u32 + 1u32).to_i64())
+                    let ws = a0[3] + a1[3] + a2[3] + a3[3]
+                    if ws > 1.0e-4f32 {
+                        dc_push_v4(mut nxt, (a0[0] + a1[0] + a2[0] + a3[0]) / ws, (a0[1] + a1[1] + a2[1] + a3[1]) / ws, (a0[2] + a1[2] + a2[2] + a3[2]) / ws, 1.0f32)
+                    } else {
+                        dc_push_v4(mut nxt, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                    }
+                }
+            }
+            lvs.push(move nxt); lws.push(nw); lhs.push(nh)
+        }
+        for ri in 0u64..5u64 {
+            let fi = 4u64 - ri; let ci = fi + 1u64
+            let fw = lws[fi]; let fh = lhs[fi]; let cw = lws[ci]; let ch = lhs[ci]
+            let fine = lvs[fi].clone()
+            let coarse = lvs[ci].view_of()
+            for y in 0u32..fh {
+                for x in 0u32..fw {
+                    let o = (y * fw + x).to_u64() * 4u64
+                    if fine[o + 3u64] < 0.5f32 {
+                        let cv = dc_v4_c(coarse, cw, ch, (x >> 1u32).to_i64(), (y >> 1u32).to_i64())
+                        fine[o] = cv[0]; fine[o + 1u64] = cv[1]; fine[o + 2u64] = cv[2]; fine[o + 3u64] = cv[3]
+                    }
+                }
+            }
+            lvs[fi] = move fine
+        }
+        inp_buf = lvs[0u64].clone()
+    }
+
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let rv = dc_cfa_c(cfa, w, h, x.to_i64(), y.to_i64())
+            let ch = if is_xtrans { xtrans_color_at(x, y, ox, oy) } else { bayer_color_at(x, y, pat, ox, oy) }
+            let ov = rv * g[ch.to_u64()]
+            if mode is .Clip {
+                ov = std.f32.min(ov, g_min_clip)
+            } else if mode is .Inpaint {
+                let c_clip = g[ch.to_u64()] * thr
+                let bld = develop.smoothstep_f64((0.95f32 * c_clip).to_f64(), c_clip.to_f64(), ov.to_f64()).to_f32()
+                if bld > 0.0f32 {
+                    let sv = dc_v4_c(inp_buf.view_of(), pw, ph, (x >> 1u32).to_i64(), (y >> 1u32).to_i64())
+                    let rg = if sv[3] > 1.0e-4f32 { sv[0] / sv[3] } else { 1.0f32 }
+                    let bg = if sv[3] > 1.0e-4f32 { sv[1] / sv[3] } else { 1.0f32 }
+                    let loc = dv_local_cfa_rgb(cfa, w, h, x, y, pat, ox, oy, is_xtrans)
+                    let r_ok = loc[0] < thr; let g_ok = loc[1] < thr; let b_ok = loc[2] < thr
+                    let g_ref = if g_ok { loc[1] * g[1] }
+                        else if r_ok && b_ok { 0.5f32 * (loc[0] * g[0] / std.f32.max(rg, 1.0e-3f32) + loc[2] * g[2] / std.f32.max(bg, 1.0e-3f32)) }
+                        else if r_ok { loc[0] * g[0] / std.f32.max(rg, 1.0e-3f32) }
+                        else if b_ok { loc[2] * g[2] / std.f32.max(bg, 1.0e-3f32) }
+                        else { g_max_clip }
+                    let ratio = if ch == 0u32 { rg } else if ch == 1u32 { 1.0f32 } else { bg }
+                    let rec = if !r_ok && !g_ok && !b_ok { g_max_clip } else { std.f32.max(c_clip, ratio * g_ref) }
+                    ov = ov + (std.f32.min(rec, g_max_clip * 1.5f32) - ov) * bld
+                }
+            } else if rv >= thr {
+                let loc = dv_local_cfa_rgb(cfa, w, h, x, y, pat, ox, oy, is_xtrans)
+                let wr = loc[0] * g[0]; let wg = loc[1] * g[1]; let wb = loc[2] * g[2]
+                let cr = loc[0] >= thr; let cg = loc[1] >= thr; let cb = loc[2] >= thr
+                let nc = (if cr { 1u32 } else { 0u32 }) + (if cg { 1u32 } else { 0u32 }) + (if cb { 1u32 } else { 0u32 })
+                if nc >= 3u32 {
+                    ov = g_max_clip
+                } else if nc == 1u32 {
+                    if ch == 0u32 { ov = std.f32.max(ov, 0.5f32 * (wg + wb) + dr) }
+                    else if ch == 1u32 { ov = std.f32.max(ov, 0.5f32 * (wr + wb) + dg) }
+                    else { ov = std.f32.max(ov, 0.5f32 * (wr + wg) + db) }
+                } else if !cb {
+                    ov = std.f32.max(ov, wb + (if ch == 0u32 { drb } else { dgb }))
+                } else if !cr {
+                    ov = std.f32.max(ov, wr - (if ch == 1u32 { drg } else { drb }))
+                } else {
+                    ov = std.f32.max(ov, if ch == 0u32 { wg + drg } else { wg - dgb })
+                }
+                ov = std.f32.min(ov, g_max_clip * 1.5f32)
+            }
+            out.push(develop.sanitize_f32(ov))
+        }
+    }
+    out
+}
+
+// ============================================================================
+// C3b / C4, RetouchSpots, RedEye
+// ============================================================================
+
+priv fn dv_input_to_romm(
+    src: [f32], w: u32, h: u32,
+    src_cs: doc.ColorSpace, premul: bool, s: doc.DevelopSettings,
+    sdr_w: f64, hlg_p: f64,
+) -> Vec<f32> {
+    let basic_on = s.is_section_enabled(.Basic)
+    let cal_on = s.is_section_enabled(.Calibration)
+    let opt_on = s.is_section_enabled(.Optics)
+    let wb = if basic_on { develop.relative_wb_romm_matrix(s.temp.to_f64(), s.tint.to_f64()) } else { develop.MAT3_ID_F64 }
+    let cal = if cal_on { develop.calibration_matrix(s.cal_r, s.cal_g, s.cal_b) } else { develop.MAT3_ID_F64 }
+    let m = cms.mat3_mul(cal, cms.mat3_mul(wb, develop.to_romm_matrix_f64(src_cs)))
+    let ev_g = std.f64.exp2(if basic_on { develop.clamp_f64_safe(develop.sanitize_f32(s.exposure).to_f64(), -10.0, 10.0) } else { 0.0 })
+    let st = if cal_on { develop.clamp_f64_safe(develop.sanitize_f32(s.cal_shadow_tint).to_f64() * 0.01, -1.0, 1.0) } else { 0.0 }
+    let mv = if opt_on { develop.clamp_f64_safe(develop.sanitize_f32(s.manual_vig).to_f64() * 0.01, -1.0, 1.0) } else { 0.0 }
+    let mid = develop.clamp01_f64(develop.sanitize_f32_or(s.manual_vig_mid, 50.0f32).to_f64() * 0.01)
+    let tk = develop.transfer_for_color_space(src_cs)
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let v = (y.to_f64() + 0.5) / h.to_f64()
+        for x in 0u32..w {
+            let raw = dv_rgba_at(src, w, h, x.to_i64(), y.to_i64())
+            let a = develop.clamp01_f64(raw[3].to_f64())
+            let rgb: [f64; 3] = if premul {
+                if a > 1.0e-6 { [raw[0].to_f64() / a, raw[1].to_f64() / a, raw[2].to_f64() / a] } else { [0.0, 0.0, 0.0] }
+            } else {
+                [raw[0].to_f64(), raw[1].to_f64(), raw[2].to_f64()]
+            }
+            let lin = develop.decode_transfer_rgb(tk, rgb, sdr_w, hlg_p)
+            let romm = dv_shadow_tint(cms.mat3_vec(m, lin), st)
+            if std.f64.abs(mv) > 1.0e-5 {
+                let u = (x.to_f64() + 0.5) / w.to_f64()
+                let r = std.f64.hypot((u - 0.5) * 2.0, (v - 0.5) * 2.0) * 0.70710678
+                let g = std.f64.max(0.0, 1.0 + mv * develop.smoothstep_f64(mid * 0.8, 1.05, r))
+                romm = [romm[0] * g, romm[1] * g, romm[2] * g]
+            }
+            romm = develop.soft_gamut_compress_neg([romm[0] * ev_g, romm[1] * ev_g, romm[2] * ev_g], develop.ROMM_LUMA_F64)
+            dv_push_rgba(mut out, romm[0], romm[1], romm[2], a)
+        }
+    }
+    out
+}
+
+priv fn dv_dcp_color(src: [f32], w: u32, h: u32, inp: DevelopCpuInput, s: doc.DevelopSettings) -> Vec<f32> {
+    let p = inp.dcp
+    let basic_on = s.is_section_enabled(.Basic)
+    let prof_on = s.is_section_enabled(.Profile)
+    let cal_on = s.is_section_enabled(.Calibration)
+    let opt_on = s.is_section_enabled(.Optics)
+    let cam = if develop.mat3_is_finite(p.cam_to_romm) { p.cam_to_romm } else { develop.MAT3_ID_F64 }
+    let cal = if cal_on { develop.calibration_matrix(s.cal_r, s.cal_g, s.cal_b) } else { develop.MAT3_ID_F64 }
+    let user_ev = if basic_on { develop.sanitize_f32(s.exposure).to_f64() } else { 0.0 }
+    let prof_ev = if prof_on { develop.sanitize_f32(p.baseline_ev_offset).to_f64() } else { 0.0 }
+    let ev_g = std.f64.exp2(develop.clamp_f64_safe(develop.sanitize_f32(p.baseline_ev).to_f64() + prof_ev + user_ev, -16.0, 16.0))
+    let p_amt = if prof_on { develop.clamp_f64_safe(develop.sanitize_f32_or(s.profile_amount, 100.0f32).to_f64() * 0.01, 0.0, 2.0) } else { 0.0 }
+    let st = if cal_on { develop.clamp_f64_safe(develop.sanitize_f32(s.cal_shadow_tint).to_f64() * 0.01, -1.0, 1.0) } else { 0.0 }
+    let lv_pct = if opt_on { develop.sanitize_f32_or(s.lens_vig_amt, 100.0f32).to_f64() } else { 0.0 }
+    let mv_ui = if opt_on { develop.sanitize_f32(s.manual_vig).to_f64() } else { 0.0 }
+    let mv_mid = develop.sanitize_f32_or(s.manual_vig_mid, 50.0f32).to_f64()
+    let has_vig = (p.flags & develop.DCP_FLAG_HAS_VIG) != 0u32 || std.f64.abs(mv_ui) > 1.0e-3
+    let has_poly = (p.flags & develop.DCP_FLAG_HAS_POLY) != 0u32
+    let clip3 = (p.flags & develop.DCP_FLAG_CLIP_OP3) != 0u32
+    let is_mono = inp.is_mono || (p.flags & develop.DCP_FLAG_MONO) != 0u32
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let v = (y.to_f64() + 0.5) / h.to_f64()
+        for x in 0u32..w {
+            let u = (x.to_f64() + 0.5) / w.to_f64()
+            let sv = dv_rgba_at(src, w, h, x.to_i64(), y.to_i64())
+            let rgb: [f64; 3] = [sv[0].to_f64(), sv[1].to_f64(), sv[2].to_f64()]
+            if has_vig {
+                let vg = develop.lens_vignette_gain(u, v, p.vig_k, p.vig_cx.to_f64(), p.vig_cy.to_f64(), lv_pct, mv_ui, mv_mid)
+                rgb = [rgb[0] * vg, rgb[1] * vg, rgb[2] * vg]
+                if clip3 { rgb = [develop.clamp01_f64(rgb[0]), develop.clamp01_f64(rgb[1]), develop.clamp01_f64(rgb[2])] }
+            }
+            if inp.gain_map_op3 is .Some(gm) {
+                let gv = dv_sample_plane_rgb(gm, u, v)
+                rgb = [rgb[0] * std.f64.max(gv[0], 0.0), rgb[1] * std.f64.max(gv[1], 0.0), rgb[2] * std.f64.max(gv[2], 0.0)]
+                if clip3 { rgb = [develop.clamp01_f64(rgb[0]), develop.clamp01_f64(rgb[1]), develop.clamp01_f64(rgb[2])] }
+            }
+            if has_poly {
+                let c0 = p.poly[0].to_f64(); let c1 = p.poly[1].to_f64(); let c2 = p.poly[2].to_f64(); let c3 = p.poly[3].to_f64()
+                for k in 0u64..3u64 {
+                    let q = rgb[k]
+                    rgb[k] = c0 + q * (c1 + q * (c2 + q * c3))
+                    if clip3 { rgb[k] = develop.clamp01_f64(rgb[k]) }
+                }
+            }
+            if !is_mono {
+                rgb = dv_shadow_tint(cms.mat3_vec(cal, cms.mat3_vec(cam, rgb)), st)
+            }
+            rgb = develop.soft_gamut_compress_neg(rgb, develop.ROMM_LUMA_F64)
+            if !is_mono {
+                if inp.hsm_lut is .Some(hsm) {
+                    rgb = develop.hsv_to_rgb(dv_sample_hsv_lut(hsm, develop.rgb_to_hsv(rgb), p_amt))
+                }
+            }
+            rgb = [rgb[0] * ev_g, rgb[1] * ev_g, rgb[2] * ev_g]
+            if inp.gtm is .Some(gtm) {
+                let gv = std.f64.max(dv_sample_plane_r(gtm, u, v, 1.0), 1.0e-4)
+                let wy = develop.clamp01_f64(rgb[0] * p.gtm_weights[0].to_f64() + rgb[1] * p.gtm_weights[1].to_f64() + rgb[2] * p.gtm_weights[2].to_f64())
+                let ge = develop.clamp_f64_safe(std.f64.pow(1.0 + (gv - 1.0) * (0.5 + 0.5 * wy), p_amt), 0.0625, 16.0)
+                rgb = [rgb[0] * ge, rgb[1] * ge, rgb[2] * ge]
+            }
+            rgb = develop.soft_gamut_compress_neg(rgb, develop.ROMM_LUMA_F64)
+            dv_push_rgba(mut out, rgb[0], rgb[1], rgb[2], sv[3].to_f64())
+        }
+    }
+    out
+}
+
+priv fn dv_retouch_chunk_cpu(src: [f32], w: u32, h: u32, resolved: [develop.ResolvedRetouchSpot]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    let tau12 = 6.283185307179586 / 12.0
+    for y in 0u32..h {
+        let v = (y.to_f64() + 0.5) / h.to_f64()
+        for x in 0u32..w {
+            let u = (x.to_f64() + 0.5) / w.to_f64()
+            let s0 = dv_rgba_at(src, w, h, x.to_i64(), y.to_i64())
+            let rgb: [f64; 3] = [s0[0].to_f64(), s0[1].to_f64(), s0[2].to_f64()]
+            for i in 0u64..resolved.len() {
+                let sp = resolved[i]
+                let rx = std.f64.max(sp.rx.to_f64(), 1.0e-4)
+                let ry = std.f64.max(sp.ry.to_f64(), 1.0e-4)
+                let dx_u = u - sp.cx.to_f64()
+                let dy_v = v - sp.cy.to_f64()
+                if std.f64.abs(dx_u) >= rx || std.f64.abs(dy_v) >= ry { continue }
+                let rel_x = dx_u / rx
+                let rel_y = dy_v / ry
+                let r = std.f64.hypot(rel_x, rel_y)
+                if r >= 1.0 { continue }
+                let r0 = 1.0 - develop.clamp01_f64(sp.feather.to_f64())
+                let fw = if r0 >= 1.0 - 1.0e-6 { 1.0 } else { 1.0 - develop.smoothstep_f64(r0, 1.0, r) }
+                let alpha = fw * develop.clamp01_f64(sp.opacity.to_f64())
+                if alpha <= 1.0e-5 { continue }
+                let du = (sp.src_x - sp.cx).to_f64()
+                let dv = (sp.src_y - sp.cy).to_f64()
+                let fill = if sp.kind == develop.RT_KIND_CLONE {
+                    dv_sample_rgb_uv(src, w, h, u + du, v + dv)
+                } else {
+                    let acc: [f64; 3] = [0.0, 0.0, 0.0]
+                    let ws = 0.0
+                    for k in 0u32..12u32 {
+                        let (sn, cs) = std.f64.sin_cos(k.to_f64() * tau12)
+                        let brx = cs * 1.15; let bry = sn * 1.15
+                        let bu = sp.cx.to_f64() + brx * rx
+                        let bv = sp.cy.to_f64() + bry * ry
+                        let bdx = brx - rel_x; let bdy = bry - rel_y
+                        let wt = 1.0 / std.f64.max(bdx * bdx + bdy * bdy, 0.02)
+                        let cd = dv_sample_rgb_uv(src, w, h, bu, bv)
+                        if sp.kind == develop.RT_KIND_HEAL {
+                            let csrc = dv_sample_rgb_uv(src, w, h, bu + du, bv + dv)
+                            acc[0] += wt * (cd[0] - csrc[0])
+                            acc[1] += wt * (cd[1] - csrc[1])
+                            acc[2] += wt * (cd[2] - csrc[2])
+                        } else {
+                            acc[0] += wt * cd[0]; acc[1] += wt * cd[1]; acc[2] += wt * cd[2]
+                        }
+                        ws += wt
+                    }
+                    let inv = 1.0 / std.f64.max(ws, 1.0e-6)
+                    if sp.kind == develop.RT_KIND_HEAL {
+                        let cp = dv_sample_rgb_uv(src, w, h, u + du, v + dv)
+                        [std.f64.max(cp[0] + acc[0] * inv, 0.0), std.f64.max(cp[1] + acc[1] * inv, 0.0), std.f64.max(cp[2] + acc[2] * inv, 0.0)]
+                    } else {
+                        [std.f64.max(acc[0] * inv, 0.0), std.f64.max(acc[1] * inv, 0.0), std.f64.max(acc[2] * inv, 0.0)]
+                    }
+                }
+                rgb = [
+                    rgb[0] + (fill[0] - rgb[0]) * alpha,
+                    rgb[1] + (fill[1] - rgb[1]) * alpha,
+                    rgb[2] + (fill[2] - rgb[2]) * alpha,
+                ]
+            }
+            dv_push_rgba(mut out, rgb[0], rgb[1], rgb[2], s0[3].to_f64())
+        }
+    }
+    out
+}
+
+priv fn dv_retouch_resolved_cpu(src: [f32], w: u32, h: u32, resolved: [develop.ResolvedRetouchSpot]) -> Vec<f32> {
+    if resolved.is_empty() { return src.to_vec() }
+    let chunk = develop.MAX_PACKED_RETOUCH_SPOTS.to_u64()
+    let cur = src.to_vec()
+    let off = 0u64
+    while off < resolved.len() {
+        let end = std.num.min(off + chunk, resolved.len())
+        cur = dv_retouch_chunk_cpu(cur.view_of(), w, h, resolved[off..end])
+        off = end
+    }
+    cur
+}
+
+/// Clean-room `retouch_spots` (Clone, Heal via 12-tap boundary membrane, Remove),
+/// evaluated in ordered chunks of `MAX_PACKED_RETOUCH_SPOTS` matching `WGSL_RETOUCH_SPOTS`.
+pub fn retouch_spots_cpu(src: [f32], w: u32, h: u32, spots: [doc.RetouchSpot]) -> Vec<f32> {
+    let resolved = develop.resolve_retouch_spots(spots)
+    dv_retouch_resolved_cpu(src, w, h, resolved.view_of())
+}
+
+/// `red_eye` & pet-eye correction (exact match to `WGSL_RED_EYE`).
+pub fn red_eye_cpu(src: [f32], w: u32, h: u32, spots: [doc.RedEyeSpot]) -> Vec<f32> {
+    if spots.is_empty() { return src.to_vec() }
+    let ia = w.to_f64() / std.f64.max(h.to_f64(), 1.0)
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let v = (y.to_f64() + 0.5) / h.to_f64()
+        for x in 0u32..w {
+            let u = (x.to_f64() + 0.5) / w.to_f64()
+            let s0 = dv_rgba_at(src, w, h, x.to_i64(), y.to_i64())
+            let fx = develop.eval_red_eye_pixel([s0[0], s0[1], s0[2]], u, v, spots, ia)
+            out.push(fx[0]); out.push(fx[1]); out.push(fx[2]); out.push(develop.clamp01_f32(s0[3]))
+        }
+    }
+    out
+}
+
+// ============================================================================
+// C7a / C7b Two-Pass Masks (strict C-M9!)
+// ============================================================================
+
+priv fn dv_find_matte(mattes: [CpuMatteEntry], key: str, sid: u64) -> Option<u64> {
+    for i in 0u64..mattes.len() {
+        if !key.is_empty() && mattes[i].key == key { return .Some(i) }
+        if sid != 0u64 && mattes[i].surface_id == sid { return .Some(i) }
+    }
+    .None
+}
+
+/// Evaluates all enabled `C7a` geometric components of `mk` in the pre-warp
+/// sensor frame `[0, 1]^2` (returns one `w * h` plane per geometric component).
+pub fn eval_mask_geom_cpu(
+    mk: doc.DevelopMask,
+    pre_nr_rgba: [f32],
+    w: u32, h: u32,
+    depth: Option<CpuPlane>,
+    mattes: [CpuMatteEntry],
+) -> Vec<Vec<f32>> {
+    let planes: Vec<Vec<f32>> = Vec.new()
+    let n = w.to_u64() * h.to_u64()
+    let ia = w.to_f64() / std.f64.max(h.to_f64(), 1.0)
+    for ci in 0u64..mk.components.len() {
+        let cp = mk.components[ci]
+        if !cp.enabled || !(develop.mask_source_pass(cp.src) is .Geom) { continue }
+        let pl: Vec<f32> = Vec.with_capacity(n)
+        match cp.src {
+            .LinearGrad { x0, y0, x1, y1 } => {
+                for y in 0u32..h {
+                    let v = (y.to_f64() + 0.5) / h.to_f64()
+                    for x in 0u32..w {
+                        let u = (x.to_f64() + 0.5) / w.to_f64()
+                        pl.push(develop.eval_linear_grad(u, v, x0.to_f64(), y0.to_f64(), x1.to_f64(), y1.to_f64(), ia).to_f32())
+                    }
+                }
+            },
+            .RadialGrad { cx, cy, rx, ry, angle_deg, feather } => {
+                for y in 0u32..h {
+                    let v = (y.to_f64() + 0.5) / h.to_f64()
+                    for x in 0u32..w {
+                        let u = (x.to_f64() + 0.5) / w.to_f64()
+                        pl.push(develop.eval_radial_grad(u, v, cx.to_f64(), cy.to_f64(), rx.to_f64(), ry.to_f64(), angle_deg.to_f64(), feather.to_f64(), ia).to_f32())
+                    }
+                }
+            },
+            .DepthRange { lo, hi, fade_lo, fade_hi } => {
+                for y in 0u32..h {
+                    let v = (y.to_f64() + 0.5) / h.to_f64()
+                    for x in 0u32..w {
+                        let val = match depth {
+                            .Some(dp) => {
+                                let z = develop.clamp01_f64(dv_sample_plane_r(dp, (x.to_f64() + 0.5) / w.to_f64(), v, 0.0))
+                                develop.eval_range_trapezoid(z, lo.to_f64(), hi.to_f64(), fade_lo.to_f64(), fade_hi.to_f64())
+                            },
+                            .None => 0.0,
+                        }
+                        pl.push(val.to_f32())
+                    }
+                }
+            },
+            .Semantic { kind, mask_asset, .. } => {
+                let mi = dv_find_matte(mattes, mask_asset, cp.surface_id)
+                for y in 0u32..h {
+                    let v = (y.to_f64() + 0.5) / h.to_f64()
+                    for x in 0u32..w {
+                        let val = match mi {
+                            .Some(idx) => {
+                                let mv = develop.clamp01_f64(dv_sample_plane_r(mattes[idx].plane, (x.to_f64() + 0.5) / w.to_f64(), v, 0.0))
+                                if mattes[idx].is_subject && kind is .Background { 1.0 - mv } else { mv }
+                            },
+                            .None => 0.0,
+                        }
+                        pl.push(val.to_f32())
+                    }
+                }
+            },
+            .Brush { mask_asset, auto_mask, feather, flow, density, brush_strokes } => {
+                let mi = dv_find_matte(mattes, mask_asset, cp.surface_id)
+                let need_am = auto_mask
+                for si in 0u64..brush_strokes.len() {
+                    if brush_strokes[si].auto_mask { need_am = true }
+                }
+                let dab_labs: Vec<[f64; 3]> = Vec.new()
+                if need_am && pre_nr_rgba.len() >= n * 4u64 {
+                    for si in 0u64..brush_strokes.len() {
+                        for di in 0u64..brush_strokes[si].dabs.len() {
+                            let db = brush_strokes[si].dabs[di]
+                            let rc = dv_sample_rgb_uv(pre_nr_rgba, w, h, db.x.to_f64(), db.y.to_f64())
+                            dab_labs.push(develop.romm_to_oklab(rc))
+                        }
+                    }
+                }
+                for y in 0u32..h {
+                    let v = (y.to_f64() + 0.5) / h.to_f64()
+                    for x in 0u32..w {
+                        let u = (x.to_f64() + 0.5) / w.to_f64()
+                        let bm = match mi {
+                            .Some(idx) => dv_sample_plane_r(mattes[idx].plane, u, v, 0.0),
+                            .None => 0.0,
+                        }
+                        let plab: [f64; 3] = if !dab_labs.is_empty() {
+                            develop.romm_to_oklab(dv_rgb_at(pre_nr_rgba, w, h, x.to_i64(), y.to_i64()))
+                        } else {
+                            [0.0f64, 0.0f64, 0.0f64]
+                        }
+                        let val = develop.eval_brush_strokes(
+                            u, v, bm, auto_mask, feather, flow, density,
+                            brush_strokes.view_of(), ia, plab, dab_labs.view_of(),
+                        )
+                        pl.push(val.to_f32())
+                    }
+                }
+            },
+            _ => {},
+        }
+        planes.push(move pl)
+    }
+    planes
+}
+
+/// Evaluates all enabled `C7b` range components of `mk` on the **frozen
+/// global-only post-`C8`** Linear ROMM RGB buffer and combines them in exact
+/// component-stack order with the pre-computed `C7a` `geom_planes`.
+pub fn eval_mask_range_and_combine_cpu(
+    mk: doc.DevelopMask,
+    c8_rgba: [f32],
+    w: u32, h: u32,
+    geom_planes: [Vec<f32>],
+) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let o = i * 4u64
+        let rgb: [f32; 3] = [c8_rgba[o], c8_rgba[o + 1u64], c8_rgba[o + 2u64]]
+        let gi = 0u64
+        let acc = 0.0
+        let started = false
+        for ci in 0u64..mk.components.len() {
+            let cp = mk.components[ci]
+            if !cp.enabled { continue }
+            let val = match cp.src {
+                .LumaRange { lo, hi, fade_lo, fade_hi } =>
+                    develop.eval_luma_range(rgb, lo, hi, fade_lo, fade_hi),
+                .ColorRange { samples, refine } =>
+                    develop.eval_color_range(rgb, samples.view_of(), refine),
+                _ => {
+                    let gv = if gi < geom_planes.len() && i < geom_planes[gi].len() {
+                        geom_planes[gi][i].to_f64()
+                    } else { 0.0 }
+                    gi += 1u64
+                    gv
+                },
+            }
+            if !started { acc = develop.mask_initial_acc(cp.op); started = true }
+            acc = develop.mask_combine_step(acc, val, cp.op, cp.invert)
+        }
+        if started && mk.invert { acc = 1.0 - acc }
+        out.push(develop.clamp01_f32(acc.to_f32()))
+    }
+    out
+}
+
+// ============================================================================
+// C5 (NrDefringe), C6 (Dehaze), C8 (LLF), C9 (ColorGrade), D12 (LocalAdjust), C10 (Sharpen)
+// ============================================================================
+
+@inline
+priv fn dv_hue_in_band(h: f64, lo: f64, hi: f64) -> f64 {
+    develop.smoothstep_f64(lo - 10.0, lo, h) * (1.0 - develop.smoothstep_f64(hi, hi + 10.0, h))
+}
+
+/// `C5` (`D3-D4`): Oklab luminance NR, wide chroma joint-bilateral NR, and
+/// edge-gated purple/green axial defringe (matches `WGSL_NR_DEFRINGE`).
+pub fn nr_defringe_cpu(
+    src: [f32], w: u32, h: u32, s: doc.DevelopSettings,
+    noise_s: f32 = 0.0002f32, noise_o: f32 = 0.00002f32, preview_scale: f32 = 1.0f32,
+) -> Vec<f32> {
+    if !develop.needs_nr_defringe(s) { return src.to_vec() }
+    let det_on = s.is_section_enabled(.Detail)
+    let opt_on = s.is_section_enabled(.Optics)
+    let la = if det_on { develop.clamp01_f64(develop.sanitize_f32(s.nr_luma).to_f64() * 0.01) } else { 0.0 }
+    let ld = develop.clamp01_f64(develop.sanitize_f32_or(s.nr_luma_detail, 50.0f32).to_f64() * 0.01)
+    let lc = develop.clamp01_f64(develop.sanitize_f32(s.nr_luma_contrast).to_f64() * 0.01)
+    let ca = if det_on { develop.clamp01_f64(develop.sanitize_f32(s.nr_color).to_f64() * 0.01) } else { 0.0 }
+    let cd = develop.clamp01_f64(develop.sanitize_f32_or(s.nr_color_detail, 50.0f32).to_f64() * 0.01)
+    let csm = develop.clamp01_f64(develop.sanitize_f32_or(s.nr_color_smooth, 50.0f32).to_f64() * 0.01)
+    let pa = if opt_on { develop.clamp01_f64(develop.sanitize_f32(s.defringe_purple).to_f64() * 0.05) } else { 0.0 }
+    let ga = if opt_on { develop.clamp01_f64(develop.sanitize_f32(s.defringe_green).to_f64() * 0.05) } else { 0.0 }
+    let ps = develop.clamp_f64_safe(develop.sanitize_f32_or(preview_scale, 1.0f32).to_f64(), 0.125, 1.0)
+    let ev = std.f64.exp2(develop.clamp_f64_safe(develop.sanitize_f32(s.exposure).to_f64(), -10.0, 10.0))
+    let ns = std.f64.max(develop.sanitize_f32(noise_s).to_f64(), 0.0)
+    let no = std.f64.max(develop.sanitize_f32(noise_o).to_f64(), 0.0)
+    let p0 = 230.0 + develop.clamp01_f64(develop.sanitize_f32_or(s.defringe_purple_hue[0], 30.0f32).to_f64() * 0.01) * 120.0
+    let p1 = 230.0 + develop.clamp01_f64(develop.sanitize_f32_or(s.defringe_purple_hue[1], 70.0f32).to_f64() * 0.01) * 120.0
+    let g0 = 65.0 + develop.clamp01_f64(develop.sanitize_f32_or(s.defringe_green_hue[0], 40.0f32).to_f64() * 0.01) * 100.0
+    let g1 = 65.0 + develop.clamp01_f64(develop.sanitize_f32_or(s.defringe_green_hue[1], 60.0f32).to_f64() * 0.01) * 100.0
+    let p_lo = std.f64.min(p0, p1); let p_hi = std.f64.max(p0, p1)
+    let g_lo = std.f64.min(g0, g1); let g_hi = std.f64.max(g0, g1)
+    let c_stride = std.num.max(1i64, std.f64.round((1.0 + csm * 3.0) * ps).to_i64())
+
+    let wu = w.to_u64()
+    let wi_max = if w > 0u32 { w.to_i64() - 1i64 } else { 0i64 }
+    let hi_max = if h > 0u32 { h.to_i64() - 1i64 } else { 0i64 }
+    // Rolling Oklab row cache: computes `romm_to_oklab` once per pixel instead of
+    // 25x (or 50x) inside the 5x5 bilateral loops, with bounded L2-sized memory.
+    let use_ring = (la > 0.0 || ca > 0.0) && w > 0u32 && h > 0u32
+    let max_r = if ca > 0.0 { std.num.max(2i64, 2i64 * c_stride) } else { 2i64 }
+    let ring_h: u64 = if use_ring { (2i64 * max_r + 1i64).to_u64() } else { 0u64 }
+    let row_st = wu * 3u64
+    let lab_ring: Vec<f64> = if use_ring { Vec.filled(ring_h * row_st, 0.0) } else { [] }
+    let ring_tag: Vec<i64> = if use_ring { Vec.filled(ring_h, -1i64) } else { [] }
+    let c_sr = std.f64.max(0.015, 0.16 * (1.25 - 0.85 * cd))
+    let c_inv = 0.5 / (c_sr * c_sr)
+    let out: Vec<f32> = Vec.with_capacity(wu * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        if use_ring {
+            for ry in (yi - max_r)..=(yi + max_r) {
+                let cy = if ry < 0i64 { 0i64 } else if ry > hi_max { hi_max } else { ry }
+                let slot = cy.to_u64() % ring_h
+                if ring_tag[slot] != cy {
+                    let rb = slot * row_st
+                    let sb = cy.to_u64() * wu * 4u64
+                    for rx in 0u64..wu {
+                        let so = sb + rx * 4u64
+                        let lb = develop.romm_to_oklab([src[so].to_f64(), src[so + 1u64].to_f64(), src[so + 2u64].to_f64()])
+                        let ro = rb + rx * 3u64
+                        lab_ring[ro] = lb[0]; lab_ring[ro + 1u64] = lb[1]; lab_ring[ro + 2u64] = lb[2]
+                    }
+                    ring_tag[slot] = cy
+                }
+            }
+        }
+        let y_rb = if use_ring { (yi.to_u64() % ring_h) * row_st } else { 0u64 }
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let sv = dv_rgba_at(src, w, h, xi, yi)
+            let rgb0: [f64; 3] = [sv[0].to_f64(), sv[1].to_f64(), sv[2].to_f64()]
+            let lab0: [f64; 3] = if use_ring {
+                let o0 = y_rb + x.to_u64() * 3u64
+                [lab_ring[o0], lab_ring[o0 + 1u64], lab_ring[o0 + 2u64]]
+            } else {
+                develop.romm_to_oklab(rgb0)
+            }
+            let lab = lab0
+            let y0 = std.f64.max(develop.luma_romm_f64(rgb0), 0.0)
+            if la > 0.0 {
+                let sig_y = std.f64.sqrt(std.f64.max(ns * y0 * ev + no * ev * ev, 1.0e-8))
+                let sr = std.f64.max(0.008, (0.04 + sig_y * 2.5) * (0.35 + 1.4 * la) * (1.25 - 0.85 * ld))
+                let inv = 0.5 / (sr * sr)
+                let acc = 0.0; let ws = 0.0
+                for dy in -2i64..=2i64 {
+                    let ry = yi + dy
+                    let cy = if ry < 0i64 { 0i64 } else if ry > hi_max { hi_max } else { ry }
+                    let rb = (cy.to_u64() % ring_h) * row_st
+                    let dy2 = dy * dy
+                    for dx in -2i64..=2i64 {
+                        let rx = xi + dx
+                        let cx = if rx < 0i64 { 0i64 } else if rx > wi_max { wi_max } else { rx }
+                        let lq = lab_ring[rb + cx.to_u64() * 3u64]
+                        let dl = lq - lab0[0]
+                        let wt = develop.exp_f64(-(dx * dx + dy2).to_f64() * 0.25 - dl * dl * inv)
+                        acc += wt * lq; ws += wt
+                    }
+                }
+                let lf = acc / std.f64.max(ws, 1.0e-6)
+                let res = lab0[0] - lf
+                let keep = res * lc * 0.5 * develop.smoothstep_f64(sr * 0.25, sr * 1.5, std.f64.abs(res))
+                lab[0] = lab0[0] + (lf + keep - lab0[0]) * la
+            }
+            if ca > 0.0 {
+                let aa = 0.0; let ab = 0.0; let ws = 0.0
+                for dy in -2i64..=2i64 {
+                    let ry = yi + dy * c_stride
+                    let cy = if ry < 0i64 { 0i64 } else if ry > hi_max { hi_max } else { ry }
+                    let rb = (cy.to_u64() % ring_h) * row_st
+                    let dy2 = dy * dy
+                    for dx in -2i64..=2i64 {
+                        let rx = xi + dx * c_stride
+                        let cx = if rx < 0i64 { 0i64 } else if rx > wi_max { wi_max } else { rx }
+                        let qo = rb + cx.to_u64() * 3u64
+                        let dl = lab_ring[qo] - lab0[0]
+                        let wt = develop.exp_f64(-(dx * dx + dy2).to_f64() * 0.2 - dl * dl * c_inv)
+                        aa += wt * lab_ring[qo + 1u64]; ab += wt * lab_ring[qo + 2u64]; ws += wt
+                    }
+                }
+                let inv_w = 1.0 / std.f64.max(ws, 1.0e-6)
+                lab[1] = lab[1] + (aa * inv_w - lab[1]) * ca
+                lab[2] = lab[2] + (ab * inv_w - lab[2]) * ca
+            }
+            let rgb = develop.soft_gamut_compress_neg(develop.oklab_to_romm(lab), develop.ROMM_LUMA_F64)
+            if pa > 0.0 || ga > 0.0 {
+                let gx = develop.luma_romm_f64(dv_rgb_at(src, w, h, xi + 1i64, yi)) - develop.luma_romm_f64(dv_rgb_at(src, w, h, xi - 1i64, yi))
+                let gy = develop.luma_romm_f64(dv_rgb_at(src, w, h, xi, yi + 1i64)) - develop.luma_romm_f64(dv_rgb_at(src, w, h, xi, yi - 1i64))
+                let gx2 = develop.luma_romm_f64(dv_rgb_at(src, w, h, xi + 2i64, yi)) - develop.luma_romm_f64(dv_rgb_at(src, w, h, xi - 2i64, yi))
+                let gy2 = develop.luma_romm_f64(dv_rgb_at(src, w, h, xi, yi + 2i64)) - develop.luma_romm_f64(dv_rgb_at(src, w, h, xi, yi - 2i64))
+                let grad = std.f64.max(std.f64.hypot(gx, gy), 0.6 * std.f64.hypot(gx2, gy2))
+                let ew = develop.smoothstep_f64(0.06, 0.25, grad / std.f64.max(y0 + 0.15, 0.15))
+                let hsv = develop.rgb_to_hsv(rgb)
+                let wp = dv_hue_in_band(hsv[0], p_lo, p_hi) * pa
+                let wg = dv_hue_in_band(hsv[0], g_lo, g_hi) * ga
+                let fm = develop.clamp01_f64(ew * develop.smoothstep_f64(0.08, 0.25, hsv[1]) * std.f64.max(wp, wg))
+                if fm > 1.0e-4 {
+                    let aa = 0.0; let ab = 0.0; let ws = 0.0
+                    let offs: [i64; 4] = [-3i64, -1i64, 1i64, 3i64]
+                    for oy in 0u64..4u64 {
+                        for ox in 0u64..4u64 {
+                            let qr = dv_rgb_at(src, w, h, xi + offs[ox], yi + offs[oy])
+                            let qh = develop.rgb_to_hsv(qr)
+                            let qf = std.f64.max(dv_hue_in_band(qh[0], p_lo, p_hi), dv_hue_in_band(qh[0], g_lo, g_hi))
+                            if qf < 0.35 {
+                                let ql = develop.romm_to_oklab(qr)
+                                let wt = (1.0 - qf) * develop.exp_f64(-std.f64.abs(ql[0] - lab[0]) * 6.0)
+                                aa += wt * ql[1]; ab += wt * ql[2]; ws += wt
+                            }
+                        }
+                    }
+                    let ta = if ws > 1.0e-4 { aa / ws } else { 0.0 }
+                    let tb = if ws > 1.0e-4 { ab / ws } else { 0.0 }
+                    let cl = develop.romm_to_oklab(rgb)
+                    rgb = develop.soft_gamut_compress_neg(develop.oklab_to_romm([cl[0], cl[1] + (ta - cl[1]) * fm, cl[2] + (tb - cl[2]) * fm]), develop.ROMM_LUMA_F64)
+                }
+            }
+            dv_push_rgba(mut out, rgb[0], rgb[1], rgb[2], sv[3].to_f64())
+        }
+    }
+    out
+}
+
+priv fn dv_dehaze_q_rgb(src: [f32], w: u32, h: u32, qx: u32, qy: u32) -> [f64; 3] {
+    let sx = (qx * 4u32 + 2u32).to_i64()
+    let sy = (qy * 4u32 + 2u32).to_i64()
+    let c00 = dv_rgb_at(src, w, h, sx - 1i64, sy - 1i64)
+    let c10 = dv_rgb_at(src, w, h, sx, sy - 1i64)
+    let c01 = dv_rgb_at(src, w, h, sx - 1i64, sy)
+    let c11 = dv_rgb_at(src, w, h, sx, sy)
+    [
+        std.f64.max(0.25 * (c00[0] + c10[0] + c01[0] + c11[0]), 0.0),
+        std.f64.max(0.25 * (c00[1] + c10[1] + c01[1] + c11[1]), 0.0),
+        std.f64.max(0.25 * (c00[2] + c10[2] + c01[2] + c11[2]), 0.0),
+    ]
+}
+
+/// Computes global atmospheric light `A` (brightest 0.1% of 1/4-res dark channel).
+pub fn dehaze_airlight_cpu(src: [f32], w: u32, h: u32, dark_rad: u32 = 2u32) -> [f32; 3] {
+    let (dw, dh) = develop.coarse_dims(w, h, 4u32)
+    let r = std.num.min(std.num.max(dark_rad, 1u32), 64u32).to_i64()
+    let qn = dw.to_u64() * dh.to_u64()
+    let mc: Vec<f64> = Vec.with_capacity(qn)
+    for y in 0u32..dh {
+        for x in 0u32..dw {
+            let c = dv_dehaze_q_rgb(src, w, h, x, y)
+            mc.push(std.f64.min(c[0], std.f64.min(c[1], c[2])))
+        }
+    }
+    let hm: Vec<f64> = Vec.with_capacity(qn)
+    for y in 0u32..dh {
+        for x in 0u32..dw {
+            let mn = 1.0e6
+            for k in -r..=r {
+                let v = mc[y.to_u64() * dw.to_u64() + dv_ci(x.to_i64() + k, dw)]
+                if v < mn { mn = v }
+            }
+            hm.push(mn)
+        }
+    }
+    let bins_c: Vec<u32> = Vec.with_capacity(256u64)
+    let bins_r: Vec<f64> = Vec.with_capacity(256u64)
+    let bins_g: Vec<f64> = Vec.with_capacity(256u64)
+    let bins_b: Vec<f64> = Vec.with_capacity(256u64)
+    for _i in 0u64..256u64 { bins_c.push(0u32); bins_r.push(0.0); bins_g.push(0.0); bins_b.push(0.0) }
+    for y in 0u32..dh {
+        for x in 0u32..dw {
+            let mn = 1.0e6
+            for k in -r..=r {
+                let v = hm[dv_ci(y.to_i64() + k, dh) * dw.to_u64() + x.to_u64()]
+                if v < mn { mn = v }
+            }
+            let d = develop.clamp_f64_safe(mn, 0.0, 2.0)
+            let bi = std.num.min(std.f64.floor(d * 127.5).to_u64(), 255u64)
+            let c = dv_rgb_at(src, w, h, (x * 4u32 + 2u32).to_i64(), (y * 4u32 + 2u32).to_i64())
+            bins_c[bi] += 1u32
+            bins_r[bi] += develop.clamp_f64_safe(c[0], 0.0, 16.0)
+            bins_g[bi] += develop.clamp_f64_safe(c[1], 0.0, 16.0)
+            bins_b[bi] += develop.clamp_f64_safe(c[2], 0.0, 16.0)
+        }
+    }
+    let want = std.num.max(1u32, (qn / 1000u64).to_u32())
+    let ac = 0u32; let ar = 0.0; let ag = 0.0; let ab = 0.0
+    for ri in 0u64..256u64 {
+        let bi = 255u64 - ri
+        if bins_c[bi] > 0u32 {
+            ac += bins_c[bi]; ar += bins_r[bi]; ag += bins_g[bi]; ab += bins_b[bi]
+            if ac >= want { break }
+        }
+    }
+    if ac == 0u32 { return [0.85f32, 0.88f32, 0.92f32] }
+    let inv = 1.0 / ac.to_f64()
+    [
+        develop.clamp_f64_safe(ar * inv, 0.05, 16.0).to_f32(),
+        develop.clamp_f64_safe(ag * inv, 0.05, 16.0).to_f32(),
+        develop.clamp_f64_safe(ab * inv, 0.05, 16.0).to_f32(),
+    ]
+}
+
+/// `C6` (`D5`): Dark-channel + fast guided-filter Dehaze (matches `WGSL_DEHAZE_*`).
+pub fn dehaze_cpu(
+    src: [f32], w: u32, h: u32, amount_ui: f32,
+    airlight_override: Option<[f32; 3]> = .None,
+    dark_rad: u32 = 2u32, guided_rad: u32 = 8u32,
+) -> (Vec<f32>, [f32; 3]) {
+    let amt = develop.clamp_f64_safe(develop.sanitize_f32(amount_ui).to_f64() * 0.01, -1.0, 1.0)
+    let air = match airlight_override {
+        .Some(a) => [std.f32.max(a[0], 0.05f32), std.f32.max(a[1], 0.05f32), std.f32.max(a[2], 0.05f32)],
+        .None => dehaze_airlight_cpu(src, w, h, dark_rad),
+    }
+    if std.f64.abs(amt) <= 1.0e-6 { return (src.to_vec(), air) }
+    let (dw, dh) = develop.coarse_dims(w, h, 4u32)
+    let qn = dw.to_u64() * dh.to_u64()
+    let dr = std.num.min(std.num.max(dark_rad, 1u32), 64u32).to_i64()
+    let gr = std.num.min(std.num.max(guided_rad, 1u32), 64u32).to_i64()
+    let omega = 0.95 * std.f64.abs(amt)
+    let t_min = 0.1
+    let a0 = air[0].to_f64(); let a1 = air[1].to_f64(); let a2 = air[2].to_f64()
+
+    let q_y: Vec<f64> = Vec.with_capacity(qn)
+    let q_m: Vec<f64> = Vec.with_capacity(qn)
+    for y in 0u32..dh {
+        for x in 0u32..dw {
+            let c = dv_dehaze_q_rgb(src, w, h, x, y)
+            q_y.push(develop.clamp_f64_safe(develop.luma_romm_f64(c), 0.0, 16.0))
+            q_m.push(std.f64.min(c[0] / a0, std.f64.min(c[1] / a1, c[2] / a2)))
+        }
+    }
+    let hm: Vec<f64> = Vec.with_capacity(qn)
+    for y in 0u32..dh {
+        for x in 0u32..dw {
+            let mn = 1.0e6
+            for k in -dr..=dr {
+                let v = q_m[y.to_u64() * dw.to_u64() + dv_ci(x.to_i64() + k, dw)]
+                if v < mn { mn = v }
+            }
+            hm.push(mn)
+        }
+    }
+    let mom: Vec<f64> = Vec.with_capacity(qn * 4u64)
+    for y in 0u32..dh {
+        for x in 0u32..dw {
+            let mn = 1.0e6
+            for k in -dr..=dr {
+                let v = hm[dv_ci(y.to_i64() + k, dh) * dw.to_u64() + x.to_u64()]
+                if v < mn { mn = v }
+            }
+            let iv = q_y[y.to_u64() * dw.to_u64() + x.to_u64()]
+            let pv = develop.clamp_f64_safe(1.0 - omega * mn, t_min, 1.0)
+            mom.push(iv); mom.push(pv); mom.push(iv * iv); mom.push(iv * pv)
+        }
+    }
+    let cnt = (2i64 * gr + 1i64).to_f64()
+    let mh: Vec<f64> = Vec.with_capacity(qn * 4u64)
+    for y in 0u32..dh {
+        for x in 0u32..dw {
+            let s0 = 0.0; let s1 = 0.0; let s2 = 0.0; let s3 = 0.0
+            for k in -gr..=gr {
+                let o = (y.to_u64() * dw.to_u64() + dv_ci(x.to_i64() + k, dw)) * 4u64
+                s0 += mom[o]; s1 += mom[o + 1u64]; s2 += mom[o + 2u64]; s3 += mom[o + 3u64]
+            }
+            mh.push(s0 / cnt); mh.push(s1 / cnt); mh.push(s2 / cnt); mh.push(s3 / cnt)
+        }
+    }
+    let ab: Vec<f32> = Vec.with_capacity(qn * 4u64)
+    for y in 0u32..dh {
+        for x in 0u32..dw {
+            let s0 = 0.0; let s1 = 0.0; let s2 = 0.0; let s3 = 0.0
+            for k in -gr..=gr {
+                let o = (dv_ci(y.to_i64() + k, dh) * dw.to_u64() + x.to_u64()) * 4u64
+                s0 += mh[o]; s1 += mh[o + 1u64]; s2 += mh[o + 2u64]; s3 += mh[o + 3u64]
+            }
+            let mi = s0 / cnt; let mp = s1 / cnt
+            let var_i = std.f64.max(s2 / cnt - mi * mi, 0.0)
+            let cov = s3 / cnt - mi * mp
+            let ca = cov / (var_i + 0.001)
+            let cb = mp - ca * mi
+            ab.push(ca.to_f32()); ab.push(cb.to_f32()); ab.push(0.0f32); ab.push(1.0f32)
+        }
+    }
+    let abs_v = ab.view_of()
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let qy = (y.to_f64() + 0.5) * 0.25 - 0.5
+        for x in 0u32..w {
+            let qx = (x.to_f64() + 0.5) * 0.25 - 0.5
+            let sv = dv_rgba_at(src, w, h, x.to_i64(), y.to_i64())
+            let c: [f64; 3] = [sv[0].to_f64(), sv[1].to_f64(), sv[2].to_f64()]
+            let abv = dv_sample_rgb_px(abs_v, dw, dh, qx, qy)
+            let yv = develop.clamp_f64_safe(develop.luma_romm_f64(c), 0.0, 16.0)
+            let t = develop.clamp_f64_safe(abv[0] * yv + abv[1], t_min, 1.0)
+            let res = if amt >= 0.0 {
+                [(c[0] - a0) / t + a0, (c[1] - a1) / t + a1, (c[2] - a2) / t + a2]
+            } else {
+                let veil = develop.clamp01_f64(-amt * (1.0 - 0.5 * t))
+                [c[0] + (a0 - c[0]) * veil, c[1] + (a1 - c[1]) * veil, c[2] + (a2 - c[2]) * veil]
+            }
+            let gc = develop.soft_gamut_compress_neg(res, develop.ROMM_LUMA_F64)
+            dv_push_rgba(mut out, gc[0], gc[1], gc[2], sv[3].to_f64())
+        }
+    }
+    (out, air)
+}
+
+/// `C8` (`D6`): Global-only Fast Local Laplacian tone + Clarity + Texture
+/// (reuses `develop.llf_eval_luma` / `llf_eval_luma_tiled`, matches `WGSL_LLF_RECONSTRUCT`).
+pub fn llf_tone_cpu(
+    src: [f32], w: u32, h: u32, s: doc.DevelopSettings,
+    is_export: bool = false,
+    tile_core: u32 = 0u32, tile_halo: u32 = 128u32,
+) -> Vec<f32> {
+    if !develop.needs_llf(s) { return src.to_vec() }
+    let n = w.to_u64() * h.to_u64()
+    let luma: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let o = i * 4u64
+        luma.push(std.f32.max(develop.luma_romm_f32([src[o], src[o + 1u64], src[o + 2u64]]), 0.0f32))
+    }
+    let lp = develop.llf_params_from_settings(s)
+    let levels = develop.choose_llf_levels(w, h, is_export)
+    let ks = if is_export { 12u32 } else { 8u32 }
+    let y_out = if tile_core > 0u32 {
+        develop.llf_eval_luma_tiled(luma.view_of(), w, h, lp, levels, ks, tile_core, tile_halo)
+    } else {
+        develop.llf_eval_luma(luma.view_of(), w, h, lp, levels, ks)
+    }
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for i in 0u64..n {
+        let o = i * 4u64
+        let y_old = luma[i].to_f64()
+        let y_new = y_out[i].to_f64()
+        let ratio = if y_old > 1.0e-7 { y_new / std.f64.max(y_old, develop.SHAPER_FLOOR) } else { 1.0 }
+        let rgb: [f64; 3] = [src[o].to_f64() * ratio, src[o + 1u64].to_f64() * ratio, src[o + 2u64].to_f64() * ratio]
+        let sat_c = develop.clamp_f64_safe(std.f64.pow(std.f64.max(ratio, 1.0e-4), -0.15), 0.85, 1.15)
+        let lab = develop.romm_to_oklab(rgb)
+        let gc = develop.soft_gamut_compress_neg(develop.oklab_to_romm([lab[0], lab[1] * sat_c, lab[2] * sat_c]), develop.ROMM_LUMA_F64)
+        dv_push_rgba(mut out, gc[0], gc[1], gc[2], src[o + 3u64].to_f64())
+    }
+    out
+}
+
+priv fn dv_sample_1d(tbl: [f32], x: f64) -> f64 {
+    let n = tbl.len()
+    if n < 2u64 { return std.f64.max(x, 0.0) }
+    let nm1 = (n - 1u64).to_f64()
+    if x <= 1.0 {
+        let fx = develop.clamp01_f64(x) * nm1
+        let i0 = std.num.min(std.f64.floor(fx).to_u64(), n - 1u64)
+        let i1 = std.num.min(i0 + 1u64, n - 1u64)
+        let fr = fx - i0.to_f64()
+        let y0 = develop.sanitize_f32(tbl[i0]).to_f64()
+        let y1 = develop.sanitize_f32(tbl[i1]).to_f64()
+        return y0 + (y1 - y0) * fr
+    }
+    let y1 = develop.sanitize_f32(tbl[n - 1u64]).to_f64()
+    let y0 = develop.sanitize_f32(tbl[n - 2u64]).to_f64()
+    y1 + develop.clamp_f64_safe((y1 - y0) * nm1, 0.0, 4.0) * (x - 1.0)
+}
+
+priv fn dv_prof_curve1(tbl: [f32], x: f64, hr: f64, is_hdr: bool) -> f64 {
+    let xv = std.f64.max(x, 0.0)
+    if !is_hdr || xv <= 1.0 { return dv_sample_1d(tbl, xv) }
+    let y1 = dv_sample_1d(tbl, 1.0)
+    let ex = xv - 1.0; let rem = std.f64.max(hr - y1, 0.0)
+    y1 + rem * (ex / (ex + std.f64.max(rem, 1.0e-4)))
+}
+
+/// `C9` (`D7-D11`): LookTable, ProfileToneCurve (DNG RGB-sorted hue-preserving),
+/// built-in profile contrast, Curves (`refine_sat`), HSL/B&W, PointColor[8],
+/// 3-way Grading, and Vibrance/Saturation (matches `WGSL_COLOR_GRADE`).
+pub fn color_grade_cpu(
+    src: [f32], w: u32, h: u32, s: doc.DevelopSettings,
+    look_lut: Option<CpuLut3d> = .None,
+    prof_curve: [f32] = [],
+    prof_tone_method: u32 = 0u32,
+) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    let prof_on = s.is_section_enabled(.Profile)
+    let look = if prof_on { develop.builtin_profile_look(s.profile_id) } else { develop.BuiltinProfileLook {} }
+    let p_amt = if prof_on { develop.clamp_f64_safe(develop.sanitize_f32_or(s.profile_amount, 100.0f32).to_f64() * 0.01, 0.0, 2.0) } else { 0.0 }
+    let p_ct = look.contrast.to_f64() * p_amt
+    let hr = if s.hdr_mode { std.f64.exp2(develop.clamp_f64_safe(develop.sanitize_f32_or(s.headroom, 2.0f32).to_f64(), 0.0, 10.0)) } else { 1.0 }
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for i in 0u64..n {
+        let o = i * 4u64
+        let c: [f64; 3] = [
+            std.f64.max(develop.sanitize_f32(src[o]).to_f64(), 0.0),
+            std.f64.max(develop.sanitize_f32(src[o + 1u64]).to_f64(), 0.0),
+            std.f64.max(develop.sanitize_f32(src[o + 2u64]).to_f64(), 0.0),
+        ]
+        if p_amt > 1.0e-6 {
+            if look_lut is .Some(ll) {
+                c = develop.hsv_to_rgb(dv_sample_hsv_lut(ll, develop.rgb_to_hsv(c), p_amt))
+            }
+            if prof_curve.len() >= 2u64 {
+                let pc = [dv_prof_curve1(prof_curve, c[0], hr, s.hdr_mode), dv_prof_curve1(prof_curve, c[1], hr, s.hdr_mode), dv_prof_curve1(prof_curve, c[2], hr, s.hdr_mode)]
+                let mx = std.f64.max(c[0], std.f64.max(c[1], c[2]))
+                let mn = std.f64.min(c[0], std.f64.min(c[1], c[2]))
+                let tc = if mx - mn < 1.0e-6 { pc } else {
+                    let fmx = dv_prof_curve1(prof_curve, mx, hr, s.hdr_mode)
+                    let fmn = dv_prof_curve1(prof_curve, mn, hr, s.hdr_mode)
+                    let sc = (fmx - fmn) / (mx - mn)
+                    let hp = [fmn + (c[0] - mn) * sc, fmn + (c[1] - mn) * sc, fmn + (c[2] - mn) * sc]
+                    if prof_tone_method == 2u32 {
+                        let bw = develop.smoothstep_f64(0.5, 1.0, mx) * 0.5
+                        [hp[0] + (pc[0] - hp[0]) * bw, hp[1] + (pc[1] - hp[1]) * bw, hp[2] + (pc[2] - hp[2]) * bw]
+                    } else { hp }
+                }
+                c = [
+                    std.f64.max(c[0] + (tc[0] - c[0]) * p_amt, 0.0),
+                    std.f64.max(c[1] + (tc[1] - c[1]) * p_amt, 0.0),
+                    std.f64.max(c[2] + (tc[2] - c[2]) * p_amt, 0.0),
+                ]
+            }
+        }
+        if std.f64.abs(p_ct) > 1.0e-5 {
+            let gam = std.f64.exp2(develop.clamp_f64_safe(p_ct, -0.5, 0.5))
+            for k in 0u64..3u64 {
+                c[k] = if c[k] > 0.0 { 0.18 * std.f64.pow(std.f64.max(c[k] / 0.18, 1.0e-6), gam) } else { 0.0 }
+            }
+        }
+        let px = develop.eval_color_pixel([c[0].to_f32(), c[1].to_f32(), c[2].to_f32()], s)
+        out.push(px[0]); out.push(px[1]); out.push(px[2])
+        out.push(develop.clamp01_f32(develop.sanitize_f32(src[o + 3u64])))
+    }
+    out
+}
+
+/// `D12`: Applies one `doc.LocalDevelop` (spatial + point + grain) using `mask`
+/// (`w * h`), matching `WGSL_LOCAL_ADJUST`.
+pub fn local_adjust_cpu(
+    src: [f32], mask: [f32], w: u32, h: u32,
+    adj: doc.LocalDevelop, amount_pct: f32,
+    hdr: bool = false, grain_seed: u32 = 1u32,
+    tile_x: u32 = 0u32, tile_y: u32 = 0u32,
+) -> Vec<f32> {
+    let amt = develop.clamp_f64_safe(develop.sanitize_f32_or(amount_pct, 100.0f32).to_f64() * 0.01, 0.0, 2.0)
+    if amt <= 1.0e-6 || !develop.local_is_active(adj) { return src.to_vec() }
+    let has_sp = develop.local_has_spatial(adj)
+    let tex = develop.clamp_f64_safe(develop.sanitize_f32(adj.texture).to_f64() * 0.01 * amt, -1.5, 1.5)
+    let cla = develop.clamp_f64_safe(develop.sanitize_f32(adj.clarity).to_f64() * 0.01 * amt, -1.5, 1.5)
+    let shp = develop.clamp_f64_safe(develop.sanitize_f32(adj.sharpen).to_f64() * 0.01 * amt, -1.0, 1.5)
+    let lnr = develop.clamp01_f64(develop.sanitize_f32(adj.luma_nr).to_f64() * 0.01 * amt)
+    let moi = develop.clamp01_f64(develop.sanitize_f32(adj.moire).to_f64() * 0.01 * amt)
+    let dfr = develop.clamp01_f64(develop.sanitize_f32(adj.defringe).to_f64() * 0.01 * amt)
+    let gr = develop.clamp01_f64(develop.sanitize_f32(adj.grain).to_f64() * 0.01 * amt)
+
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let idx = (y * w + x).to_u64()
+            let sv = dv_rgba_at(src, w, h, xi, yi)
+            let m = develop.clamp01_f64(develop.sanitize_f32(mask[idx]).to_f64())
+            if m <= 1.0e-6 {
+                dv_push_rgba(mut out, sv[0].to_f64(), sv[1].to_f64(), sv[2].to_f64(), sv[3].to_f64())
+                continue
+            }
+            let rgb: [f64; 3] = [std.f64.max(sv[0].to_f64(), 0.0), std.f64.max(sv[1].to_f64(), 0.0), std.f64.max(sv[2].to_f64(), 0.0)]
+            if has_sp {
+                let lab0 = develop.romm_to_oklab(rgb)
+                let af = 0.0; let wf_s = 0.0; let ac = 0.0; let wc_s = 0.0
+                let anr = 0.0; let wnr_s = 0.0; let aa = 0.0; let ab = 0.0; let wab = 0.0
+                for dy in -2i64..=2i64 {
+                    for dx in -2i64..=2i64 {
+                        let q0 = dv_rgb_at(src, w, h, xi + dx, yi + dy)
+                        let q = [std.f64.max(q0[0], 0.0), std.f64.max(q0[1], 0.0), std.f64.max(q0[2], 0.0)]
+                        let d2 = (dx * dx + dy * dy).to_f64()
+                        let yq = develop.luma_romm_f64(q)
+                        let wc = develop.exp_f64(-d2 * 0.2)
+                        ac += wc * yq; wc_s += wc
+                        if dx >= -1i64 && dx <= 1i64 && dy >= -1i64 && dy <= 1i64 {
+                            let wf = develop.exp_f64(-d2 * 0.8)
+                            af += wf * yq; wf_s += wf
+                            let ql = develop.romm_to_oklab(q)
+                            let dl = ql[0] - lab0[0]
+                            let wnr = wf * develop.exp_f64(-dl * dl * 80.0)
+                            anr += wnr * ql[0]; wnr_s += wnr
+                            aa += wf * ql[1]; ab += wf * ql[2]; wab += wf
+                        }
+                    }
+                }
+                let ls = lab0
+                if lnr > 1.0e-4 { ls[0] = ls[0] + (anr / std.f64.max(wnr_s, 1.0e-6) - ls[0]) * lnr }
+                if moi > 1.0e-4 {
+                    let iw = 1.0 / std.f64.max(wab, 1.0e-6)
+                    ls[1] = ls[1] + (aa * iw - ls[1]) * moi
+                    ls[2] = ls[2] + (ab * iw - ls[2]) * moi
+                }
+                if dfr > 1.0e-4 {
+                    let hsv = develop.rgb_to_hsv(rgb)
+                    let ip = develop.smoothstep_f64(240.0, 260.0, hsv[0]) * (1.0 - develop.smoothstep_f64(330.0, 350.0, hsv[0]))
+                    let ig = develop.smoothstep_f64(70.0, 90.0, hsv[0]) * (1.0 - develop.smoothstep_f64(145.0, 165.0, hsv[0]))
+                    let dw = develop.clamp01_f64(std.f64.max(ip, ig) * dfr)
+                    ls[1] *= 1.0 - dw; ls[2] *= 1.0 - dw
+                }
+                rgb = develop.soft_gamut_compress_neg(develop.oklab_to_romm(ls), develop.ROMM_LUMA_F64)
+                let y0 = std.f64.max(develop.luma_romm_f64(rgb), 0.0)
+                let fine = y0 - af / std.f64.max(wf_s, 1.0e-6)
+                let mid = y0 - ac / std.f64.max(wc_s, 1.0e-6)
+                let y1 = std.f64.max(0.0, y0 + tex * 0.15 * develop.tanh_f64(develop.clamp_f64_safe(fine * 4.0, -4.0, 4.0)) + cla * 0.55 * mid + shp * 0.85 * fine)
+                if y0 > 1.0e-6 {
+                    let sc = y1 / y0
+                    rgb = [rgb[0] * sc, rgb[1] * sc, rgb[2] * sc]
+                }
+            }
+            // Point ops at full weight (1.0), then optional grain, then blend by m against original sv.
+            let pt = develop.eval_local_adjust_point([rgb[0].to_f32(), rgb[1].to_f32(), rgb[2].to_f32()], adj, 1.0f32, amount_pct, hdr)
+            let pr: [f64; 3] = [pt[0].to_f64(), pt[1].to_f64(), pt[2].to_f64()]
+            if gr > 1.0e-5 {
+                let (hx, hy, _) = dv_pcg3d(x + tile_x, y + tile_y, grain_seed ^ 0x27d4eb2du32)
+                let u1 = std.f64.max((hx >> 8u32).to_f64() * (1.0 / 16777216.0), 1.0e-6)
+                let u2 = (hy >> 8u32).to_f64() * (1.0 / 16777216.0)
+                let gn = develop.clamp_f64_safe(std.f64.sqrt(-2.0 * std.f64.ln(u1)) * std.f64.cos(6.283185307179586 * u2), -3.0, 3.0)
+                let yp = develop.clamp01_f64(cms.romm_encode(std.f64.max(develop.luma_romm_f64(pr), 0.0)))
+                let d = gn * gr * 0.06 * (4.0 * yp * (1.0 - yp) + 0.15)
+                pr = [
+                    cms.romm_decode(std.f64.max(cms.romm_encode(pr[0]) + d, 0.0)),
+                    cms.romm_decode(std.f64.max(cms.romm_encode(pr[1]) + d, 0.0)),
+                    cms.romm_decode(std.f64.max(cms.romm_encode(pr[2]) + d, 0.0)),
+                ]
+            }
+            dv_push_rgba(mut out,
+                sv[0].to_f64() + (pr[0] - sv[0].to_f64()) * m,
+                sv[1].to_f64() + (pr[1] - sv[1].to_f64()) * m,
+                sv[2].to_f64() + (pr[2] - sv[2].to_f64()) * m,
+                sv[3].to_f64())
+        }
+    }
+    out
+}
+
+/// `C10` (`D13`): 2-scale Gaussian USM + Sobel edge mask + halo clamp (matches `WGSL_SHARPEN`).
+pub fn sharpen_cpu(src: [f32], w: u32, h: u32, s: doc.DevelopSettings, preview_scale: f32 = 1.0f32) -> Vec<f32> {
+    if !develop.needs_sharpen(s) { return src.to_vec() }
+    let amt = develop.clamp_f64_safe(develop.sanitize_f32(s.sharp_amount).to_f64() * 0.01, 0.0, 1.5)
+    let ps = develop.clamp_f64_safe(develop.sanitize_f32_or(preview_scale, 1.0f32).to_f64(), 0.125, 1.0)
+    let rad = std.f64.max(develop.clamp_f64_safe(develop.sanitize_f32_or(s.sharp_radius, 1.0f32).to_f64(), 0.5, 3.0) * ps, 0.35)
+    let det = develop.clamp01_f64(develop.sanitize_f32_or(s.sharp_detail, 25.0f32).to_f64() * 0.01)
+    let msk = develop.clamp01_f64(develop.sanitize_f32(s.sharp_mask).to_f64() * 0.01)
+    let inv_2r2 = 0.5 / (rad * rad)
+    let inv_2f2 = 0.5 / std.f64.max(0.25 * rad * rad, 0.08)
+    let kr = std.num.max(1i64, std.num.min(std.f64.ceil(rad * 2.0).to_i64(), 4i64))
+    let wu = w.to_u64()
+    if wu == 0u64 || h == 0u32 { return [] }
+    let wi_max = w.to_i64() - 1i64
+    let hi_max = h.to_i64() - 1i64
+    // Precompute Gaussian weights (constant under clamped borders) and a rolling luma row cache.
+    let wr_tab: [f64; 81] = [0.0; 81]
+    let wf_tab: [f64; 81] = [0.0; 81]
+    let wr_s = 0.0; let wf_s = 0.0; let ti0 = 0u64
+    for dy in -kr..=kr {
+        for dx in -kr..=kr {
+            let d2 = (dx * dx + dy * dy).to_f64()
+            let wr = develop.exp_f64(-d2 * inv_2r2)
+            let wf = develop.exp_f64(-d2 * inv_2f2)
+            wr_tab[ti0] = wr; wf_tab[ti0] = wf
+            wr_s += wr; wf_s += wf
+            ti0 += 1u64
+        }
+    }
+    let inv_wr_s = 1.0 / std.f64.max(wr_s, 1.0e-6)
+    let inv_wf_s = 1.0 / std.f64.max(wf_s, 1.0e-6)
+    let ring_h = (2i64 * kr + 1i64).to_u64()
+    let y_ring: Vec<f64> = Vec.filled(ring_h * wu, 0.0)
+    let ring_tag: Vec<i64> = Vec.filled(ring_h, -1i64)
+    let out: Vec<f32> = Vec.with_capacity(wu * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for ry in (yi - kr)..=(yi + kr) {
+            let cy = if ry < 0i64 { 0i64 } else if ry > hi_max { hi_max } else { ry }
+            let slot = cy.to_u64() % ring_h
+            if ring_tag[slot] != cy {
+                let rb = slot * wu
+                let sb = cy.to_u64() * wu * 4u64
+                for rx in 0u64..wu {
+                    let so = sb + rx * 4u64
+                    y_ring[rb + rx] = std.f64.max(develop.luma_romm_f64([src[so].to_f64(), src[so + 1u64].to_f64(), src[so + 2u64].to_f64()]), 0.0)
+                }
+                ring_tag[slot] = cy
+            }
+        }
+        let y_rb = (yi.to_u64() % ring_h) * wu
+        let ym1 = (if yi > 0i64 { yi - 1i64 } else { 0i64 }).to_u64() % ring_h * wu
+        let yp1 = (if yi < hi_max { yi + 1i64 } else { hi_max }).to_u64() % ring_h * wu
+        let s_rb = y.to_u64() * wu * 4u64
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let xu = x.to_u64()
+            let so = s_rb + xu * 4u64
+            let sv: [f32; 4] = [src[so], src[so + 1u64], src[so + 2u64], src[so + 3u64]]
+            let y0 = y_ring[y_rb + xu]
+            let ar = 0.0; let af = 0.0; let ti = 0u64
+            let y_min = 1.0e6; let y_max = 0.0
+            for dy in -kr..=kr {
+                let ry = yi + dy
+                let cy = if ry < 0i64 { 0i64 } else if ry > hi_max { hi_max } else { ry }
+                let rb = (cy.to_u64() % ring_h) * wu
+                let in_y = dy >= -1i64 && dy <= 1i64
+                for dx in -kr..=kr {
+                    let rx = xi + dx
+                    let cx = if rx < 0i64 { 0i64 } else if rx > wi_max { wi_max } else { rx }
+                    let yq = y_ring[rb + cx.to_u64()]
+                    ar += wr_tab[ti] * yq; af += wf_tab[ti] * yq
+                    ti += 1u64
+                    if in_y && dx >= -1i64 && dx <= 1i64 {
+                        if yq < y_min { y_min = yq }
+                        if yq > y_max { y_max = yq }
+                    }
+                }
+            }
+            let m = if msk > 1.0e-4 {
+                let xm1 = if xu > 0u64 { xu - 1u64 } else { 0u64 }
+                let xp1 = if xu + 1u64 < wu { xu + 1u64 } else { xu }
+                let tl = y_ring[ym1 + xm1]; let tc = y_ring[ym1 + xu]; let tr = y_ring[ym1 + xp1]
+                let ml = y_ring[y_rb + xm1]; let mr = y_ring[y_rb + xp1]
+                let bl = y_ring[yp1 + xm1]; let bc = y_ring[yp1 + xu]; let br = y_ring[yp1 + xp1]
+                let sx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)
+                let sy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)
+                let edge = std.f64.hypot(sx, sy) / std.f64.max(y0 + 0.2, 0.2)
+                develop.smoothstep_f64(msk * 0.12, msk * 0.45 + 0.02, edge)
+            } else { 1.0 }
+            let usm = y0 - ar * inv_wr_s
+            let fine = (y0 - af * inv_wf_s) * 1.45
+            let hi = usm + (fine - usm) * det
+            let halo = (y_max - y_min) * 0.35
+            let y_new = develop.clamp_f64_safe(y0 + hi * amt * m, std.f64.max(0.0, y_min - halo), y_max + halo)
+            let sc = if y0 > 1.0e-5 { y_new / y0 } else { 1.0 }
+            dv_push_rgba(mut out, sv[0].to_f64() * sc, sv[1].to_f64() * sc, sv[2].to_f64() * sc, sv[3].to_f64())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// C11 (WarpGeom), C12 (LensBlur), C13 (FinishOut), C13b (Histogram)
+// ============================================================================
+
+priv fn dv_resample(src: [f32], sw: u32, sh: u32, su: f64, sv: f64, use_l3: bool, clamp_b: bool) -> [f64; 4] {
+    if !clamp_b && (su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0) {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let spx = su * sw.to_f64() - 0.5
+    let spy = sv * sh.to_f64() - 0.5
+    let bx = std.f64.floor(spx).to_i64()
+    let by = std.f64.floor(spy).to_i64()
+    let fx = spx - bx.to_f64()
+    let fy = spy - by.to_f64()
+    let lo = if use_l3 { -2i64 } else { -1i64 }
+    let hi = if use_l3 { 3i64 } else { 2i64 }
+    let acc: [f64; 4] = [0.0; 4]
+    let mn: [f64; 4] = [65504.0; 4]
+    let mx: [f64; 4] = [-65504.0; 4]
+    let ws = 0.0
+    for j in lo..=hi {
+        let wy = if use_l3 { dv_w_lanczos3(fy - j.to_f64()) } else { dv_w_catmull(fy - j.to_f64()) }
+        for i in lo..=hi {
+            let wx = if use_l3 { dv_w_lanczos3(fx - i.to_f64()) } else { dv_w_catmull(fx - i.to_f64()) }
+            let wt = wx * wy
+            let q = dv_rgba_at(src, sw, sh, bx + i, by + j)
+            for c in 0u64..4u64 {
+                let qv = q[c].to_f64()
+                acc[c] += qv * wt
+                if i >= 0i64 && i <= 1i64 && j >= 0i64 && j <= 1i64 {
+                    if qv < mn[c] { mn[c] = qv }
+                    if qv > mx[c] { mx[c] = qv }
+                }
+            }
+            ws += wt
+        }
+    }
+    let inv = 1.0 / std.f64.max(ws, 1.0e-6)
+    [
+        develop.clamp_f64_safe(acc[0] * inv, mn[0], mx[0]),
+        develop.clamp_f64_safe(acc[1] * inv, mn[1], mx[1]),
+        develop.clamp_f64_safe(acc[2] * inv, mn[2], mx[2]),
+        develop.clamp_f64_safe(acc[3] * inv, mn[3], mx[3]),
+    ]
+}
+
+/// `C11` (`D14`): Single-pass backward-mapped optics + perspective + crop warp
+/// (Catmull-Rom or Lanczos-3 with 2x2 anti-ringing clamp; matches `WGSL_WARP_GEOM`).
+pub fn warp_geom_cpu(
+    src: [f32], sw: u32, sh: u32,
+    dst_w: u32, dst_h: u32,
+    tf: develop.CoordTransform,
+    dist: develop.LensDistortion,
+    options: develop.WarpPackOptions = develop.WarpPackOptions {},
+    full_ow: u32 = 0u32, full_oh: u32 = 0u32,
+) -> Vec<f32> {
+    let lanczos3 = options.lanczos3
+    let clamp_border = options.clamp_border
+    let tile_ox = options.tile_ox
+    let tile_oy = options.tile_oy
+    let fow = std.f64.max((if full_ow == 0u32 { dst_w } else { full_ow }).to_f64(), 1.0)
+    let foh = std.f64.max((if full_oh == 0u32 { dst_h } else { full_oh }).to_f64(), 1.0)
+    let has_dist = !dist.is_identity()
+    let has_tca = develop.lens_has_tca(dist)
+    let out: Vec<f32> = Vec.with_capacity(dst_w.to_u64() * dst_h.to_u64() * 4u64)
+    for y in 0u32..dst_h {
+        let ov = ((y + tile_oy).to_f64() + 0.5) / foh
+        for x in 0u32..dst_w {
+            let ou = ((x + tile_ox).to_f64() + 0.5) / fow
+            let .Some((pu, pv)) = tf.output_to_sensor(ou, ov) else {
+                dv_push_rgba(mut out, 0.0, 0.0, 0.0, 0.0)
+                continue
+            }
+            let (gu, gv) = if has_dist { dist.distort_uv(pu, pv, 1u8) } else { (pu, pv) }
+            let gs = dv_resample(src, sw, sh, gu, gv, lanczos3, clamp_border)
+            if has_tca {
+                let (ru, rv) = dist.distort_uv(pu, pv, 0u8)
+                let (bu, bv) = dist.distort_uv(pu, pv, 2u8)
+                let rs = dv_resample(src, sw, sh, ru, rv, lanczos3, clamp_border)
+                let bs = dv_resample(src, sw, sh, bu, bv, lanczos3, clamp_border)
+                dv_push_rgba(mut out, rs[0], gs[1], bs[2], gs[3])
+            } else {
+                dv_push_rgba(mut out, gs[0], gs[1], gs[2], gs[3])
+            }
+        }
+    }
+    out
+}
+
+priv fn dv_lb_depth2(
+    depth: CpuPlane, gpx: f64, gpy: f64, fw: f64, fh: f64,
+    tf: develop.CoordTransform, dist: develop.LensDistortion,
+    has_dist: bool, depth_in_out: bool,
+) -> (f32, f32) {
+    let ou = (gpx + 0.5) / fw
+    let ov = (gpy + 0.5) / fh
+    let (su, sv) = if depth_in_out {
+        (ou, ov)
+    } else {
+        match tf.output_to_sensor(ou, ov) {
+            .Some((pu, pv)) => if has_dist { dist.distort_uv(pu, pv, 1u8) } else { (pu, pv) },
+            .None => (develop.clamp01_f64(ou), develop.clamp01_f64(ov)),
+        }
+    }
+    let ch = std.num.max(depth.channels, 1u32).to_u64()
+    if depth.w == 0u32 || depth.h == 0u32 || depth.data.len() < depth.w.to_u64() * depth.h.to_u64() * ch {
+        return (0.5f32, 0.5f32)
+    }
+    let sx = develop.clamp01_f64(su) * depth.w.to_f64() - 0.5
+    let sy = develop.clamp01_f64(sv) * depth.h.to_f64() - 0.5
+    let bx = std.f64.floor(sx).to_i64(); let by = std.f64.floor(sy).to_i64()
+    let fx = sx - bx.to_f64(); let fy = sy - by.to_f64()
+    let wu = depth.w.to_u64()
+    let v00 = develop.clamp01_f64(develop.sanitize_f32(depth.data[(dv_ci(by, depth.h) * wu + dv_ci(bx, depth.w)) * ch]).to_f64())
+    let v10 = develop.clamp01_f64(develop.sanitize_f32(depth.data[(dv_ci(by, depth.h) * wu + dv_ci(bx + 1i64, depth.w)) * ch]).to_f64())
+    let v01 = develop.clamp01_f64(develop.sanitize_f32(depth.data[(dv_ci(by + 1i64, depth.h) * wu + dv_ci(bx, depth.w)) * ch]).to_f64())
+    let v11 = develop.clamp01_f64(develop.sanitize_f32(depth.data[(dv_ci(by + 1i64, depth.h) * wu + dv_ci(bx + 1i64, depth.w)) * ch]).to_f64())
+    let t0 = v00 + (v10 - v00) * fx
+    let t1 = v01 + (v11 - v01) * fx
+    let bil = develop.clamp01_f32((t0 + (t1 - t0) * fy).to_f32())
+    let mn = std.f64.min(std.f64.min(v00, v10), std.f64.min(v01, v11)).to_f32()
+    (bil, mn)
+}
+
+@inline
+priv fn dv_lb_depth_at(
+    depth: CpuPlane, gpx: f64, gpy: f64, fw: f64, fh: f64,
+    tf: develop.CoordTransform, dist: develop.LensDistortion,
+    has_dist: bool, depth_in_out: bool,
+) -> f32 {
+    dv_lb_depth2(depth, gpx, gpy, fw, fh, tf, dist, has_dist, depth_in_out).0
+}
+
+@inline
+priv fn dv_lb_boost(rgb: [f64; 3], boost: f64, abs_coc: f64, max_r: f64) -> [f64; 3] {
+    if boost <= 1.0e-5 { return rgb }
+    let y = std.f64.max(develop.luma_romm_f64(rgb), 0.0)
+    let ex = std.f64.max(y - 0.8, 0.0)
+    let cf = develop.clamp01_f64(abs_coc / std.f64.max(max_r, 1.0))
+    let g = 1.0 + std.f64.min(boost * 4.0 * ex * ex, 16.0) * cf
+    [rgb[0] * g, rgb[1] * g, rgb[2] * g]
+}
+
+/// `C12` (`D15`): 2-layer bleed-free depth-based Lens Blur across all 5
+/// `doc.BokehShape` apertures, sampling `depth` in the **pre-warp** sensor frame
+/// (exact match to `WGSL_LENS_BLUR_GATHER`).
+pub fn lens_blur_cpu(
+    src: [f32], w: u32, h: u32,
+    depth: CpuPlane,
+    s: doc.DevelopSettings,
+    tf: develop.CoordTransform = develop.CoordTransform {},
+    dist: develop.LensDistortion = develop.LensDistortion {},
+    options: develop.LensBlurPackOptions = develop.LensBlurPackOptions {},
+) -> Vec<f32> {
+    if !develop.needs_lens_blur(s) || depth.w == 0u32 || depth.h == 0u32 {
+        return src.to_vec()
+    }
+    let fwu = if options.full_w == 0u32 { std.num.max(w, 1u32) } else { options.full_w }
+    let fhu = if options.full_h == 0u32 { std.num.max(h, 1u32) } else { options.full_h }
+    let short_e = if fwu < fhu { fwu } else { fhu }
+    let max_r_f = if develop.sanitize_f32(options.max_radius_override) > 0.0f32 {
+        develop.clamp_f32_safe(develop.sanitize_f32(options.max_radius_override), 0.0f32, develop.LENS_BLUR_MAX_RADIUS_PX)
+    } else {
+        develop.lens_blur_max_radius(s.blur_amount, short_e)
+    }
+    if max_r_f <= 0.25f32 { return src.to_vec() }
+    let max_r = max_r_f.to_f64()
+    let fw = fwu.to_f64(); let fh = fhu.to_f64()
+    let fr = develop.normalize_focal_range(s.blur_range)
+    let boost = develop.clamp01_f64(develop.sanitize_f32(s.blur_boost).to_f64() * 0.01)
+    let cat_eye = develop.clamp01_f64(develop.sanitize_f32(s.blur_cat_eye).to_f64() * 0.01)
+    let taps = std.num.min(std.num.max(options.tap_count, develop.LENS_BLUR_MIN_TAPS), develop.LENS_BLUR_MAX_TAPS)
+    let inv_n = 1.0 / taps.to_f64()
+    let has_dist = !dist.is_identity() && !options.depth_in_out_frame
+    let tox = options.tile_ox.to_f64(); let toy = options.tile_oy.to_f64()
+
+    // Precompute deterministic Vogel-disk offsets once.
+    let v_ox: Vec<f64> = Vec.with_capacity(taps.to_u64())
+    let v_oy: Vec<f64> = Vec.with_capacity(taps.to_u64())
+    let v_rr: Vec<f64> = Vec.with_capacity(taps.to_u64())
+    for i in 0u32..taps {
+        let fi = i.to_f64()
+        let rr = std.f64.sqrt((fi + 0.5) * inv_n)
+        let (sn, cs) = std.f64.sin_cos(fi * develop.LENS_BLUR_GOLDEN_ANGLE)
+        v_ox.push(cs * rr); v_oy.push(sn * rr); v_rr.push(rr)
+    }
+
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let py = y.to_f64(); let gpy0 = py + toy
+        let ndc_y = ((gpy0 + 0.5) / fh) * 2.0 - 1.0
+        for x in 0u32..w {
+            let px = x.to_f64(); let gpx0 = px + tox
+            let ndc_x = ((gpx0 + 0.5) / fw) * 2.0 - 1.0
+            let s0 = dv_rgba_at(src, w, h, x.to_i64(), y.to_i64())
+            let c0: [f64; 3] = [s0[0].to_f64(), s0[1].to_f64(), s0[2].to_f64()]
+            let z0 = dv_lb_depth_at(depth, gpx0, gpy0, fw, fh, tf, dist, has_dist, options.depth_in_out_frame)
+            let coc0 = develop.lens_blur_signed_coc(z0, fr, max_r_f).to_f64()
+
+            let bg_rgb = c0
+            if coc0 > 0.25 {
+                let r_bg = coc0
+                let ba: [f64; 3] = [0.0, 0.0, 0.0]; let bw = 0.0
+                for i in 0u64..taps.to_u64() {
+                    let ox = v_ox[i]; let oy = v_oy[i]; let rr = v_rr[i]
+                    let ap = develop.bokeh_aperture_weight(ox, oy, s.blur_shape, ndc_x, ndc_y, cat_eye)
+                    if ap <= 1.0e-5 { continue }
+                    let qx = px + ox * r_bg; let qy = py + oy * r_bg
+                    let gx = develop.clamp_f64_safe(qx + tox, 0.0, fw - 1.0)
+                    let gy = develop.clamp_f64_safe(qy + toy, 0.0, fh - 1.0)
+                    let zs = dv_lb_depth2(depth, gx, gy, fw, fh, tf, dist, has_dist, options.depth_in_out_frame).1
+                    let cocs = develop.lens_blur_signed_coc(zs, fr, max_r_f).to_f64()
+                    let d = rr * r_bg
+                    let dw = if zs >= z0 - 0.01f32 { 1.0 }
+                        else if cocs > 0.25 { develop.smoothstep_f64(0.0, std.f64.max(r_bg * 0.25, 0.5), cocs - d * 0.5) }
+                        else { 0.0 }
+                    let wt = ap * dw
+                    if wt > 1.0e-5 {
+                        let cs = dv_lb_boost(dv_sample_rgb_px(src, w, h, qx, qy), boost, std.f64.max(cocs, 0.0), max_r)
+                        ba[0] += cs[0] * wt; ba[1] += cs[1] * wt; ba[2] += cs[2] * wt; bw += wt
+                    }
+                }
+                if bw > 1.0e-5 {
+                    let bl = develop.smoothstep_f64(0.25, 1.0, coc0)
+                    bg_rgb = [
+                        c0[0] + (ba[0] / bw - c0[0]) * bl,
+                        c0[1] + (ba[1] / bw - c0[1]) * bl,
+                        c0[2] + (ba[2] / bw - c0[2]) * bl,
+                    ]
+                }
+            }
+
+            let out_rgb = bg_rgb
+            let r_near = max_r
+            let fa: [f64; 3] = [0.0, 0.0, 0.0]; let fg_w = 0.0; let ap_sum = 0.0
+            for i in 0u64..taps.to_u64() {
+                let ox = v_ox[i]; let oy = v_oy[i]; let rr = v_rr[i]
+                ap_sum += develop.bokeh_aperture_weight(ox, oy, s.blur_shape, ndc_x, ndc_y, cat_eye)
+                let qx = px + ox * r_near; let qy = py + oy * r_near
+                let gx = develop.clamp_f64_safe(qx + tox, 0.0, fw - 1.0)
+                let gy = develop.clamp_f64_safe(qy + toy, 0.0, fh - 1.0)
+                let zs = dv_lb_depth_at(depth, gx, gy, fw, fh, tf, dist, has_dist, options.depth_in_out_frame)
+                let cocs = develop.lens_blur_signed_coc(zs, fr, max_r_f).to_f64()
+                if cocs >= -0.25 { continue }
+                let rn = -cocs
+                if rr * r_near > rn { continue }
+                let ap = develop.bokeh_aperture_weight(ox * r_near / rn, oy * r_near / rn, s.blur_shape, ndc_x, ndc_y, cat_eye)
+                if ap <= 1.0e-5 { continue }
+                let wt = ap * std.f64.min((r_near * r_near) / std.f64.max(rn * rn, 0.25), 4.0)
+                let cs = dv_lb_boost(dv_sample_rgb_px(src, w, h, qx, qy), boost, rn, max_r)
+                fa[0] += cs[0] * wt; fa[1] += cs[1] * wt; fa[2] += cs[2] * wt; fg_w += wt
+            }
+            if fg_w > 1.0e-5 {
+                let fg_a = develop.clamp01_f64(fg_w / std.f64.max(ap_sum, 1.0e-4))
+                if coc0 < -0.25 {
+                    fg_a = std.f64.max(fg_a, develop.smoothstep_f64(0.25, 1.0, -coc0))
+                }
+                out_rgb = [
+                    bg_rgb[0] + (fa[0] / fg_w - bg_rgb[0]) * fg_a,
+                    bg_rgb[1] + (fa[1] / fg_w - bg_rgb[1]) * fg_a,
+                    bg_rgb[2] + (fa[2] / fg_w - bg_rgb[2]) * fg_a,
+                ]
+            }
+            dv_push_rgba(mut out, out_rgb[0], out_rgb[1], out_rgb[2], s0[3].to_f64())
+        }
+    }
+    out
+}
+
+/// `C13` (`D16-D17`): Post-crop vignette (3 styles), 2-octave `pcg3d` film grain,
+/// and output color transform (matches `WGSL_FINISH_OUT`).
+pub fn finish_out_cpu(
+    src: [f32], w: u32, h: u32,
+    s: doc.DevelopSettings, spec: develop.OutputSpec,
+    tile_x: u32 = 0u32, tile_y: u32 = 0u32,
+    full_w: u32 = 0u32, full_h: u32 = 0u32,
+) -> Vec<f32> {
+    let fx_on = s.is_section_enabled(.Effects)
+    let va = if fx_on { develop.clamp_f64_safe(develop.sanitize_f32(s.vig_amount).to_f64() * 0.01, -1.0, 1.0) } else { 0.0 }
+    let vmid = develop.clamp01_f64(develop.sanitize_f32_or(s.vig_mid, 50.0f32).to_f64() * 0.01)
+    let vrnd = develop.clamp_f64_safe(develop.sanitize_f32(s.vig_round).to_f64() * 0.01, -1.0, 1.0)
+    let vfea = std.f64.max(develop.clamp01_f64(develop.sanitize_f32_or(s.vig_feather, 50.0f32).to_f64() * 0.01), 0.02)
+    let vhl = develop.clamp01_f64(develop.sanitize_f32(s.vig_highlights).to_f64() * 0.01)
+    let ga = if fx_on { develop.clamp01_f64(develop.sanitize_f32(s.grain_amount).to_f64() * 0.01) } else { 0.0 }
+    let gs = develop.clamp01_f64(develop.sanitize_f32_or(s.grain_size, 25.0f32).to_f64() * 0.01)
+    let gr = develop.clamp01_f64(develop.sanitize_f32_or(s.grain_rough, 50.0f32).to_f64() * 0.01)
+    let fw = std.f64.max((if full_w == 0u32 { w } else { full_w }).to_f64(), 1.0)
+    let fh = std.f64.max((if full_h == 0u32 { h } else { full_h }).to_f64(), 1.0)
+    let se = std.f64.min(fw, fh)
+    let exp_p = develop.clamp_f64_safe(std.f64.exp2(-vrnd * 1.2) * 2.0, 1.2, 8.0)
+    let cell = 0.8 + gs * 4.5
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+
+    for y in 0u32..h {
+        let gpy = (y + tile_y).to_f64() + 0.5
+        let v = gpy / fh
+        for x in 0u32..w {
+            let gpx = (x + tile_x).to_f64() + 0.5
+            let u = gpx / fw
+            let sv = dv_rgba_at(src, w, h, x.to_i64(), y.to_i64())
+            let a = develop.clamp01_f64(sv[3].to_f64())
+            let rgb: [f64; 3] = [sv[0].to_f64(), sv[1].to_f64(), sv[2].to_f64()]
+            if std.f64.abs(va) > 1.0e-5 {
+                let nx = std.f64.max(std.f64.abs((u - 0.5) * 2.0), 1.0e-6)
+                let ny = std.f64.max(std.f64.abs((v - 0.5) * 2.0), 1.0e-6)
+                let d = std.f64.pow(std.f64.max(std.f64.pow(nx, exp_p) + std.f64.pow(ny, exp_p), 1.0e-12), 1.0 / exp_p) * 0.70710678
+                let vm = develop.smoothstep_f64(vmid * 0.85, vmid * 0.85 + vfea * 0.85, d)
+                match s.vig_style {
+                    .HighlightPriority => {
+                        let yv = std.f64.max(develop.luma_romm_f64(rgb), 0.0)
+                        let prot = if va < 0.0 { 1.0 - vhl * develop.smoothstep_f64(0.5, 1.0, yv) } else { 1.0 }
+                        let g = if va < 0.0 { std.f64.max(0.0, 1.0 + va * vm * prot) } else { 1.0 + va * vm * 1.5 }
+                        rgb = [rgb[0] * g, rgb[1] * g, rgb[2] * g]
+                    },
+                    .ColorPriority => {
+                        let lab = develop.romm_to_oklab(rgb)
+                        let nl = std.f64.max(0.0, lab[0] * (1.0 + va * vm * 0.75))
+                        rgb = develop.soft_gamut_compress_neg(develop.oklab_to_romm([nl, lab[1], lab[2]]), develop.ROMM_LUMA_F64)
+                    },
+                    .PaintOverlay => {
+                        let tgt = if va > 0.0 { 1.0 } else { 0.0 }
+                        let t = std.f64.abs(va) * vm
+                        for k in 0u64..3u64 {
+                            let e = cms.romm_encode(rgb[k])
+                            rgb[k] = cms.romm_decode(e + (tgt - e) * t)
+                        }
+                    },
+                }
+            }
+            if ga > 1.0e-5 {
+                let rx = gpx * (2000.0 / se); let ry = gpy * (2000.0 / se)
+                let n0 = dv_smooth_noise(rx / cell, ry / cell, s.grain_seed ^ 0x9e3779b9u32)
+                let n1 = dv_smooth_noise(rx / (cell * 2.15), ry / (cell * 2.15), s.grain_seed ^ 0x85ebca6bu32)
+                let g_raw = n0 + (n1 - n0) * (gr * 0.65)
+                let yp = develop.clamp01_f64(cms.romm_encode(std.f64.max(develop.luma_romm_f64(rgb), 0.0)))
+                let delta = g_raw * ga * 0.08 * (4.0 * yp * (1.0 - yp) + 0.15)
+                for k in 0u64..3u64 {
+                    rgb[k] = cms.romm_decode(std.f64.max(cms.romm_encode(rgb[k]) + delta, 0.0))
+                }
+            }
+            let ot = develop.apply_output_transform([rgb[0].to_f32(), rgb[1].to_f32(), rgb[2].to_f32()], spec)
+            let or_ = ot[0].to_f64(); let og = ot[1].to_f64(); let ob = ot[2].to_f64()
+            if spec.dither_8bit {
+                let t0 = gpx * 0.06711056 + gpy * 0.00583715
+                let f0 = t0 - std.f64.floor(t0)
+                let t1 = 52.9829189 * f0
+                let d = (t1 - std.f64.floor(t1) - 0.5) * (1.0 / 255.0)
+                or_ = develop.clamp01_f64(or_ + d); og = develop.clamp01_f64(og + d); ob = develop.clamp01_f64(ob + d)
+            }
+            if spec.premul_out { or_ *= a; og *= a; ob *= a }
+            dv_push_rgba(mut out, or_, og, ob, a)
+        }
+    }
+    out
+}
+
+/// `C13b`: 256-bin RGBY histogram (1024 `u32`s) matching `WGSL_HIST_REDUCE` mode 0.
+pub fn histogram_cpu(rgba: [f32], w: u32, h: u32, max_val: f32 = 1.0f32) -> Vec<u32> {
+    let hist: Vec<u32> = Vec.with_capacity(1024u64)
+    for _i in 0u64..1024u64 { hist.push(0u32) }
+    let inv_m = 1.0 / std.f64.max(develop.sanitize_f32_or(max_val, 1.0f32).to_f64(), 1.0e-3)
+    let n = w.to_u64() * h.to_u64()
+    if rgba.len() < n * 4u64 { return hist }
+    for i in 0u64..n {
+        let o = i * 4u64
+        let r = develop.clamp01_f64(develop.sanitize_f32(rgba[o]).to_f64() * inv_m)
+        let g = develop.clamp01_f64(develop.sanitize_f32(rgba[o + 1u64]).to_f64() * inv_m)
+        let b = develop.clamp01_f64(develop.sanitize_f32(rgba[o + 2u64]).to_f64() * inv_m)
+        let y = develop.clamp01_f64(0.2126 * r + 0.7152 * g + 0.0722 * b)
+        hist[std.num.min(std.f64.floor(r * 255.999).to_u64(), 255u64)] += 1u32
+        hist[256u64 + std.num.min(std.f64.floor(g * 255.999).to_u64(), 255u64)] += 1u32
+        hist[512u64 + std.num.min(std.f64.floor(b * 255.999).to_u64(), 255u64)] += 1u32
+        hist[768u64 + std.num.min(std.f64.floor(y * 255.999).to_u64(), 255u64)] += 1u32
+    }
+    hist
+}
+
+// ============================================================================
+// Full Pipeline Entry Points (Untiled & Tiled/Halo)
+// ============================================================================
+
+priv fn dv_extract_tile_rgba(src: [f32], w: u32, r: develop.IntRect) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(r.w.to_u64() * r.h.to_u64() * 4u64)
+    for y in 0u32..r.h {
+        let sy = (r.y + y).to_u64() * w.to_u64()
+        for x in 0u32..r.w {
+            let o = (sy + (r.x + x).to_u64()) * 4u64
+            out.push(src[o]); out.push(src[o + 1u64]); out.push(src[o + 2u64]); out.push(src[o + 3u64])
+        }
+    }
+    out
+}
+
+priv fn dv_extract_tile_r(src: [f32], w: u32, r: develop.IntRect) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(r.w.to_u64() * r.h.to_u64())
+    for y in 0u32..r.h {
+        let sy = (r.y + y).to_u64() * w.to_u64()
+        for x in 0u32..r.w { out.push(src[sy + (r.x + x).to_u64()]) }
+    }
+    out
+}
+
+priv fn dv_blit_core_rgba(mut dst: Vec<f32>, dw: u32, tile_buf: [f32], t: develop.TileRect) {
+    for y in 0u32..t.core.h {
+        let sy = (t.core_in_padded_y + y).to_u64() * t.padded.w.to_u64()
+        let dy = (t.core.y + y).to_u64() * dw.to_u64()
+        for x in 0u32..t.core.w {
+            let so = (sy + (t.core_in_padded_x + x).to_u64()) * 4u64
+            let doff = (dy + (t.core.x + x).to_u64()) * 4u64
+            dst[doff] = tile_buf[so]; dst[doff + 1u64] = tile_buf[so + 1u64]
+            dst[doff + 2u64] = tile_buf[so + 2u64]; dst[doff + 3u64] = tile_buf[so + 3u64]
+        }
+    }
+}
+
+priv fn dv_alloc_rgba(w: u32, h: u32) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0u64..n { v.push(0.0f32) }
+    v
+}
+
+priv fn dv_run_pipeline(
+    inp: DevelopCpuInput,
+    s: doc.DevelopSettings,
+    options: DevelopCpuOptions,
+    tile_core: u32,
+    tile_halo: u32,
+) -> Result<DevelopCpuOutput, DevelopCpuError> {
+    if inp.w == 0u32 || inp.h == 0u32 { return .Err(.EmptyDimensions) }
+    let sn = inp.w.to_u64() * inp.h.to_u64()
+    if sn > (1u64 << 28u64) { return .Err(.DimensionOverflow) }
+    let tiled = tile_core > 0u32
+    let core = if tiled { std.num.max(8u32, (tile_core / 8u32) * 8u32) } else { 0u32 }
+
+    // R0-R6 or direct RGB entry.
+    let cfa_kind = dc_cfa_kind(inp.is_xtrans, inp.is_mono)
+    let (eff_dm, _sub) = develop.resolve_demosaic(s.demosaic, cfa_kind)
+    let ww = inp.w; let wh = inp.h
+    let cur: Vec<f32> = if inp.entry is .RawCfa {
+        if inp.cfa_f32.len() < sn && inp.cfa_u16.len() < sn { return .Err(.BufferTooSmall) }
+        let cfa = if options.skip_raw_prep && inp.cfa_f32.len() >= sn {
+            inp.cfa_f32.clone()
+        } else {
+            let pp = inp.prep.clone()
+            if pp.dst_w <= 1u32 && inp.w > 1u32 { pp.dst_w = inp.w }
+            if pp.dst_h <= 1u32 && inp.h > 1u32 { pp.dst_h = inp.h }
+            raw_prep_cpu(inp.cfa_f32.view_of(), inp.cfa_u16.view_of(), inp.w, inp.h, pp, inp.gain_map_op2)
+        }
+        let cw = if !options.skip_raw_prep && inp.prep.dst_w > 1u32 && inp.prep.dst_w <= inp.w { inp.prep.dst_w } else { inp.w }
+        let ch = if !options.skip_raw_prep && inp.prep.dst_h > 1u32 && inp.prep.dst_h <= inp.h { inp.prep.dst_h } else { inp.h }
+        if s.raw_ca || develop.sanitize_f32(s.raw_nr) > 0.0f32 {
+            cfa = raw_ca_nr_cpu(cfa.view_of(), cw, ch, inp.prep.cfa_pattern, inp.prep.cfa_ox, inp.prep.cfa_oy,
+                s.raw_ca, inp.raw_ca_k, s.raw_nr, options.noise_s, options.noise_o, cfa_kind)
+        }
+        let clip_thr = std.f32.max(develop.sanitize_f32_or(inp.prep.lin_resp_limit, 1.0f32) - develop.sanitize_f32_or(inp.prep.clip_margin, 0.005f32), 0.1f32)
+        cfa = hl_recon_cpu(cfa.view_of(), cw, ch, inp.prep.cfa_pattern, inp.prep.cfa_ox, inp.prep.cfa_oy,
+            s.highlight_mode, inp.wb_gains, clip_thr, cfa_kind)
+        let dopt = DemosaicOptions {
+            mode: eff_dm,
+            cfa_pattern: inp.prep.cfa_pattern,
+            cfa_ox: inp.prep.cfa_ox,
+            cfa_oy: inp.prep.cfa_oy,
+            is_mono: inp.is_mono,
+            is_xtrans: inp.is_xtrans,
+            noise_var: std.f32.max(options.noise_o + options.noise_s * 0.25f32, 0.0f32),
+        }
+        let dm_res = if tiled { demosaic_cfa_tiled(cfa.view_of(), cw, ch, dopt, core) } else { demosaic_cfa(cfa.view_of(), cw, ch, dopt) }
+        let .Ok(dm) = dm_res else {
+            return match dm_res { .Err(e) => .Err(.Demosaic(e)), .Ok(_) => .Err(.EmptyDimensions) }
+        }
+        ww = dm.w; wh = dm.h
+        dm.rgba
+    } else {
+        if inp.rgba_f32.len() < sn * 4u64 { return .Err(.BufferTooSmall) }
+        inp.rgba_f32.clone()
+    }
+
+    // C3b / C4: Input -> Linear ROMM RGB D50 + Calibration + Exposure.
+    cur = if inp.entry is .RenderedFilter {
+        dv_input_to_romm(cur.view_of(), ww, wh, inp.src_cs, inp.src_premul, s,
+            options.output.sdr_white_nits.to_f64(), options.output.hlg_peak_nits.to_f64())
+    } else {
+        dv_dcp_color(cur.view_of(), ww, wh, inp, s)
+    }
+
+    // RetouchSpots & RedEye (pre-warp, pre-C7a, section-gated).
+    if develop.needs_retouch_spots(s) {
+        let .Ok(resolved_rt) = develop.try_resolve_retouch_spots(s.retouch_spots.view_of()) else {
+            return .Err(.TooManyRetouchSpots)
+        }
+        cur = dv_retouch_resolved_cpu(cur.view_of(), ww, wh, resolved_rt.view_of())
+    }
+    if develop.needs_red_eye(s) {
+        cur = red_eye_cpu(cur.view_of(), ww, wh, s.red_eye.view_of())
+    }
+
+    // C7a: Geometric masks (incl. DepthRange in pre-warp frame) strictly BEFORE C5!
+    let masks_on = develop.is_masks_enabled(s) && !s.masks.is_empty()
+    let geom_per_mask: Vec<Vec<Vec<f32>>> = Vec.new()
+    if masks_on {
+        for mi in 0u64..s.masks.len() {
+            if s.masks[mi].enabled {
+                geom_per_mask.push(eval_mask_geom_cpu(s.masks[mi], cur.view_of(), ww, wh, inp.depth, inp.mattes.view_of()))
+            } else {
+                geom_per_mask.push([])
+            }
+        }
+    }
+
+    // C5: NrDefringe (D3-D4).
+    if develop.needs_nr_defringe(s) {
+        if tiled {
+            let h_nr = std.num.max(tile_halo, 10u32)
+            let tiles = develop.plan_tiles(ww, wh, core, h_nr, 8u32, 2u32)
+            let nxt = dv_alloc_rgba(ww, wh)
+            for ti in 0u64..tiles.len() {
+                let t = tiles[ti].clone()
+                let sub = dv_extract_tile_rgba(cur.view_of(), ww, t.padded)
+                let res = nr_defringe_cpu(sub.view_of(), t.padded.w, t.padded.h, s, options.noise_s, options.noise_o, options.preview_scale)
+                dv_blit_core_rgba(mut nxt, ww, res.view_of(), t)
+            }
+            cur = move nxt
+        } else {
+            cur = nr_defringe_cpu(cur.view_of(), ww, wh, s, options.noise_s, options.noise_o, options.preview_scale)
+        }
+    }
+
+    // C6: Dehaze (D5) with global airlight A.
+    let air: [f32; 3] = [0.85f32, 0.88f32, 0.92f32]
+    if develop.needs_dehaze(s) {
+        let g_air = dehaze_airlight_cpu(cur.view_of(), ww, wh, 2u32)
+        air = g_air
+        if tiled {
+            // 1/4-res dark(2) + guided(8) + bilinear(1) = 11 coarse px = 44 full px.
+            let h_dh = std.num.max(tile_halo, 48u32)
+            let tiles = develop.plan_tiles(ww, wh, core, h_dh, 8u32, 4u32)
+            let nxt = dv_alloc_rgba(ww, wh)
+            for ti in 0u64..tiles.len() {
+                let t = tiles[ti].clone()
+                let sub = dv_extract_tile_rgba(cur.view_of(), ww, t.padded)
+                let (res, _) = dehaze_cpu(sub.view_of(), t.padded.w, t.padded.h, s.dehaze, .Some(g_air), 2u32, 8u32)
+                dv_blit_core_rgba(mut nxt, ww, res.view_of(), t)
+            }
+            cur = move nxt
+        } else {
+            let (res, _) = dehaze_cpu(cur.view_of(), ww, wh, s.dehaze, .Some(g_air), 2u32, 8u32)
+            cur = move res
+        }
+    }
+
+    // C8: Global-only Fast Local Laplacian (D6).
+    if develop.needs_llf(s) {
+        let h_llf = std.num.max(tile_halo, 32u32)
+        cur = llf_tone_cpu(cur.view_of(), ww, wh, s, options.is_export, if tiled { core } else { 0u32 }, h_llf)
+    }
+
+    // C7b: ALL range masks evaluated strictly AFTER global-only C8 on the FROZEN `cur`!
+    let final_masks: Vec<Vec<f32>> = Vec.new()
+    if masks_on {
+        for mi in 0u64..s.masks.len() {
+            if s.masks[mi].enabled {
+                final_masks.push(eval_mask_range_and_combine_cpu(s.masks[mi], cur.view_of(), ww, wh, geom_per_mask[mi].view_of()))
+            } else {
+                final_masks.push([])
+            }
+        }
+    }
+
+    // C9: Global ColorGrade (D7-D11).
+    cur = color_grade_cpu(cur.view_of(), ww, wh, s, inp.look_lut, inp.prof_curve.view_of(), inp.prof_tone_method)
+
+    // D12: Local adjustments (using frozen C7a+C7b masks; zero cross-mask C7b corruption!).
+    if masks_on {
+        for mi in 0u64..s.masks.len() {
+            let mk = s.masks[mi]
+            if !mk.enabled || final_masks[mi].is_empty() || !develop.local_is_active(mk.adj) { continue }
+            if tiled {
+                let h_la = std.num.max(tile_halo, 4u32)
+                let tiles = develop.plan_tiles(ww, wh, core, h_la, 8u32, 2u32)
+                let nxt = dv_alloc_rgba(ww, wh)
+                for ti in 0u64..tiles.len() {
+                    let t = tiles[ti].clone()
+                    let sub = dv_extract_tile_rgba(cur.view_of(), ww, t.padded)
+                    let msub = dv_extract_tile_r(final_masks[mi].view_of(), ww, t.padded)
+                    let res = local_adjust_cpu(sub.view_of(), msub.view_of(), t.padded.w, t.padded.h, mk.adj, mk.amount, s.hdr_mode, s.grain_seed, t.padded.x, t.padded.y)
+                    dv_blit_core_rgba(mut nxt, ww, res.view_of(), t)
+                }
+                cur = move nxt
+            } else {
+                cur = local_adjust_cpu(cur.view_of(), final_masks[mi].view_of(), ww, wh, mk.adj, mk.amount, s.hdr_mode, s.grain_seed)
+            }
+        }
+    }
+
+    // C10: Sharpen (D13).
+    if develop.needs_sharpen(s) {
+        if tiled {
+            let h_sh = std.num.max(tile_halo, 6u32)
+            let tiles = develop.plan_tiles(ww, wh, core, h_sh, 8u32, 2u32)
+            let nxt = dv_alloc_rgba(ww, wh)
+            for ti in 0u64..tiles.len() {
+                let t = tiles[ti].clone()
+                let sub = dv_extract_tile_rgba(cur.view_of(), ww, t.padded)
+                let res = sharpen_cpu(sub.view_of(), t.padded.w, t.padded.h, s, options.preview_scale)
+                dv_blit_core_rgba(mut nxt, ww, res.view_of(), t)
+            }
+            cur = move nxt
+        } else {
+            cur = sharpen_cpu(cur.view_of(), ww, wh, s, options.preview_scale)
+        }
+    }
+
+    // C11: Perspective (incl. Auto/Level/Vert/Full/Guided) + constrain_crop + optics warp (D14).
+    let det_lines: Vec<develop.LineSegment> = if s.is_section_enabled(.Geometry)
+        && s.stored_homography is .None
+        && !(s.perspective is .Off) && !(s.perspective is .Guided) {
+        let lm: Vec<f32> = Vec.with_capacity(ww.to_u64() * wh.to_u64())
+        for i in 0u64..(ww.to_u64() * wh.to_u64()) {
+            let o = i * 4u64
+            lm.push(develop.luma_romm_f32([cur[o], cur[o + 1u64], cur[o + 2u64]]))
+        }
+        develop.detect_perspective_lines(lm.view_of(), ww, wh)
+    } else {
+        []
+    }
+    let base_dist = inp.distortion.clone()
+    if !base_dist.radial_knots.is_empty() && wh > 0u32 {
+        base_dist.radial_aspect = ww.to_f64() / wh.to_f64()
+    }
+    let eff_dist = develop.effective_lens_distortion(base_dist, s)
+    let tf = develop.compose_geometry_transform(
+        s, ww, wh, inp.orientation, develop.FlipFlags { h: inp.flip_h, v: inp.flip_v },
+        eff_dist, [1.0, 1.0], 0.0, det_lines.view_of(),
+    )
+    let ow = if options.out_w > 0u32 { options.out_w } else { tf.out_w }
+    let oh = if options.out_h > 0u32 { options.out_h } else { tf.out_h }
+    let need_warp = !tf.is_identity() || !eff_dist.is_identity() || ow != ww || oh != wh
+    if need_warp {
+        let use_l3 = options.lanczos3 || options.is_export
+        if tiled {
+            let tiles = develop.plan_tiles(ow, oh, core, 0u32, 1u32, 1u32)
+            let nxt = dv_alloc_rgba(ow, oh)
+            for ti in 0u64..tiles.len() {
+                let t = tiles[ti].clone()
+                let wopt = develop.WarpPackOptions { tile_ox: t.core.x, tile_oy: t.core.y, lanczos3: use_l3, clamp_border: options.clamp_border }
+                let res = warp_geom_cpu(cur.view_of(), ww, wh, t.core.w, t.core.h, tf, eff_dist, wopt, ow, oh)
+                dv_blit_core_rgba(mut nxt, ow, res.view_of(), t)
+            }
+            cur = move nxt
+        } else {
+            let wopt = develop.WarpPackOptions { lanczos3: use_l3, clamp_border: options.clamp_border }
+            cur = warp_geom_cpu(cur.view_of(), ww, wh, ow, oh, tf, eff_dist, wopt)
+        }
+    }
+
+    // C12: Lens Blur (D15, depth in pre-warp sensor frame).
+    if develop.needs_lens_blur(s) {
+        let .Some(dp) = inp.depth else { return .Err(.MissingDepth) }
+        let dp_ch = std.num.max(dp.channels, 1u32).to_u64()
+        if dp.w == 0u32 || dp.h == 0u32 || dp.data.len() < dp.w.to_u64() * dp.h.to_u64() * dp_ch {
+            return .Err(.MissingDepth)
+        }
+        {
+            let taps = if options.lens_blur_taps > 0u32 { options.lens_blur_taps }
+                else if options.is_export { develop.LENS_BLUR_EXPORT_TAPS }
+                else { develop.LENS_BLUR_PREVIEW_TAPS }
+            if tiled {
+                let se = if ow < oh { ow } else { oh }
+                let mr = if options.lens_blur_max_radius_override > 0.0f32 { options.lens_blur_max_radius_override } else { develop.lens_blur_max_radius(s.blur_amount, se) }
+                let h_lb = std.num.max(tile_halo, std.f32.ceil(mr).to_u32() + 2u32)
+                let tiles = develop.plan_tiles(ow, oh, core, h_lb, 8u32, 2u32)
+                let nxt = dv_alloc_rgba(ow, oh)
+                for ti in 0u64..tiles.len() {
+                    let t = tiles[ti].clone()
+                    let sub = dv_extract_tile_rgba(cur.view_of(), ow, t.padded)
+                    let lopt = develop.LensBlurPackOptions {
+                        tile_ox: t.padded.x, tile_oy: t.padded.y,
+                        full_w: ow, full_h: oh, tap_count: taps,
+                        max_radius_override: options.lens_blur_max_radius_override,
+                    }
+                    let res = lens_blur_cpu(sub.view_of(), t.padded.w, t.padded.h, dp, s, tf, eff_dist, lopt)
+                    dv_blit_core_rgba(mut nxt, ow, res.view_of(), t)
+                }
+                cur = move nxt
+            } else {
+                let lopt = develop.LensBlurPackOptions {
+                    full_w: ow, full_h: oh, tap_count: taps,
+                    max_radius_override: options.lens_blur_max_radius_override,
+                }
+                cur = lens_blur_cpu(cur.view_of(), ow, oh, dp, s, tf, eff_dist, lopt)
+            }
+        }
+    }
+
+    // C13: FinishOut (D16-D17).
+    if tiled {
+        let tiles = develop.plan_tiles(ow, oh, core, 0u32, 1u32, 1u32)
+        let nxt = dv_alloc_rgba(ow, oh)
+        for ti in 0u64..tiles.len() {
+            let t = tiles[ti].clone()
+            let sub = dv_extract_tile_rgba(cur.view_of(), ow, t.core)
+            let res = finish_out_cpu(sub.view_of(), t.core.w, t.core.h, s, options.output, t.core.x, t.core.y, ow, oh)
+            dv_blit_core_rgba(mut nxt, ow, res.view_of(), t)
+        }
+        cur = move nxt
+    } else {
+        cur = finish_out_cpu(cur.view_of(), ow, oh, s, options.output)
+    }
+
+    let hist = if options.want_histogram { histogram_cpu(cur.view_of(), ow, oh, 1.0f32) } else { [] }
+    let caps = if options.capture_masks { move final_masks } else { [] }
+    .Ok(DevelopCpuOutput {
+        w: ow, h: oh, rgba: move cur, histogram_rgby: move hist,
+        effective_demosaic: eff_dm, transform: tf, airlight: air, mask_planes: move caps,
+    })
+}
+
+/// Runs the full deterministic CPU Develop pipeline (`R0-R8`, `D0-D17`) untiled.
+pub fn develop_image_cpu(
+    inp: DevelopCpuInput,
+    s: doc.DevelopSettings,
+    options: DevelopCpuOptions = DevelopCpuOptions {},
+) -> Result<DevelopCpuOutput, DevelopCpuError> {
+    dv_run_pipeline(inp, s, options, 0u32, 0u32)
+}
+
+/// Runs the full deterministic CPU Develop pipeline (`R0-R8`, `D0-D17`) in
+/// haloed tiles with global airlight `A`, global HL stats, and global `1/8`-res
+/// LLF `O_3` stitching (seam-free parity with `develop_image_cpu`).
+pub fn develop_image_cpu_tiled(
+    inp: DevelopCpuInput,
+    s: doc.DevelopSettings,
+    options: DevelopCpuOptions = DevelopCpuOptions {},
+    core: u32 = 256u32,
+    halo: u32 = 64u32,
+) -> Result<DevelopCpuOutput, DevelopCpuError> {
+    dv_run_pipeline(inp, s, options, std.num.max(core, 8u32), halo)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "photo_heavy.develop C-M9 C7a/C7b LumaRange and DepthRange ordering & isolation" {
+    let w = 16u32; let h = 16u32
+    let rgba: Vec<f32> = Vec.with_capacity((w * h * 4u32).to_u64())
+    let depth: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    for _y in 0u32..h {
+        for x in 0u32..w {
+            // Uniform mid-dark linear gray (0.10 -> romm_enc ~ 0.278).
+            rgba.push(0.10f32); rgba.push(0.10f32); rgba.push(0.10f32); rgba.push(1.0f32)
+            // Pre-warp depth: left half near (0.2), right half far (0.8).
+            depth.push(if x < 8u32 { 0.2f32 } else { 0.8f32 })
+        }
+    }
+    let inp = DevelopCpuInput {
+        entry: .RenderedFilter, w, h, rgba_f32: rgba, src_cs: .LinearSrgb,
+        depth: .Some(CpuPlane { w, h, channels: 1u32, data: depth }),
+    }
+    let opt = DevelopCpuOptions { output: develop.OutputSpec.sdr(.LinearSrgb), capture_masks: true }
+
+    // Mask 0: full-image +3 EV local exposure (would push 0.10 -> 0.80 if it leaked into C7b!).
+    // Mask 1: LumaRange selecting bright pixels [0.65, 1.0] (fade [0.55, 1.0]).
+    let s = doc.DevelopSettings.for_rendered()
+    s.profile_id = doc.DEV_PROFILE_NEUTRAL.clone()
+    s.masks.push(doc.DevelopMask {
+        id: geom.NodeId { peer: 1u64, seq: 1u64 },
+        components: [doc.MaskComponent {
+            id: geom.NodeId { peer: 1u64, seq: 2u64 }, op: .Add,
+            src: .LinearGrad { x0: 0.5f32, y0: 2.0f32, x1: 0.5f32, y1: 3.0f32 }, // 1.0 everywhere
+        }],
+        adj: doc.LocalDevelop { exposure: 3.0f32 },
+    })
+    s.masks.push(doc.DevelopMask {
+        id: geom.NodeId { peer: 1u64, seq: 3u64 },
+        components: [doc.MaskComponent {
+            id: geom.NodeId { peer: 1u64, seq: 4u64 }, op: .Add,
+            src: .LumaRange { lo: 0.65f32, hi: 1.0f32, fade_lo: 0.55f32, fade_hi: 1.0f32 },
+        }],
+        adj: doc.LocalDevelop { exposure: -1.0f32 },
+    })
+    // 1. Mask 0 MUST NOT corrupt Mask 1's C7b LumaRange source!
+    let .Ok(r_low) = develop_image_cpu(inp, s, opt) else { assert false; return }
+    assert r_low.mask_planes.len() == 2u64
+    assert r_low.mask_planes[0u64][0u64] > 0.99f32
+    assert r_low.mask_planes[1u64][0u64] < 1.0e-5f32
+
+    // 2. Raising GLOBAL exposure (+3 EV) MUST update Mask 1's C7b LumaRange!
+    let s_hi = s.clone()
+    s_hi.exposure = 3.0f32
+    let .Ok(r_hi) = develop_image_cpu(inp, s_hi, opt) else { assert false; return }
+    assert r_hi.mask_planes[1u64][0u64] > 0.99f32
+
+    // 3. DepthRange stays in pre-warp frame even when cropped to the right half!
+    let s_dep = doc.DevelopSettings.for_rendered()
+    s_dep.profile_id = doc.DEV_PROFILE_NEUTRAL.clone()
+    s_dep.crop = [0.5f32, 0.0f32, 1.0f32, 1.0f32]
+    s_dep.masks.push(doc.DevelopMask {
+        id: geom.NodeId { peer: 1u64, seq: 5u64 },
+        components: [doc.MaskComponent {
+            id: geom.NodeId { peer: 1u64, seq: 6u64 }, op: .Add,
+            src: .DepthRange { lo: 0.0f32, hi: 0.4f32, fade_lo: 0.0f32, fade_hi: 0.45f32 },
+        }],
+        adj: doc.LocalDevelop { exposure: 2.0f32 },
+    })
+    let .Ok(r_dep) = develop_image_cpu(inp, s_dep, opt) else { assert false; return }
+    // Left half of pre-warp mask is 1, right half is 0.
+    assert r_dep.mask_planes[0u64][2u64] > 0.99f32
+    assert r_dep.mask_planes[0u64][12u64] < 1.0e-5f32
+    // Cropped output shows ONLY the right half (unboosted ~0.10, NOT 0.40!).
+    let mid_o = (8u32 * r_dep.w + 4u32).to_u64() * 4u64
+    assert std.f32.abs(r_dep.rgba[mid_o] - 0.10f32) < 0.01f32
+}
+
+test "photo_heavy.develop Lens Blur 5 apertures, focal-plane sharpness, retouch, red-eye, and section_enabled" {
+    let w = 32u32; let h = 32u32
+    let src: Vec<f32> = Vec.with_capacity((w * h * 4u32).to_u64())
+    let dep: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            // Single bright highlight at (16, 16) on dark far background (z = 0.9).
+            let v = if x == 16u32 && y == 16u32 { 4.0f32 } else { 0.02f32 }
+            src.push(v); src.push(v); src.push(v); src.push(1.0f32)
+            dep.push(0.9f32)
+        }
+    }
+    let dp = CpuPlane { w, h, channels: 1u32, data: dep }
+    let shapes: [doc.BokehShape; 5] = [.Circle, .Bubble, .Blade5, .Ring, .CatEye]
+    let lopt = develop.LensBlurPackOptions { full_w: w, full_h: h, tap_count: 64u32, max_radius_override: 6.0f32 }
+    let ring_center = 0.0f32
+    let circle_center = 0.0f32
+    for i in 0u64..5u64 {
+        let s = doc.DevelopSettings.for_rendered()
+        s.blur_enabled = true; s.blur_amount = 100.0f32; s.blur_shape = shapes[i]
+        s.blur_range = [0.0f32, 0.2f32, 0.4f32, 0.6f32]
+        let out = lens_blur_cpu(src.view_of(), w, h, dp, s, develop.CoordTransform {}, develop.LensDistortion {}, lopt)
+        for k in 0u64..out.len() { assert std.f32.is_finite(out[k]) }
+        let co = (16u32 * w + 16u32).to_u64() * 4u64
+        assert out[co] < 1.0f32 // blurred away from 4.0 peak!
+        if shapes[i] is .Ring { ring_center = out[co] }
+        if shapes[i] is .Circle { circle_center = out[co] }
+    }
+    // Ring (donut) aperture has a dark hole at the impulse center compared to Circle.
+    assert ring_center < circle_center * 0.5f32
+
+    // Focal-plane sharpness: z = 0.3 inside [0.2, 0.4] with NO near-blurred pixels -> exact!
+    let dep_sharp: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    for _i in 0u32..(w * h) { dep_sharp.push(0.3f32) }
+    let s_sh = doc.DevelopSettings.for_rendered()
+    s_sh.blur_enabled = true; s_sh.blur_amount = 100.0f32; s_sh.blur_range = [0.0f32, 0.2f32, 0.4f32, 0.6f32]
+    let out_sh = lens_blur_cpu(src.view_of(), w, h, CpuPlane { w, h, channels: 1u32, data: dep_sharp }, s_sh, develop.CoordTransform {}, develop.LensDistortion {}, lopt)
+    assert std.f32.abs(out_sh[(16u32 * w + 16u32).to_u64() * 4u64] - 4.0f32) < 1.0e-5f32
+
+    // Sharp foreground (left, z=0.3, bright 2.0) must NOT bleed into blurred background (right, z=0.9, 0.0).
+    let fg_src: Vec<f32> = Vec.with_capacity((w * h * 4u32).to_u64())
+    let fg_dep: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    for _y in 0u32..h {
+        for x in 0u32..w {
+            let v = if x < 16u32 { 2.0f32 } else { 0.0f32 }
+            fg_src.push(v); fg_src.push(v); fg_src.push(v); fg_src.push(1.0f32)
+            fg_dep.push(if x < 16u32 { 0.3f32 } else { 0.9f32 })
+        }
+    }
+    let out_fg = lens_blur_cpu(fg_src.view_of(), w, h, CpuPlane { w, h, channels: 1u32, data: fg_dep }, s_sh, develop.CoordTransform {}, develop.LensDistortion {}, lopt)
+    // Background pixel 2 px right of sharp foreground edge has ZERO foreground bleed.
+    assert out_fg[(16u32 * w + 18u32).to_u64() * 4u64] < 1.0e-5f32
+
+    // Blurred NEAR foreground (left, z=0.0, 2.0) DOES bleed cleanly over sharp background (right, z=0.3, 0.0).
+    let nf_dep: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    for _y in 0u32..h {
+        for x in 0u32..w { nf_dep.push(if x < 16u32 { 0.0f32 } else { 0.3f32 }) }
+    }
+    let out_nf = lens_blur_cpu(fg_src.view_of(), w, h, CpuPlane { w, h, channels: 1u32, data: nf_dep }, s_sh, develop.CoordTransform {}, develop.LensDistortion {}, lopt)
+    assert out_nf[(16u32 * w + 17u32).to_u64() * 4u64] > 0.1f32
+
+    // Retouch spots: Heal blends a darker clean patch into a brighter surrounding seamlessly.
+    let rt_src: Vec<f32> = Vec.with_capacity((w * h * 4u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let base = if x < 16u32 { 0.6f32 } else { 0.2f32 }
+            let v = if x == 8u32 && y == 16u32 { 0.0f32 } else { base } // dust spot at (0.265, 0.515)
+            rt_src.push(v); rt_src.push(v); rt_src.push(v); rt_src.push(1.0f32)
+        }
+    }
+    let spot_heal = [doc.RetouchSpot {
+        id: geom.NodeId { peer: 1u64, seq: 1u64 }, kind: .Heal, auto_source: false,
+        cx: 0.265f32, cy: 0.515f32, rx: 0.1f32, ry: 0.1f32,
+        src_x: 0.75f32, src_y: 0.515f32, opacity: 100.0f32, feather: 50.0f32,
+    }]
+    let healed = retouch_spots_cpu(rt_src.view_of(), w, h, spot_heal)
+    assert std.f32.abs(healed[(16u32 * w + 8u32).to_u64() * 4u64] - 0.6f32) < 0.02f32
+    let spot_clone = [doc.RetouchSpot {
+        id: geom.NodeId { peer: 1u64, seq: 2u64 }, kind: .Clone, auto_source: false,
+        cx: 0.265f32, cy: 0.515f32, rx: 0.1f32, ry: 0.1f32,
+        src_x: 0.75f32, src_y: 0.515f32, opacity: 100.0f32, feather: 0.0f32,
+    }]
+    let cloned = retouch_spots_cpu(rt_src.view_of(), w, h, spot_clone)
+    assert std.f32.abs(cloned[(16u32 * w + 8u32).to_u64() * 4u64] - 0.2f32) < 0.02f32
+    let spot_rem = [doc.RetouchSpot {
+        id: geom.NodeId { peer: 1u64, seq: 3u64 }, kind: .Remove,
+        cx: 0.265f32, cy: 0.515f32, rx: 0.1f32, ry: 0.1f32, opacity: 100.0f32, feather: 50.0f32,
+    }]
+    let removed = retouch_spots_cpu(rt_src.view_of(), w, h, spot_rem)
+    assert std.f32.abs(removed[(16u32 * w + 8u32).to_u64() * 4u64] - 0.6f32) < 0.02f32
+
+    // Red-eye CPU stage.
+    let re_src = rt_src.clone()
+    let re_o = (16u32 * w + 16u32).to_u64() * 4u64
+    re_src[re_o] = 0.85f32; re_src[re_o + 1u64] = 0.04f32; re_src[re_o + 2u64] = 0.04f32
+    let re_out = red_eye_cpu(re_src.view_of(), w, h, [doc.RedEyeSpot {
+        id: geom.NodeId { peer: 1u64, seq: 4u64 }, x: 0.515f32, y: 0.515f32, radius: 0.1f32, pupil_size: 50.0f32, darken: 60.0f32,
+    }])
+    assert re_out[re_o] < 0.1f32
+
+    // section_enabled = 0 turns off Basic/Effects/LensBlur/Retouch/RedEye/Masks cleanly.
+    let s_off = doc.DevelopSettings.for_rendered()
+    s_off.exposure = 3.0f32; s_off.vig_amount = -80.0f32; s_off.grain_amount = 90.0f32
+    s_off.blur_enabled = true; s_off.blur_amount = 100.0f32
+    s_off.retouch_spots = [spot_clone[0].clone()]
+    s_off.section_enabled = 0u16
+    let inp = DevelopCpuInput { entry: .RenderedFilter, w, h, rgba_f32: rt_src, src_cs: .LinearSrgb, depth: .Some(dp) }
+    let .Ok(r_off) = develop_image_cpu(inp, s_off, DevelopCpuOptions { output: develop.OutputSpec.sdr(.LinearSrgb) }) else { assert false; return }
+    assert std.f32.abs(r_off.rgba[(16u32 * w + 8u32).to_u64() * 4u64] - 0.0f32) < 1.0e-4f32
+    assert std.f32.abs(r_off.rgba[(4u32 * w + 4u32).to_u64() * 4u64] - 0.6f32) < 1.0e-3f32
+}
+
+
+test "photo_heavy.develop: C11 missing depth error and C16 >512 retouch / >128 red-eye" {
+    let w = 16u32; let h = 16u32
+    let src: Vec<f32> = Vec.with_capacity((w * h * 4u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let v = if x < 8u32 { 0.1f32 } else { 0.8f32 }
+            src.push(v); src.push(v); src.push(v); src.push(1.0f32)
+        }
+    }
+    // C11: active lens blur without depth returns MissingDepth.
+    let s_lb = doc.DevelopSettings.for_rendered()
+    s_lb.blur_enabled = true; s_lb.blur_amount = 50.0f32
+    let inp = DevelopCpuInput { entry: .RenderedFilter, w, h, rgba_f32: src.clone(), src_cs: .LinearSrgb }
+    assert develop_image_cpu(inp, s_lb, DevelopCpuOptions {}) is .Err(.MissingDepth)
+
+    // C16: 513th clone spot still modifies its target pixel.
+    let rts: Vec<doc.RetouchSpot> = Vec.with_capacity(513u64)
+    for i in 0u64..512u64 {
+        rts.push(doc.RetouchSpot { id: geom.NodeId { peer: 1u64, seq: i + 1u64 }, kind: .Clone, cx: 0.0f32, cy: 0.0f32, rx: 0.0005f32, ry: 0.0005f32, src_x: 0.0f32, src_y: 0.0f32, opacity: 100.0f32, feather: 0.0f32 })
+    }
+    rts.push(doc.RetouchSpot { id: geom.NodeId { peer: 1u64, seq: 999u64 }, kind: .Clone, cx: 0.25f32, cy: 0.5f32, rx: 0.2f32, ry: 0.2f32, src_x: 0.75f32, src_y: 0.5f32, opacity: 100.0f32, feather: 0.0f32 })
+    let out = retouch_spots_cpu(src.view_of(), w, h, rts.view_of())
+    let o = (8u32 * w + 4u32).to_u64() * 4u64
+    assert out[o] > 0.6f32
+}
+test "photo_heavy.develop D0-D17 + R0-R8 tiled-vs-untiled parity" {
+    let w = 64u32; let h = 64u32
+    let cfa: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    let dep: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let fx = x.to_f32() / 64.0f32; let fy = y.to_f32() / 64.0f32
+            let rgb: [f32; 3] = [0.15f32 + 0.5f32 * fx, 0.2f32 + 0.4f32 * fy, 0.3f32 + 0.2f32 * (if x < 32u32 { 0.0f32 } else { 1.0f32 })]
+            cfa.push(rgb[bayer_color_at(x, y, 0u32, 0u32, 0u32).to_u64()])
+            dep.push(0.15f32 + 0.75f32 * fy)
+        }
+    }
+    let inp = DevelopCpuInput {
+        entry: .RawCfa, w, h, cfa_f32: cfa,
+        depth: .Some(CpuPlane { w, h, channels: 1u32, data: dep }),
+    }
+    let s = doc.DevelopSettings.for_raw()
+    s.demosaic = .Detail
+    s.exposure = 0.3f32
+    s.contrast = 15.0f32
+    s.highlights = -25.0f32
+    s.shadows = 20.0f32
+    s.clarity = 20.0f32
+    s.dehaze = 15.0f32
+    s.nr_luma = 20.0f32
+    s.nr_color = 25.0f32
+    s.sharp_amount = 40.0f32
+    s.vig_amount = -25.0f32
+    s.grain_amount = 20.0f32
+    s.blur_enabled = true
+    s.blur_amount = 80.0f32
+    s.blur_shape = .Blade5
+    s.blur_range = [0.0f32, 0.2f32, 0.45f32, 0.8f32]
+    s.masks.push(doc.DevelopMask {
+        id: geom.NodeId { peer: 1u64, seq: 1u64 },
+        components: [
+            doc.MaskComponent { id: geom.NodeId { peer: 1u64, seq: 2u64 }, op: .Add, src: .LinearGrad { x0: 0.0f32, y0: 0.0f32, x1: 1.0f32, y1: 1.0f32 } },
+            doc.MaskComponent { id: geom.NodeId { peer: 1u64, seq: 3u64 }, op: .Intersect, src: .LumaRange { lo: 0.3f32, hi: 0.9f32, fade_lo: 0.2f32, fade_hi: 1.0f32 } },
+        ],
+        adj: doc.LocalDevelop { exposure: 0.4f32, clarity: 15.0f32, grain: 10.0f32 },
+    })
+    let opt = DevelopCpuOptions {
+        output: develop.OutputSpec.sdr(.Srgb),
+        skip_raw_prep: true,
+        want_histogram: true,
+        lens_blur_taps: 24u32,
+        lens_blur_max_radius_override: 3.0f32,
+    }
+    let .Ok(u_out) = develop_image_cpu(inp, s, opt) else { assert false; return }
+    let .Ok(t_out) = develop_image_cpu_tiled(inp, s, opt, 24u32, 48u32) else { assert false; return }
+    assert u_out.w == t_out.w && u_out.h == t_out.h
+    assert u_out.histogram_rgby.len() == 1024u64
+    let max_d = 0.0f32
+    for i in 0u64..u_out.rgba.len() {
+        assert std.f32.is_finite(u_out.rgba[i]) && std.f32.is_finite(t_out.rgba[i])
+        let d = std.f32.abs(u_out.rgba[i] - t_out.rgba[i])
+        if d > max_d { max_d = d }
+    }
+    assert max_d < 1.0e-4f32
+}

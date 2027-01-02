@@ -1,0 +1,1381 @@
+/// Bounded, non-recursive, streaming preset `.zip` reader (over both
+/// `worker_proto.ByteStore` and zero-copy `[u8]`) plus deterministic XMP
+/// sidecar pairing (`name.xmp` takes precedence over `name.EXT.xmp`).
+///
+/// Security & format invariants:
+/// - Supports classic ZIP and ZIP64 EOCD/extra fields (single-disk only).
+/// - Validates every entry path (including ignored/junk entries) with
+///   `path_safe.sanitize_rel_path_bytes` to block zip-slip, absolute paths,
+///   backslashes, drive prefixes, `.git`, controls, and invalid UTF-8.
+/// - Rejects Unix symlinks/FIFOs/sockets/devices, mismatched dir/file modes,
+///   and DOS/NTFS reparse points and device attributes.
+/// - Rejects encrypted entries (bit 0, bit 6, bit 13, or method 99).
+/// - Rejects duplicate entry paths (ASCII case-insensitive, incl. file/dir clash)
+///   and overlapping local-header+payload spans (overlapping-entry zip bombs).
+/// - Enforces archive size, entry count, CD size, single-entry size, total
+///   inflated size, and compression-ratio caps (default 100:1) both before and
+///   during chunked `codec_io.ZlibStreamDecoder` inflation, verifying
+///   incremental IEEE CRC-32 via `std.hash.crc32_from`.
+/// - Extracts ONLY allowlisted preset/profile extensions (`.xmp`, `.lrtemplate`,
+///   `.dcp`, `.cube`, `.3dl`). Never recurses into nested archives.
+/// - `RED-18`: ignores `rules.json` at any depth (never inflated or extracted,
+///   emits `security.rules_json_ignored`) as well as all scripts, executables,
+///   and `.acr` sidecars (`sidecar.acr_skipped`).
+/// - Two-pass deterministic output: `profiles` (`.dcp`, `.cube`, `.3dl`, and
+///   `PresetType="Look"` `.xmp`) before `presets` (remaining `.xmp` and
+///   `.lrtemplate`), each sorted by path.
+namespace meta
+
+priv const ZIP_SIG_EOCD: u32 = 0x0605_4B50u32
+priv const ZIP_SIG_Z64_LOC: u32 = 0x0706_4B50u32
+priv const ZIP_SIG_Z64_EOCD: u32 = 0x0606_4B50u32
+priv const ZIP_SIG_CDFH: u32 = 0x0201_4B50u32
+priv const ZIP_SIG_LFH: u32 = 0x0403_4B50u32
+
+priv const ZIP_METHOD_STORED: u16 = 0u16
+priv const ZIP_METHOD_DEFLATED: u16 = 8u16
+priv const ZIP_METHOD_AES: u16 = 99u16
+
+priv const ZIP_MAX_EOCD_TAIL: u64 = 65_557u64 // 22 + 65535
+priv const ZIP_IO_CHUNK: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub enum PresetFileKind {
+    Xmp
+    LrTemplate
+    Dcp
+    Cube
+    ThreeDl
+}
+
+pub fn PresetFileKind.ext(k: PresetFileKind) -> str {
+    match k {
+        .Xmp => ".xmp",
+        .LrTemplate => ".lrtemplate",
+        .Dcp => ".dcp",
+        .Cube => ".cube",
+        .ThreeDl => ".3dl",
+    }
+}
+
+/// Validated metadata for one allowlisted entry in a preset `.zip`.
+@derive(Eq, Show)
+pub struct PresetZipEntryInfo {
+    pub path: str
+    /// Immediate parent folder name (fallback preset `Group` when `crs:Group` is empty).
+    pub fallback_group: str
+    pub kind: PresetFileKind
+    pub method: u16
+    pub crc32: u32
+    pub comp_size: u64
+    pub uncomp_size: u64
+    pub local_offset: u64
+    pub data_offset: u64
+}
+
+/// Indexed, validated preset `.zip` ready for on-demand streaming entry reads.
+@derive(Eq, Show)
+pub struct PresetZipIndex {
+    pub file_len: u64 = 0u64
+    pub entries: Vec<PresetZipEntryInfo> = []
+    pub total_declared_bytes: u64 = 0u64
+    pub ignored_count: u32 = 0u32
+    pub ignored_rules_count: u32 = 0u32
+    pub skipped_junk_count: u32 = 0u32
+    pub issues: Vec<MetaIssue> = []
+}
+
+/// One extracted preset or profile file from a preset `.zip`.
+@derive(Eq, Show)
+pub struct PresetZipFile {
+    pub path: str
+    pub fallback_group: str
+    pub kind: PresetFileKind
+    pub is_look: bool = false
+    pub data: Vec<u8>
+}
+
+/// Two-pass unpacked preset bundle (`profiles` install before `presets`).
+@derive(Eq, Show)
+pub struct PresetBundle {
+    pub profiles: Vec<PresetZipFile> = []
+    pub presets: Vec<PresetZipFile> = []
+    pub total_bytes: u64 = 0u64
+    pub ignored_count: u32 = 0u32
+    pub ignored_rules_count: u32 = 0u32
+    pub skipped_junk_count: u32 = 0u32
+    pub issues: Vec<MetaIssue> = []
+}
+
+// ============================================================================
+// Internal header / security helpers
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct ZipEocdInfo {
+    entries_total: u64
+    cd_size: u64
+    cd_offset: u64
+    cd_end_limit: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ZipSpan {
+    start: u64
+    end: u64
+}
+
+priv struct RawCdEntry {
+    path: str
+    is_dir: bool
+    method: u16
+    flags: u16
+    crc32: u32
+    comp_size: u64
+    uncomp_size: u64
+    local_offset: u64
+}
+
+priv fn pz_find_eocd_in_tail(tail: [u8], tail_base: u64, file_len: u64) -> Result<u64, Error> {
+    if tail.len() < 22u64 {
+        return .Err(meta_err(.Truncated, 0u64, "zip archive is too small"))
+    }
+    let i = tail.len() - 22u64
+    loop {
+        if std.bytes.load_u32_le(tail, i) == ZIP_SIG_EOCD {
+            let comment_len = std.bytes.load_u16_le(tail, i + 20u64).to_u64()
+            let abs_off = tail_base + i
+            if abs_off + 22u64 + comment_len == file_len {
+                return .Ok(i)
+            }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .Err(meta_err(.Malformed, 0u64, "zip end-of-central-directory record not found"))
+}
+
+priv fn pz_parse_eocd_fields(
+    eocd: [u8],
+    eocd_abs: u64,
+    z64_eocd_opt: Option<(u64, [u8; 56])>,
+    limits: MetaLimits,
+) -> Result<ZipEocdInfo, Error> {
+    let disk_no = std.bytes.load_u16_le(eocd, 4u64)
+    let cd_disk = std.bytes.load_u16_le(eocd, 6u64)
+    let ent_disk = std.bytes.load_u16_le(eocd, 8u64)
+    let ent_total = std.bytes.load_u16_le(eocd, 10u64)
+    let cd_size32 = std.bytes.load_u32_le(eocd, 12u64)
+    let cd_off32 = std.bytes.load_u32_le(eocd, 16u64)
+
+    let needs_z64 = disk_no == 0xFFFFu16 || cd_disk == 0xFFFFu16
+        || ent_disk == 0xFFFFu16 || ent_total == 0xFFFFu16
+        || cd_size32 == 0xFFFF_FFFFu32 || cd_off32 == 0xFFFF_FFFFu32
+
+    let entries_total = ent_total.to_u64()
+    let cd_size = cd_size32.to_u64()
+    let cd_offset = cd_off32.to_u64()
+    let cd_end_limit = eocd_abs
+
+    if z64_eocd_opt is .Some((z64_off, z64)) {
+        let zv = z64[0u64..56u64]
+        if std.bytes.load_u32_le(zv, 0u64) != ZIP_SIG_Z64_EOCD {
+            return .Err(meta_err(.Malformed, z64_off, "invalid ZIP64 EOCD signature"))
+        }
+        let rec_size = std.bytes.load_u64_le(zv, 4u64)
+        if rec_size < 44u64 {
+            return .Err(meta_err(.Malformed, z64_off, "truncated ZIP64 EOCD record"))
+        }
+        let z_disk = std.bytes.load_u32_le(zv, 16u64)
+        let z_cd_disk = std.bytes.load_u32_le(zv, 20u64)
+        let z_ent_disk = std.bytes.load_u64_le(zv, 24u64)
+        let z_ent_total = std.bytes.load_u64_le(zv, 32u64)
+        let z_cd_size = std.bytes.load_u64_le(zv, 40u64)
+        let z_cd_off = std.bytes.load_u64_le(zv, 48u64)
+        if z_disk != 0u32 || z_cd_disk != 0u32 || z_ent_disk != z_ent_total {
+            return .Err(meta_err(.Unsupported, z64_off, "multi-disk zip archives are not supported"))
+        }
+        entries_total = z_ent_total
+        cd_size = z_cd_size
+        cd_offset = z_cd_off
+        cd_end_limit = z64_off
+    } else if needs_z64 {
+        return .Err(meta_err(.Malformed, eocd_abs, "missing ZIP64 EOCD for sentinel fields"))
+    } else if disk_no != 0u16 || cd_disk != 0u16 || ent_disk != ent_total {
+        return .Err(meta_err(.Unsupported, eocd_abs, "multi-disk zip archives are not supported"))
+    }
+
+    if entries_total > limits.max_zip_entries.to_u64() {
+        return .Err(meta_err_limit(.TooLarge, eocd_abs, limits.max_zip_entries.to_u64(), "zip exceeds maximum entry count"))
+    }
+    if cd_size > limits.max_zip_cd_bytes {
+        return .Err(meta_err_limit(.TooLarge, eocd_abs, limits.max_zip_cd_bytes, "zip central directory exceeds byte limit"))
+    }
+    let .Some(cd_end) = codec_io.checked_add_u64(cd_offset, cd_size) else {
+        return .Err(meta_err(.Malformed, eocd_abs, "zip central directory offset overflow"))
+    }
+    if cd_end > cd_end_limit {
+        return .Err(meta_err(.Malformed, eocd_abs, "zip central directory extends past EOCD"))
+    }
+    .Ok(ZipEocdInfo { entries_total, cd_size, cd_offset, cd_end_limit })
+}
+
+priv fn pz_parse_z64_locator(loc: [u8], loc_abs: u64) -> Result<Option<u64>, Error> {
+    if loc.len() < 20u64 { return .Ok(.None) }
+    if std.bytes.load_u32_le(loc, 0u64) != ZIP_SIG_Z64_LOC { return .Ok(.None) }
+    let disk = std.bytes.load_u32_le(loc, 4u64)
+    let z64_off = std.bytes.load_u64_le(loc, 8u64)
+    let total_disks = std.bytes.load_u32_le(loc, 16u64)
+    if disk != 0u32 || total_disks > 1u32 {
+        return .Err(meta_err(.Unsupported, loc_abs, "multi-disk ZIP64 archives are not supported"))
+    }
+    let .Some(z64_end) = codec_io.checked_add_u64(z64_off, 56u64) else {
+        return .Err(meta_err(.Malformed, loc_abs, "ZIP64 EOCD offset overflow"))
+    }
+    if z64_end > loc_abs {
+        return .Err(meta_err(.Malformed, loc_abs, "ZIP64 EOCD overlaps locator"))
+    }
+    .Ok(.Some(z64_off))
+}
+
+/// Rejects Unix symlinks/FIFOs/sockets/devices, mismatched file/dir modes, and
+/// DOS/NTFS reparse points or device attributes.
+priv fn pz_check_ext_attrs(made_by: u16, ext_attrs: u32, is_dir: bool, at: u64) -> Result<(), Error> {
+    let ftype = (ext_attrs >> 16u32) & 0xF000u32
+    if ftype != 0u32 {
+        if ftype == 0x8000u32 {
+            if is_dir { return .Err(meta_err(.ZipUnsafe, at, "zip directory marked as regular file")) }
+        } else if ftype == 0x4000u32 {
+            if !is_dir { return .Err(meta_err(.ZipUnsafe, at, "zip file marked as directory")) }
+        } else {
+            return .Err(meta_err(.ZipUnsafe, at, "zip symlink or special file rejected"))
+        }
+    }
+    let host_os = (made_by >> 8u16) & 0xFFu16
+    if host_os == 0u16 || host_os == 10u16 || host_os == 11u16 || host_os == 14u16 || host_os == 15u16 {
+        if (ext_attrs & 0x0440u32) != 0u32 {
+            return .Err(meta_err(.ZipUnsafe, at, "zip reparse point or device attribute rejected"))
+        }
+        if !is_dir && (ext_attrs & 0x0010u32) != 0u32 {
+            return .Err(meta_err(.ZipUnsafe, at, "zip file carries directory attribute"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn pz_parse_zip64_extra(
+    extra: [u8],
+    need_uncomp: bool,
+    need_comp: bool,
+    need_off: bool,
+    mut uncomp: u64,
+    mut comp: u64,
+    mut off: u64,
+    at: u64,
+) -> Result<(), Error> {
+    let i = 0u64
+    let found = false
+    while i + 4u64 <= extra.len() {
+        let id = std.bytes.load_u16_le(extra, i)
+        let sz = std.bytes.load_u16_le(extra, i + 2u64).to_u64()
+        let body = i + 4u64
+        if body + sz > extra.len() {
+            return .Err(meta_err(.Malformed, at, "truncated zip extra field"))
+        }
+        if id == 0x0001u16 {
+            let p = body
+            let end = body + sz
+            if need_uncomp {
+                if p + 8u64 > end { return .Err(meta_err(.Malformed, at, "truncated ZIP64 uncompressed size")) }
+                uncomp = std.bytes.load_u64_le(extra, p)
+                p += 8u64
+            }
+            if need_comp {
+                if p + 8u64 > end { return .Err(meta_err(.Malformed, at, "truncated ZIP64 compressed size")) }
+                comp = std.bytes.load_u64_le(extra, p)
+                p += 8u64
+            }
+            if need_off {
+                if p + 8u64 > end { return .Err(meta_err(.Malformed, at, "truncated ZIP64 local offset")) }
+                off = std.bytes.load_u64_le(extra, p)
+            }
+            found = true
+            break
+        }
+        i = body + sz
+    }
+    if (need_uncomp || need_comp || need_off) && !found {
+        return .Err(meta_err(.Malformed, at, "missing ZIP64 extra field for sentinel"))
+    }
+    .Ok(())
+}
+
+priv fn pz_parse_cd(cd: [u8], info: ZipEocdInfo) -> Result<Vec<RawCdEntry>, Error> {
+    let out: Vec<RawCdEntry> = Vec.with_capacity(info.entries_total)
+    let seen: Set<str> = Set.new()
+    let pos = 0u64
+    for _ in 0u64..info.entries_total {
+        let abs_at = info.cd_offset + pos
+        if pos + 46u64 > cd.len() {
+            return .Err(meta_err(.Truncated, abs_at, "truncated zip central directory header"))
+        }
+        if std.bytes.load_u32_le(cd, pos) != ZIP_SIG_CDFH {
+            return .Err(meta_err(.Malformed, abs_at, "invalid zip central directory signature"))
+        }
+        let made_by = std.bytes.load_u16_le(cd, pos + 4u64)
+        let flags = std.bytes.load_u16_le(cd, pos + 8u64)
+        let method = std.bytes.load_u16_le(cd, pos + 10u64)
+        let crc32 = std.bytes.load_u32_le(cd, pos + 16u64)
+        let comp32 = std.bytes.load_u32_le(cd, pos + 20u64)
+        let uncomp32 = std.bytes.load_u32_le(cd, pos + 24u64)
+        let name_len = std.bytes.load_u16_le(cd, pos + 28u64).to_u64()
+        let extra_len = std.bytes.load_u16_le(cd, pos + 30u64).to_u64()
+        let comment_len = std.bytes.load_u16_le(cd, pos + 32u64).to_u64()
+        let disk_start = std.bytes.load_u16_le(cd, pos + 34u64)
+        let ext_attrs = std.bytes.load_u32_le(cd, pos + 38u64)
+        let off32 = std.bytes.load_u32_le(cd, pos + 42u64)
+
+        if (flags & 0x2041u16) != 0u16 || method == ZIP_METHOD_AES {
+            return .Err(meta_err(.ZipUnsafe, abs_at, "encrypted zip entry rejected"))
+        }
+        if disk_start != 0u16 && disk_start != 0xFFFFu16 {
+            return .Err(meta_err(.Unsupported, abs_at, "multi-disk zip entry rejected"))
+        }
+        let rec_len = 46u64 + name_len + extra_len + comment_len
+        if pos + rec_len > cd.len() {
+            return .Err(meta_err(.Truncated, abs_at, "truncated zip central directory entry"))
+        }
+        if name_len == 0u64 {
+            return .Err(meta_err(.ZipUnsafe, abs_at, "empty zip entry path rejected"))
+        }
+        let name_raw = cd[pos + 46u64..pos + 46u64 + name_len]
+        let is_dir = name_raw[name_len - 1u64] == '/'
+        pz_check_ext_attrs(made_by, ext_attrs, is_dir, abs_at)?
+
+        let check_slice = if is_dir { name_raw[0u64..name_len - 1u64] } else { name_raw }
+        let clean = match path_safe.sanitize_rel_path_bytes(check_slice) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(meta_err(.ZipUnsafe, abs_at, "unsafe zip entry path rejected")),
+        }
+        let folded = std.text.ascii_lower_str(clean)
+        if !seen.insert(move folded) {
+            return .Err(meta_err(.ZipUnsafe, abs_at, "duplicate zip entry path rejected"))
+        }
+
+        let uncomp = uncomp32.to_u64()
+        let comp = comp32.to_u64()
+        let off = off32.to_u64()
+        let need_u = uncomp32 == 0xFFFF_FFFFu32
+        let need_c = comp32 == 0xFFFF_FFFFu32
+        let need_o = off32 == 0xFFFF_FFFFu32
+        if need_u || need_c || need_o {
+            let extra = cd[pos + 46u64 + name_len..pos + 46u64 + name_len + extra_len]
+            pz_parse_zip64_extra(extra, need_u, need_c, need_o, mut uncomp, mut comp, mut off, abs_at)?
+        }
+        if is_dir && (comp != 0u64 || uncomp != 0u64) {
+            return .Err(meta_err(.ZipUnsafe, abs_at, "zip directory entry has non-zero payload"))
+        }
+        out.push(RawCdEntry {
+            path: move clean,
+            is_dir,
+            method,
+            flags,
+            crc32,
+            comp_size: comp,
+            uncomp_size: uncomp,
+            local_offset: off,
+        })
+        pos += rec_len
+    }
+    if pos != cd.len() {
+        return .Err(meta_err(.Malformed, info.cd_offset + pos, "trailing bytes in zip central directory"))
+    }
+    .Ok(move out)
+}
+
+priv fn pz_validate_local_hdr(lfh: [u8], e: RawCdEntry, cd_offset: u64) -> Result<(u64, u64), Error> {
+    let off = e.local_offset
+    if lfh.len() < 30u64 || std.bytes.load_u32_le(lfh, 0u64) != ZIP_SIG_LFH {
+        return .Err(meta_err(.Malformed, off, "invalid zip local file header signature"))
+    }
+    let l_flags = std.bytes.load_u16_le(lfh, 6u64)
+    let l_method = std.bytes.load_u16_le(lfh, 8u64)
+    let l_crc = std.bytes.load_u32_le(lfh, 14u64)
+    let l_comp = std.bytes.load_u32_le(lfh, 18u64)
+    let l_uncomp = std.bytes.load_u32_le(lfh, 22u64)
+    let l_name = std.bytes.load_u16_le(lfh, 26u64).to_u64()
+    let l_extra = std.bytes.load_u16_le(lfh, 28u64).to_u64()
+    if (l_flags & 0x2041u16) != 0u16 || l_method == ZIP_METHOD_AES {
+        return .Err(meta_err(.ZipUnsafe, off, "encrypted zip local header rejected"))
+    }
+    if l_method != e.method {
+        return .Err(meta_err(.Malformed, off, "zip local header method mismatch"))
+    }
+    let has_desc = ((l_flags | e.flags) & 0x0008u16) != 0u16
+    if !has_desc {
+        if l_comp != 0xFFFF_FFFFu32 && l_comp.to_u64() != e.comp_size {
+            return .Err(meta_err(.Malformed, off, "zip local header compressed size mismatch"))
+        }
+        if l_uncomp != 0xFFFF_FFFFu32 && l_uncomp.to_u64() != e.uncomp_size {
+            return .Err(meta_err(.Malformed, off, "zip local header uncompressed size mismatch"))
+        }
+        if !e.is_dir && l_crc != e.crc32 {
+            return .Err(meta_err(.Malformed, off, "zip local header CRC mismatch"))
+        }
+    }
+    let .Some(data_off) = codec_io.checked_add_u64(off, 30u64 + l_name + l_extra) else {
+        return .Err(meta_err(.Malformed, off, "zip local header offset overflow"))
+    }
+    let .Some(data_end) = codec_io.checked_add_u64(data_off, e.comp_size) else {
+        return .Err(meta_err(.Malformed, off, "zip entry payload offset overflow"))
+    }
+    if data_end > cd_offset {
+        return .Err(meta_err(.ZipUnsafe, off, "zip entry overlaps central directory"))
+    }
+    .Ok((data_off, data_end))
+}
+
+priv fn pz_check_no_overlaps(mut spans: Vec<ZipSpan>) -> Result<(), Error> {
+    if spans.len() <= 1u64 { return .Ok(()) }
+    spans.sort_by(|a: ZipSpan, b: ZipSpan| {
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else { .Equal }
+    })
+    for i in 1u64..spans.len() {
+        if spans[i].start < spans[i - 1u64].end {
+            return .Err(meta_err(.ZipUnsafe, spans[i].start, "overlapping zip entries rejected"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn pz_is_os_junk(path: str, leaf: str) -> bool {
+    if starts_with_ascii_ci(path, "__MACOSX/") || std.text.eq_ignore_ascii_case(path, "__MACOSX") {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(leaf, ".DS_Store")
+        || std.text.eq_ignore_ascii_case(leaf, "Thumbs.db")
+        || std.text.eq_ignore_ascii_case(leaf, "desktop.ini") {
+        return true
+    }
+    if leaf.starts_with("._") { return true }
+    false
+}
+
+/// Classifies a validated filename leaf into one of the 5 allowlisted preset
+/// file kinds (`.xmp`, `.lrtemplate`, `.dcp`, `.cube`, `.3dl`).
+pub fn classify_preset_leaf(leaf: str) -> Option<PresetFileKind> {
+    if ends_with_ascii_ci(leaf, ".xmp") && leaf.len() > 4u64 { return .Some(.Xmp) }
+    if ends_with_ascii_ci(leaf, ".lrtemplate") && leaf.len() > 11u64 { return .Some(.LrTemplate) }
+    if ends_with_ascii_ci(leaf, ".dcp") && leaf.len() > 4u64 { return .Some(.Dcp) }
+    if ends_with_ascii_ci(leaf, ".cube") && leaf.len() > 5u64 { return .Some(.Cube) }
+    if ends_with_ascii_ci(leaf, ".3dl") && leaf.len() > 4u64 { return .Some(.ThreeDl) }
+    .None
+}
+
+priv fn pz_last_segment(parent: str) -> str {
+    if parent.is_empty() { return "" }
+    let n = parent.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if parent.byte(i) == '/' {
+            return parent[i + 1u64..n].clone()
+        }
+    }
+    parent.clone()
+}
+
+priv fn pz_classify_and_build(
+    file_len: u64,
+    raw_entries: [RawCdEntry],
+    data_offs: [u64],
+    limits: MetaLimits,
+) -> Result<PresetZipIndex, Error> {
+    let idx = PresetZipIndex { file_len }
+    for i in 0u64..raw_entries.len() {
+        let e = raw_entries[i]
+        if e.is_dir { continue }
+        let (parent, leaf) = match path_safe.split_rel_parent_leaf(e.path) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(meta_err(.ZipUnsafe, e.local_offset, "unsafe zip entry path rejected")),
+        }
+        // RED-18: never extract or load rules.json at any depth.
+        if std.text.eq_ignore_ascii_case(leaf, "rules.json") {
+            idx.ignored_rules_count += 1u32
+            idx.ignored_count += 1u32
+            push_issue(mut idx.issues, limits.max_issues, .Skipped, ISSUE_RULES_IGNORED, e.path, "rules.json ignored")
+            continue
+        }
+        if pz_is_os_junk(e.path, leaf) {
+            idx.skipped_junk_count += 1u32
+            continue
+        }
+        if is_acr_sidecar(leaf) {
+            idx.ignored_count += 1u32
+            push_issue(mut idx.issues, limits.max_issues, .Skipped, ISSUE_SIDECAR_ACR_SKIPPED, e.path, "acr sidecar skipped")
+            continue
+        }
+        let .Some(kind) = classify_preset_leaf(leaf) else {
+            idx.ignored_count += 1u32
+            let reason = if ends_with_ascii_ci(leaf, ".zip") { "nested_archive_ignored" } else { "ignored_extension" }
+            push_issue(mut idx.issues, limits.max_issues, .Skipped, ISSUE_ZIP_SKIPPED, e.path, reason)
+            continue
+        }
+        if e.method != ZIP_METHOD_STORED && e.method != ZIP_METHOD_DEFLATED {
+            return .Err(meta_err(.Unsupported, e.local_offset, "unsupported zip compression method"))
+        }
+        if e.uncomp_size > limits.max_zip_entry_bytes {
+            return .Err(meta_err_limit(.TooLarge, e.local_offset, limits.max_zip_entry_bytes, "zip entry exceeds size limit"))
+        }
+        if e.method == ZIP_METHOD_STORED && e.comp_size != e.uncomp_size {
+            return .Err(meta_err(.Malformed, e.local_offset, "stored zip entry size mismatch"))
+        }
+        if e.method == ZIP_METHOD_DEFLATED
+            && codec_io.exceeds_inflate_ratio(e.comp_size, e.uncomp_size, limits.max_zip_ratio, limits.zip_ratio_min_out) {
+            return .Err(meta_err_limit(.TooLarge, e.local_offset, limits.max_zip_ratio.to_u64(), "zip entry exceeds expansion ratio limit"))
+        }
+        let .Some(next_total) = codec_io.checked_add_u64(idx.total_declared_bytes, e.uncomp_size) else {
+            return .Err(meta_err(.TooLarge, e.local_offset, "zip total size overflow"))
+        }
+        if next_total > limits.max_zip_total_bytes {
+            return .Err(meta_err_limit(.TooLarge, e.local_offset, limits.max_zip_total_bytes, "zip exceeds total inflated byte limit"))
+        }
+        idx.total_declared_bytes = next_total
+        idx.entries.push(PresetZipEntryInfo {
+            path: e.path.clone(),
+            fallback_group: pz_last_segment(parent),
+            kind,
+            method: e.method,
+            crc32: e.crc32,
+            comp_size: e.comp_size,
+            uncomp_size: e.uncomp_size,
+            local_offset: e.local_offset,
+            data_offset: data_offs[i],
+        })
+    }
+    if idx.entries.len() > 1u64 {
+        idx.entries.sort_by(|a: PresetZipEntryInfo, b: PresetZipEntryInfo| std.text.cmp(a.path, b.path))
+    }
+    .Ok(move idx)
+}
+
+priv fn pz_bytes_contains_ascii(hay: [u8], needle: str) -> bool {
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if hay.len() < m { return false }
+    let lim = hay.len() - m
+    let i = 0u64
+    while i <= lim {
+        if hay[i] == needle.byte(0u64) {
+            let ok = true
+            for k in 1u64..m {
+                if hay[i + k] != needle.byte(k) { ok = false; break }
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pz_is_look_xmp(data: [u8], limits: MetaLimits) -> bool {
+    if !pz_bytes_contains_ascii(data, "PresetType") || !pz_bytes_contains_ascii(data, "Look") {
+        return false
+    }
+    let plim = MetaLimits {
+        max_xmp_bytes: limits.max_zip_entry_bytes,
+        max_xml_token_bytes: limits.max_zip_entry_bytes,
+        max_xmp_depth: limits.max_xmp_depth,
+        max_xmp_nodes: limits.max_xmp_nodes,
+        max_xmp_list_items: limits.max_xmp_list_items,
+    }
+    if parse_xmp(data, plim) is .Ok(xd) {
+        if xd.get_text(NS_CRS, "PresetType") is .Some(pt) {
+            return std.text.eq_ignore_ascii_case(ascii_trim(pt), "Look")
+        }
+    }
+    false
+}
+
+priv fn pz_route_file(mut bundle: PresetBundle, info: PresetZipEntryInfo, move data: Vec<u8>, limits: MetaLimits) {
+    let is_look = (info.kind is .Xmp) && pz_is_look_xmp(data.view_of(), limits)
+    let is_profile = match info.kind {
+        .Dcp | .Cube | .ThreeDl => true,
+        .Xmp => is_look,
+        .LrTemplate => false,
+    }
+    bundle.total_bytes += data.len()
+    let f = PresetZipFile {
+        path: info.path.clone(),
+        fallback_group: info.fallback_group.clone(),
+        kind: info.kind,
+        is_look,
+        data: move data,
+    }
+    if is_profile { bundle.profiles.push(move f) } else { bundle.presets.push(move f) }
+}
+
+// ============================================================================
+// Zero-copy `[u8]` API
+// ============================================================================
+
+/// Validates and indexes a preset `.zip` held in memory without extracting
+/// entry payloads.
+pub fn open_preset_zip_bytes(bytes: [u8], limits: MetaLimits = MetaLimits.default()) -> Result<PresetZipIndex, Error> {
+    let file_len = bytes.len()
+    if file_len > limits.max_zip_bytes {
+        return .Err(meta_err_limit(.TooLarge, 0u64, limits.max_zip_bytes, "zip archive exceeds byte limit"))
+    }
+    let tail_len = if file_len < ZIP_MAX_EOCD_TAIL { file_len } else { ZIP_MAX_EOCD_TAIL }
+    let tail_base = file_len - tail_len
+    let tail = bytes[tail_base..file_len]
+    let eocd_rel = pz_find_eocd_in_tail(tail, tail_base, file_len)?
+    let eocd_abs = tail_base + eocd_rel
+    let eocd = bytes[eocd_abs..eocd_abs + 22u64]
+
+    let z64_opt: Option<(u64, [u8; 56])> = .None
+    if eocd_abs >= 20u64 {
+        let loc_abs = eocd_abs - 20u64
+        if pz_parse_z64_locator(bytes[loc_abs..eocd_abs], loc_abs)? is .Some(z64_off) {
+            let zbuf: [u8; 56] = [0u8; 56]
+            for i in 0u64..56u64 { zbuf[i] = bytes[z64_off + i] }
+            z64_opt = .Some((z64_off, zbuf))
+        }
+    }
+    let info = pz_parse_eocd_fields(eocd, eocd_abs, z64_opt, limits)?
+    let cd = bytes[info.cd_offset..info.cd_offset + info.cd_size]
+    let raw_entries = pz_parse_cd(cd, info)?
+
+    let spans: Vec<ZipSpan> = Vec.with_capacity(raw_entries.len())
+    let data_offs: Vec<u64> = Vec.with_capacity(raw_entries.len())
+    for i in 0u64..raw_entries.len() {
+        let off = raw_entries[i].local_offset
+        let .Some(hdr_end) = codec_io.checked_add_u64(off, 30u64) else {
+            return .Err(meta_err(.Malformed, off, "zip local header offset overflow"))
+        }
+        if hdr_end > info.cd_offset {
+            return .Err(meta_err(.Truncated, off, "zip local header out of bounds"))
+        }
+        let (doff, dend) = pz_validate_local_hdr(bytes[off..hdr_end], raw_entries[i], info.cd_offset)?
+        spans.push(ZipSpan { start: off, end: dend })
+        data_offs.push(doff)
+    }
+    pz_check_no_overlaps(mut spans)?
+    pz_classify_and_build(file_len, raw_entries.view_of(), data_offs.view_of(), limits)
+}
+
+/// Extracts and CRC-verifies a single indexed entry from an in-memory `.zip`
+/// using bounded chunked inflation.
+pub fn read_preset_zip_entry_bytes(
+    bytes: [u8],
+    entry: PresetZipEntryInfo,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    if entry.uncomp_size > limits.max_zip_entry_bytes {
+        return .Err(meta_err_limit(.TooLarge, entry.data_offset, limits.max_zip_entry_bytes, "zip entry exceeds size limit"))
+    }
+    let .Some(end) = codec_io.checked_add_u64(entry.data_offset, entry.comp_size) else {
+        return .Err(meta_err(.Malformed, entry.data_offset, "zip entry offset overflow"))
+    }
+    if end > bytes.len() {
+        return .Err(meta_err(.Truncated, entry.data_offset, "zip entry payload out of bounds"))
+    }
+    let src = bytes[entry.data_offset..end]
+    if entry.method == ZIP_METHOD_STORED {
+        if entry.comp_size != entry.uncomp_size {
+            return .Err(meta_err(.Malformed, entry.data_offset, "stored zip entry size mismatch"))
+        }
+        let out: Vec<u8> = Vec.with_capacity(codec_io.capped_reserve(entry.uncomp_size, 1u64))
+        let crc = 0u32
+        let pos = 0u64
+        while pos < src.len() {
+            let take = if src.len() - pos < ZIP_IO_CHUNK { src.len() - pos } else { ZIP_IO_CHUNK }
+            let ch = src[pos..pos + take]
+            crc = std.hash.crc32_from(crc, ch)
+            for k in 0u64..take { out.push(ch[k]) }
+            pos += take
+        }
+        if crc != entry.crc32 {
+            return .Err(meta_err(.ChecksumMismatch, entry.data_offset, "zip entry CRC-32 mismatch"))
+        }
+        return .Ok(move out)
+    }
+    if entry.method != ZIP_METHOD_DEFLATED {
+        return .Err(meta_err(.Unsupported, entry.data_offset, "unsupported zip compression method"))
+    }
+    let dec = codec_io.ZlibStreamDecoder.with_options(codec_io.ZlibDecodeOptions {
+        format: .Raw,
+        max_out: entry.uncomp_size,
+        max_blocks: limits.max_zlib_blocks,
+        max_ratio: limits.max_zip_ratio,
+        ratio_min_out: limits.zip_ratio_min_out,
+    })
+    let out: Vec<u8> = Vec.with_capacity(codec_io.capped_reserve(entry.uncomp_size, 1u64))
+    let crc = 0u32
+    let pos = 0u64
+    while !dec.is_finished() {
+        let before = out.len()
+        let (used, prod) = match dec.push_bounded(src[pos..src.len()], ZIP_IO_CHUNK, mut out) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(error_from_zlib(e, entry.data_offset + pos)),
+        }
+        if prod > 0u64 {
+            let ov = out.view_of()
+            crc = std.hash.crc32_from(crc, ov[before..before + prod])
+        }
+        pos += used
+        if used == 0u64 && prod == 0u64 { break }
+    }
+    match dec.finish() {
+        .Ok(()) => {},
+        .Err(e) => return .Err(error_from_zlib(e, entry.data_offset + pos)),
+    }
+    if out.len() != entry.uncomp_size {
+        return .Err(meta_err(.Malformed, entry.data_offset, "zip entry inflated size mismatch"))
+    }
+    if crc != entry.crc32 {
+        return .Err(meta_err(.ChecksumMismatch, entry.data_offset, "zip entry CRC-32 mismatch"))
+    }
+    .Ok(move out)
+}
+
+/// Unpacks all allowlisted entries of an in-memory preset `.zip` into a
+/// two-pass `PresetBundle` (`profiles` then `presets`).
+pub fn unpack_preset_zip(bytes: [u8], limits: MetaLimits = MetaLimits.default()) -> Result<PresetBundle, Error> {
+    let idx = open_preset_zip_bytes(bytes, limits)?
+    let bundle = PresetBundle {
+        ignored_count: idx.ignored_count,
+        ignored_rules_count: idx.ignored_rules_count,
+        skipped_junk_count: idx.skipped_junk_count,
+        issues: idx.issues.clone(),
+    }
+    for i in 0u64..idx.entries.len() {
+        let info = idx.entries[i]
+        let rem = limits.max_zip_total_bytes - bundle.total_bytes
+        if info.uncomp_size > rem {
+            return .Err(meta_err_limit(.TooLarge, info.data_offset, limits.max_zip_total_bytes, "zip exceeds total inflated byte limit"))
+        }
+        let data = read_preset_zip_entry_bytes(bytes, info, limits)?
+        pz_route_file(mut bundle, info, move data, limits)
+    }
+    .Ok(move bundle)
+}
+
+// ============================================================================
+// Streaming `worker_proto.ByteStore` API
+// ============================================================================
+
+priv fn pz_store_read_vec(file_id: u32, off: u64, len: u64) -> Result<Vec<u8>, Error> needs { worker_proto.ByteStore } {
+    let buf: Vec<u8> = []
+    if len == 0u64 { return .Ok(move buf) }
+    buf.resize_u8(len, 0u8)
+    let pos = 0u64
+    while pos < len {
+        let take = if len - pos < ZIP_IO_CHUNK { len - pos } else { ZIP_IO_CHUNK }
+        match worker_proto.read_exact_at(file_id, off + pos, mut buf[pos..pos + take]) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(error_from_io(e, off + pos)),
+        }
+        pos += take
+    }
+    .Ok(move buf)
+}
+
+/// Streams and validates the EOCD, Central Directory, and local headers of a
+/// preset `.zip` stored in `worker_proto.ByteStore` without loading the whole
+/// archive into RAM.
+pub fn open_preset_zip_store(
+    file_id: u32,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<PresetZipIndex, Error> needs { worker_proto.ByteStore } {
+    let file_len = match worker_proto.ByteStore.size(file_id) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(error_from_io(e, 0u64)),
+    }
+    if file_len > limits.max_zip_bytes {
+        return .Err(meta_err_limit(.TooLarge, 0u64, limits.max_zip_bytes, "zip archive exceeds byte limit"))
+    }
+    let tail_len = if file_len < ZIP_MAX_EOCD_TAIL { file_len } else { ZIP_MAX_EOCD_TAIL }
+    let tail_base = file_len - tail_len
+    let tail = pz_store_read_vec(file_id, tail_base, tail_len)?
+    let tv = tail.view_of()
+    let eocd_rel = pz_find_eocd_in_tail(tv, tail_base, file_len)?
+    let eocd_abs = tail_base + eocd_rel
+    let eocd = tv[eocd_rel..eocd_rel + 22u64]
+
+    let z64_opt: Option<(u64, [u8; 56])> = .None
+    if eocd_abs >= 20u64 {
+        let loc_abs = eocd_abs - 20u64
+        let loc_buf: [u8; 20] = [0u8; 20]
+        match worker_proto.read_exact_at(file_id, loc_abs, mut loc_buf) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(error_from_io(e, loc_abs)),
+        }
+        if pz_parse_z64_locator(loc_buf[0u64..20u64], loc_abs)? is .Some(z64_off) {
+            let zbuf: [u8; 56] = [0u8; 56]
+            match worker_proto.read_exact_at(file_id, z64_off, mut zbuf) {
+                .Ok(()) => {},
+                .Err(e) => return .Err(error_from_io(e, z64_off)),
+            }
+            z64_opt = .Some((z64_off, zbuf))
+        }
+    }
+    let info = pz_parse_eocd_fields(eocd, eocd_abs, z64_opt, limits)?
+    let cd = pz_store_read_vec(file_id, info.cd_offset, info.cd_size)?
+    let raw_entries = pz_parse_cd(cd.view_of(), info)?
+
+    let spans: Vec<ZipSpan> = Vec.with_capacity(raw_entries.len())
+    let data_offs: Vec<u64> = Vec.with_capacity(raw_entries.len())
+    for i in 0u64..raw_entries.len() {
+        let off = raw_entries[i].local_offset
+        let .Some(hdr_end) = codec_io.checked_add_u64(off, 30u64) else {
+            return .Err(meta_err(.Malformed, off, "zip local header offset overflow"))
+        }
+        if hdr_end > info.cd_offset {
+            return .Err(meta_err(.Truncated, off, "zip local header out of bounds"))
+        }
+        let lfh: [u8; 30] = [0u8; 30]
+        match worker_proto.read_exact_at(file_id, off, mut lfh) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(error_from_io(e, off)),
+        }
+        let (doff, dend) = pz_validate_local_hdr(lfh[0u64..30u64], raw_entries[i], info.cd_offset)?
+        spans.push(ZipSpan { start: off, end: dend })
+        data_offs.push(doff)
+    }
+    pz_check_no_overlaps(mut spans)?
+    pz_classify_and_build(file_len, raw_entries.view_of(), data_offs.view_of(), limits)
+}
+
+/// Streams, inflates (in 64 KiB chunks), and CRC-verifies a single indexed
+/// entry from `worker_proto.ByteStore`.
+pub fn read_preset_zip_entry_store(
+    file_id: u32,
+    entry: PresetZipEntryInfo,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> needs { worker_proto.ByteStore } {
+    if entry.uncomp_size > limits.max_zip_entry_bytes {
+        return .Err(meta_err_limit(.TooLarge, entry.data_offset, limits.max_zip_entry_bytes, "zip entry exceeds size limit"))
+    }
+    let io_buf: Vec<u8> = []
+    let buf_cap = if entry.comp_size < ZIP_IO_CHUNK { entry.comp_size } else { ZIP_IO_CHUNK }
+    if buf_cap > 0u64 { io_buf.resize_u8(buf_cap, 0u8) }
+
+    if entry.method == ZIP_METHOD_STORED {
+        if entry.comp_size != entry.uncomp_size {
+            return .Err(meta_err(.Malformed, entry.data_offset, "stored zip entry size mismatch"))
+        }
+        let out: Vec<u8> = Vec.with_capacity(codec_io.capped_reserve(entry.uncomp_size, 1u64))
+        let crc = 0u32
+        let pos = 0u64
+        while pos < entry.comp_size {
+            let take = if entry.comp_size - pos < ZIP_IO_CHUNK { entry.comp_size - pos } else { ZIP_IO_CHUNK }
+            match worker_proto.read_exact_at(file_id, entry.data_offset + pos, mut io_buf[0u64..take]) {
+                .Ok(()) => {},
+                .Err(e) => return .Err(error_from_io(e, entry.data_offset + pos)),
+            }
+            let iv = io_buf.view_of()
+            let ch = iv[0u64..take]
+            crc = std.hash.crc32_from(crc, ch)
+            for k in 0u64..take { out.push(ch[k]) }
+            pos += take
+        }
+        if crc != entry.crc32 {
+            return .Err(meta_err(.ChecksumMismatch, entry.data_offset, "zip entry CRC-32 mismatch"))
+        }
+        return .Ok(move out)
+    }
+    if entry.method != ZIP_METHOD_DEFLATED {
+        return .Err(meta_err(.Unsupported, entry.data_offset, "unsupported zip compression method"))
+    }
+    let dec = codec_io.ZlibStreamDecoder.with_options(codec_io.ZlibDecodeOptions {
+        format: .Raw,
+        max_out: entry.uncomp_size,
+        max_blocks: limits.max_zlib_blocks,
+        max_ratio: limits.max_zip_ratio,
+        ratio_min_out: limits.zip_ratio_min_out,
+    })
+    let out: Vec<u8> = Vec.with_capacity(codec_io.capped_reserve(entry.uncomp_size, 1u64))
+    let crc = 0u32
+    let file_pos = 0u64
+    let buf_pos = 0u64
+    let buf_len = 0u64
+    while !dec.is_finished() {
+        if buf_pos == buf_len && file_pos < entry.comp_size {
+            let take = if entry.comp_size - file_pos < ZIP_IO_CHUNK { entry.comp_size - file_pos } else { ZIP_IO_CHUNK }
+            match worker_proto.read_exact_at(file_id, entry.data_offset + file_pos, mut io_buf[0u64..take]) {
+                .Ok(()) => {},
+                .Err(e) => return .Err(error_from_io(e, entry.data_offset + file_pos)),
+            }
+            file_pos += take
+            buf_pos = 0u64
+            buf_len = take
+        }
+        let before = out.len()
+        let iv = io_buf.view_of()
+        let (used, prod) = match dec.push_bounded(iv[buf_pos..buf_len], ZIP_IO_CHUNK, mut out) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(error_from_zlib(e, entry.data_offset + file_pos)),
+        }
+        if prod > 0u64 {
+            let ov = out.view_of()
+            crc = std.hash.crc32_from(crc, ov[before..before + prod])
+        }
+        buf_pos += used
+        if used == 0u64 && prod == 0u64 && (buf_pos < buf_len || file_pos >= entry.comp_size) { break }
+    }
+    match dec.finish() {
+        .Ok(()) => {},
+        .Err(e) => return .Err(error_from_zlib(e, entry.data_offset + file_pos)),
+    }
+    if out.len() != entry.uncomp_size {
+        return .Err(meta_err(.Malformed, entry.data_offset, "zip entry inflated size mismatch"))
+    }
+    if crc != entry.crc32 {
+        return .Err(meta_err(.ChecksumMismatch, entry.data_offset, "zip entry CRC-32 mismatch"))
+    }
+    .Ok(move out)
+}
+
+/// Streams and unpacks all allowlisted entries of a preset `.zip` from
+/// `worker_proto.ByteStore` into a two-pass `PresetBundle`.
+pub fn unpack_preset_zip_store(
+    file_id: u32,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<PresetBundle, Error> needs { worker_proto.ByteStore } {
+    let idx = open_preset_zip_store(file_id, limits)?
+    let bundle = PresetBundle {
+        ignored_count: idx.ignored_count,
+        ignored_rules_count: idx.ignored_rules_count,
+        skipped_junk_count: idx.skipped_junk_count,
+        issues: idx.issues.clone(),
+    }
+    for i in 0u64..idx.entries.len() {
+        let info = idx.entries[i]
+        let rem = limits.max_zip_total_bytes - bundle.total_bytes
+        if info.uncomp_size > rem {
+            return .Err(meta_err_limit(.TooLarge, info.data_offset, limits.max_zip_total_bytes, "zip exceeds total inflated byte limit"))
+        }
+        let data = read_preset_zip_entry_store(file_id, info, limits)?
+        pz_route_file(mut bundle, info, move data, limits)
+    }
+    .Ok(move bundle)
+}
+
+// ============================================================================
+// Deterministic sidecar pairing (`name.xmp` > `name.EXT.xmp`)
+// ============================================================================
+
+/// Pairing result for one non-sidecar asset path.
+@derive(Eq, Show)
+pub struct SidecarMatch {
+    pub asset_path: str
+    pub sidecar_path: Option<str> = .None
+    /// `true` when the chosen sidecar used the `name.EXT.xmp` form.
+    pub is_extended_name: bool = false
+    /// Lower-precedence duplicate `.xmp` sidecars skipped for this asset.
+    pub ignored_duplicates: Vec<str> = []
+    /// Sibling `.acr` files explicitly skipped for this asset.
+    pub skipped_acr: Vec<str> = []
+}
+
+/// Deterministic batch sidecar pairing output.
+@derive(Eq, Show)
+pub struct SidecarPairResult {
+    pub pairs: Vec<SidecarMatch> = []
+    pub orphan_sidecars: Vec<str> = []
+    pub issues: Vec<MetaIssue> = []
+}
+
+priv fn sc_split_dir_leaf(path: str) -> (str, str) {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            return (path[0u64..i].clone(), path[i + 1u64..n].clone())
+        }
+    }
+    ("", path.clone())
+}
+
+priv fn sc_stem(leaf: str) -> str {
+    let n = leaf.len()
+    let i = n
+    while i > 1u64 {
+        i -= 1u64
+        if leaf.byte(i) == '.' {
+            return leaf[0u64..i].clone()
+        }
+    }
+    leaf.clone()
+}
+
+priv fn sc_cmp_sidecar_tie(a: str, b: str) -> std.Ordering {
+    let al = a.ends_with(".xmp")
+    let bl = b.ends_with(".xmp")
+    if al && !bl { return .Less }
+    if !al && bl { return .Greater }
+    std.text.cmp(a, b)
+}
+
+/// Selects the winning `.xmp` sidecar for `asset_path` from `candidates` using
+/// strict `name.xmp` > `name.EXT.xmp` precedence (same directory, ASCII
+/// case-insensitive). Returns `(winner, ignored_duplicates)`.
+pub fn select_sidecar(asset_path: str, candidates: [str]) -> (Option<str>, Vec<str>) {
+    let (adir, aleaf) = sc_split_dir_leaf(asset_path)
+    let adir_l = std.text.ascii_lower_str(adir)
+    let aleaf_l = std.text.ascii_lower_str(aleaf)
+    let astem_l = std.text.ascii_lower_str(sc_stem(aleaf))
+    let want_primary = "${astem_l}.xmp"
+    let want_ext = "${aleaf_l}.xmp"
+
+    let primary: Vec<str> = []
+    let extended: Vec<str> = []
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        let (cdir, cleaf) = sc_split_dir_leaf(c)
+        if std.text.ascii_lower_str(cdir) != adir_l { continue }
+        let cl = std.text.ascii_lower_str(cleaf)
+        if cl == want_primary {
+            primary.push(c.clone())
+        } else if cl == want_ext {
+            extended.push(c.clone())
+        }
+    }
+    if primary.len() > 1u64 { primary.sort_by(|a: str, b: str| sc_cmp_sidecar_tie(a, b)) }
+    if extended.len() > 1u64 { extended.sort_by(|a: str, b: str| sc_cmp_sidecar_tie(a, b)) }
+
+    let dups: Vec<str> = []
+    if !primary.is_empty() {
+        let win = primary[0u64].clone()
+        for i in 1u64..primary.len() { dups.push(primary[i].clone()) }
+        for i in 0u64..extended.len() { dups.push(extended[i].clone()) }
+        return (.Some(move win), move dups)
+    }
+    if !extended.is_empty() {
+        let win = extended[0u64].clone()
+        for i in 1u64..extended.len() { dups.push(extended[i].clone()) }
+        return (.Some(move win), move dups)
+    }
+    (.None, move dups)
+}
+
+/// Deterministically pairs assets with sibling `.xmp` sidecars (`name.xmp` over
+/// `name.EXT.xmp`), emitting `sidecar.duplicate` for losers and
+/// `sidecar.acr_skipped` for sibling `.acr` files. Output is independent of
+/// input order.
+pub fn pair_sidecars(paths: [str], max_issues: u64 = 256u64) -> SidecarPairResult {
+    let assets: Vec<str> = []
+    let xmps: Vec<str> = []
+    let acrs: Vec<str> = []
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        if ends_with_ascii_ci(p, ".xmp") {
+            xmps.push(p.clone())
+        } else if is_acr_sidecar(p) {
+            acrs.push(p.clone())
+        } else {
+            assets.push(p.clone())
+        }
+    }
+    if assets.len() > 1u64 { assets.sort() }
+    if xmps.len() > 1u64 { xmps.sort_by(|a: str, b: str| sc_cmp_sidecar_tie(a, b)) }
+    if acrs.len() > 1u64 { acrs.sort() }
+
+    let claimed: Set<str> = Set.new()
+    let claimed_acr: Set<str> = Set.new()
+    let res = SidecarPairResult {}
+
+    for i in 0u64..assets.len() {
+        let ap = assets[i]
+        let (win, dups) = select_sidecar(ap, xmps.view_of())
+        let is_ext = false
+        if win is .Some(w) {
+            let _ = claimed.insert(w.clone())
+            let (_ad, al) = sc_split_dir_leaf(ap)
+            let (_wd, wl) = sc_split_dir_leaf(w)
+            let want_ext = "${std.text.ascii_lower_str(al)}.xmp"
+            is_ext = std.text.ascii_lower_str(wl) == want_ext
+        }
+        for di in 0u64..dups.len() {
+            let _ = claimed.insert(dups[di].clone())
+            push_issue(mut res.issues, max_issues, .Warning, ISSUE_SIDECAR_DUPLICATE, ap, dups[di])
+        }
+        let (adir, aleaf) = sc_split_dir_leaf(ap)
+        let adir_l = std.text.ascii_lower_str(adir)
+        let want_acr1 = "${std.text.ascii_lower_str(sc_stem(aleaf))}.acr"
+        let want_acr2 = "${std.text.ascii_lower_str(aleaf)}.acr"
+        let skipped_acr: Vec<str> = []
+        for ai in 0u64..acrs.len() {
+            let (cd, cl) = sc_split_dir_leaf(acrs[ai])
+            if std.text.ascii_lower_str(cd) != adir_l { continue }
+            let cll = std.text.ascii_lower_str(cl)
+            if cll == want_acr1 || cll == want_acr2 {
+                skipped_acr.push(acrs[ai].clone())
+                let _ = claimed_acr.insert(acrs[ai].clone())
+                push_issue(mut res.issues, max_issues, .Skipped, ISSUE_SIDECAR_ACR_SKIPPED, ap, acrs[ai])
+            }
+        }
+        res.pairs.push(SidecarMatch {
+            asset_path: ap.clone(),
+            sidecar_path: win,
+            is_extended_name: is_ext,
+            ignored_duplicates: move dups,
+            skipped_acr: move skipped_acr,
+        })
+    }
+    for i in 0u64..acrs.len() {
+        if !claimed_acr.contains(acrs[i]) {
+            push_issue(mut res.issues, max_issues, .Skipped, ISSUE_SIDECAR_ACR_SKIPPED, acrs[i], "orphan acr sidecar skipped")
+        }
+    }
+    for i in 0u64..xmps.len() {
+        if !claimed.contains(xmps[i]) {
+            res.orphan_sidecars.push(xmps[i].clone())
+        }
+    }
+    if res.orphan_sidecars.len() > 1u64 { res.orphan_sidecars.sort() }
+    res
+}
+
+// ============================================================================
+// Inline tests (100% synthetic)
+// ============================================================================
+
+priv struct TestZipItem {
+    name: str
+    data: Vec<u8>
+    deflate: bool
+    flags: u16
+    made_by: u16
+    ext_attrs: u32
+    override_uncomp: Option<u32>
+}
+
+priv fn build_test_zip(items: [TestZipItem], overlap_second: bool = false) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cd: Vec<u8> = []
+    let first_off = 0u32
+    let first_comp_len = 0u32
+    let first_crc = 0u32
+    for i in 0u64..items.len() {
+        let it = items[i]
+        let nb: [u8] = it.name
+        let crc = std.hash.crc32(it.data.view_of())
+        let comp: Vec<u8> = []
+        let method = 0u16
+        if it.deflate {
+            method = 8u16
+            let enc = codec_io.ZlibStreamEncoder.raw(6u8)
+            let _ = enc.push(it.data.view_of(), mut comp)
+            let _ = enc.finish(mut comp)
+        } else {
+            for k in 0u64..it.data.len() { comp.push(it.data[k]) }
+        }
+        let uncomp_u32 = match it.override_uncomp {
+            .Some(u) => u,
+            .None => it.data.len().to_u32(),
+        }
+        let local_off = out.len().to_u32()
+        let cd_comp = comp.len().to_u32()
+        let cd_crc = crc
+        if overlap_second && i == 1u64 {
+            local_off = first_off
+            cd_comp = first_comp_len
+            cd_crc = first_crc
+        } else {
+            if i == 0u64 {
+                first_off = local_off
+                first_comp_len = cd_comp
+                first_crc = crc
+            }
+            out.push_u32_le(ZIP_SIG_LFH)
+            out.push_u16_le(20u16)
+            out.push_u16_le(it.flags)
+            out.push_u16_le(method)
+            out.push_u16_le(0u16); out.push_u16_le(0u16)
+            out.push_u32_le(crc)
+            out.push_u32_le(cd_comp)
+            out.push_u32_le(uncomp_u32)
+            out.push_u16_le(nb.len().to_u16())
+            out.push_u16_le(0u16)
+            for k in 0u64..nb.len() { out.push(nb[k]) }
+            for k in 0u64..comp.len() { out.push(comp[k]) }
+        }
+        cd.push_u32_le(ZIP_SIG_CDFH)
+        cd.push_u16_le(it.made_by)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(it.flags)
+        cd.push_u16_le(method)
+        cd.push_u16_le(0u16); cd.push_u16_le(0u16)
+        cd.push_u32_le(cd_crc)
+        cd.push_u32_le(cd_comp)
+        cd.push_u32_le(uncomp_u32)
+        cd.push_u16_le(nb.len().to_u16())
+        cd.push_u16_le(0u16); cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16); cd.push_u16_le(0u16)
+        cd.push_u32_le(it.ext_attrs)
+        cd.push_u32_le(local_off)
+        for k in 0u64..nb.len() { cd.push(nb[k]) }
+    }
+    let cd_off = out.len().to_u32()
+    for k in 0u64..cd.len() { out.push(cd[k]) }
+    out.push_u32_le(ZIP_SIG_EOCD)
+    out.push_u16_le(0u16); out.push_u16_le(0u16)
+    out.push_u16_le(items.len().to_u16())
+    out.push_u16_le(items.len().to_u16())
+    out.push_u32_le(cd.len().to_u32())
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    out
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out
+}
+
+test "meta.preset_zip: two-pass unpack, ByteStore streaming, RED-18 rules.json & ignored scripts" {
+    let look_xmp = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\" crs:PresetType=\"Look\"/></rdf:RDF>"
+    let norm_xmp = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\" crs:PresetType=\"Normal\"/></rdf:RDF>"
+    let items: Vec<TestZipItem> = [
+        TestZipItem { name: "Film/", data: [], deflate: false, flags: 0u16, made_by: 0x0314u16, ext_attrs: 0x41ED_0000u32, override_uncomp: .None },
+        TestZipItem { name: "Film/Warm.xmp", data: str_to_vec(norm_xmp), deflate: true, flags: 0u16, made_by: 0x0314u16, ext_attrs: 0x81A4_0000u32, override_uncomp: .None },
+        TestZipItem { name: "Film/BaseLook.xmp", data: str_to_vec(look_xmp), deflate: true, flags: 0u16, made_by: 0x0314u16, ext_attrs: 0x81A4_0000u32, override_uncomp: .None },
+        TestZipItem { name: "Film/Legacy.lrtemplate", data: str_to_vec("s = {}"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "LUTs/teal.cube", data: str_to_vec("LUT_3D_SIZE 2\n"), deflate: true, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "LUTs/grade.3dl", data: str_to_vec("0 1023\n"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "Profiles/cam.dcp", data: str_to_vec("II"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "rules.json", data: str_to_vec("{\"allow\":true}"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "Film/RULES.JSON", data: str_to_vec("{}"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "install.sh", data: str_to_vec("#!/bin/sh\n"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "run.exe", data: str_to_vec("MZ"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "nested.zip", data: str_to_vec("PK"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "Film/Warm.acr", data: str_to_vec("ACR"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "__MACOSX/._Warm.xmp", data: str_to_vec("x"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: ".DS_Store", data: str_to_vec("x"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+    ]
+    let z = build_test_zip(items.view_of())
+    let .Ok(b) = unpack_preset_zip(z.view_of()) else { assert false; return }
+    assert b.profiles.len() == 4u64
+    assert b.presets.len() == 2u64
+    assert b.profiles[0u64].path == "Film/BaseLook.xmp" && b.profiles[0u64].is_look
+    assert b.presets[0u64].path == "Film/Legacy.lrtemplate" && b.presets[0u64].fallback_group == "Film"
+    assert b.presets[1u64].path == "Film/Warm.xmp" && !b.presets[1u64].is_look
+    assert b.ignored_rules_count == 2u32
+    assert b.skipped_junk_count == 2u32
+    assert has_issue_code(b.issues.view_of(), ISSUE_RULES_IGNORED)
+    assert has_issue_code(b.issues.view_of(), ISSUE_SIDECAR_ACR_SKIPPED)
+    assert has_issue_code(b.issues.view_of(), ISSUE_ZIP_SKIPPED)
+
+    // Streaming ByteStore path produces identical bundle.
+    let store = worker_proto.MemByteStore.new()
+    assert store.put_ro(7u32, z.view_of()) is .Ok(())
+    let sb_res: Result<PresetBundle, Error> = .Err(meta_err(.Io, 0u64, "uninit"))
+    provide { worker_proto.MemByteStoreLayer(store) } {
+        sb_res = unpack_preset_zip_store(7u32)
+    }
+    let _ = store.close()
+    let .Ok(b2) = sb_res else { assert false; return }
+    assert b2 == b
+}
+
+test "meta.preset_zip: zip-slip, symlink, encryption, duplicate, overlap, bombs & sidecar pairing" {
+    // Zip-slip.
+    let slip: Vec<TestZipItem> = [
+        TestZipItem { name: "../evil.xmp", data: str_to_vec("a"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+    ]
+    assert unpack_preset_zip(build_test_zip(slip.view_of()).view_of()) is .Err(e) && (e.kind is .ZipUnsafe)
+
+    // Backslash & absolute path.
+    let bs: Vec<TestZipItem> = [
+        TestZipItem { name: "a\\..\\evil.xmp", data: str_to_vec("a"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+    ]
+    assert unpack_preset_zip(build_test_zip(bs.view_of()).view_of()) is .Err(e) && (e.kind is .ZipUnsafe)
+
+    // Unix symlink (0xA000 << 16).
+    let sym: Vec<TestZipItem> = [
+        TestZipItem { name: "link.xmp", data: str_to_vec("/etc/passwd"), deflate: false, flags: 0u16, made_by: 0x0314u16, ext_attrs: 0xA1FF_0000u32, override_uncomp: .None },
+    ]
+    assert unpack_preset_zip(build_test_zip(sym.view_of()).view_of()) is .Err(e) && (e.kind is .ZipUnsafe)
+
+    // NTFS reparse point.
+    let rep: Vec<TestZipItem> = [
+        TestZipItem { name: "junc.xmp", data: str_to_vec("x"), deflate: false, flags: 0u16, made_by: 0x0A14u16, ext_attrs: 0x0400u32, override_uncomp: .None },
+    ]
+    assert unpack_preset_zip(build_test_zip(rep.view_of()).view_of()) is .Err(e) && (e.kind is .ZipUnsafe)
+
+    // Encrypted entry.
+    let enc: Vec<TestZipItem> = [
+        TestZipItem { name: "sec.xmp", data: str_to_vec("x"), deflate: false, flags: 1u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+    ]
+    assert unpack_preset_zip(build_test_zip(enc.view_of()).view_of()) is .Err(e) && (e.kind is .ZipUnsafe)
+
+    // Duplicate (case-insensitive).
+    let dup: Vec<TestZipItem> = [
+        TestZipItem { name: "A.xmp", data: str_to_vec("1"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "a.xmp", data: str_to_vec("2"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+    ]
+    assert unpack_preset_zip(build_test_zip(dup.view_of()).view_of()) is .Err(e) && (e.kind is .ZipUnsafe)
+
+    // Overlapping local-header spans.
+    let ov: Vec<TestZipItem> = [
+        TestZipItem { name: "a.xmp", data: str_to_vec("hello"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+        TestZipItem { name: "b.xmp", data: str_to_vec("hello"), deflate: false, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+    ]
+    assert unpack_preset_zip(build_test_zip(ov.view_of(), true).view_of()) is .Err(e) && (e.kind is .ZipUnsafe)
+
+    // 100:1 inflate-ratio bomb (64 KiB of zeros -> tiny deflate stream).
+    let zeros: Vec<u8> = []
+    zeros.resize_u8(65_536u64, 0u8)
+    let bomb: Vec<TestZipItem> = [
+        TestZipItem { name: "bomb.cube", data: zeros.clone(), deflate: true, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .None },
+    ]
+    assert unpack_preset_zip(build_test_zip(bomb.view_of()).view_of()) is .Err(e) && (e.kind is .TooLarge)
+
+    // Lying small uncomp_size bomb (claims 16 B, inflates to 64 KiB).
+    let lie: Vec<TestZipItem> = [
+        TestZipItem { name: "lie.cube", data: zeros, deflate: true, flags: 0u16, made_by: 0u16, ext_attrs: 0u32, override_uncomp: .Some(16u32) },
+    ]
+    assert unpack_preset_zip(build_test_zip(lie.view_of()).view_of()) is .Err(e) && (e.kind is .TooLarge)
+
+    // Sidecar pairing: name.xmp > name.EXT.xmp, deterministic, .acr skipped, orphan tracked.
+    let paths1: Vec<str> = [
+        "shoot/IMG_0001.ARW.xmp",
+        "shoot/IMG_0001.ARW",
+        "shoot/IMG_0001.xmp",
+        "shoot/IMG_0001.acr",
+        "shoot/IMG_0002.DNG",
+        "shoot/IMG_0002.DNG.XMP",
+        "shoot/orphan.xmp",
+    ]
+    let paths2: Vec<str> = [
+        "shoot/orphan.xmp",
+        "shoot/IMG_0002.DNG.XMP",
+        "shoot/IMG_0001.xmp",
+        "shoot/IMG_0002.DNG",
+        "shoot/IMG_0001.acr",
+        "shoot/IMG_0001.ARW",
+        "shoot/IMG_0001.ARW.xmp",
+    ]
+    let pr1 = pair_sidecars(paths1.view_of())
+    let pr2 = pair_sidecars(paths2.view_of())
+    assert pr1 == pr2
+    assert pr1.pairs.len() == 2u64
+    assert pr1.pairs[0u64].sidecar_path == .Some("shoot/IMG_0001.xmp")
+    assert !pr1.pairs[0u64].is_extended_name
+    assert pr1.pairs[0u64].ignored_duplicates == ["shoot/IMG_0001.ARW.xmp"]
+    assert pr1.pairs[0u64].skipped_acr == ["shoot/IMG_0001.acr"]
+    assert pr1.pairs[1u64].sidecar_path == .Some("shoot/IMG_0002.DNG.XMP")
+    assert pr1.pairs[1u64].is_extended_name
+    assert pr1.orphan_sidecars == ["shoot/orphan.xmp"]
+    assert has_issue_code(pr1.issues.view_of(), ISSUE_SIDECAR_DUPLICATE)
+    assert has_issue_code(pr1.issues.view_of(), ISSUE_SIDECAR_ACR_SKIPPED)
+}

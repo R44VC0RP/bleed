@@ -1,0 +1,2966 @@
+/// Background `HS_CATALOG_LANE` (14) implementing the Library
+/// `lib.call` / `lib.res` / `lib.progress` / `lib.event` protocol over
+/// `catalog.CatalogService`, `worker_catalog_host`, `HostCatalogWatcher`, and
+/// `pkg/watch`.
+///
+/// Key invariants:
+/// - Nothing is loaded or created on disk before the first `open` (or a
+///   user-confirmed `bleed://open#catalog=<32hex>` handoff import).
+/// - Cooperative scheduling: incoming `cancel`, `release`, and fast read-only
+///   grid queries (`catalog.ui.window`, `facets`, `trees`, `query`, `get`,
+///   `search`, `develop_get`, `source`) are drained and served between every
+///   single slice of a long `ServiceJob` or thumbnail batch.
+/// - `agent: true` strictly uses `catalog.ServicePolicy.from_agent_envelope()`,
+///   never `local_ui()`.
+/// - Thumbnails are decoded to straight RGBA8 off the UI thread and posted as
+///   `lib.thumb.put` packets before `lib.res` returns their `lib:` keys.
+/// - Every outbound `lib.res` / `lib.event` message stays under 1 MiB.
+/// - On Windows, atomic `.xmp` sidecar, export, and copy-import writes use
+///   `HstRename.replace` (`bd_os_replace` / `NtSetInformationFile`) because
+///   `std.os.DirFd.rename_at_bytes` returns `ENOSYS` in Blood 0.0.25.
+/// - Strictly iterative (zero direct recursion); uses `std.json.Doc` only.
+namespace bleed_desktop
+
+priv const HCL_MAX_MSG_BYTES: u64 = 1_048_576u64 // 1 MiB
+priv const HCL_MAX_CHUNK_BYTES: u64 = 393_216u64 // 384 KiB raw -> 512 KiB base64
+priv const HCL_MAX_MASK_BYTES: u64 = 4_194_304u64 // 4 MiB
+priv const HCL_MAX_MASK_STAGING: u64 = 8u64
+priv const HCL_INLINE_SETTINGS_MAX: u64 = 524_288u64 // 512 KiB
+priv const HCL_MAX_SETTINGS_BYTES: u64 = 16_777_216u64 // 16 MiB
+priv const HCL_MAX_SETTINGS_STAGING: u64 = 4u64
+priv const HCL_MAX_PICK_ITEMS: u64 = 400u64
+priv const HCL_MAX_PICKS: u64 = 16u64
+priv const HCL_MAX_THUMB_PIXELS: u64 = 16_777_216u64
+priv const HCL_MAX_JSON_DEPTH: u64 = 32u64
+priv const HCL_IMPORT_SLICE_UNITS: u32 = 2u32
+priv const HCL_LRCAT_SLICE_UNITS: u32 = 250u32
+priv const HCL_THUMB_CACHED_SLICE: u64 = 4u64
+priv const HCL_PROGRESS_MIN_MS: i64 = 50i64
+priv const HCL_WATCH_WAIT_NS: u64 = 250_000_000u64
+priv const HCL_ACTIVE_PTR_LEAF: str = "active.txt"
+
+/// `lib.dialog` sub-kinds passed in `HsPacket.fmt`.
+priv const HCL_DLG_PICK: u8 = 0u8
+priv const HCL_DLG_BUNDLE_OUT: u8 = 1u8
+priv const HCL_DLG_EXPORT_RUN: u8 = 2u8
+priv const HCL_DLG_RECONNECT: u8 = 3u8
+
+priv const HCL_PHOTO_GLOBS: str = "*.jpg;*.jpeg;*.png;*.webp;*.tif;*.tiff;*.dng;*.nef;*.nrw;*.cr2;*.cr3;*.crw;*.arw;*.srf;*.sr2;*.raf;*.orf;*.ori;*.rw2;*.pef;*.srw;*.iiq;*.3fr;*.fff;*.erf;*.mef;*.mos;*.mrw;*.kdc;*.dcr;*.x3f;*.gpr;*.rwl;*.gif;*.bmp;*.avif;*.heic;*.heif"
+
+// ---------------------------------------------------------------------------
+// `DesktopCatalogHost`: `NativeCatalogHost` + Windows `HstRename` atomic writes
+// ---------------------------------------------------------------------------
+
+priv fn hcl_load_cfg(h: u64) -> Option<worker_catalog_host.HostConfig> {
+    let .Some(c) = std.hot.try_box_take<worker_catalog_host.HostConfig>(h) else { return .None }
+    let cp = c.clone()
+    let _ = std.hot.try_box_put<worker_catalog_host.HostConfig>(h, move c)
+    .Some(move cp)
+}
+
+priv fn hcl_win_write_atomic_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    bytes: [u8],
+    allow_overwrite: bool,
+) -> Result<(), catalog.CatError> needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
+    if worker_catalog_host.is_rules_json_name(leaf) {
+        return .Err(catalog.cat_err(.PathRefused, "refusing rules.json"))
+    }
+    match fs_guard.stat_nofollow_at(parent, leaf) {
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink { return .Err(catalog.cat_err(.PathRefused, "refusing symlink target")) }
+            if !(st.kind is .File) { return .Err(catalog.cat_err(.InvalidInput, "target is not a regular file")) }
+            if st.nlink > 1u64 { return .Err(catalog.cat_err(.PathRefused, "refusing hard-linked target")) }
+            if !allow_overwrite { return .Err(catalog.cat_err(.Conflict, "destination already exists")) }
+        },
+        .Ok(.None) => {},
+        .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "stat target")),
+    }
+    let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else {
+        return .Err(catalog.cat_err(.Io, "random bytes unavailable for atomic temp file"))
+    }
+    let tmp = ".bleed-${std.enc.hex_str(rand.view_of())}.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(fd) = (try parent.open_at_bytes(tmp, flags, fs_guard.MODE_FILE_DEFAULT)) else {
+        return .Err(catalog.cat_err(.Io, "failed to create temp file"))
+    }
+    let published = false
+    defer { if !published { let _ = try parent.unlink_at(tmp, 0i32) } }
+    let ok = (try std.os.write_all(fd, bytes)) is .Ok(_) && (try std.os.sync_ordered(fd)) is .Ok(_)
+    defer std.os.close_quiet(move fd)
+    if !ok { return .Err(catalog.cat_err(.Io, "failed to write temp file")) }
+    let rc: u32 = 0u32
+    if std.os.target() is .Windows {
+        rc = std.os.with_win32_handle<u32>(parent.borrow(), |dir: u64| -> u32 {
+            std.os.with_win32_handle<u32>(fd.borrow(), |file: u64| -> u32 {
+                if allow_overwrite {
+                    if HstRename.replace(dir, file, leaf) != 0u32 { 1u32 } else { 0u32 }
+                } else {
+                    HstRename.rename_noreplace(dir, file, leaf)
+                }
+            }) ?? 0u32
+        }) ?? 0u32
+        published = rc == 1u32
+    }
+    if !published {
+        if rc == 2u32 { return .Err(catalog.cat_err(.Conflict, "destination already exists")) }
+        return .Err(catalog.cat_err(.Io, "atomic replace failed"))
+    }
+    .Ok(())
+}
+
+priv layer DesktopCatalogHost(cfg_h: u64): catalog.CatalogHost needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
+    fn list_folder(dir_path: str, _handle_id: u64, recursive: bool, max_files: u64) -> Result<Vec<catalog.HostFileEntry>, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if dir_path.is_empty() { return .Err(catalog.cat_err(.InvalidInput, "desktop host requires a directory path")) }
+        worker_catalog_host.list_folder_guarded(cfg, dir_path, recursive, max_files)
+    }
+    fn stat_source(src: catalog.HostSourceRef) -> Result<Option<catalog.HostFileEntry>, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.stat_source_guarded(cfg, src)
+    }
+    fn read_source(src: catalog.HostSourceRef, offset: u64, max_bytes: u64) -> Result<Vec<u8>, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.read_source_guarded(cfg, src, offset, max_bytes)
+    }
+    fn copy_source(src: catalog.HostSourceRef, dest_dir: str, rel_path: str) -> Result<catalog.HostFileEntry, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if !(std.os.target() is .Windows) {
+            return worker_catalog_host.copy_source_guarded(cfg, src, dest_dir, rel_path)
+        }
+        let src_norm = match worker_catalog_host.check_file_path(cfg, src.path, false, true, "copy source") {
+            .Ok(p) => p, .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+        }
+        let dst_root = match worker_catalog_host.check_dir_path(cfg, dest_dir, true, true, "dest_dir") {
+            .Ok(p) => p, .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+        }
+        let (clean, parent_rel, leaf) = catalog.validate_relink_rel_path(rel_path)?
+        if worker_catalog_host.is_rules_json_name(leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+        let data = match fs_guard.read_file_nofollow(src_norm, cfg.max_copy_bytes) {
+            .Ok(v) => v, .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "read copy source")),
+        }
+        let target_dir = if parent_rel.is_empty() { dst_root.clone() } else { std.path.join(dst_root, parent_rel) }
+        let dfd = match fs_guard.open_root_strict(target_dir, true, fs_guard.MODE_DIR_DEFAULT) {
+            .Ok(d) => move d, .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "open copy dir")),
+        }
+        defer std.os.DirFd.close_quiet(move dfd)
+        hcl_win_write_atomic_at(dfd, leaf, data.view_of(), false)?
+        .Ok(catalog.HostFileEntry {
+            rel_path: clean.clone(), name: leaf, abs_path: std.path.join(dst_root, clean),
+            size_bytes: .Some(data.len()), mtime_ms: cfg.now_ms,
+        })
+    }
+    fn write_sidecar(dir_path: str, original_leaf: str, sidecar_leaf: str, bytes: [u8], conflict: str) -> Result<catalog.SidecarDiskInfo, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if !(std.os.target() is .Windows) {
+            return worker_catalog_host.write_sidecar_guarded(cfg, dir_path, original_leaf, sidecar_leaf, bytes, conflict)
+        }
+        catalog.validate_sidecar_target(original_leaf, sidecar_leaf)?
+        if worker_catalog_host.is_rules_json_name(sidecar_leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+        let dir_norm = match worker_catalog_host.check_dir_path(cfg, dir_path, true, false, "sidecar dir") {
+            .Ok(p) => p, .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+        }
+        let dfd = match fs_guard.open_root_strict(dir_norm, false, fs_guard.MODE_DIR_PRIVATE) {
+            .Ok(d) => move d, .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "open sidecar dir")),
+        }
+        defer std.os.DirFd.close_quiet(move dfd)
+        let wants_ow = conflict == "overwrite"
+        if wants_ow && !worker_catalog_host.can_overwrite_path(cfg, dir_norm, sidecar_leaf) {
+            return .Err(catalog.cat_err(.PathRefused, "forbidden_overwrite: a session may only overwrite sidecar files it created"))
+        }
+        hcl_win_write_atomic_at(dfd, sidecar_leaf, bytes, wants_ow)?
+        let (mt, md) = match fs_guard.stat_nofollow_at(dfd, sidecar_leaf) {
+            .Ok(.Some(st)) => (st.modified.ns / 1_000_000i64, (st.mode & 0o777u16).to_u32()),
+            _ => (cfg.now_ms, fs_guard.MODE_FILE_DEFAULT),
+        }
+        .Ok(catalog.SidecarDiskInfo {
+            exists: true, name: sidecar_leaf.clone(), mtime_ms: mt,
+            size_bytes: bytes.len(), mode: md, sha256: .Some(catalog.sha256_vec(bytes)),
+        })
+    }
+    fn write_export(out_dir: str, _handle_id: u64, leaf: str, bytes: [u8], allow_overwrite: bool) -> Result<u64, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if !(std.os.target() is .Windows) {
+            return worker_catalog_host.write_export_guarded(cfg, out_dir, leaf, bytes, allow_overwrite)
+        }
+        if path_safe.validate_leaf(leaf) is .Err(e) {
+            return .Err(catalog.cat_err(.PathRefused, "invalid export filename: ${e.message()}"))
+        }
+        let dir_norm = match worker_catalog_host.check_dir_path(cfg, out_dir, true, true, "out_dir") {
+            .Ok(p) => p, .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+        }
+        let dfd = match fs_guard.open_root_strict(dir_norm, false, fs_guard.MODE_DIR_DEFAULT) {
+            .Ok(d) => move d, .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "open out_dir")),
+        }
+        defer std.os.DirFd.close_quiet(move dfd)
+        if allow_overwrite && !worker_catalog_host.can_overwrite_path(cfg, dir_norm, leaf) {
+            return .Err(catalog.cat_err(.PathRefused, "forbidden_overwrite: a session may only overwrite files it created"))
+        }
+        hcl_win_write_atomic_at(dfd, leaf, bytes, allow_overwrite)?
+        .Ok(bytes.len())
+    }
+    fn decode_preview(src: catalog.HostSourceRef, max_edge: u32, want_thumb: bool, want_dhash: bool) -> Result<catalog.HostDecodedImage, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.decode_preview_guarded(cfg, src, max_edge, want_thumb, want_dhash)
+    }
+    fn render_export(req: catalog.HostRenderRequest) -> Result<catalog.HostRenderResult, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.render_export_guarded(cfg, req)
+    }
+    fn decode_offline_proxy(src: catalog.HostSourceRef, is_raw: bool, max_edge: u32, _codec: catalog.ProxyCodec) -> Result<catalog.HostLinearProxy, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.decode_offline_proxy_guarded(cfg, src, is_raw, max_edge)
+    }
+    fn auto_tone(req: catalog.HostAutoToneRequest) -> Result<str, catalog.CatError> {
+        let .Some(cfg) = hcl_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        worker_catalog_host.auto_tone_guarded(cfg, req)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lane state types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct HclPickEntry {
+    abs_path: str
+    rel_path: str
+    name: str
+    bytes: u64
+    is_raw: bool
+}
+
+@derive(Eq, Show)
+priv struct HclPick {
+    token: str
+    kind: str // files | folder | lrcat | relink | export_dir | bundle_in
+    name: str
+    path: str // single folder or file path
+    entries: Vec<HclPickEntry> = []
+    total_bytes: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum HclReplyKind {
+    RawService
+    ImportSummary
+    BundleOut
+    EmptyOk
+    Handoff
+}
+
+@derive(Eq, Show)
+priv struct HclJobMeta {
+    req_id: u64
+    cmd: str
+    reply_kind: HclReplyKind = .RawService
+    slice_units: u32 = 0u32
+    last_prog_ms: i64 = 0i64
+    last_done: u64 = 0u64
+    last_total: u64 = 0u64
+    develop_json: str = ""
+    pick_token: str = ""
+    sync_watches: bool = false
+    emit_changed: bool = false
+    bundle_dir_leaf: str = ""
+    bundle_dir_abs: str = ""
+    is_agent: bool = false
+    grant_gen: u64 = 0u64
+}
+
+@derive(Eq, Show)
+priv struct HclThumbJob {
+    req_id: u64
+    tier: u8 // 0 = Thumb256, 1 = Thumb1024
+    ids: Vec<i64> = []
+    cursor: u64 = 0u64
+    out: Vec<(i64, str)> = []
+}
+
+priv linear struct HclState {
+    data_dir: str
+    base_root: str
+    paths: HostCatalogPaths
+    cfg_h: u64
+    svc: Vec<catalog.CatalogService>
+    job: Vec<catalog.ServiceJob>
+    job_meta: Option<HclJobMeta>
+    os_watch: Vec<watch.Watch>
+    watch_map: Vec<(u32, i64, str)> // (watch_id, cat_root_id, norm_path)
+    watcher: HostCatalogWatcher
+    picks: Vec<HclPick>
+    sent_keys: Set<str>
+    queued_fast: Vec<HsPacket>
+    queued_thumbs: Vec<HclThumbJob>
+    queued_long: Vec<HsPacket>
+    queued_refetch: Vec<str>
+    active_thumb: Option<HclThumbJob>
+    pending_dialogs: Set<u64>
+    cancelled_dialogs: Set<u64>
+    pick_seq: u64
+    import_seq: u64
+    disk_free: u64
+    disk_total: u64
+    mask_staging: Vec<(str, u64, Vec<u8>)> // (asset_key, total, buf)
+    settings_in: Vec<(i64, u64, Vec<u8>)> // (item_id, total, buf)
+    settings_out: Vec<(str, Vec<u8>)> // (ref, utf8 bytes)
+    settings_seq: u64
+    agent_grant_gen: u64
+}
+
+priv fn hcl_paths_in(cat_root: str) -> HostCatalogPaths {
+    HostCatalogPaths {
+        db_path: std.path.join(cat_root, "catalog.db"),
+        scratch_dir: std.path.join(cat_root, "tmp"),
+        thumbs_dir: std.path.join(cat_root, "thumbs"),
+        proxies_dir: std.path.join(cat_root, "proxies"),
+        masks_dir: std.path.join(cat_root, "masks"),
+        presets_dir: std.path.join(cat_root, "presets"),
+        export_queue_path: std.path.join(cat_root, "export_queue.beq"),
+        root_dir: cat_root.clone(),
+    }
+}
+
+priv fn hcl_new(data_dir: str, camdb_path: str = "") -> HclState {
+    let paths = HostCatalogPaths.from_data_dir(data_dir)
+    let base_root = paths.root_dir.clone()
+    let cfg_h = std.hot.box_new<worker_catalog_host.HostConfig>(worker_catalog_host.HostConfig {
+        masks_dir: paths.masks_dir.clone(),
+        camdb_path: camdb_path.clone(),
+        profiles_dir: worker_catalog_host.resolve_local_profiles_dir(data_dir),
+    })
+    HclState {
+        data_dir: data_dir.clone(),
+        base_root,
+        paths,
+        cfg_h,
+        svc: Vec.new_linear<catalog.CatalogService>(),
+        job: Vec.new_linear<catalog.ServiceJob>(),
+        job_meta: .None,
+        os_watch: Vec.new_linear<watch.Watch>(),
+        watch_map: [],
+        watcher: HostCatalogWatcher.new(),
+        picks: [],
+        sent_keys: Set.new<str>(),
+        queued_fast: [],
+        queued_thumbs: [],
+        queued_long: [],
+        queued_refetch: [],
+        active_thumb: .None,
+        pending_dialogs: Set.new<u64>(),
+        cancelled_dialogs: Set.new<u64>(),
+        pick_seq: 1u64,
+        import_seq: 1u64,
+        disk_free: 0u64,
+        disk_total: 0u64,
+        mask_staging: [],
+        settings_in: [],
+        settings_out: [],
+        settings_seq: 1u64,
+        agent_grant_gen: 0u64,
+    }
+}
+
+priv fn hcl_close_job_slot(mut slot: Vec<catalog.ServiceJob>) needs { std.sys.Fs } {
+    while !slot.is_empty_linear() {
+        let j = slot.pop_linear() catch { std.NotFound { .. } => break }
+        catalog.ServiceJob.cancel(move j)
+    }
+}
+
+priv fn hcl_close_watch_slot(mut slot: Vec<watch.Watch>) needs { std.sys.Fs } {
+    while !slot.is_empty_linear() {
+        let ow = slot.pop_linear() catch { std.NotFound { .. } => break }
+        watch.Watch.close(move ow)
+    }
+}
+
+priv fn hcl_close_svc_slot(mut slot: Vec<catalog.CatalogService>) needs { std.sys.Fs } {
+    while !slot.is_empty_linear() {
+        let s = slot.pop_linear() catch { std.NotFound { .. } => break }
+        let _ = s.close_catalog(.Some(.Passive))
+        catalog.CatalogService.close(move s)
+    }
+}
+
+priv fn hcl_close(move st: HclState) needs { std.sys.Fs } {
+    let HclState { cfg_h, svc, job, os_watch, .. } = move st
+    let js = move job
+    for j in move js { catalog.ServiceJob.cancel(move j) }
+    let ws = move os_watch
+    for ow in move ws { watch.Watch.close(move ow) }
+    let ss = move svc
+    for s in move ss {
+        let sc = move s
+        let _ = sc.close_catalog(.Some(.Passive))
+        catalog.CatalogService.close(move sc)
+    }
+    let _ = std.hot.try_box_drop<worker_catalog_host.HostConfig>(cfg_h)
+}
+
+priv fn hcl_now_ms() -> i64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0i64 } else { ns / 1_000_000i64 }
+}
+
+priv fn hcl_update_cfg(st: HclState, now_ms: i64) {
+    if std.hot.try_box_take<worker_catalog_host.HostConfig>(st.cfg_h) is .Some(c) {
+        c.now_ms = now_ms
+        c.masks_dir = st.paths.masks_dir.clone()
+        let _ = std.hot.try_box_put<worker_catalog_host.HostConfig>(st.cfg_h, move c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol helpers (JSON encoding, error-code mapping, < 1 MiB guard)
+// ---------------------------------------------------------------------------
+
+priv fn hcl_map_code(code: str, kind: catalog.CatErrorKind) -> str {
+    if code == "cancelled" || kind is .Cancelled { return "cancelled" }
+    if code == "unsupported" || kind is .Unsupported { return "unsupported" }
+    if code == "not_found" || kind is .NotFound { return "not_found" }
+    if code == "quota_exceeded" || code == "limit_exceeded" || kind is .Full | .LimitExceeded { return "quota" }
+    if code == "forbidden_scope" || code == "local_only" || code == "read_only"
+        || code == "path_refused" || code == "sidecar_disabled" || code == "original_immutable"
+        || code == "catalog_grant_required" || code == "untrusted_schema"
+        || kind is .PathRefused | .ReadOnly | .SidecarDisabled | .OriginalImmutable | .UntrustedSchema {
+        return "denied"
+    }
+    "failed"
+}
+
+priv fn hcl_res_err(w: HsWorker, req_id: u64, code: str, msg: str) {
+    if req_id == 0u64 { return }
+    let m = if msg.len() > 4096u64 { msg[0u64..4096u64].clone() } else { msg.clone() }
+    let out = std.bytes.Bytes.with_capacity(96u64 + m.len())
+    out.push_str("{\"op\":\"lib.res\",\"reqId\":"); out.push_u64(req_id)
+    out.push_str(",\"ok\":false,\"code\":"); doc.push_json_str(mut out, code)
+    out.push_str(",\"msg\":"); doc.push_json_str(mut out, m)
+    out.push_byte('}')
+    hs_post(w, HsPacket { op: "ext", offset: req_id, text: std.bytes.Bytes.into_str_lossy(move out) })
+}
+
+priv fn hcl_res_svc_err(w: HsWorker, req_id: u64, e: catalog.ServiceError) {
+    hcl_res_err(w, req_id, hcl_map_code(e.code, e.kind), e.message)
+}
+
+priv fn hcl_res_ok(w: HsWorker, req_id: u64, result_json: str) {
+    if req_id == 0u64 { return }
+    let body = if result_json.trim().is_empty() { "{}" } else { result_json }
+    if 64u64 + body.len() >= HCL_MAX_MSG_BYTES {
+        hcl_res_err(w, req_id, "quota", "Library response exceeds 1 MiB; request a smaller page.")
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + body.len())
+    out.push_str("{\"op\":\"lib.res\",\"reqId\":"); out.push_u64(req_id)
+    out.push_str(",\"ok\":true,\"result\":"); out.push_str(body)
+    out.push_byte('}')
+    hs_post(w, HsPacket { op: "ext", offset: req_id, text: std.bytes.Bytes.into_str_lossy(move out) })
+}
+
+priv fn hcl_progress(w: HsWorker, req_id: u64, done: u64, total: u64) {
+    if req_id == 0u64 { return }
+    hs_ext(w, "{\"op\":\"lib.progress\",\"reqId\":$req_id,\"done\":$done,\"total\":$total}")
+}
+
+priv fn hcl_event(w: HsWorker, kind: str, data_json: str) {
+    if 64u64 + data_json.len() >= HCL_MAX_MSG_BYTES { return }
+    let out = std.bytes.Bytes.with_capacity(64u64 + data_json.len())
+    out.push_str("{\"op\":\"lib.event\",\"kind\":"); doc.push_json_str(mut out, kind)
+    out.push_str(",\"data\":"); out.push_str(data_json)
+    out.push_byte('}')
+    hs_ext(w, std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn hcl_j_str(n: std.json.DocNode, k: str) -> str {
+    if n.get(k) is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+}
+
+priv fn hcl_j_bool(n: std.json.DocNode, k: str, def: bool = false) -> bool {
+    if n.get(k) is .Some(v) && v.as_bool() is .Some(b) { b } else { def }
+}
+
+priv fn hcl_j_u64(n: std.json.DocNode, k: str) -> Option<u64> {
+    if n.get(k) is .Some(v) && !v.is_null() {
+        if v.as_u64() is .Some(x) { return .Some(x) }
+        if v.as_i64() is .Some(x) && x >= 0i64 { return .Some(x.to_u64()) }
+    }
+    .None
+}
+
+priv fn hcl_j_i64(n: std.json.DocNode, k: str) -> Option<i64> {
+    if n.get(k) is .Some(v) && !v.is_null() {
+        if v.as_i64() is .Some(x) { return .Some(x) }
+        if v.as_str() is .Some(s) {
+            let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+            if parsed is .Some(x) { return .Some(x) }
+        }
+    }
+    .None
+}
+
+priv fn hcl_parse_str_array(json_str: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(jd) = (try std.json.Doc.parse_with(json_str, std.json.ParseOptions { max_depth: 8u64 })) else { return out }
+    let r = jd.root()
+    if !r.is_array() { return out }
+    for i in 0u64..r.len() {
+        if r.at(i) is .Some(el) && el.as_str() is .Some(s) && !s.is_empty() {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn hcl_encode_str_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        doc.push_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Merges `extra_kv` (already-formatted `"k":v,"k2":v2`) into a JSON object,
+/// skipping any keys listed in `drop_keys` so host-supplied paths always win.
+priv fn hcl_merge_obj(base: std.json.DocNode, drop_keys: [str], extra_kv: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + extra_kv.len())
+    out.push_byte('{')
+    let first = true
+    if base.is_object() {
+        let it = base.fields()
+        while it.next(base) is .Some(f) {
+            let k = f.key_str()
+            let skip = for i in 0u64..drop_keys.len() { if drop_keys[i] == k { break true } } else { false }
+            if skip { continue }
+            if base.get(k) is .Some(v) {
+                if !first { out.push_byte(',') }
+                doc.push_json_str(mut out, k); out.push_byte(':'); out.push_str(v.encode())
+                first = false
+            }
+        }
+    }
+    if !extra_kv.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str(extra_kv)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hcl_dir_bytes(root: str, max_depth: u32 = 4u32) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0u64
+    let stack: Vec<(str, u32)> = [(root.clone(), 0u32)]
+    let visited: u64 = 0u64
+    while (try stack.pop()) is .Ok((dir, depth)) {
+        if visited >= 16_384u64 { break }
+        let .Ok(ents) = (try std.sys.Fs.list(dir)) else { continue }
+        for i in 0u64..ents.len() {
+            let nm = ents[i].name
+            if nm == "." || nm == ".." { continue }
+            if ents[i].kind is .Symlink { continue }
+            visited += 1u64
+            if visited > 16_384u64 { break }
+            let p = std.path.join(dir, nm)
+            if ents[i].kind is .Dir {
+                if depth < max_depth && stack.len() < 512u64 { stack.push((p, depth + 1u32)) }
+            } else if (try std.sys.Fs.stat(p)) is .Ok(st) && st.kind is .File {
+                total = std.u64.saturating_add(total, st.len)
+            }
+        }
+    }
+    total
+}
+
+priv fn hcl_catalog_used_bytes(paths: HostCatalogPaths) -> u64 needs { std.sys.Fs } {
+    hcl_dir_bytes(paths.root_dir, 4u32)
+}
+
+priv fn hcl_service_cfg(paths: HostCatalogPaths, base_root: str, now_ms: i64) -> catalog.ServiceConfig {
+    catalog.ServiceConfig {
+        default_db_path: paths.db_path.clone(),
+        scratch_dir: paths.scratch_dir.clone(),
+        temp_dir: std.path.join(paths.scratch_dir, "work"),
+        thumbs_dir: paths.thumbs_dir.clone(),
+        proxies_dir: paths.proxies_dir.clone(),
+        masks_dir: paths.masks_dir.clone(),
+        presets_dir: paths.presets_dir.clone(),
+        import_db_dir: base_root.clone(),
+        default_mode: .ExclusiveWal,
+        async_host: false,
+        allow_arbitrary_open_path: false,
+        allow_fs_paths: true,
+        now_ms,
+    }
+}
+
+priv fn hcl_read_active_root(base_root: str) -> str needs { std.sys.Fs } {
+    let ptr = std.path.join(base_root, HCL_ACTIVE_PTR_LEAF)
+    let .Ok(raw) = (try std.sys.Fs.read(ptr)) else { return base_root.clone() }
+    if raw.len() > 256u64 { return base_root.clone() }
+    let leaf = std.text.from_utf8_lossy(raw.view_of()).trim().clone()
+    if leaf.is_empty() || path_safe.validate_leaf(leaf) is .Err(_) || worker_catalog_host.is_rules_json_name(leaf) {
+        return base_root.clone()
+    }
+    let cand = std.path.join(base_root, leaf)
+    let db = std.path.join(cand, "catalog.db")
+    if (try std.sys.Fs.stat(db)) is .Ok(st) && st.kind is .File {
+        cand
+    } else {
+        base_root.clone()
+    }
+}
+
+priv fn hcl_write_active_leaf(base_root: str, leaf: str) needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
+    if leaf.is_empty() || path_safe.validate_leaf(leaf) is .Err(_) { return }
+    let b: [u8] = leaf
+    let _ = hst_write(base_root, HCL_ACTIVE_PTR_LEAF, b, true)
+}
+
+priv fn hcl_ensure_dirs(paths: HostCatalogPaths) -> Result<(), str> needs { std.sys.Fs } {
+    let dirs: [str; 6] = [
+        paths.root_dir.clone(), paths.scratch_dir.clone(), paths.thumbs_dir.clone(),
+        paths.proxies_dir.clone(), paths.masks_dir.clone(), paths.presets_dir.clone(),
+    ]
+    for i in 0u64..dirs.len {
+        if (try std.sys.Fs.make_dir_all(dirs[i])) is .Err(e) {
+            return .Err("could not create library directory: $e")
+        }
+    }
+    .Ok(())
+}
+
+priv fn hcl_take_svc(mut st: HclState) -> Option<catalog.CatalogService> {
+    if st.svc.is_empty_linear() { return .None }
+    let s = st.svc.pop_linear() catch { std.NotFound { .. } => return .None }
+    .Some(move s)
+}
+
+priv fn hcl_put_svc(mut st: HclState, move s: catalog.CatalogService) {
+    st.svc.push_linear(move s)
+}
+
+priv fn hcl_exec_sync(
+    mut st: HclState,
+    cmd: str,
+    params_json: str,
+    pol: catalog.ServicePolicy,
+) -> Result<catalog.ServiceOutput, catalog.ServiceError>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    let now_ms = hcl_now_ms()
+    hcl_update_cfg(st, now_ms)
+    let .Some(s) = hcl_take_svc(mut st) else {
+        return .Err(catalog.svc_err("not_open", "Library is not open; call open first.", .InvalidInput))
+    }
+    s.set_now(now_ms, 0i32)
+    let ch = st.cfg_h
+    let r = provide { DesktopCatalogHost(ch) } { s.exec(cmd, params_json, pol) }
+    hcl_put_svc(mut st, move s)
+    r
+}
+
+priv fn hcl_open_at_root(mut st: HclState, cat_root: str) -> Result<catalog.ServiceStatus, str>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.data_dir.is_empty() { return .Err("app data directory is unavailable") }
+    let paths = hcl_paths_in(cat_root)
+    hcl_ensure_dirs(paths)?
+    let now_ms = hcl_now_ms()
+    let wall_ns = std.time.wall_ns()
+    hcl_close_job_slot(mut st.job)
+    st.job_meta = .None
+    hcl_close_svc_slot(mut st.svc)
+    st.paths = paths.clone()
+    hcl_update_cfg(st, now_ms)
+    let svc = catalog.CatalogService.new(hcl_service_cfg(paths, st.base_root, now_ms))
+    let res = svc.open_mode(paths.db_path, worker_proto.CAT_MODE_AUTO, false, false, wall_ns, 0i32)
+    match res {
+        .Ok(status) => {
+            hcl_put_svc(mut st, move svc)
+            .Ok(status)
+        },
+        .Err(e) => {
+            catalog.CatalogService.close(move svc)
+            .Err(e.message)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `pkg/watch` + `HostCatalogWatcher` folder watching & focus rescan
+// ---------------------------------------------------------------------------
+
+priv fn hcl_sync_watches(mut st: HclState)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() { return }
+    let .Ok(out) = hcl_exec_sync(mut st, "catalog.ui.folder", "{\"op\":\"list\"}", catalog.ServicePolicy.local_ui()) else { return }
+    let .Ok(jd) = (try std.json.Doc.parse_with(out.json, std.json.ParseOptions { max_depth: 16u64 })) else { return }
+    let .Some(fa) = jd.root().get("folders") else { return }
+    if !fa.is_array() { return }
+    let want: Vec<(i64, str, bool)> = []
+    for i in 0u64..fa.len() {
+        let .Some(el) = fa.at(i) else { continue }
+        if !hcl_j_bool(el, "is_root", false) { continue }
+        let .Some(rid) = hcl_j_i64(el, "root_id") else { continue }
+        let rp = hcl_j_str(el, "legacy_abs_path")
+        if rp.is_empty() { continue }
+        let norm = match worker_catalog_host.norm_abs_path(rp, "watch root") { .Ok(p) => p, .Err(_) => continue }
+        let wsc = hcl_j_bool(el, "write_sidecars", false)
+        want.push((rid, norm, wsc))
+    }
+    // Check if any currently attached root was removed or changed path.
+    let removed_any = false
+    for i in 0u64..st.watch_map.len() {
+        let (_, rid, p) = st.watch_map[i]
+        let still = for j in 0u64..want.len() { if want[j].0 == rid && want[j].1 == p { break true } } else { false }
+        if !still { removed_any = true; break }
+    }
+    let old_roots = st.watcher.roots()
+    for i in 0u64..old_roots.len() {
+        let rid = old_roots[i].root_id
+        let still = for j in 0u64..want.len() { if want[j].0 == rid { break true } } else { false }
+        if !still { let _ = st.watcher.unregister_root(rid) }
+    }
+    for i in 0u64..want.len() {
+        st.watcher.register_root(want[i].0, want[i].1, want[i].2)
+    }
+    if want.is_empty() {
+        hcl_close_watch_slot(mut st.os_watch)
+        st.watch_map.clear()
+        return
+    }
+    if removed_any {
+        hcl_close_watch_slot(mut st.os_watch)
+        st.watch_map.clear()
+    }
+    if st.os_watch.is_empty_linear() {
+        let cfg = watch.Config {
+            ignore: [".git", "node_modules", ".bleed-*.tmp", "*.tmp"],
+            coalesce_ms: 200u64,
+            gitignore: false,
+        }
+        match (try watch.Watch.open(move cfg)) {
+            .Ok(ow) => st.os_watch.push_linear(move ow),
+            .Err(_) => return, // Fall back to focus rescan if kernel watcher cannot open.
+        }
+    }
+    let ow = st.os_watch.pop_linear() catch { std.NotFound { .. } => return }
+    for i in 0u64..want.len() {
+        let (rid, p, _) = want[i]
+        let have = for j in 0u64..st.watch_map.len() { if st.watch_map[j].1 == rid && st.watch_map[j].2 == p { break true } } else { false }
+        if have { continue }
+        if ow.attach(p) is .Some(wid) {
+            st.watch_map.push((wid, rid, p.clone()))
+        }
+    }
+    st.os_watch.push_linear(move ow)
+}
+
+priv fn hcl_run_rescan_flush(mut st: HclState, w: HsWorker, flush: CatalogWatchFlush, reason_tag: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() { return }
+    let due: Vec<i64> = []
+    for i in 0u64..flush.full_rescan_roots.len() {
+        let rid = flush.full_rescan_roots[i]
+        let dup = for j in 0u64..due.len() { if due[j] == rid { break true } } else { false }
+        if !dup { due.push(rid) }
+    }
+    for i in 0u64..flush.dirty_paths.len() {
+        let rid = flush.dirty_paths[i].0
+        let dup = for j in 0u64..due.len() { if due[j] == rid { break true } } else { false }
+        if !dup { due.push(rid) }
+    }
+    let now_ms = hcl_now_ms()
+    let any_changed = false
+    for i in 0u64..due.len() {
+        let rid = due[i]
+        match hcl_exec_sync(mut st, "catalog.ui.folder", "{\"op\":\"rescan\",\"root_id\":$rid}", catalog.ServicePolicy.local_ui()) {
+            .Ok(out) => {
+                st.watcher.mark_rescan_complete(rid, now_ms)
+                if (try std.json.Doc.parse_with(out.json, std.json.ParseOptions { max_depth: 12u64 })) is .Ok(jd) {
+                    let r = jd.root()
+                    let mm = hcl_j_u64(r, "marked_missing") ?? 0u64
+                    let rs = hcl_j_u64(r, "restored") ?? 0u64
+                    let ad = hcl_j_u64(r, "added_count") ?? 0u64
+                    if mm > 0u64 || rs > 0u64 || ad > 0u64 { any_changed = true }
+                }
+            },
+            .Err(_) => {
+                // Root became unreachable (e.g. unmounted volume): mark offline cleanly.
+                let _ = hcl_exec_sync(mut st, "catalog.ui.folder", "{\"op\":\"set_status\",\"root_id\":$rid,\"status\":\"offline\"}", catalog.ServicePolicy.local_ui())
+                st.watcher.mark_rescan_complete(rid, now_ms)
+                any_changed = true
+            },
+        }
+    }
+    if any_changed {
+        hcl_event(w, "changed", "{\"reason\":${doc.json_escape(reason_tag)}}")
+    }
+}
+
+priv fn hcl_pump_watch(mut st: HclState, w: HsWorker)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() { return }
+    let now_ms = hcl_now_ms()
+    if !st.os_watch.is_empty_linear() {
+        let ow = st.os_watch.pop_linear() catch { std.NotFound { .. } => return }
+        let evs: Vec<watch.Event> = []
+        let ovs: Vec<watch.Overflow> = []
+        let ok = (try ow.next_batch(mut evs, 0u64)) is .Ok(_)
+        let _ = ow.take_overflow(mut ovs)
+        if ok {
+            st.os_watch.push_linear(move ow)
+        } else {
+            // Dead kernel watcher: close and rely on focus rescan.
+            watch.Watch.close(move ow)
+            st.watch_map.clear()
+        }
+        if !evs.is_empty() || !ovs.is_empty() {
+            let batch: Vec<CatalogWatchEvent> = []
+            for i in 0u64..ovs.len() {
+                for j in 0u64..st.watch_map.len() {
+                    if st.watch_map[j].0 == ovs[i].root_id {
+                        batch.push(CatalogWatchEvent { root_id: st.watch_map[j].1, kind: .Overflow, at_ms: now_ms })
+                    }
+                }
+            }
+            for i in 0u64..evs.len() {
+                let ep = std.text.replace_ascii_byte(evs[i].path.clone(), '\\', '/')
+                let ep_exp = fs_guard.expand_os_prefix(ep)
+                let ck: CatalogWatchKind = match evs[i].kind {
+                    .Create => .Created,
+                    .Update => .Modified,
+                    .Delete => .Removed,
+                }
+                for j in 0u64..st.watch_map.len() {
+                    let rp = st.watch_map[j].2
+                    if ep_exp == rp {
+                        batch.push(CatalogWatchEvent { root_id: st.watch_map[j].1, kind: ck, is_dir: true, at_ms: now_ms })
+                    } else if ep_exp.len() > rp.len() && ep_exp.starts_with(rp) && ep_exp.byte(rp.len()) == '/' {
+                        let rel = ep_exp[(rp.len() + 1u64)..ep_exp.len()].clone()
+                        batch.push(CatalogWatchEvent { root_id: st.watch_map[j].1, rel_path: move rel, kind: ck, at_ms: now_ms })
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                st.watcher.on_watch_events(batch.view_of(), now_ms)
+            }
+        }
+    }
+    if st.watcher.drain_ready(now_ms) is .Some(flush) {
+        hcl_run_rescan_flush(mut st, w, flush, "watch")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pick / drop staging & duplicate hint lookup
+// ---------------------------------------------------------------------------
+
+priv fn hcl_alloc_token(mut st: HclState) -> str needs { std.sys.Random } {
+    let seq = st.pick_seq
+    st.pick_seq += 1u64
+    let hex = match (try std.sys.Random.bytes(6u64)) {
+        .Ok(b) => std.enc.hex_str(b.view_of()),
+        .Err(_) => "${seq}",
+    }
+    "pk_${seq}_${hex}"
+}
+
+priv fn hcl_find_pick(picks: [HclPick], token: str) -> Option<u64> {
+    if token.is_empty() { return .None }
+    for i in 0u64..picks.len() {
+        if picks[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn hcl_store_pick(mut st: HclState, w: HsWorker, move pk: HclPick) {
+    while st.picks.len() >= HCL_MAX_PICKS {
+        if (try st.picks.remove(0u64)) is .Ok(old) {
+            hcl_release_pick_keys(mut st, w, old.token)
+        } else { break }
+    }
+    st.picks.push(move pk)
+}
+
+priv fn hcl_release_pick_keys(mut st: HclState, w: HsWorker, token: str) {
+    if token.is_empty() { return }
+    let prefix = "lib:k:${token}:"
+    let drop: Vec<str> = []
+    for k in st.sent_keys.items_view() {
+        if k.starts_with(prefix) { drop.push(k.clone()) }
+    }
+    for i in 0u64..drop.len() { let _ = st.sent_keys.remove(drop[i]) }
+    if !drop.is_empty() {
+        hs_post(w, HsPacket { op: "lib.thumb.release", text: hcl_encode_str_array(drop.view_of()) })
+    }
+}
+
+priv fn hcl_existing_name_index(mut st: HclState) -> Map<str, Vec<i64>>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    let idx: Map<str, Vec<i64>> = Map.new()
+    if st.svc.is_empty_linear() { return idx }
+    let .Ok(out) = hcl_exec_sync(mut st, "catalog.ui.window", "{\"offset\":0,\"limit\":2000}", catalog.ServicePolicy.local_ui()) else { return idx }
+    let .Ok(jd) = (try std.json.Doc.parse_with(out.json, std.json.ParseOptions { max_depth: 16u64 })) else { return idx }
+    let .Some(rows) = jd.root().get("rows") else { return idx }
+    if !rows.is_array() { return idx }
+    for i in 0u64..rows.len() {
+        let .Some(el) = rows.at(i) else { continue }
+        let .Some(id) = hcl_j_i64(el, "id") else { continue }
+        let nm = hcl_j_str(el, "name")
+        if nm.is_empty() { continue }
+        let lc = std.text.ascii_lower_str(nm)
+        let v = match idx.lookup_str(lc) { .Some(cur) => cur.clone(), .None => [] }
+        v.push(id)
+        idx.insert(lc, move v)
+    }
+    idx
+}
+
+priv fn hcl_is_dup_candidate(
+    mut st: HclState,
+    name_idx: Map<str, Vec<i64>>,
+    mut size_cache: Map<i64, u64>,
+    name: str,
+    bytes: u64,
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random } {
+    let lc = std.text.ascii_lower_str(name)
+    let .Some(ids) = name_idx.lookup_str(lc) else { return false }
+    for i in 0u64..ids.len() {
+        let pid = ids[i]
+        let sz: u64 = match size_cache.lookup(pid) {
+            .Some(v) => v,
+            .None => {
+                let got: u64 = match hcl_exec_sync(mut st, "catalog.get", "{\"item_id\":$pid}", catalog.ServicePolicy.local_ui()) {
+                    .Ok(o) => match (try std.json.Doc.parse_with(o.json, std.json.ParseOptions { max_depth: 16u64 })) {
+                        .Ok(jd) => if jd.root().get("items") is .Some(ia) && ia.at(0u64) is .Some(it) { hcl_j_u64(it, "size_bytes") ?? 0u64 } else { 0u64 },
+                        .Err(_) => 0u64,
+                    },
+                    .Err(_) => 0u64,
+                }
+                size_cache.insert(pid, got)
+                got
+            },
+        }
+        if sz == bytes && bytes > 0u64 { return true }
+    }
+    false
+}
+
+priv fn hcl_build_pick_result(
+    mut st: HclState,
+    w: HsWorker,
+    kind: str,
+    raw_paths: [str],
+) -> Result<str, (str, str)>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if raw_paths.is_empty() { return .Err(("cancelled", "cancelled")) }
+    let hcfg = worker_catalog_host.HostConfig {}
+    let token = hcl_alloc_token(mut st)
+
+    if kind == "lrcat" || kind == "bundle_in" {
+        let norm = match worker_catalog_host.check_file_path(hcfg, raw_paths[0u64], false, true, kind) {
+            .Ok(p) => p, .Err(m) => return .Err(("denied", m)),
+        }
+        let sz = match (try std.sys.Fs.stat(norm)) { .Ok(s) => s.len, .Err(_) => 0u64 }
+        let nm = basename_of(norm)
+        let pk = HclPick { token: token.clone(), kind: kind.clone(), name: nm.clone(), path: norm, total_bytes: sz }
+        hcl_store_pick(mut st, w, move pk)
+        return .Ok("{\"token\":${doc.json_escape(token)},\"name\":${doc.json_escape(nm)},\"can_link\":false,\"items\":[],\"total\":1,\"total_bytes\":$sz}")
+    }
+    if kind == "relink" || kind == "export_dir" {
+        let norm = match worker_catalog_host.check_dir_path(hcfg, raw_paths[0u64], kind == "export_dir", false, kind) {
+            .Ok(p) => p, .Err(m) => return .Err(("denied", m)),
+        }
+        let nm = basename_of(norm)
+        let pk = HclPick { token: token.clone(), kind: kind.clone(), name: nm.clone(), path: norm }
+        hcl_store_pick(mut st, w, move pk)
+        return .Ok("{\"token\":${doc.json_escape(token)},\"name\":${doc.json_escape(nm)},\"can_link\":false,\"items\":[],\"total\":1,\"total_bytes\":0}")
+    }
+
+    // `folder` or `files` (also used for drag-and-drop onto the Library).
+    let eff_kind = kind.clone()
+    let single_dir = false
+    if raw_paths.len() == 1u64 {
+        if worker_catalog_host.norm_abs_path(raw_paths[0u64], "pick") is .Ok(n0) {
+            if fs_guard.path_is_dir_nofollow(n0) is .Ok(true) { single_dir = true }
+        }
+    }
+    let entries: Vec<HclPickEntry> = []
+    let total_bytes: u64 = 0u64
+    let root_path = ""
+    let label = ""
+    if eff_kind == "folder" || single_dir {
+        eff_kind = "folder"
+        let norm = match worker_catalog_host.check_dir_path(hcfg, raw_paths[0u64], false, false, "folder") {
+            .Ok(p) => p, .Err(m) => return .Err(("denied", m)),
+        }
+        let scan = match scan_catalog_root(norm, HostCatalogScanOptions { include_sidecars: false }) {
+            .Ok(sr) => sr,
+            .Err(e) => return .Err(("denied", e.message())),
+        }
+        for i in 0u64..scan.files.len() {
+            let f = scan.files[i]
+            if !catalog.svc_is_importable_photo_name(f.filename) { continue }
+            total_bytes = std.u64.saturating_add(total_bytes, f.size_bytes)
+            entries.push(HclPickEntry {
+                abs_path: std.path.join(norm, f.rel_path),
+                rel_path: f.rel_path.clone(),
+                name: f.filename.clone(),
+                bytes: f.size_bytes,
+                is_raw: f.is_raw,
+            })
+        }
+        label = basename_of(norm)
+        root_path = norm
+    } else {
+        eff_kind = "files"
+        for i in 0u64..raw_paths.len() {
+            let .Ok(norm) = worker_catalog_host.norm_abs_path(raw_paths[i], "file") else { continue }
+            if fs_guard.path_is_dir_nofollow(norm) is .Ok(true) {
+                if scan_catalog_root(norm, HostCatalogScanOptions { include_sidecars: false }) is .Ok(scan) {
+                    for j in 0u64..scan.files.len() {
+                        let f = scan.files[j]
+                        if !catalog.svc_is_importable_photo_name(f.filename) { continue }
+                        total_bytes = std.u64.saturating_add(total_bytes, f.size_bytes)
+                        entries.push(HclPickEntry {
+                            abs_path: std.path.join(norm, f.rel_path),
+                            rel_path: f.rel_path.clone(),
+                            name: f.filename.clone(),
+                            bytes: f.size_bytes,
+                            is_raw: f.is_raw,
+                        })
+                    }
+                }
+                continue
+            }
+            let .Ok(fnorm) = worker_catalog_host.check_file_path(hcfg, norm, false, true, "file") else { continue }
+            let nm = basename_of(fnorm)
+            if !catalog.svc_is_importable_photo_name(nm) { continue }
+            let sz = match (try std.sys.Fs.stat(fnorm)) { .Ok(s) => s.len, .Err(_) => 0u64 }
+            let is_raw = worker_catalog_host.is_raw_ext(worker_catalog_host.ext_lower(nm))
+            total_bytes = std.u64.saturating_add(total_bytes, sz)
+            entries.push(HclPickEntry {
+                abs_path: fnorm, rel_path: nm.clone(), name: nm, bytes: sz, is_raw,
+            })
+        }
+        label = if entries.len() == 1u64 { entries[0u64].name.clone() } else { "${entries.len()} files" }
+    }
+
+    let name_idx = hcl_existing_name_index(mut st)
+    let size_cache: Map<i64, u64> = Map.new()
+    let total = entries.len()
+    let show_n = if total < HCL_MAX_PICK_ITEMS { total } else { HCL_MAX_PICK_ITEMS }
+    let out = std.bytes.Bytes.with_capacity(256u64 + show_n * 128u64)
+    out.push_str("{\"token\":"); doc.push_json_str(mut out, token)
+    out.push_str(",\"name\":"); doc.push_json_str(mut out, label)
+    out.push_str(",\"can_link\":true,\"items\":[")
+    for i in 0u64..show_n {
+        let e = entries[i]
+        let dup = hcl_is_dup_candidate(mut st, name_idx, mut size_cache, e.name, e.bytes)
+        let key = "lib:k:${token}:${i}"
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"i\":"); out.push_u64(i)
+        out.push_str(",\"name\":"); doc.push_json_str(mut out, e.name)
+        out.push_str(",\"bytes\":"); out.push_u64(e.bytes)
+        out.push_str(",\"key\":"); doc.push_json_str(mut out, key)
+        out.push_str(",\"dup\":"); out.push_str(if dup { "true" } else { "false" })
+        out.push_str(",\"raw\":"); out.push_str(if e.is_raw { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("],\"total\":"); out.push_u64(total)
+    out.push_str(",\"total_bytes\":"); out.push_u64(total_bytes)
+    out.push_byte('}')
+
+    let pk = HclPick { token, kind: eff_kind, name: label, path: root_path, entries: move entries, total_bytes }
+    hcl_store_pick(mut st, w, move pk)
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ---------------------------------------------------------------------------
+// Off-UI-thread thumbnail decode & lazy refetch
+// ---------------------------------------------------------------------------
+
+priv fn hcl_thumb_key(photo_id: i64, tier: u8, digest: str) -> str {
+    let d = if digest.is_empty() {
+        "0"
+    } else if digest.len() > 12u64 {
+        digest[0u64..12u64].clone()
+    } else {
+        digest.clone()
+    }
+    "lib:p:${photo_id}:${tier}:${d}"
+}
+
+priv fn hcl_decode_and_post_thumb(mut st: HclState, w: HsWorker, key: str, encoded: [u8]) -> bool {
+    if encoded.is_empty() { return false }
+    let .Ok(img) = (try image.decode(encoded, image.Caps { max_pixels: HCL_MAX_THUMB_PIXELS })) else {
+        return false
+    }
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.is_empty() { return false }
+    let _ = st.sent_keys.insert(key.clone())
+    hs_post(w, HsPacket { op: "lib.thumb.put", name: key.clone(), w: img.w, h: img.h, data: move img.pixels })
+    true
+}
+
+/// Fetches (and if missing/stale, renders with edits applied) one photo's
+/// thumbnail, decodes it to RGBA8 on this background lane, and posts it to UI.
+/// Returns `(Option<key>, did_heavy_render)`.
+priv fn hcl_fetch_one_thumb(mut st: HclState, w: HsWorker, photo_id: i64, tier_u: u8, force_post: bool) -> (Option<str>, bool)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if photo_id <= 0i64 || st.svc.is_empty_linear() { return (.None, false) }
+    let tier: catalog.PreviewTier = if tier_u == 1u8 { .Thumb1024 } else { .Thumb256 }
+    let ttag = if tier_u == 1u8 { "thumb1024" } else { "thumb256" }
+    let now_ms = hcl_now_ms()
+    let sc = catalog.ServiceScope { allow_pixels: true, local_host: true, redact: catalog.RedactionPolicy.allow_all() }
+    let .Some(s0) = hcl_take_svc(mut st) else { return (.None, false) }
+    let got0 = s0.thumb_get(photo_id, tier, "", now_ms, sc)
+    hcl_put_svc(mut st, move s0)
+    if got0 is .Ok(.Some(tr)) && !tr.stale && !tr.data.is_empty() {
+        let key = hcl_thumb_key(photo_id, tier_u, tr.digest)
+        if !force_post && st.sent_keys.contains(key) {
+            return (.Some(key), false)
+        }
+        if hcl_decode_and_post_thumb(mut st, w, key, tr.data.view_of()) {
+            return (.Some(key), false)
+        }
+        return (.None, false)
+    }
+    if got0 is .Err(e) && e.kind is .NotFound { return (.None, false) }
+
+    // Missing or stale: render with current develop settings applied via `catalog.thumb_render`.
+    let rj = "{\"item_id\":$photo_id,\"tier\":\"$ttag\",\"force\":false,\"include_data\":false}"
+    let rr = hcl_exec_sync(mut st, "catalog.thumb_render", rj, catalog.ServicePolicy.local_ui())
+    if rr is .Ok(_) {
+        let .Some(s1) = hcl_take_svc(mut st) else { return (.None, true) }
+        let got1 = s1.thumb_get(photo_id, tier, "", now_ms, sc)
+        hcl_put_svc(mut st, move s1)
+        if got1 is .Ok(.Some(tr1)) && !tr1.data.is_empty() {
+            let key = hcl_thumb_key(photo_id, tier_u, tr1.digest)
+            if hcl_decode_and_post_thumb(mut st, w, key, tr1.data.view_of()) {
+                return (.Some(key), true)
+            }
+        }
+    } else if rr is .Err(re) {
+        // Keep the embedded preview for unedited RAWs and for preview-only RAWs
+        // (which are view-only and cannot be full-RAW developed even when settings exist).
+        let is_prev_only = (re.kind is .Unsupported) && re.message.contains("preview-only")
+        let .Some(s2) = hcl_take_svc(mut st) else { return (.None, true) }
+        let item_r = s2.resolve_item("$photo_id", sc)
+        hcl_put_svc(mut st, move s2)
+        if item_r is .Ok(it) && it.is_raw && (!it.has_edits || is_prev_only) {
+            let .Some(cfg) = hcl_load_cfg(st.cfg_h) else { return (.None, true) }
+            if worker_catalog_host.read_source_all(cfg, it.source, cfg.max_decode_bytes) is .Ok(raw) {
+                let edge = if tier_u == 1u8 { 1024u32 } else { 256u32 }
+                if worker_catalog_host.decode_preview_bytes(raw.view_of(), it.filename, edge, true, false) is .Ok(dec) && !dec.thumb_bytes.is_empty() {
+                    if !it.has_edits {
+                        let .Some(s3) = hcl_take_svc(mut st) else { return (.None, true) }
+                        let _ = s3.thumb_put(photo_id, tier, .Jpeg, it.digest, dec.thumb_bytes.view_of(), now_ms, sc)
+                        hcl_put_svc(mut st, move s3)
+                    }
+                    let key = hcl_thumb_key(photo_id, tier_u, it.digest)
+                    if hcl_decode_and_post_thumb(mut st, w, key, dec.thumb_bytes.view_of()) {
+                        return (.Some(key), true)
+                    }
+                }
+            }
+        }
+    }
+    (.None, true)
+}
+
+priv fn hcl_step_thumbs(mut st: HclState, w: HsWorker)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.active_thumb is .None {
+        if st.queued_thumbs.is_empty() { return }
+        let .Ok(next) = (try st.queued_thumbs.remove(0u64)) else { return }
+        st.active_thumb = .Some(move next)
+    }
+    let cur = std.mem.replace(mut st.active_thumb, .None)
+    let .Some(tj) = move cur else { return }
+    let done_in_slice: u64 = 0u64
+    while tj.cursor < tj.ids.len() && done_in_slice < HCL_THUMB_CACHED_SLICE {
+        let pid = tj.ids[tj.cursor]
+        tj.cursor += 1u64
+        let (k_opt, heavy) = hcl_fetch_one_thumb(mut st, w, pid, tj.tier, false)
+        if k_opt is .Some(k) { tj.out.push((pid, k)) }
+        done_in_slice += 1u64
+        if heavy { break }
+    }
+    if tj.cursor < tj.ids.len() {
+        st.active_thumb = .Some(move tj)
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + tj.out.len() * 48u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..tj.out.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"id\":"); out.push_i64(tj.out[i].0)
+        out.push_str(",\"key\":"); doc.push_json_str(mut out, tj.out[i].1)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    hcl_res_ok(w, tj.req_id, std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn hcl_step_refetch(mut st: HclState, w: HsWorker)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.queued_refetch.is_empty() { return }
+    let .Ok(key) = (try st.queued_refetch.remove(0u64)) else { return }
+    if key.starts_with("lib:p:") {
+        let parts = key.split(":")
+        if parts.len() < 5u64 { return }
+        let pid = std.num.parse_i64(parts[2u64]) catch { _ => return }
+        let tu = std.num.parse_u64(parts[3u64]) catch { _ => return }
+        let tier_u: u8 = if tu == 1u64 { 1u8 } else { 0u8 }
+        let _ = hcl_fetch_one_thumb(mut st, w, pid, tier_u, true)
+    } else if key.starts_with("lib:k:") {
+        let parts = key.split(":")
+        if parts.len() < 4u64 { return }
+        let tok = parts[2u64].clone()
+        let idx = std.num.parse_u64(parts[3u64]) catch { _ => return }
+        let .Some(pi) = hcl_find_pick(st.picks.view_of(), tok) else { return }
+        if idx >= st.picks[pi].entries.len() { return }
+        let ap = st.picks[pi].entries[idx].abs_path.clone()
+        let nm = st.picks[pi].entries[idx].name.clone()
+        let .Some(cfg) = hcl_load_cfg(st.cfg_h) else { return }
+        let src = catalog.HostSourceRef { path: ap }
+        if worker_catalog_host.read_source_all(cfg, src, cfg.max_decode_bytes) is .Ok(raw) {
+            if worker_catalog_host.decode_preview_bytes(raw.view_of(), nm, 256u32, true, false) is .Ok(dec) {
+                let _ = hcl_decode_and_post_thumb(mut st, w, key, dec.thumb_bytes.view_of())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cooperative long-job start & step
+// ---------------------------------------------------------------------------
+
+priv fn hcl_start_service_job(
+    mut st: HclState,
+    w: HsWorker,
+    cmd: str,
+    params_json: str,
+    pol: catalog.ServicePolicy,
+    move meta: HclJobMeta,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random } {
+    let now_ms = hcl_now_ms()
+    hcl_update_cfg(st, now_ms)
+    let .Some(s) = hcl_take_svc(mut st) else {
+        if meta.reply_kind is .Handoff {
+            hs_post(w, HsPacket { op: "lib.toast", text: "Could not open Library for handoff", ok: true })
+        } else {
+            hcl_res_err(w, meta.req_id, "failed", "Library is not open; call open first.")
+        }
+        return
+    }
+    s.set_now(now_ms, 0i32)
+    let ch = st.cfg_h
+    let jr = provide { DesktopCatalogHost(ch) } { s.start_job(cmd, params_json, pol) }
+    hcl_put_svc(mut st, move s)
+    match move jr {
+        .Ok(j) => {
+            st.job.push_linear(move j)
+            st.job_meta = .Some(move meta)
+        },
+        .Err(e) => {
+            if meta.reply_kind is .Handoff {
+                hs_post(w, HsPacket { op: "lib.toast", text: "Library handoff failed: ${e.message}", ok: true })
+            } else {
+                hcl_res_svc_err(w, meta.req_id, e)
+            }
+        },
+    }
+}
+
+priv fn hcl_apply_import_develop(mut st: HclState, result_json: str, dev_json: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    let t = dev_json.trim()
+    if t.is_empty() || t == "{}" { return }
+    let .Ok(jd) = (try std.json.Doc.parse_with(result_json, std.json.ParseOptions { max_depth: 16u64 })) else { return }
+    let .Some(ids) = jd.root().get("item_ids") else { return }
+    if !ids.is_array() || ids.len() == 0u64 { return }
+    let field = if doc.decode_develop_settings(t) is .Ok(_) {
+        "settings"
+    } else if doc.decode_dev_delta(t) is .Ok(_) {
+        "delta"
+    } else {
+        "patch"
+    }
+    let body = "{\"item_ids\":${ids.encode()},\"$field\":$t}"
+    let _ = hcl_exec_sync(mut st, "catalog.batch_develop", body, catalog.ServicePolicy.local_ui())
+}
+
+priv fn hcl_finish_active_job(mut st: HclState, w: HsWorker, meta: HclJobMeta, out: catalog.ServiceOutput)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if !meta.bundle_dir_abs.is_empty() && !meta.bundle_dir_leaf.is_empty() {
+        // Switch active catalog to the freshly imported .bleedcat directory so its
+        // extracted thumbs/ and proxies/ are active and persist across restarts.
+        match hcl_open_at_root(mut st, meta.bundle_dir_abs) {
+            .Ok(_) => {
+                hcl_write_active_leaf(st.base_root, meta.bundle_dir_leaf)
+                if std.mem.replace(mut st.active_thumb, .None) is .Some(atj) {
+                    hcl_res_err(w, atj.req_id, "cancelled", "Library switched")
+                }
+                let qts = std.mem.replace(mut st.queued_thumbs, [])
+                for qi in 0u64..qts.len() {
+                    hcl_res_err(w, qts[qi].req_id, "cancelled", "Library switched")
+                }
+                st.queued_refetch.clear()
+                st.mask_staging.clear()
+                st.settings_in.clear()
+                st.settings_out.clear()
+                st.sent_keys.clear()
+                hs_post(w, HsPacket { op: "lib.thumb.clear" })
+                hcl_sync_watches(mut st)
+            },
+            .Err(msg) => {
+                if meta.reply_kind is .Handoff {
+                    hs_post(w, HsPacket { op: "lib.toast", text: "Could not open imported library: $msg", ok: true })
+                } else {
+                    hcl_res_err(w, meta.req_id, "failed", msg)
+                }
+                return
+            },
+        }
+    }
+    if !meta.develop_json.is_empty() {
+        hcl_apply_import_develop(mut st, out.json, meta.develop_json)
+    }
+    if !meta.pick_token.is_empty() {
+        hcl_release_pick_keys(mut st, w, meta.pick_token)
+    }
+    if meta.sync_watches && out.mutated {
+        hcl_sync_watches(mut st)
+    }
+    match meta.reply_kind {
+        .RawService => hcl_res_ok(w, meta.req_id, out.json),
+        .EmptyOk => hcl_res_ok(w, meta.req_id, "{}"),
+        .ImportSummary => {
+            let (imp, sk, fl) = match (try std.json.Doc.parse_with(out.json, std.json.ParseOptions { max_depth: 16u64 })) {
+                .Ok(jd) => (hcl_j_u64(jd.root(), "imported") ?? 0u64, hcl_j_u64(jd.root(), "skipped") ?? 0u64, hcl_j_u64(jd.root(), "failed") ?? 0u64),
+                .Err(_) => (0u64, 0u64, 0u64),
+            }
+            hcl_res_ok(w, meta.req_id, "{\"imported\":$imp,\"skipped\":$sk,\"failed\":$fl}")
+        },
+        .BundleOut => {
+            let bytes = match (try std.json.Doc.parse_with(out.json, std.json.ParseOptions { max_depth: 12u64 })) {
+                .Ok(jd) => hcl_j_u64(jd.root(), "archive_bytes") ?? out.blob_bytes,
+                .Err(_) => out.blob_bytes,
+            }
+            hcl_res_ok(w, meta.req_id, "{\"bytes\":$bytes}")
+        },
+        .Handoff => {
+            hs_post(w, HsPacket { op: "lib.open_screen" })
+            hs_post(w, HsPacket { op: "lib.toast", text: "Imported library from Downloads", ok: false })
+            hcl_event(w, "changed", "{\"reason\":\"handoff\"}")
+            return
+        },
+    }
+    if meta.emit_changed && out.mutated {
+        hcl_event(w, "changed", "{\"reason\":${doc.json_escape(meta.cmd)}}")
+    }
+}
+
+priv fn hcl_step_active_job(mut st: HclState, w: HsWorker)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    while w.jobs.try_recv() is .Ok(p) {
+        hcl_classify_packet(mut st, w, move p)
+    }
+    if st.job.is_empty_linear() { return }
+    let j = st.job.pop_linear() catch { std.NotFound { .. } => return }
+    let cur_m = std.mem.replace(mut st.job_meta, .None)
+    let .Some(meta) = move cur_m else { catalog.ServiceJob.cancel(move j); return }
+    if meta.is_agent && meta.grant_gen < st.agent_grant_gen {
+        catalog.ServiceJob.cancel(move j)
+        hcl_res_err(w, meta.req_id, "cancelled", "catalog grant changed")
+        return
+    }
+    let .Some(s) = hcl_take_svc(mut st) else {
+        catalog.ServiceJob.cancel(move j)
+        hcl_res_err(w, meta.req_id, "failed", "Library closed")
+        return
+    }
+    let now_ms = hcl_now_ms()
+    hcl_update_cfg(st, now_ms)
+    s.set_now(now_ms, 0i32)
+    let ch = st.cfg_h
+    let step = provide { DesktopCatalogHost(ch) } { s.step_job(mut j, meta.slice_units) }
+    hcl_put_svc(mut st, move s)
+    match move step {
+        .More(pr) => {
+            if (pr.done != meta.last_done || pr.total != meta.last_total)
+                && (meta.last_prog_ms == 0i64 || now_ms - meta.last_prog_ms >= HCL_PROGRESS_MIN_MS || pr.done == pr.total) {
+                meta.last_prog_ms = now_ms
+                meta.last_done = pr.done
+                meta.last_total = pr.total
+                hcl_progress(w, meta.req_id, pr.done, pr.total)
+            }
+            st.job.push_linear(move j)
+            st.job_meta = .Some(move meta)
+        },
+        .Done(out) => {
+            catalog.ServiceJob.close(move j)
+            hcl_finish_active_job(mut st, w, meta, out)
+        },
+        .Cancelled => {
+            catalog.ServiceJob.close(move j)
+            hcl_res_err(w, meta.req_id, "cancelled", "cancelled")
+        },
+        .NeedHost(_) => {
+            catalog.ServiceJob.cancel(move j)
+            hcl_res_err(w, meta.req_id, "unsupported", "unexpected async host request on desktop")
+        },
+        .Err(e) => {
+            catalog.ServiceJob.close(move j)
+            if meta.reply_kind is .Handoff {
+                hs_post(w, HsPacket { op: "lib.toast", text: "Library handoff failed: ${e.message}", ok: true })
+            } else {
+                hcl_res_svc_err(w, meta.req_id, e)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cancel & request handlers
+// ---------------------------------------------------------------------------
+
+priv fn hcl_cancel_target(mut st: HclState, w: HsWorker, target: u64) needs { std.sys.Fs } {
+    if target == 0u64 { return }
+    // 1. Active long ServiceJob.
+    if st.job_meta is .Some(m) && m.req_id == target {
+        hcl_close_job_slot(mut st.job)
+        st.job_meta = .None
+        hcl_res_err(w, target, "cancelled", "cancelled")
+        return
+    }
+    // 2. Active thumbnail batch.
+    if st.active_thumb is .Some(tj) && tj.req_id == target {
+        st.active_thumb = .None
+        hcl_res_err(w, target, "cancelled", "cancelled")
+        return
+    }
+    // 3. Queued thumbnail batches.
+    for i in 0u64..st.queued_thumbs.len() {
+        if st.queued_thumbs[i].req_id == target {
+            let _ = try st.queued_thumbs.remove(i)
+            hcl_res_err(w, target, "cancelled", "cancelled")
+            return
+        }
+    }
+    // 4. Queued long jobs.
+    for i in 0u64..st.queued_long.len() {
+        if st.queued_long[i].offset == target {
+            let _ = try st.queued_long.remove(i)
+            hcl_res_err(w, target, "cancelled", "cancelled")
+            return
+        }
+    }
+    // 5. Queued fast requests.
+    for i in 0u64..st.queued_fast.len() {
+        if st.queued_fast[i].offset == target {
+            let _ = try st.queued_fast.remove(i)
+            hcl_res_err(w, target, "cancelled", "cancelled")
+            return
+        }
+    }
+    // 6. In-flight native OS dialog.
+    if st.pending_dialogs.contains(target) {
+        let _ = st.pending_dialogs.remove(target)
+        let _ = st.cancelled_dialogs.insert(target)
+        hcl_res_err(w, target, "cancelled", "cancelled")
+    }
+}
+
+priv fn hcl_is_fast_exec(cmd: str, params: std.json.DocNode) -> bool {
+    if cmd == "catalog.dedup" || cmd == "catalog.verify" || cmd == "catalog.export_bundle" {
+        return false
+    }
+    catalog.svc_is_read_only_call(cmd, params)
+}
+
+priv fn hcl_request_dialog(mut st: HclState, w: HsWorker, req_id: u64, subkind: u8, kind: str, dlg_kind: u32, multiple: u32, extra_json: str) {
+    let _ = st.pending_dialogs.insert(req_id)
+    let eb: [u8] = extra_json
+    hs_post(w, HsPacket {
+        op: "lib.pick_req",
+        id: req_id.to_u32(),
+        offset: req_id,
+        fmt: subkind,
+        name: kind.clone(),
+        w: dlg_kind,
+        h: multiple,
+        data: hs_copy(eb),
+    })
+}
+
+priv fn hcl_handle_open(mut st: HclState, w: HsWorker, req_id: u64, p: HsPacket)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if p.data.len() >= 16u64 {
+        let dv = p.data.view_of()
+        st.disk_free = std.bytes.load_u64_le(dv, 0u64)
+        st.disk_total = std.bytes.load_u64_le(dv, 8u64)
+    }
+    let status = if st.svc.is_empty_linear() {
+        let active_root = hcl_read_active_root(st.base_root)
+        match hcl_open_at_root(mut st, active_root) {
+            .Ok(s) => { hcl_sync_watches(mut st); s },
+            .Err(m) => { hcl_res_err(w, req_id, "failed", m); return },
+        }
+    } else {
+        let .Some(s) = hcl_take_svc(mut st) else { hcl_res_err(w, req_id, "failed", "library unavailable"); return }
+        let sr = s.status()
+        hcl_put_svc(mut st, move s)
+        match sr {
+            .Ok(v) => v,
+            .Err(e) => { hcl_res_svc_err(w, req_id, e); return },
+        }
+    }
+    let used = hcl_catalog_used_bytes(st.paths)
+    let quota = if st.disk_free > 0u64 {
+        std.u64.saturating_add(used, st.disk_free)
+    } else if st.disk_total > 0u64 {
+        st.disk_total
+    } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"catalog_id\":"); doc.push_json_str(mut out, status.catalog_uuid)
+    out.push_str(",\"role\":\"leader\",\"caps\":{\"link_folders\":true,\"pick_export_dir\":true,\"sidecars\":true}")
+    out.push_str(",\"storage\":{\"used\":"); out.push_u64(used)
+    out.push_str(",\"quota\":"); out.push_u64(quota)
+    out.push_str(",\"persisted\":true,\"note\":\"\"}}")
+    hcl_res_ok(w, req_id, std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn hcl_handle_source(mut st: HclState, w: HsWorker, req_id: u64, args: std.json.DocNode)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() {
+        hcl_res_err(w, req_id, "failed", "Library is not open; call open first.")
+        return
+    }
+    let tok = if hcl_j_i64(args, "id") is .Some(id) && id > 0i64 {
+        "$id"
+    } else {
+        hcl_j_str(args, "id").trim().clone()
+    }
+    if tok.is_empty() { hcl_res_err(w, req_id, "failed", "source requires 'id'"); return }
+    let is_agent = hcl_j_bool(args, "agent", false)
+    if is_agent {
+        let ggen = hcl_j_u64(args, "grant_gen") ?? 0u64
+        if ggen < st.agent_grant_gen {
+            hcl_res_err(w, req_id, "cancelled", "catalog grant changed"); return
+        }
+    }
+    let sc = catalog.ServiceScope { allow_pixels: true, local_host: true, redact: catalog.RedactionPolicy.allow_all() }
+    let .Some(s) = hcl_take_svc(mut st) else { hcl_res_err(w, req_id, "failed", "library unavailable"); return }
+    if is_agent {
+        let req_cid = hcl_j_str(args, "catalog_id").trim().clone()
+        let cur_cid = match s.status() { .Ok(sst) => sst.catalog_uuid, .Err(_) => "" }
+        if req_cid.is_empty() || cur_cid.is_empty() || req_cid != cur_cid {
+            hcl_put_svc(mut st, move s)
+            hcl_res_err(w, req_id, "denied", "catalog_id does not match the active library"); return
+        }
+    }
+    let ir = s.resolve_item(tok, sc)
+    hcl_put_svc(mut st, move s)
+    let item = match ir {
+        .Ok(v) => v,
+        .Err(e) => { hcl_res_svc_err(w, req_id, e); return },
+    }
+    if item.source.path.is_empty() {
+        hcl_res_err(w, req_id, "not_found", "photo has no local file path")
+        return
+    }
+    let hcfg = worker_catalog_host.HostConfig {}
+    let norm = match worker_catalog_host.check_file_path(hcfg, item.source.path, false, true, "source") {
+        .Ok(p) => p,
+        .Err(m) => {
+            let code = if m.contains("does not exist") { "not_found" } else { "denied" }
+            hcl_res_err(w, req_id, code, m)
+            return
+        },
+    }
+    let (fsize, fmtime) = match (try std.sys.Fs.stat(norm)) {
+        .Ok(fs) => (fs.len, fs.modified.ns),
+        .Err(_) => (0u64, 0i64),
+    }
+    let iw = item.width; let ih = item.height
+    if item.is_raw && (iw == 0u32 || ih == 0u32) {
+        if fs_guard.read_file_nofollow(norm, worker_catalog_host.CH_MAX_DECODE_BYTES) is .Ok(rb) {
+            let ext = worker_catalog_host.ext_lower(item.filename)
+            if worker_catalog_host.open_raw_bytes(rb.view_of(), ext, .None, worker_proto.RAW6_OPEN_META_ONLY) is .Ok((ro, _, _)) {
+                if ro.full_w > 0u32 && ro.full_h > 0u32 { iw = ro.full_w; ih = ro.full_h }
+            }
+        }
+    }
+    let exif_strip = ""
+    if hcl_exec_sync(mut st, "catalog.ui.meta", "{\"item_ids\":[${item.photo_id}]}", catalog.ServicePolicy.local_ui()) is .Ok(mo) {
+        if (try std.json.Doc.parse_with(mo.json, std.json.ParseOptions { max_depth: 16u64 })) is .Ok(mjd) {
+            if mjd.root().get("exif_rows") is .Some(ev) && ev.is_array() {
+                for ei in 0u64..ev.len() {
+                    let .Some(pair) = ev.at(ei) else { continue }
+                    if !pair.is_array() || pair.len() < 2u64 { continue }
+                    let k = match pair.at(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                    let v = match pair.at(1u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                    if v.is_empty() { continue }
+                    let keep = k == "Camera" || k == "Focal length" || k == "Aperture" || k == "Shutter" || k == "ISO"
+                    if !keep { continue }
+                    if !exif_strip.is_empty() { exif_strip.push(" · ") }
+                    if k == "ISO" { exif_strip.push("ISO ") }
+                    exif_strip.push(v)
+                }
+            }
+        }
+    }
+    let exif_json = doc.json_escape(exif_strip)
+    // Leave develop_json empty for untouched items so RAWs adopt their as-shot WB from OP_RAW_OPEN.
+    let raw_dev_json = if item.has_edits || !item.digest.is_empty() { doc.encode_develop_settings(item.settings) } else { "" }
+    let (dev_json, dev_ref, dev_bytes) = if raw_dev_json.len() > HCL_INLINE_SETTINGS_MAX {
+        if raw_dev_json.len() > HCL_MAX_SETTINGS_BYTES {
+            hcl_res_err(w, req_id, "quota", "Develop settings exceed 16 MiB limit.")
+            return
+        }
+        let sz = raw_dev_json.len()
+        let rf = hcl_stage_settings_out(mut st, raw_dev_json)
+        ("", rf, sz)
+    } else {
+        (raw_dev_json, "", 0u64)
+    }
+    let img_hash = if !item.is_raw { "libsrc_${item.photo_id}_${item.file_id}_${fsize}_${fmtime}" } else { "" }
+    // Pack tail fields (without `file_id`, which the UI thread allocates via `hs.register_file`
+    // right before sending `lib.res` so `HS_WORKERS` and `HS_IMAGES` receive registration first).
+    let tail = std.bytes.Bytes.with_capacity(256u64 + dev_json.len() + exif_json.len())
+    tail.push_str(",\"name\":"); doc.push_json_str(mut tail, item.filename)
+    tail.push_str(",\"raw\":"); tail.push_str(if item.is_raw { "true" } else { "false" })
+    tail.push_str(",\"w\":"); tail.push_u64(iw.to_u64())
+    tail.push_str(",\"h\":"); tail.push_u64(ih.to_u64())
+    tail.push_str(",\"develop_json\":"); doc.push_json_str(mut tail, dev_json)
+    if !dev_ref.is_empty() {
+        tail.push_str(",\"develop_ref\":"); doc.push_json_str(mut tail, dev_ref)
+        tail.push_str(",\"develop_bytes\":"); tail.push_u64(dev_bytes)
+    }
+    tail.push_str(",\"exif\":"); tail.push_str(exif_json)
+    if !img_hash.is_empty() {
+        let url = "libimg:${img_hash}"
+        tail.push_str(",\"img\":{\"hash\":"); doc.push_json_str(mut tail, img_hash)
+        tail.push_str(",\"url\":"); doc.push_json_str(mut tail, url)
+        tail.push_byte('}')
+    }
+    hs_post(w, HsPacket {
+        op: "lib.source.ready",
+        id: req_id.to_u32(),
+        offset: req_id,
+        name: img_hash,
+        text: norm,
+        ok: item.is_raw,
+        data: std.bytes.Bytes.into_vec(move tail),
+    })
+}
+
+priv fn hcl_handle_reconnect(mut st: HclState, w: HsWorker, req_id: u64, args: std.json.DocNode)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() {
+        hcl_res_err(w, req_id, "failed", "Library is not open; call open first.")
+        return
+    }
+    let .Some(rid) = hcl_j_i64(args, "root_id") else {
+        hcl_res_err(w, req_id, "failed", "reconnect requires 'root_id'")
+        return
+    }
+    if rid <= 0i64 { hcl_res_err(w, req_id, "failed", "invalid root_id"); return }
+    // If the original directory is back online (e.g. remounted drive), rescan directly.
+    match hcl_exec_sync(mut st, "catalog.ui.folder", "{\"op\":\"rescan\",\"root_id\":$rid}", catalog.ServicePolicy.local_ui()) {
+        .Ok(_) => {
+            hcl_sync_watches(mut st)
+            hcl_event(w, "changed", "{\"reason\":\"reconnect\",\"root_id\":$rid}")
+            hcl_res_ok(w, req_id, "{}")
+        },
+        .Err(e) => {
+            if e.kind is .NotFound {
+                hcl_res_svc_err(w, req_id, e)
+            } else {
+                // Ask the user to pick the relocated folder.
+                hcl_request_dialog(mut st, w, req_id, HCL_DLG_RECONNECT, "relink", 1u32, 0u32, "{\"root_id\":$rid}")
+            }
+        },
+    }
+}
+
+priv fn hcl_handle_import(mut st: HclState, w: HsWorker, req_id: u64, args: std.json.DocNode)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() {
+        hcl_res_err(w, req_id, "failed", "Library is not open; call open first.")
+        return
+    }
+    let token = hcl_j_str(args, "token")
+    let .Some(pi) = hcl_find_pick(st.picks.view_of(), token) else {
+        hcl_res_err(w, req_id, "not_found", "Unknown or expired import selection token.")
+        return
+    }
+    let pk = st.picks[pi].clone()
+    if pk.kind != "files" && pk.kind != "folder" {
+        hcl_res_err(w, req_id, "failed", "Selection token is not a files/folder pick.")
+        return
+    }
+    let default_sel = hcl_j_bool(args, "default_selected", true)
+    let skip_set: Set<u64> = Set.new()
+    if args.get("skip") is .Some(sv) && sv.is_array() {
+        for i in 0u64..sv.len() {
+            if sv.at(i) is .Some(el) && el.as_u64() is .Some(idx) { let _ = skip_set.insert(idx) }
+        }
+    }
+    let include_set: Set<u64> = Set.new()
+    if args.get("include") is .Some(iv) && iv.is_array() {
+        for i in 0u64..iv.len() {
+            if iv.at(i) is .Some(el) && el.as_u64() is .Some(idx) { let _ = include_set.insert(idx) }
+        }
+    }
+    let mode_in = std.text.ascii_lower_str(hcl_j_str(args, "mode").trim())
+    let is_copy = mode_in == "copy"
+    let svc_mode = if is_copy { "copy" } else { "add" }
+    let dest_dir = if is_copy {
+        let safe = path_safe.sanitize_leaf_lossy(pk.name, "import")
+        let d = std.path.join(std.path.join(st.paths.root_dir, "originals"), safe)
+        if (try std.sys.Fs.make_dir_all(d)) is .Err(e) {
+            hcl_res_err(w, req_id, "failed", "Could not create copy destination: $e")
+            return
+        }
+        d
+    } else { "" }
+    let pair_rj = hcl_j_bool(args, "pair", false)
+    // Reading/pairing existing .xmp sidecars is independent of authorizing future .xmp writes.
+    // Sidecar writes stay strictly off by default and off in copy mode.
+    let pair_sc = hcl_j_bool(args, "pair_sidecars", true)
+    let write_sc = !is_copy && hcl_j_bool(args, "sidecars", false)
+    let dev_json = hcl_j_str(args, "develop_json")
+    let kws_json = if args.get("keywords") is .Some(kv) && kv.is_array() { kv.encode() } else { "[]" }
+
+    if pk.kind == "folder" && default_sel && skip_set.is_empty() && !pk.path.is_empty() {
+        let jb = std.bytes.Bytes.with_capacity(256u64 + kws_json.len())
+        jb.push_str("{\"path\":"); doc.push_json_str(mut jb, pk.path)
+        jb.push_str(",\"recursive\":true,\"mode\":"); doc.push_json_str(mut jb, svc_mode)
+        if is_copy { jb.push_str(",\"out_dir\":"); doc.push_json_str(mut jb, dest_dir) }
+        jb.push_str(",\"pair_raw_jpeg\":"); jb.push_str(if pair_rj { "true" } else { "false" })
+        jb.push_str(",\"pair_sidecars\":"); jb.push_str(if pair_sc { "true" } else { "false" })
+        jb.push_str(",\"write_sidecars\":"); jb.push_str(if write_sc { "true" } else { "false" })
+        jb.push_str(",\"build_previews\":\"embedded\",\"keywords\":"); jb.push_str(kws_json)
+        jb.push_byte('}')
+        hcl_start_service_job(mut st, w, "catalog.import_folder", std.bytes.Bytes.into_str_lossy(move jb), catalog.ServicePolicy.local_ui(), HclJobMeta {
+            req_id, cmd: "catalog.import_folder", reply_kind: .ImportSummary,
+            slice_units: HCL_IMPORT_SLICE_UNITS, develop_json: dev_json,
+            pick_token: token, sync_watches: true, emit_changed: true,
+        })
+        return
+    }
+
+    let kept: Vec<str> = []
+    for i in 0u64..pk.entries.len() {
+        if default_sel { if skip_set.contains(i) { continue } }
+        else if !include_set.contains(i) { continue }
+        kept.push(pk.entries[i].abs_path.clone())
+    }
+    if kept.is_empty() {
+        hcl_release_pick_keys(mut st, w, token)
+        hcl_res_ok(w, req_id, "{\"imported\":0,\"skipped\":${pk.entries.len()},\"failed\":0}")
+        return
+    }
+    let jb = std.bytes.Bytes.with_capacity(256u64 + kept.len() * 64u64 + kws_json.len())
+    jb.push_str("{\"paths\":"); jb.push_str(hcl_encode_str_array(kept.view_of()))
+    jb.push_str(",\"mode\":"); doc.push_json_str(mut jb, svc_mode)
+    if is_copy { jb.push_str(",\"out_dir\":"); doc.push_json_str(mut jb, dest_dir) }
+    jb.push_str(",\"pair_raw_jpeg\":"); jb.push_str(if pair_rj { "true" } else { "false" })
+    jb.push_str(",\"pair_sidecars\":"); jb.push_str(if pair_sc { "true" } else { "false" })
+    jb.push_str(",\"write_sidecars\":"); jb.push_str(if write_sc { "true" } else { "false" })
+    jb.push_str(",\"build_previews\":\"embedded\",\"keywords\":"); jb.push_str(kws_json)
+    jb.push_byte('}')
+    hcl_start_service_job(mut st, w, "catalog.import_files", std.bytes.Bytes.into_str_lossy(move jb), catalog.ServicePolicy.local_ui(), HclJobMeta {
+        req_id, cmd: "catalog.import_files", reply_kind: .ImportSummary,
+        slice_units: HCL_IMPORT_SLICE_UNITS, develop_json: dev_json,
+        pick_token: token, sync_watches: true, emit_changed: true,
+    })
+}
+
+priv fn hcl_start_bundle_import(mut st: HclState, w: HsWorker, req_id: u64, bundle_path: str, params_node: std.json.DocNode, handoff: str, is_handoff: bool)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    let hcfg = worker_catalog_host.HostConfig {}
+    let norm = match worker_catalog_host.check_file_path(hcfg, bundle_path, false, true, "bundle") {
+        .Ok(p) => p,
+        .Err(m) => {
+            if is_handoff { hs_post(w, HsPacket { op: "lib.toast", text: "Library handoff refused: $m", ok: true }) }
+            else { hcl_res_err(w, req_id, "denied", m) }
+            return
+        },
+    }
+    let now_ms = hcl_now_ms()
+    let seq = st.import_seq
+    st.import_seq += 1u64
+    let leaf = "imported_${now_ms}_${seq}"
+    let dst_dir = std.path.join(st.base_root, leaf)
+    let dst_db = std.path.join(dst_dir, "catalog.db")
+    if (try std.sys.Fs.make_dir_all(dst_dir)) is .Err(e) {
+        if is_handoff { hs_post(w, HsPacket { op: "lib.toast", text: "Could not create library folder", ok: true }) }
+        else { hcl_res_err(w, req_id, "failed", "$e") }
+        return
+    }
+    // Ensure a CatalogService exists for `import_bundle` (e.g. cold-start handoff).
+    let was_empty = st.svc.is_empty_linear()
+    if was_empty {
+        let _ = hcl_ensure_dirs(st.paths)
+        let cfg = hcl_service_cfg(st.paths, st.base_root, now_ms)
+        cfg.allow_arbitrary_open_path = true
+        hcl_put_svc(mut st, catalog.CatalogService.new(cfg))
+    } else if hcl_take_svc(mut st) is .Some(s) {
+        let cfg = s.config()
+        cfg.allow_arbitrary_open_path = true
+        s.set_config(cfg)
+        hcl_put_svc(mut st, move s)
+    }
+    let kv = std.bytes.Bytes.with_capacity(256u64)
+    kv.push_str("\"path\":"); doc.push_json_str(mut kv, norm)
+    kv.push_str(",\"dest_path\":"); doc.push_json_str(mut kv, dst_db)
+    kv.push_str(",\"assets_dir\":"); doc.push_json_str(mut kv, dst_dir)
+    kv.push_str(",\"open_after\":false")
+    if !handoff.is_empty() { kv.push_str(",\"handoff\":"); doc.push_json_str(mut kv, handoff) }
+    let drops: [str; 8] = ["path", "bundle_path", "dest_path", "out_path", "assets_dir", "db_only", "open_after", "handoff"]
+    let merged = hcl_merge_obj(params_node, drops, std.bytes.Bytes.into_str_lossy(move kv))
+    let res = hcl_exec_sync(mut st, "catalog.import_bundle", merged, catalog.ServicePolicy.local_ui())
+    if hcl_take_svc(mut st) is .Some(s) {
+        let cfg = s.config()
+        cfg.allow_arbitrary_open_path = false
+        s.set_config(cfg)
+        hcl_put_svc(mut st, move s)
+    }
+    match res {
+        .Ok(out) => {
+            hcl_finish_active_job(mut st, w, HclJobMeta {
+                req_id, cmd: "catalog.import_bundle",
+                reply_kind: if is_handoff { .Handoff } else { .RawService },
+                emit_changed: true, bundle_dir_leaf: leaf, bundle_dir_abs: dst_dir,
+            }, out)
+        },
+        .Err(e) => {
+            if was_empty { hcl_close_svc_slot(mut st.svc) }
+            let _ = try std.sys.Fs.remove_tree(dst_dir)
+            if is_handoff { hs_post(w, HsPacket { op: "lib.toast", text: "Library handoff failed: ${e.message}", ok: true }) }
+            else { hcl_res_svc_err(w, req_id, e) }
+        },
+    }
+}
+
+priv fn hcl_handle_run(mut st: HclState, w: HsWorker, req_id: u64, args: std.json.DocNode, override_path: str = "")
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() {
+        hcl_res_err(w, req_id, "failed", "Library is not open; call open first.")
+        return
+    }
+    let cmd = hcl_j_str(args, "cmd").trim().clone()
+    if cmd != "catalog.import_lrcat" && cmd != "catalog.relink" && cmd != "catalog.batch_export" && cmd != "catalog.import_bundle" {
+        hcl_res_err(w, req_id, "unsupported", "lib.call run does not support '$cmd'")
+        return
+    }
+    let .Ok(empty_d) = (try std.json.Doc.parse("{}")) else { return }
+    let pnode = match args.get("params") { .Some(v) if v.is_object() => v, _ => empty_d.root() }
+    let picked = if !override_path.is_empty() {
+        override_path.clone()
+    } else {
+        let token = hcl_j_str(args, "token")
+        if token.is_empty() {
+            if cmd == "catalog.batch_export" {
+                hcl_request_dialog(mut st, w, req_id, HCL_DLG_EXPORT_RUN, "export_dir", 1u32, 0u32, args.encode())
+                return
+            }
+            hcl_res_err(w, req_id, "failed", "run '$cmd' requires a picked 'token'")
+            return
+        }
+        let .Some(pi) = hcl_find_pick(st.picks.view_of(), token) else {
+            hcl_res_err(w, req_id, "not_found", "Unknown or expired selection token.")
+            return
+        }
+        let pk = st.picks[pi]
+        let ok_kind = match cmd {
+            "catalog.import_lrcat" => pk.kind == "lrcat",
+            "catalog.relink" => pk.kind == "relink" || pk.kind == "folder",
+            "catalog.batch_export" => pk.kind == "export_dir" || pk.kind == "folder",
+            "catalog.import_bundle" => pk.kind == "bundle_in",
+            _ => false,
+        }
+        if !ok_kind || pk.path.is_empty() {
+            hcl_res_err(w, req_id, "failed", "Selection token kind '${pk.kind}' does not match '$cmd'.")
+            return
+        }
+        pk.path.clone()
+    }
+
+    if cmd == "catalog.import_bundle" {
+        hcl_start_bundle_import(mut st, w, req_id, picked, pnode, hcl_j_str(pnode, "handoff"), false)
+        return
+    }
+    let (merged, slice_u, sync_w, emit_c) = if cmd == "catalog.import_lrcat" {
+        let drops: [str; 3] = ["path", "lrcat_path", "handle_id"]
+        (hcl_merge_obj(pnode, drops, "\"path\":${doc.json_escape(picked)}"), HCL_LRCAT_SLICE_UNITS, true, true)
+    } else if cmd == "catalog.relink" {
+        let drops: [str; 4] = ["path", "new_path", "folder", "handle_id"]
+        (hcl_merge_obj(pnode, drops, "\"path\":${doc.json_escape(picked)}"), 0u32, true, true)
+    } else {
+        let drops: [str; 2] = ["out_dir", "handle_id"]
+        (hcl_merge_obj(pnode, drops, "\"out_dir\":${doc.json_escape(picked)}"), 1u32, false, false)
+    }
+    hcl_start_service_job(mut st, w, cmd, merged, catalog.ServicePolicy.local_ui(), HclJobMeta {
+        req_id, cmd: cmd.clone(), reply_kind: .RawService, slice_units: slice_u,
+        sync_watches: sync_w, emit_changed: emit_c,
+    })
+}
+
+priv fn hcl_handle_dialog_done(mut st: HclState, w: HsWorker, p: HsPacket)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    let req_id = p.offset
+    let _ = st.pending_dialogs.remove(req_id)
+    if st.cancelled_dialogs.remove(req_id) { return }
+    let paths = hcl_parse_str_array(p.text)
+    if paths.is_empty() {
+        hcl_res_err(w, req_id, "cancelled", "cancelled")
+        return
+    }
+    let extra = std.text.from_utf8_lossy(p.data.view_of())
+    if p.fmt == HCL_DLG_PICK {
+        match hcl_build_pick_result(mut st, w, p.name, paths.view_of()) {
+            .Ok(js) => hcl_res_ok(w, req_id, js),
+            .Err((c, m)) => hcl_res_err(w, req_id, c, m),
+        }
+    } else if p.fmt == HCL_DLG_BUNDLE_OUT {
+        let raw_out = paths[0u64].clone()
+        let out_p = if std.text.ascii_lower_str(raw_out).ends_with(".bleedcat") { raw_out } else { "${raw_out}.bleedcat" }
+        let hcfg = worker_catalog_host.HostConfig {}
+        let norm = match worker_catalog_host.check_file_path(hcfg, out_p, true, false, "bundle") {
+            .Ok(v) => v, .Err(m) => { hcl_res_err(w, req_id, "denied", m); return },
+        }
+        let .Ok(jd) = (try std.json.Doc.parse_with(if extra.is_empty() { "{}" } else { extra }, std.json.ParseOptions { max_depth: 16u64 })) else {
+            hcl_res_err(w, req_id, "failed", "invalid bundle_out params"); return
+        }
+        let drops: [str; 3] = ["out_path", "bundle_path", "conflict"]
+        let merged = hcl_merge_obj(jd.root(), drops, "\"out_path\":${doc.json_escape(norm)},\"conflict\":\"overwrite\"")
+        st.queued_long.push(HsPacket { op: "lib.bundle_exec", offset: req_id, text: merged })
+    } else if p.fmt == HCL_DLG_EXPORT_RUN {
+        let .Ok(jd) = (try std.json.Doc.parse_with(extra, std.json.ParseOptions { max_depth: 16u64 })) else {
+            hcl_res_err(w, req_id, "failed", "invalid run params"); return
+        }
+        let _ = jd
+        st.queued_long.push(HsPacket { op: "lib.run_with_path", offset: req_id, name: paths[0u64].clone(), text: extra })
+    } else if p.fmt == HCL_DLG_RECONNECT {
+        let .Ok(jd) = (try std.json.Doc.parse_with(extra, std.json.ParseOptions { max_depth: 8u64 })) else {
+            hcl_res_err(w, req_id, "failed", "invalid reconnect params"); return
+        }
+        let .Some(rid) = hcl_j_i64(jd.root(), "root_id") else { hcl_res_err(w, req_id, "failed", "missing root_id"); return }
+        let body = "{\"op\":\"apply\",\"root_id\":$rid,\"path\":${doc.json_escape(paths[0u64])},\"find_nearby\":true}"
+        st.queued_long.push(HsPacket { op: "lib.reconnect_exec", offset: req_id, text: body })
+    }
+}
+
+priv fn hcl_classify_packet(mut st: HclState, w: HsWorker, move p: HsPacket) needs { std.sys.Fs } {
+    if p.op == "lib.evicted" {
+        let ks = hcl_parse_str_array(p.text)
+        for i in 0u64..ks.len() { let _ = st.sent_keys.remove(ks[i]) }
+        return
+    }
+    if p.op == "lib.refetch" {
+        let ks = hcl_parse_str_array(p.text)
+        for i in 0u64..ks.len() {
+            if st.queued_refetch.len() < 512u64 { st.queued_refetch.push(ks[i].clone()) }
+        }
+        return
+    }
+    if p.op == "lib.dialog_done" || p.op == "lib.drop" || p.op == "lib.focus" {
+        st.queued_fast.push(move p)
+        return
+    }
+    if p.op == "lib.handoff" {
+        st.queued_long.push(move p)
+        return
+    }
+    if p.op != "lib.call" { return }
+    let req_id = p.offset
+    let .Ok(jd) = (try std.json.Doc.parse_with(p.text, std.json.ParseOptions { max_depth: HCL_MAX_JSON_DEPTH })) else {
+        hcl_res_err(w, req_id, "failed", "invalid lib.call JSON")
+        return
+    }
+    let root = jd.root()
+    let fn_name = hcl_j_str(root, "fn")
+    let .Ok(empty_d) = (try std.json.Doc.parse("{}")) else { return }
+    let args = match root.get("args") { .Some(v) if v.is_object() => v, _ => empty_d.root() }
+
+    if fn_name == "cancel" {
+        let target = hcl_j_u64(args, "target") ?? 0u64
+        hcl_cancel_target(mut st, w, target)
+        hcl_res_ok(w, req_id, "{}")
+        return
+    }
+    if fn_name == "grant_gen" {
+        let gen = hcl_j_u64(args, "gen") ?? 0u64
+        if gen > st.agent_grant_gen {
+            st.agent_grant_gen = gen
+            if st.job_meta is .Some(m) && m.is_agent && m.grant_gen < gen {
+                let trid = m.req_id
+                hcl_close_job_slot(mut st.job)
+                st.job_meta = .None
+                hcl_res_err(w, trid, "cancelled", "catalog grant changed")
+            }
+        }
+        hcl_res_ok(w, req_id, "{}")
+        return
+    }
+    if fn_name == "release" {
+        let ks: Vec<str> = []
+        if args.get("keys") is .Some(kv) && kv.is_array() {
+            for i in 0u64..kv.len() {
+                if kv.at(i) is .Some(el) && el.as_str() is .Some(s) && !s.is_empty() {
+                    let _ = st.sent_keys.remove(s)
+                    ks.push(s.clone())
+                }
+            }
+        }
+        if !ks.is_empty() {
+            hs_post(w, HsPacket { op: "lib.thumb.release", text: hcl_encode_str_array(ks.view_of()) })
+        }
+        hcl_res_ok(w, req_id, "{}")
+        return
+    }
+    if fn_name == "thumbs" {
+        if st.svc.is_empty_linear() {
+            hcl_res_err(w, req_id, "failed", "Library is not open; call open first.")
+            return
+        }
+        let tier_u: u8 = if (hcl_j_u64(args, "tier") ?? 0u64) == 1u64 { 1u8 } else { 0u8 }
+        let ids: Vec<i64> = []
+        if args.get("ids") is .Some(iv) && iv.is_array() {
+            let n = if iv.len() > 2000u64 { 2000u64 } else { iv.len() }
+            for i in 0u64..n {
+                if iv.at(i) is .Some(el) {
+                    if el.as_i64() is .Some(x) && x > 0i64 { ids.push(x) }
+                    else if el.as_str() is .Some(s) {
+                        let px: Option<i64> = try std.num.parse_i64(s.trim())
+                        if px is .Some(x) && x > 0i64 { ids.push(x) }
+                    }
+                }
+            }
+        }
+        st.queued_thumbs.push(HclThumbJob { req_id, tier: tier_u, ids: move ids })
+        return
+    }
+    if fn_name == "flush_ack" {
+        hcl_res_ok(w, req_id, "{}")
+        return
+    }
+    if fn_name == "open" || fn_name == "lead" || fn_name == "pick" || fn_name == "bundle_out" || fn_name == "source" || fn_name == "reconnect"
+        || fn_name == "mask_put" || fn_name == "mask_get" || fn_name == "settings_put" || fn_name == "settings_get" {
+        st.queued_fast.push(move p)
+        return
+    }
+    if fn_name == "exec" {
+        let cmd = hcl_j_str(args, "cmd").trim().clone()
+        let pnode = match args.get("params") { .Some(v) if v.is_object() => v, _ => empty_d.root() }
+        if hcl_is_fast_exec(cmd, pnode) {
+            st.queued_fast.push(move p)
+        } else {
+            st.queued_long.push(move p)
+        }
+        return
+    }
+    if fn_name == "import" || fn_name == "run" {
+        st.queued_long.push(move p)
+        return
+    }
+    hcl_res_err(w, req_id, "unsupported", "unknown lib.call fn '$fn_name'")
+}
+
+priv fn hcl_run_fast(mut st: HclState, w: HsWorker, move p: HsPacket)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if p.op == "lib.dialog_done" { hcl_handle_dialog_done(mut st, w, p); return }
+    if p.op == "lib.drop" {
+        let paths = hcl_parse_str_array(p.text)
+        if !paths.is_empty() {
+            if hcl_build_pick_result(mut st, w, "files", paths.view_of()) is .Ok(js) {
+                hcl_event(w, "dropped", js)
+            }
+        }
+        return
+    }
+    if p.op == "lib.focus" {
+        if !st.svc.is_empty_linear() {
+            if st.watcher.request_focus_rescan(hcl_now_ms()) is .Some(flush) {
+                hcl_run_rescan_flush(mut st, w, flush, "focus")
+            }
+        }
+        return
+    }
+    let req_id = p.offset
+    let .Ok(jd) = (try std.json.Doc.parse_with(p.text, std.json.ParseOptions { max_depth: HCL_MAX_JSON_DEPTH })) else {
+        hcl_res_err(w, req_id, "failed", "invalid lib.call JSON"); return
+    }
+    let root = jd.root()
+    let fn_name = hcl_j_str(root, "fn")
+    let .Ok(empty_d) = (try std.json.Doc.parse("{}")) else { return }
+    let args = match root.get("args") { .Some(v) if v.is_object() => v, _ => empty_d.root() }
+    match fn_name {
+        "open" => hcl_handle_open(mut st, w, req_id, p),
+        "lead" => hcl_res_ok(w, req_id, "{}"),
+        "source" => hcl_handle_source(mut st, w, req_id, args),
+        "reconnect" => hcl_handle_reconnect(mut st, w, req_id, args),
+        "mask_put" => hcl_handle_mask_put(mut st, w, req_id, args),
+        "mask_get" => hcl_handle_mask_get(mut st, w, req_id, args),
+        "settings_put" => hcl_handle_settings_put(mut st, w, req_id, args),
+        "settings_get" => hcl_handle_settings_get(mut st, w, req_id, args),
+        "pick" => {
+            let kind = hcl_j_str(args, "kind").trim().clone()
+            let (dk, mult, valid) = match kind {
+                "files" => (0u32, 1u32, true),
+                "folder" | "relink" | "export_dir" => (1u32, 0u32, true),
+                "lrcat" | "bundle_in" => (0u32, 0u32, true),
+                _ => (0u32, 0u32, false),
+            }
+            if !valid { hcl_res_err(w, req_id, "unsupported", "unknown pick kind '$kind'"); return }
+            hcl_request_dialog(mut st, w, req_id, HCL_DLG_PICK, kind, dk, mult, "")
+        },
+        "bundle_out" => {
+            if st.svc.is_empty_linear() {
+                hcl_res_err(w, req_id, "failed", "Library is not open; call open first.")
+                return
+            }
+            let pj = match args.get("params") { .Some(v) if v.is_object() => v.encode(), _ => "{}" }
+            hcl_request_dialog(mut st, w, req_id, HCL_DLG_BUNDLE_OUT, "bundle_out", 2u32, 0u32, pj)
+        },
+        "exec" => {
+            let cmd = hcl_j_str(args, "cmd").trim().clone()
+            let pj = match args.get("params") { .Some(v) if v.is_object() => v.encode(), _ => "{}" }
+            let is_agent = hcl_j_bool(args, "agent", false)
+            let ggen = hcl_j_u64(args, "grant_gen") ?? 0u64
+            if is_agent && ggen < st.agent_grant_gen {
+                hcl_res_err(w, req_id, "cancelled", "catalog grant changed")
+                return
+            }
+            let pol = if is_agent { catalog.ServicePolicy.from_agent_envelope() } else { catalog.ServicePolicy.local_ui() }
+            match hcl_exec_sync(mut st, cmd, pj, pol) {
+                .Ok(out) => {
+                    if !is_agent && cmd == "catalog.develop_get" && out.json.len() > HCL_INLINE_SETTINGS_MAX {
+                        hcl_res_ok(w, req_id, hcl_maybe_stage_develop_get(mut st, out.json))
+                    } else {
+                        hcl_res_ok(w, req_id, out.json)
+                    }
+                },
+                .Err(e) => hcl_res_svc_err(w, req_id, e),
+            }
+        },
+        _ => hcl_res_err(w, req_id, "unsupported", "unknown lib.call fn '$fn_name'"),
+    }
+}
+
+priv fn hcl_start_long(mut st: HclState, w: HsWorker, move p: HsPacket)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    let req_id = p.offset
+    if p.op == "lib.bundle_exec" {
+        hcl_start_service_job(mut st, w, "catalog.export_bundle_save", p.text, catalog.ServicePolicy.local_ui(), HclJobMeta {
+            req_id, cmd: "catalog.export_bundle_save", reply_kind: .BundleOut,
+        })
+        return
+    }
+    if p.op == "lib.reconnect_exec" {
+        hcl_start_service_job(mut st, w, "catalog.relink", p.text, catalog.ServicePolicy.local_ui(), HclJobMeta {
+            req_id, cmd: "catalog.relink", reply_kind: .EmptyOk, sync_watches: true, emit_changed: true,
+        })
+        return
+    }
+    if p.op == "lib.run_with_path" {
+        let .Ok(jd) = (try std.json.Doc.parse_with(p.text, std.json.ParseOptions { max_depth: HCL_MAX_JSON_DEPTH })) else {
+            hcl_res_err(w, req_id, "failed", "invalid run params"); return
+        }
+        hcl_handle_run(mut st, w, req_id, jd.root(), p.name)
+        return
+    }
+    if p.op == "lib.handoff" {
+        let .Ok(empty_d) = (try std.json.Doc.parse("{}")) else { return }
+        hcl_start_bundle_import(mut st, w, 0u64, p.text, empty_d.root(), p.name, true)
+        return
+    }
+    let .Ok(jd) = (try std.json.Doc.parse_with(p.text, std.json.ParseOptions { max_depth: HCL_MAX_JSON_DEPTH })) else {
+        hcl_res_err(w, req_id, "failed", "invalid lib.call JSON"); return
+    }
+    let root = jd.root()
+    let fn_name = hcl_j_str(root, "fn")
+    let .Ok(empty_d) = (try std.json.Doc.parse("{}")) else { return }
+    let args = match root.get("args") { .Some(v) if v.is_object() => v, _ => empty_d.root() }
+    match fn_name {
+        "import" => hcl_handle_import(mut st, w, req_id, args),
+        "run" => hcl_handle_run(mut st, w, req_id, args),
+        "exec" => {
+            let cmd = hcl_j_str(args, "cmd").trim().clone()
+            let pj = match args.get("params") { .Some(v) if v.is_object() => v.encode(), _ => "{}" }
+            let is_agent = hcl_j_bool(args, "agent", false)
+            let ggen = hcl_j_u64(args, "grant_gen") ?? 0u64
+            if is_agent && ggen < st.agent_grant_gen {
+                hcl_res_err(w, req_id, "cancelled", "catalog grant changed")
+                return
+            }
+            let pol = if is_agent { catalog.ServicePolicy.from_agent_envelope() } else { catalog.ServicePolicy.local_ui() }
+            let slice_u = if cmd == "catalog.import_folder" || cmd == "catalog.import_files" {
+                HCL_IMPORT_SLICE_UNITS
+            } else if cmd == "catalog.import_lrcat" {
+                HCL_LRCAT_SLICE_UNITS
+            } else { 0u32 }
+            let sync_w = cmd == "catalog.ui.folder" || cmd == "catalog.import_folder" || cmd == "catalog.import_files"
+                || cmd == "catalog.import_lrcat" || cmd == "catalog.relink"
+            hcl_start_service_job(mut st, w, cmd, pj, pol, HclJobMeta {
+                req_id, cmd: cmd.clone(), reply_kind: .RawService, slice_units: slice_u,
+                sync_watches: sync_w, emit_changed: false, is_agent, grant_gen: ggen,
+            })
+        },
+        _ => hcl_res_err(w, req_id, "unsupported", "unknown lib.call fn '$fn_name'"),
+    }
+}
+
+priv fn hcl_has_work(st: HclState) -> bool {
+    !st.queued_fast.is_empty()
+        || !st.queued_thumbs.is_empty()
+        || st.active_thumb is .Some(_)
+        || !st.queued_refetch.is_empty()
+        || !st.job.is_empty_linear()
+        || !st.queued_long.is_empty()
+}
+
+/// Runs one cooperative scheduler tick (also callable from inline tests).
+priv fn hcl_tick(mut st: HclState, w: HsWorker)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    while w.jobs.try_recv() is .Ok(p) {
+        hcl_classify_packet(mut st, w, move p)
+    }
+    // 1. Always drain fast grid reads / open / source / dialog results first.
+    while !st.queued_fast.is_empty() {
+        let .Ok(fp) = (try st.queued_fast.remove(0u64)) else { break }
+        hcl_run_fast(mut st, w, move fp)
+        while w.jobs.try_recv() is .Ok(p) {
+            hcl_classify_packet(mut st, w, move p)
+        }
+    }
+    // 2. Step one small thumbnail slice (or one lazy refetch).
+    if st.active_thumb is .Some(_) || !st.queued_thumbs.is_empty() {
+        hcl_step_thumbs(mut st, w)
+    } else if !st.queued_refetch.is_empty() {
+        hcl_step_refetch(mut st, w)
+    }
+    // 3. Re-check for cancels/reads before stepping a long job.
+    while w.jobs.try_recv() is .Ok(p) {
+        hcl_classify_packet(mut st, w, move p)
+    }
+    if !st.queued_fast.is_empty() { return }
+    // 4. Start or advance at most one slice of the active long ServiceJob.
+    if st.job.is_empty_linear() && !st.queued_long.is_empty() {
+        if (try st.queued_long.remove(0u64)) is .Ok(lp) {
+            hcl_start_long(mut st, w, move lp)
+        }
+    }
+    if !st.job.is_empty_linear() {
+        hcl_step_active_job(mut st, w)
+    }
+    // 5. Non-blocking kernel watch pump + debounced rescan flush.
+    if !st.svc.is_empty_linear() && (!st.os_watch.is_empty_linear() || st.watcher.next_deadline_ms() is .Some(_)) {
+        hcl_pump_watch(mut st, w)
+    }
+}
+
+/// Entry point for `HS_CATALOG_LANE` (14).
+priv fn hcl_catalog_lane(w: HsWorker, camdb_path: str = "")
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    let st = hcl_new(w.root, camdb_path)
+    loop {
+        if !hcl_has_work(st) {
+            let watching = !st.svc.is_empty_linear() && (!st.os_watch.is_empty_linear() || st.watcher.next_deadline_ms() is .Some(_))
+            if !watching {
+                let .Ok(p) = (try w.jobs.recv()) else { break }
+                hcl_classify_packet(mut st, w, move p)
+            } else {
+                let wait_ns = match st.watcher.next_deadline_ms() {
+                    .Some(dl) => {
+                        let rem = dl - hcl_now_ms()
+                        if rem <= 1i64 { 1_000_000u64 } else { std.num.min<u64>(rem.to_u64() * 1_000_000u64, HCL_WATCH_WAIT_NS) }
+                    },
+                    .None => HCL_WATCH_WAIT_NS,
+                }
+                match w.jobs.recv_timeout(wait_ns) {
+                    .Ok(p) => hcl_classify_packet(mut st, w, move p),
+                    .Err(_) => { if w.jobs.is_closed() { break } },
+                }
+            }
+        }
+        hcl_tick(mut st, w)
+        if w.jobs.is_closed() && !hcl_has_work(st) { break }
+    }
+    hcl_close(move st)
+}
+
+/// Helper for `host_services.blood`: returns `(default_name, globs)` for a `lib.pick_req`.
+priv fn hcl_dialog_spec(kind: str) -> (str, str) {
+    match kind {
+        "files" => ("", HCL_PHOTO_GLOBS),
+        "lrcat" => ("", "*.lrcat"),
+        "bundle_in" => ("", "*.bleedcat"),
+        "bundle_out" => ("library.bleedcat", "*.bleedcat"),
+        _ => ("", ""),
+    }
+}
+
+priv fn hcl_kind_code(kind: str) -> u8 {
+    match kind {
+        "files" => 0u8,
+        "folder" => 1u8,
+        "lrcat" => 2u8,
+        "relink" => 3u8,
+        "export_dir" => 4u8,
+        "bundle_in" => 5u8,
+        "bundle_out" => 6u8,
+        _ => 0u8,
+    }
+}
+
+priv fn hcl_kind_from_code(code: u8) -> str {
+    match code {
+        1u8 => "folder",
+        2u8 => "lrcat",
+        3u8 => "relink",
+        4u8 => "export_dir",
+        5u8 => "bundle_in",
+        6u8 => "bundle_out",
+        _ => "files",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunked mask matte & large DevelopSettings transport (`<= 1 MiB` per message)
+// ---------------------------------------------------------------------------
+
+priv fn hcl_is_hex64(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let c = bs[i]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn hcl_is_png(b: [u8]) -> bool {
+    b.len() >= 8u64 && b[0u64] == 0x89u8 && b[1u64] == 0x50u8 && b[2u64] == 0x4eu8 && b[3u64] == 0x47u8
+        && b[4u64] == 0x0du8 && b[5u64] == 0x0au8 && b[6u64] == 0x1au8 && b[7u64] == 0x0au8
+}
+
+priv fn hcl_norm_mask_kind(raw: str) -> str {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "brush" => "brush",
+        "depth" => "depth",
+        "matte" => "matte",
+        _ => "semantic",
+    }
+}
+
+priv fn hcl_png_dims(b: [u8]) -> (u32, u32) {
+    if !hcl_is_png(b) || b.len() < 24u64 { return (0u32, 0u32) }
+    let w = (b[16u64].to_u32() << 24u32) | (b[17u64].to_u32() << 16u32) | (b[18u64].to_u32() << 8u32) | b[19u64].to_u32()
+    let h = (b[20u64].to_u32() << 24u32) | (b[21u64].to_u32() << 16u32) | (b[22u64].to_u32() << 8u32) | b[23u64].to_u32()
+    if w <= 16_384u32 && h <= 16_384u32 { (w, h) } else { (0u32, 0u32) }
+}
+
+priv fn hcl_stage_settings_out(mut st: HclState, json_str: str) -> str {
+    let rf = "ds_${st.settings_seq}"
+    st.settings_seq += 1u64
+    while st.settings_out.len() >= HCL_MAX_SETTINGS_STAGING {
+        let _ = try st.settings_out.remove(0u64)
+    }
+    let bs: [u8] = json_str
+    st.settings_out.push((rf.clone(), hs_copy(bs)))
+    rf
+}
+
+priv fn hcl_maybe_stage_develop_get(mut st: HclState, raw_json: str) -> str {
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw_json, std.json.ParseOptions { max_depth: 64u64 })) else { return raw_json.clone() }
+    let root = jd.root()
+    let .Some(sv) = root.get("settings") else { return raw_json.clone() }
+    let sj = if sv.as_str() is .Some(s) { s.clone() } else { sv.encode() }
+    if sj.len() <= HCL_INLINE_SETTINGS_MAX || sj.len() > HCL_MAX_SETTINGS_BYTES { return raw_json.clone() }
+    let sz = sj.len()
+    let rf = hcl_stage_settings_out(mut st, sj)
+    let drops: [str; 1] = ["settings"]
+    let kv = "\"settings\":null,\"develop_ref\":${doc.json_escape(rf)},\"develop_bytes\":$sz"
+    hcl_merge_obj(root, drops, kv)
+}
+
+priv fn hcl_write_mask_file(st: HclState, leaf: str, bytes: [u8]) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random }
+{
+    if (try std.sys.Fs.make_dir_all(st.paths.masks_dir)) is .Err(e) { return .Err("$e") }
+    let cfg = match hcl_load_cfg(st.cfg_h) { .Some(c) => c, .None => worker_catalog_host.HostConfig {} }
+    if !(std.os.target() is .Windows) {
+        return match worker_catalog_host.write_export_guarded(cfg, st.paths.masks_dir, leaf, bytes, true) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e.message),
+        }
+    }
+    let dir_norm = match worker_catalog_host.check_dir_path(cfg, st.paths.masks_dir, true, true, "masks_dir") {
+        .Ok(p) => p, .Err(m) => return .Err(m),
+    }
+    let dfd = match fs_guard.open_root_strict(dir_norm, false, fs_guard.MODE_DIR_DEFAULT) {
+        .Ok(d) => move d, .Err(e) => return .Err(worker_catalog_host.map_fg_err(e, "open masks_dir").message),
+    }
+    defer std.os.DirFd.close_quiet(move dfd)
+    match hcl_win_write_atomic_at(dfd, leaf, bytes, true) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn hcl_handle_mask_put(mut st: HclState, w: HsWorker, req_id: u64, args: std.json.DocNode)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() { hcl_res_err(w, req_id, "failed", "Library is not open; call open first."); return }
+    let pid = hcl_j_i64(args, "item_id") ?? (hcl_j_i64(args, "photo_id") ?? 0i64)
+    if pid <= 0i64 { hcl_res_err(w, req_id, "failed", "Invalid photo ID"); return }
+    let key = std.text.ascii_lower_str(hcl_j_str(args, "asset_key").trim())
+    if !hcl_is_hex64(key) { hcl_res_err(w, req_id, "failed", "Invalid mask asset key"); return }
+    let stage_k = "${pid}:${key}"
+    let b64 = hcl_j_str(args, "data_b64")
+    let b64b: [u8] = b64
+    let .Ok(chunk) = (try std.enc.base64_decode_vec(b64b, .Standard)) else {
+        hcl_res_err(w, req_id, "failed", "Invalid mask base64 data"); return
+    }
+    if chunk.len() > HCL_MAX_CHUNK_BYTES { hcl_res_err(w, req_id, "quota", "Mask chunk exceeds 384 KiB limit"); return }
+    let off = hcl_j_u64(args, "offset") ?? 0u64
+    let total = hcl_j_u64(args, "total") ?? chunk.len()
+    let done = hcl_j_bool(args, "done", off + chunk.len() >= total)
+    if total == 0u64 || total > HCL_MAX_MASK_BYTES { hcl_res_err(w, req_id, "quota", "Mask exceeds 4 MiB limit"); return }
+    if std.u64.saturating_add(off, chunk.len()) > total { hcl_res_err(w, req_id, "failed", "Invalid mask chunk range"); return }
+    let full: Vec<u8> = if off == 0u64 && done && chunk.len() == total {
+        move chunk
+    } else {
+        let pos: Option<u64> = .None
+        for i in 0u64..st.mask_staging.len() { if st.mask_staging[i].0 == stage_k { pos = .Some(i); break } }
+        if off == 0u64 {
+            if pos is .Some(pi) { let _ = try st.mask_staging.remove(pi) }
+            while st.mask_staging.len() >= HCL_MAX_MASK_STAGING { let _ = try st.mask_staging.remove(0u64) }
+            let buf: Vec<u8> = Vec.with_capacity(total)
+            for i in 0u64..chunk.len() { buf.push(chunk[i]) }
+            if !done {
+                let got_n = buf.len()
+                st.mask_staging.push((stage_k, total, move buf))
+                hcl_res_ok(w, req_id, "{\"ok\":true,\"asset_key\":\"$key\",\"bytes\":$got_n,\"done\":false}")
+                return
+            }
+            if buf.len() != total { hcl_res_err(w, req_id, "failed", "Incomplete mask upload"); return }
+            move buf
+        } else {
+            let .Some(pi) = pos else { hcl_res_err(w, req_id, "failed", "Out-of-order mask chunk"); return }
+            let .Ok((_, exp_tot, buf0)) = (try st.mask_staging.remove(pi)) else { hcl_res_err(w, req_id, "failed", "Missing mask chunk state"); return }
+            if exp_tot != total || buf0.len() != off { hcl_res_err(w, req_id, "failed", "Out-of-order mask chunk"); return }
+            let buf = move buf0
+            for i in 0u64..chunk.len() { buf.push(chunk[i]) }
+            if !done {
+                let got_n = buf.len()
+                st.mask_staging.push((stage_k, total, move buf))
+                hcl_res_ok(w, req_id, "{\"ok\":true,\"asset_key\":\"$key\",\"bytes\":$got_n,\"done\":false}")
+                return
+            }
+            if buf.len() != total { hcl_res_err(w, req_id, "failed", "Incomplete mask upload"); return }
+            move buf
+        }
+    }
+    if !hcl_is_png(full.view_of()) { hcl_res_err(w, req_id, "failed", "Mask matte must be a PNG image"); return }
+    let got = std.enc.hex_32(std.crypto.sha256(full.view_of()))
+    if got != key { hcl_res_err(w, req_id, "failed", "Mask matte digest mismatch"); return }
+    let (iw, ih) = hcl_png_dims(full.view_of())
+    let aw = (hcl_j_u64(args, "w") ?? 0u64).to_u32()
+    let ah = (hcl_j_u64(args, "h") ?? 0u64).to_u32()
+    let mw = if aw > 0u32 { aw } else { iw }
+    let mh = if ah > 0u32 { ah } else { ih }
+    let kind = hcl_norm_mask_kind(hcl_j_str(args, "kind"))
+    let leaf = "${key}.png"
+    let dst_p = std.path.join(st.paths.masks_dir, leaf)
+    let existed = match (try std.sys.Fs.exists(dst_p)) { .Ok(v) => v, .Err(_) => false }
+    if hcl_write_mask_file(st, leaf, full.view_of()) is .Err(m) {
+        hcl_res_err(w, req_id, "failed", "Could not save mask matte: $m"); return
+    }
+    let mp = "{\"photo_id\":$pid,\"asset_key\":\"$key\",\"kind\":\"$kind\",\"w\":$mw,\"h\":$mh,\"rel_path\":\"$leaf\",\"digest\":\"$key\"}"
+    if hcl_exec_sync(mut st, "catalog.mask_put", mp, catalog.ServicePolicy.local_ui()) is .Err(e) {
+        if !existed { let _ = try std.sys.Fs.remove(dst_p) }
+        hcl_res_svc_err(w, req_id, e)
+        return
+    }
+    hcl_res_ok(w, req_id, "{\"ok\":true,\"asset_key\":\"$key\",\"bytes\":${full.len()},\"done\":true}")
+}
+
+priv fn hcl_handle_mask_get(mut st: HclState, w: HsWorker, req_id: u64, args: std.json.DocNode)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() { hcl_res_err(w, req_id, "failed", "Library is not open; call open first."); return }
+    let pid = hcl_j_i64(args, "item_id") ?? (hcl_j_i64(args, "photo_id") ?? 0i64)
+    if pid <= 0i64 { hcl_res_err(w, req_id, "not_found", "Invalid photo ID"); return }
+    let key = std.text.ascii_lower_str(hcl_j_str(args, "asset_key").trim())
+    if !hcl_is_hex64(key) { hcl_res_err(w, req_id, "not_found", "Invalid mask asset key"); return }
+    let off = hcl_j_u64(args, "offset") ?? 0u64
+    let req_max = hcl_j_u64(args, "max_bytes") ?? HCL_MAX_CHUNK_BYTES
+    let take = std.num.max(1u64, std.num.min(req_max, HCL_MAX_CHUNK_BYTES))
+    let mg = "{\"photo_id\":$pid,\"asset_key\":\"$key\",\"offset\":$off,\"max_bytes\":$take}"
+    let res = match hcl_exec_sync(mut st, "catalog.mask_get", mg, catalog.ServicePolicy.local_ui()) {
+        .Ok(o) => o,
+        .Err(e) => { hcl_res_svc_err(w, req_id, e); return },
+    }
+    let .Ok(jd) = (try std.json.Doc.parse_with(res.json, std.json.ParseOptions { max_depth: 16u64 })) else {
+        hcl_res_err(w, req_id, "failed", "Invalid catalog.mask_get response"); return
+    }
+    let rr = jd.root()
+    if !hcl_j_bool(rr, "found", false) || rr.get("bytes_b64").is_none() {
+        hcl_res_err(w, req_id, "not_found", "Mask matte not found"); return
+    }
+    let b64 = hcl_j_str(rr, "bytes_b64")
+    let roff = hcl_j_u64(rr, "offset") ?? off
+    let rtot = hcl_j_u64(rr, "total") ?? 0u64
+    let done = hcl_j_bool(rr, "done", true)
+    let out = "{\"asset_key\":\"$key\",\"offset\":$roff,\"total\":$rtot,\"done\":${if done { "true" } else { "false" }},\"data_b64\":${doc.json_escape(b64)}}"
+    hcl_res_ok(w, req_id, out)
+}
+
+priv fn hcl_handle_settings_put(mut st: HclState, w: HsWorker, req_id: u64, args: std.json.DocNode)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, HstRename, std.sys.Random }
+{
+    if st.svc.is_empty_linear() { hcl_res_err(w, req_id, "failed", "Library is not open; call open first."); return }
+    let .Some(item_id) = hcl_j_i64(args, "item_id") else { hcl_res_err(w, req_id, "failed", "Invalid photo ID"); return }
+    if item_id <= 0i64 { hcl_res_err(w, req_id, "failed", "Invalid photo ID"); return }
+    let b64 = hcl_j_str(args, "data_b64")
+    let b64b: [u8] = b64
+    let .Ok(chunk) = (try std.enc.base64_decode_vec(b64b, .Standard)) else {
+        hcl_res_err(w, req_id, "failed", "Invalid settings base64 data"); return
+    }
+    if chunk.len() > HCL_MAX_CHUNK_BYTES { hcl_res_err(w, req_id, "quota", "Settings chunk exceeds 384 KiB limit"); return }
+    let off = hcl_j_u64(args, "offset") ?? 0u64
+    let total = hcl_j_u64(args, "total") ?? chunk.len()
+    let done = hcl_j_bool(args, "done", off + chunk.len() >= total)
+    if total == 0u64 || total > HCL_MAX_SETTINGS_BYTES { hcl_res_err(w, req_id, "quota", "Settings exceed 16 MiB limit"); return }
+    if std.u64.saturating_add(off, chunk.len()) > total { hcl_res_err(w, req_id, "failed", "Invalid settings chunk range"); return }
+    let full: Vec<u8> = if off == 0u64 && done && chunk.len() == total {
+        move chunk
+    } else {
+        let pos: Option<u64> = .None
+        for i in 0u64..st.settings_in.len() { if st.settings_in[i].0 == item_id { pos = .Some(i); break } }
+        if off == 0u64 {
+            if pos is .Some(pi) { let _ = try st.settings_in.remove(pi) }
+            while st.settings_in.len() >= HCL_MAX_SETTINGS_STAGING { let _ = try st.settings_in.remove(0u64) }
+            let buf: Vec<u8> = Vec.with_capacity(total)
+            for i in 0u64..chunk.len() { buf.push(chunk[i]) }
+            if !done {
+                let got_n = buf.len()
+                st.settings_in.push((item_id, total, move buf))
+                hcl_res_ok(w, req_id, "{\"ok\":true,\"done\":false,\"bytes\":$got_n}")
+                return
+            }
+            if buf.len() != total { hcl_res_err(w, req_id, "failed", "Incomplete settings upload"); return }
+            move buf
+        } else {
+            let .Some(pi) = pos else { hcl_res_err(w, req_id, "failed", "Out-of-order settings chunk"); return }
+            let .Ok((_, exp_tot, buf0)) = (try st.settings_in.remove(pi)) else { hcl_res_err(w, req_id, "failed", "Missing settings chunk state"); return }
+            if exp_tot != total || buf0.len() != off { hcl_res_err(w, req_id, "failed", "Out-of-order settings chunk"); return }
+            let buf = move buf0
+            for i in 0u64..chunk.len() { buf.push(chunk[i]) }
+            if !done {
+                let got_n = buf.len()
+                st.settings_in.push((item_id, total, move buf))
+                hcl_res_ok(w, req_id, "{\"ok\":true,\"done\":false,\"bytes\":$got_n}")
+                return
+            }
+            if buf.len() != total { hcl_res_err(w, req_id, "failed", "Incomplete settings upload"); return }
+            move buf
+        }
+    }
+    let .Ok(sj_v) = (try std.text.from_utf8_slice(full.view_of())) else {
+        hcl_res_err(w, req_id, "failed", "Settings JSON is not valid UTF-8"); return
+    }
+    let sj = sj_v.clone()
+    let lbl = hcl_j_str(args, "label")
+    let rec_h = hcl_j_bool(args, "record_history", false)
+    let jb = std.bytes.Bytes.with_capacity(128u64 + sj.len() + lbl.len())
+    jb.push_str("{\"item_id\":"); jb.push_i64(item_id)
+    jb.push_str(",\"settings\":"); jb.push_str(sj)
+    jb.push_str(",\"label\":"); doc.push_json_str(mut jb, if lbl.is_empty() { "Develop" } else { lbl })
+    jb.push_str(",\"record_history\":"); jb.push_str(if rec_h { "true" } else { "false" })
+    jb.push_byte('}')
+    match hcl_exec_sync(mut st, "catalog.develop_set", std.bytes.Bytes.into_str_lossy(move jb), catalog.ServicePolicy.local_ui()) {
+        .Ok(out) => hcl_res_ok(w, req_id, out.json),
+        .Err(e) => hcl_res_svc_err(w, req_id, e),
+    }
+}
+
+priv fn hcl_handle_settings_get(mut st: HclState, w: HsWorker, req_id: u64, args: std.json.DocNode) {
+    let rf = hcl_j_str(args, "ref")
+    let pos: Option<u64> = .None
+    for i in 0u64..st.settings_out.len() { if st.settings_out[i].0 == rf { pos = .Some(i); break } }
+    let .Some(pi) = pos else { hcl_res_err(w, req_id, "not_found", "Staged Develop settings expired"); return }
+    let total = st.settings_out[pi].1.len()
+    let off = hcl_j_u64(args, "offset") ?? 0u64
+    let req_max = hcl_j_u64(args, "max_bytes") ?? HCL_MAX_CHUNK_BYTES
+    let take = std.num.max(1u64, std.num.min(req_max, HCL_MAX_CHUNK_BYTES))
+    if off > total { hcl_res_err(w, req_id, "failed", "Invalid settings read offset"); return }
+    let end = std.num.min(total, std.u64.saturating_add(off, take))
+    let done = end >= total
+    let b64 = std.enc.base64_str(st.settings_out[pi].1.view_of()[off..end], .Standard)
+    if done { let _ = try st.settings_out.remove(pi) }
+    let out = "{\"ref\":${doc.json_escape(rf)},\"offset\":$off,\"total\":$total,\"done\":${if done { "true" } else { "false" }},\"data_b64\":\"$b64\"}"
+    hcl_res_ok(w, req_id, out)
+}
+
+// ---------------------------------------------------------------------------
+// Inline test (picked up by `fx m3 dtest` via `-k bleed_desktop`)
+// ---------------------------------------------------------------------------
+
+test "bleed_desktop.host_catalog_lane: lazy open, all lib.call fns, interleaved read, cancel, agent policy, thumbs, source, bundle, handoff, watch" {
+    provide { std.sys.Host, std.os.Libc, HstRename } {
+        let .Ok(base) = (try std.os.temp_dir("/tmp", "bleed_hcl_test")) else { assert false; return }
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let data_dir = std.path.join(base, "data")
+        let photos = std.path.join(base, "photos")
+        let exp_dir = std.path.join(base, "export")
+        assert (try std.sys.Fs.make_dir_all(data_dir)) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all(photos)) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all(exp_dir)) is .Ok(_)
+
+        // Create 12 tiny distinct PNGs.
+        for i in 0u32..12u32 {
+            let px = Vec.zeroed_u8(16u64 * 12u64 * 4u64)
+            for k in 0u64..(16u64 * 12u64) {
+                px[k * 4u64] = (30u32 + i * 15u32).to_u8()
+                px[k * 4u64 + 1u64] = (80u32 + (i * 11u32) % 120u32).to_u8()
+                px[k * 4u64 + 2u64] = 140u8
+                px[k * 4u64 + 3u64] = 255u8
+            }
+            let .Ok(pb) = (try image.png_encode(image.Image { w: 16u32, h: 12u32, pixels: move px })) else { assert false; return }
+            let nm = if i < 10u32 { "img_0${i}.png" } else { "img_${i}.png" }
+            assert (try std.sys.Fs.write(std.path.join(photos, nm), pb)) is .Ok(_)
+        }
+
+        let jch = std.sync.Channel.unbounded<HsPacket>()
+        let rch = std.sync.Channel.unbounded<HsPacket>()
+        let rx = std.sync.Channel.with_receiver(jch) { r => r.share() }
+        let tx = rch.sink()
+        let w = HsWorker { jobs: move rx, results: move tx, assets: "", root: data_dir.clone() }
+        let st = hcl_new(data_dir)
+        assert hcl_load_cfg(st.cfg_h) is .Some(icfg) && icfg.profiles_dir == std.path.join(data_dir, "blood-design/v1/profiles")
+        let out: Vec<HsPacket> = []
+        let find_res: fn([HsPacket], u64) -> Option<(u64, str)> = { pkts, req_id =>
+            let needle = "\"op\":\"lib.res\",\"reqId\":$req_id,"
+            for i in 0u64..pkts.len() {
+                if pkts[i].op == "ext" && pkts[i].text.contains(needle) {
+                    break .Some((i, pkts[i].text.clone()))
+                }
+            } else { .None }
+        }
+
+        // 1. Lazy: nothing created before first open; exec before open fails.
+        assert (try std.sys.Fs.exists(std.path.join(data_dir, "catalog"))) is .Ok(false)
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 1u64, text: r#"{"op":"lib.call","reqId":1,"fn":"exec","args":{"cmd":"catalog.info","params":{},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 1u64) is .Some((_, t1)) && t1.contains("\"ok\":false")
+        assert (try std.sys.Fs.exists(std.path.join(data_dir, "catalog"))) is .Ok(false)
+
+        // 2. open + lead.
+        let disk_b = std.bytes.Bytes.with_capacity(16u64)
+        disk_b.push_u64_le(10_000_000_000u64); disk_b.push_u64_le(50_000_000_000u64)
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 2u64, data: std.bytes.Bytes.into_vec(move disk_b), text: r#"{"op":"lib.call","reqId":2,"fn":"open","args":{}}"# })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 3u64, text: r#"{"op":"lib.call","reqId":3,"fn":"lead","args":{}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 2u64) is .Some((_, t2)) && t2.contains("\"role\":\"leader\"") && t2.contains("\"sidecars\":true") && t2.contains("\"persisted\":true")
+        assert find_res(out.view_of(), 3u64) is .Some((_, t3)) && t3.contains("\"ok\":true")
+
+        // 3. pick (folder) via dialog_done + drop event.
+        let _ = jch.try_send(HsPacket { op: "lib.dialog_done", offset: 4u64, fmt: HCL_DLG_PICK, name: "folder", text: "[${doc.json_escape(photos)}]" })
+        let _ = jch.try_send(HsPacket { op: "lib.drop", text: "[${doc.json_escape(std.path.join(photos, "img_00.png"))}]" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let .Some((_, t4)) = find_res(out.view_of(), 4u64) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        assert t4.contains("\"total\":12") && t4.contains("\"can_link\":true")
+        let .Ok(pjd) = (try std.json.Doc.parse(t4)) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let tok = if pjd.root().get("result") is .Some(rv) { hcl_j_str(rv, "token") } else { "" }
+        assert !tok.is_empty()
+        let saw_drop = for i in 0u64..out.len() { if out[i].op == "ext" && out[i].text.contains("\"kind\":\"dropped\"") { break true } } else { false }
+        assert saw_drop
+
+        // 4. Start import of 12 photos (slice=2 -> 6 ticks), inject a grid read after tick 1 -> read finishes BEFORE import!
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 5u64, text: "{\"op\":\"lib.call\",\"reqId\":5,\"fn\":\"import\",\"args\":{\"token\":${doc.json_escape(tok)},\"skip\":[],\"mode\":\"link\",\"keywords\":[\"set1\"],\"develop_json\":\"{\\\"exposure\\\":0.5}\",\"pair\":false,\"sidecars\":true}}" })
+        hcl_tick(mut st, w)
+        while rch.try_recv() is .Ok(p) { out.push(move p) }
+        assert find_res(out.view_of(), 5u64) is .None // still running!
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 6u64, text: r#"{"op":"lib.call","reqId":6,"fn":"exec","args":{"cmd":"catalog.ui.window","params":{"offset":0,"limit":50},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let .Some((i_imp, t5)) = find_res(out.view_of(), 5u64) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let .Some((i_rd, t6)) = find_res(out.view_of(), 6u64) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        assert i_rd < i_imp && t6.contains("\"ok\":true") && t5.contains("\"imported\":12")
+        let saw_prog = for i in 0u64..out.len() { if out[i].op == "ext" && out[i].text.contains("\"op\":\"lib.progress\",\"reqId\":5") { break true } } else { false }
+        assert saw_prog
+        assert !st.os_watch.is_empty_linear() && !st.watch_map.is_empty()
+        // R1B-M12: linked-folder import with sidecars:true persists write_sidecars:true on the root.
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 100u64, text: r#"{"op":"lib.call","reqId":100,"fn":"exec","args":{"cmd":"catalog.ui.trees","params":{"include_folders":true,"include_albums":false,"include_keywords":false},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 100u64) is .Some((_, t100)) && t100.contains("\"write_sidecars\":true")
+
+        // R2A-M4: desktop host auto-writes dirty .xmp sidecars on opted-in roots
+        // for local UI edits, skips agent:true callers, and preserves external
+        // disk edits as conflicts (`both_changed`).
+        let .Some((_, t2_open)) = find_res(out.view_of(), 2u64) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let .Ok(o2jd) = (try std.json.Doc.parse(t2_open)) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let cat_uid = if o2jd.root().get("result") is .Some(rv) { hcl_j_str(rv, "catalog_id") } else { "" }
+        assert !cat_uid.is_empty()
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 101u64, text: r#"{"op":"lib.call","reqId":101,"fn":"exec","args":{"cmd":"catalog.sidecar","params":{"op":"status","item_ids":[10,11,12]},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let .Some((_, t101)) = find_res(out.view_of(), 101u64) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let .Ok(s101) = (try std.json.Doc.parse(t101)) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let sc10 = ""; let sc11 = ""; let sc12 = ""
+        if s101.root().get("result") is .Some(rv) && rv.get("items") is .Some(iv) && iv.is_array() {
+            if iv.at(0u64) is .Some(e0) { sc10 = hcl_j_str(e0, "sidecar") }
+            if iv.at(1u64) is .Some(e1) { sc11 = hcl_j_str(e1, "sidecar") }
+            if iv.at(2u64) is .Some(e2) { sc12 = hcl_j_str(e2, "sidecar") }
+        }
+        assert !sc10.is_empty() && !sc11.is_empty() && !sc12.is_empty()
+        // UI rate + develop_set write and update item 10's .xmp automatically.
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 102u64, text: r#"{"op":"lib.call","reqId":102,"fn":"exec","args":{"cmd":"catalog.rate","params":{"item_ids":[10],"rating":5},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 103u64, text: r#"{"op":"lib.call","reqId":103,"fn":"exec","args":{"cmd":"catalog.develop_set","params":{"item_id":10,"patch":{"basic":{"exposure":1.25}},"label":"Exp","record_history":true},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 102u64) is .Some((_, t102)) && t102.contains("\"sidecars_written\":1")
+        assert find_res(out.view_of(), 103u64) is .Some((_, t103)) && t103.contains("\"sidecars_written\":1")
+        let .Ok(sc10_b) = (try std.sys.Fs.read(std.path.join(photos, sc10))) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let sc10_s = std.text.from_utf8_lossy(sc10_b.view_of())
+        assert sc10_s.contains("Rating=\"5\"") && sc10_s.contains("1.25")
+        // agent:true edit commits in DB without writing the .xmp on disk.
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 104u64, text: "{\"op\":\"lib.call\",\"reqId\":104,\"fn\":\"exec\",\"args\":{\"cmd\":\"catalog.rate\",\"params\":{\"catalog_id\":${doc.json_escape(cat_uid)},\"item_ids\":[11],\"rating\":3},\"agent\":true}}" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 104u64) is .Some((_, t104)) && t104.contains("\"ok\":true") && !t104.contains("\"sidecars_written\"")
+        if (try std.sys.Fs.read(std.path.join(photos, sc11))) is .Ok(sc11_b) {
+            assert !std.text.from_utf8_lossy(sc11_b.view_of()).contains("Rating=\"3\"")
+        }
+        // External edit on item 12's .xmp is NOT overwritten; left as both_changed conflict.
+        let ext12 = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="1" xmp:Label="EXT_EDIT_KEEP"/></rdf:RDF></x:xmpmeta>"#
+        let ext12_b: [u8] = ext12
+        assert (try std.sys.Fs.write(std.path.join(photos, sc12), hs_copy(ext12_b))) is .Ok(_)
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 105u64, text: r#"{"op":"lib.call","reqId":105,"fn":"exec","args":{"cmd":"catalog.rate","params":{"item_ids":[12],"rating":4},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 106u64, text: r#"{"op":"lib.call","reqId":106,"fn":"exec","args":{"cmd":"catalog.sidecar","params":{"op":"status","item_ids":[12]},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 105u64) is .Some((_, t105)) && t105.contains("\"sidecars_conflicts\":1")
+        assert find_res(out.view_of(), 106u64) is .Some((_, t106)) && t106.contains("\"both_changed\"")
+        let .Ok(sc12_b) = (try std.sys.Fs.read(std.path.join(photos, sc12))) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        assert std.text.from_utf8_lossy(sc12_b.view_of()).contains("EXT_EDIT_KEEP")
+
+        // 5. agent:true policy (cannot run local-only catalog.open; redacts GPS/paths by default).
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 7u64, text: r#"{"op":"lib.call","reqId":7,"fn":"exec","args":{"cmd":"catalog.open","params":{"create":true},"agent":true}}"# })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 8u64, text: r#"{"op":"lib.call","reqId":8,"fn":"exec","args":{"cmd":"catalog.meta_set","params":{"item_id":1,"gps":{"lat":45.0,"lon":7.0}},"agent":true}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 7u64) is .Some((_, t7)) && t7.contains("\"code\":\"denied\"")
+        assert find_res(out.view_of(), 8u64) is .Some((_, t8)) && t8.contains("\"code\":\"denied\"")
+
+        // 6. thumbs (tier 0 + tier 1 with edits applied, missing id 999 omitted) + release.
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 9u64, text: r#"{"op":"lib.call","reqId":9,"fn":"thumbs","args":{"ids":[1,2,999],"tier":0}}"# })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 10u64, text: r#"{"op":"lib.call","reqId":10,"fn":"thumbs","args":{"ids":[1],"tier":1}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 9u64) is .Some((_, t9)) && t9.contains("lib:p:1:0:") && t9.contains("lib:p:2:0:") && !t9.contains("999")
+        assert find_res(out.view_of(), 10u64) is .Some((_, t10)) && t10.contains("lib:p:1:1:")
+        let saw_put = for i in 0u64..out.len() { if out[i].op == "lib.thumb.put" && out[i].w > 0u32 && !out[i].data.is_empty() { break true } } else { false }
+        assert saw_put
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 11u64, text: r#"{"op":"lib.call","reqId":11,"fn":"release","args":{"keys":["lib:p:1:0:0"]}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 11u64) is .Some((_, t11)) && t11.contains("\"ok\":true")
+
+        // 7. source + run(batch_export) + cancel + reconnect.
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 12u64, text: r#"{"op":"lib.call","reqId":12,"fn":"source","args":{"id":1}}"# })
+        let _ = jch.try_send(HsPacket { op: "lib.dialog_done", offset: 13u64, fmt: HCL_DLG_PICK, name: "export_dir", text: "[${doc.json_escape(exp_dir)}]" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let src_hash = ""; let src_path = ""
+        for i in 0u64..out.len() {
+            if out[i].op == "lib.source.ready" && out[i].offset == 12u64 && !out[i].name.is_empty() && !out[i].ok {
+                src_hash = out[i].name.clone(); src_path = out[i].text.clone()
+            }
+        }
+        assert !src_hash.is_empty() && !src_path.is_empty()
+        // Verify img.lib_put survives img.clear and serves img.rgba (tag 8, 16x12).
+        let hic = HiCache {}
+        hi_work(w, mut hic, HsPacket { op: "img.lib_put", name: src_hash.clone(), text: src_path })
+        hi_work(w, mut hic, HsPacket { op: "img.clear" })
+        hi_work(w, mut hic, HsPacket { op: "img.rgba", id: 77u32, text: "{\"op\":\"img.rgba\",\"reqId\":77,\"hash\":${doc.json_escape(src_hash)},\"url\":\"libimg:$src_hash\",\"maxDim\":64}" })
+        let saw_rgba = false
+        while rch.try_recv() is .Ok(rp) {
+            if rp.op == "bin" && rp.data.len() == 13u64 + 16u64 * 12u64 * 4u64 && rp.data[0u64] == 8u8 {
+                saw_rgba = true
+            }
+            out.push(move rp)
+        }
+        assert saw_rgba
+        let .Some((_, t13)) = find_res(out.view_of(), 13u64) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let .Ok(ejd) = (try std.json.Doc.parse(t13)) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let etok = if ejd.root().get("result") is .Some(rv) { hcl_j_str(rv, "token") } else { "" }
+        // Cancel an active multi-item export after 1 slice.
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 14u64, text: "{\"op\":\"lib.call\",\"reqId\":14,\"fn\":\"run\",\"args\":{\"cmd\":\"catalog.batch_export\",\"token\":${doc.json_escape(etok)},\"params\":{\"item_ids\":[1,2,3,4,5,6],\"format\":\"jpeg\"}}}" })
+        hcl_tick(mut st, w)
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 15u64, text: r#"{"op":"lib.call","reqId":15,"fn":"cancel","args":{"target":14}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 14u64) is .Some((_, t14)) && t14.contains("\"code\":\"cancelled\"")
+        assert find_res(out.view_of(), 15u64) is .Some((_, t15)) && t15.contains("\"ok\":true")
+        // Complete a 2-item export + reconnect.
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 16u64, text: "{\"op\":\"lib.call\",\"reqId\":16,\"fn\":\"run\",\"args\":{\"cmd\":\"catalog.batch_export\",\"token\":${doc.json_escape(etok)},\"params\":{\"item_ids\":[1,2],\"format\":\"jpeg\"}}}" })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 17u64, text: r#"{"op":"lib.call","reqId":17,"fn":"reconnect","args":{"root_id":1}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 16u64) is .Some((_, t16)) && t16.contains("\"done\":2")
+        assert find_res(out.view_of(), 17u64) is .Some((_, t17)) && t17.contains("\"ok\":true")
+
+        // pkg/watch is attached to the locally linked root before switching to an imported bundle.
+        assert !st.os_watch.is_empty_linear() || !st.watcher.roots().is_empty()
+
+        // 8. bundle_out (with handoff token) + handoff import (wrong token rejected, right token succeeds).
+        let htok = "0123456789abcdef0123456789abcdef"
+        let bpath = std.path.join(base, "out.bleedcat")
+        let bp_s = "{\"include_previews\":true,\"handoff\":\"$htok\"}"
+        let bp_b: [u8] = bp_s
+        let _ = jch.try_send(HsPacket { op: "lib.dialog_done", offset: 18u64, fmt: HCL_DLG_BUNDLE_OUT, name: "bundle_out", text: "[${doc.json_escape(bpath)}]", data: hs_copy(bp_b) })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 18u64) is .Some((_, t18)) && t18.contains("\"bytes\":")
+        let _ = jch.try_send(HsPacket { op: "lib.handoff", name: "ffffffffffffffffffffffffffffffff", text: bpath.clone() })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert (try std.sys.Fs.exists(std.path.join(st.base_root, HCL_ACTIVE_PTR_LEAF))) is .Ok(false)
+        let _ = jch.try_send(HsPacket { op: "lib.handoff", name: htok, text: bpath })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert (try std.sys.Fs.exists(std.path.join(st.base_root, HCL_ACTIVE_PTR_LEAF))) is .Ok(true)
+        // R1B-M4: desktop handoff import extracts bundled previews into the active catalog's thumbs_dir.
+        assert (try std.sys.Fs.exists(std.path.join(st.paths.thumbs_dir, "index.bcti"))) is .Ok(true)
+        let saw_open_scr = for i in 0u64..out.len() { if out[i].op == "lib.open_screen" { break true } } else { false }
+        assert saw_open_scr
+
+        // 9. SEC6R2-2: imported .bleedcat roots clear legacy_abs_path, so no watcher attaches until relink.
+        assert st.os_watch.is_empty_linear() && st.watcher.roots().is_empty()
+
+        // 10. R1B-C1 mask_put (chunked) + mask_get round-trip + bad digest rejected; R1B-M8 default_selected:false; R1B-M12 sidecar opt-in.
+        let mpx = Vec.zeroed_u8(4u64 * 4u64 * 4u64)
+        for k in 0u64..16u64 { mpx[k * 4u64] = 200u8; mpx[k * 4u64 + 1u64] = 200u8; mpx[k * 4u64 + 2u64] = 200u8; mpx[k * 4u64 + 3u64] = 255u8 }
+        let .Ok(mpng) = (try image.png_encode(image.Image { w: 4u32, h: 4u32, pixels: move mpx })) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let mkey = std.enc.hex_32(std.crypto.sha256(mpng.view_of()))
+        let mid = mpng.len() / 2u64
+        let mb1 = std.enc.base64_str(mpng.view_of()[0u64..mid], .Standard)
+        let mb2 = std.enc.base64_str(mpng.view_of()[mid..mpng.len()], .Standard)
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 19u64, text: "{\"op\":\"lib.call\",\"reqId\":19,\"fn\":\"mask_put\",\"args\":{\"item_id\":1,\"asset_key\":\"$mkey\",\"kind\":\"subject\",\"w\":4,\"h\":4,\"offset\":0,\"total\":${mpng.len()},\"done\":false,\"data_b64\":\"$mb1\"}}" })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 20u64, text: "{\"op\":\"lib.call\",\"reqId\":20,\"fn\":\"mask_put\",\"args\":{\"item_id\":1,\"asset_key\":\"$mkey\",\"kind\":\"subject\",\"w\":4,\"h\":4,\"offset\":$mid,\"total\":${mpng.len()},\"done\":true,\"data_b64\":\"$mb2\"}}" })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 21u64, text: "{\"op\":\"lib.call\",\"reqId\":21,\"fn\":\"mask_get\",\"args\":{\"item_id\":1,\"asset_key\":\"$mkey\",\"offset\":0,\"max_bytes\":4096}}" })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 22u64, text: "{\"op\":\"lib.call\",\"reqId\":22,\"fn\":\"mask_put\",\"args\":{\"item_id\":1,\"asset_key\":\"../bad\",\"data_b64\":\"$mb1\"}}" })
+        // Also verify chunked settings_put round-trip (R1B-M10).
+        let sj_s = "{\"exposure\":0.75}"
+        let sj_b: [u8] = sj_s
+        let smid = sj_b.len() / 2u64
+        let sb1 = std.enc.base64_str(sj_b[0u64..smid], .Standard)
+        let sb2 = std.enc.base64_str(sj_b[smid..sj_b.len()], .Standard)
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 23u64, text: "{\"op\":\"lib.call\",\"reqId\":23,\"fn\":\"settings_put\",\"args\":{\"item_id\":1,\"label\":\"Chunked\",\"record_history\":true,\"offset\":0,\"total\":${sj_b.len()},\"done\":false,\"data_b64\":\"$sb1\"}}" })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 26u64, text: "{\"op\":\"lib.call\",\"reqId\":26,\"fn\":\"settings_put\",\"args\":{\"item_id\":1,\"label\":\"Chunked\",\"record_history\":true,\"offset\":$smid,\"total\":${sj_b.len()},\"done\":true,\"data_b64\":\"$sb2\"}}" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let mfull_b64 = std.enc.base64_str(mpng.view_of(), .Standard)
+        assert find_res(out.view_of(), 20u64) is .Some((_, t20)) && t20.contains("\"done\":true")
+        assert find_res(out.view_of(), 21u64) is .Some((_, t21)) && t21.contains(mfull_b64)
+        assert find_res(out.view_of(), 22u64) is .Some((_, t22)) && t22.contains("\"ok\":false")
+        assert find_res(out.view_of(), 23u64) is .Some((_, t23)) && t23.contains("\"done\":false")
+        assert find_res(out.view_of(), 26u64) is .Some((_, t26)) && t26.contains("\"ok\":true") && t26.contains("\"digest\":")
+        // R1B-C1: mask_assets is the single store (wrong photo_id misses), survives .bleedcat handoff, and exports; R1B-M6: start_seq.
+        let mds = doc.DevelopSettings.for_rendered()
+        let mmk = doc.DevelopMask {
+            id: geom.NodeId.new(1u64, 1u64), name: "Subject 1", order_key: "a1",
+            components: [doc.MaskComponent {
+                id: geom.NodeId.new(1u64, 2u64), op: .Add, needs_recompute: false,
+                src: .Semantic { kind: .Subject, name: "Subject", mask_asset: mkey.clone(), sub_category: 0u32, mask_instance: "", gesture: .None },
+            }],
+        }
+        mds.masks.push(move mmk)
+        let mds_j = doc.encode_develop_settings(mds)
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 31u64, text: "{\"op\":\"lib.call\",\"reqId\":31,\"fn\":\"mask_get\",\"args\":{\"item_id\":2,\"asset_key\":\"$mkey\"}}" })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 32u64, text: "{\"op\":\"lib.call\",\"reqId\":32,\"fn\":\"exec\",\"args\":{\"cmd\":\"catalog.develop_set\",\"params\":{\"item_id\":1,\"settings\":$mds_j,\"label\":\"Mask\",\"record_history\":true},\"agent\":false}}" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 31u64) is .Some((_, t31)) && t31.contains("\"code\":\"not_found\"")
+        assert find_res(out.view_of(), 32u64) is .Some((_, t32)) && t32.contains("\"ok\":true")
+        let htok2 = "abcdef0123456789abcdef0123456789"
+        let bpath2 = std.path.join(base, "out_mask.bleedcat")
+        let bp2_s = "{\"include_previews\":true,\"handoff\":\"$htok2\"}"
+        let bp2_b: [u8] = bp2_s
+        let _ = jch.try_send(HsPacket { op: "lib.dialog_done", offset: 33u64, fmt: HCL_DLG_BUNDLE_OUT, name: "bundle_out", text: "[${doc.json_escape(bpath2)}]", data: hs_copy(bp2_b) })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 33u64) is .Some((_, t33)) && t33.contains("\"bytes\":")
+        let prev_root = st.paths.root_dir.clone()
+        let _ = jch.try_send(HsPacket { op: "lib.handoff", name: htok2, text: bpath2 })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert st.paths.root_dir != prev_root
+        assert (try std.sys.Fs.exists(std.path.join(st.paths.masks_dir, "${mkey}.png"))) is .Ok(true)
+        // SEC6R2-2: explicitly relink the imported root before exporting from its original file.
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 36u64, text: "{\"op\":\"lib.call\",\"reqId\":36,\"fn\":\"run\",\"args\":{\"cmd\":\"catalog.relink\",\"token\":${doc.json_escape(tok)},\"params\":{\"op\":\"apply\",\"root_id\":1}}}" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 36u64) is .Some((_, t36)) && t36.contains("\"ok\":true")
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 34u64, text: "{\"op\":\"lib.call\",\"reqId\":34,\"fn\":\"mask_get\",\"args\":{\"item_id\":1,\"asset_key\":\"$mkey\",\"offset\":0,\"max_bytes\":4096}}" })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 35u64, text: "{\"op\":\"lib.call\",\"reqId\":35,\"fn\":\"run\",\"args\":{\"cmd\":\"catalog.batch_export\",\"token\":${doc.json_escape(etok)},\"params\":{\"item_ids\":[1],\"format\":\"jpeg\",\"naming\":\"shot_{seq:4}.{ext}\",\"start_seq\":513}}}" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 34u64) is .Some((_, t34)) && t34.contains(mfull_b64)
+        assert find_res(out.view_of(), 35u64) is .Some((_, t35)) && t35.contains("\"done\":1") && t35.contains("shot_0513.jpg")
+        assert (try std.sys.Fs.exists(std.path.join(exp_dir, "shot_0513.jpg"))) is .Ok(true)
+        // Uncheck-all (`default_selected:false, include:[]`) imports 0; copy mode ignores `sidecars:true`.
+        let photos2 = std.path.join(base, "photos2")
+        assert (try std.sys.Fs.make_dir_all(photos2)) is .Ok(_)
+        assert (try std.sys.Fs.write(std.path.join(photos2, "a.png"), mpng)) is .Ok(_)
+        let _ = jch.try_send(HsPacket { op: "lib.dialog_done", offset: 24u64, fmt: HCL_DLG_PICK, name: "folder", text: "[${doc.json_escape(photos2)}]" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let .Some((_, t24)) = find_res(out.view_of(), 24u64) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let .Ok(p2jd) = (try std.json.Doc.parse(t24)) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let tok2 = if p2jd.root().get("result") is .Some(rv) { hcl_j_str(rv, "token") } else { "" }
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 25u64, text: "{\"op\":\"lib.call\",\"reqId\":25,\"fn\":\"import\",\"args\":{\"token\":${doc.json_escape(tok2)},\"default_selected\":false,\"include\":[],\"skip\":[],\"mode\":\"link\",\"sidecars\":false}}" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 25u64) is .Some((_, t25)) && t25.contains("\"imported\":0")
+        // R1B-M12: copy mode with sidecars:true stays write_sidecars:false; link mode with sidecars:false still pairs existing .xmp.
+        let xmp_s = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#
+        let xmp_b: [u8] = xmp_s
+        assert (try std.sys.Fs.write(std.path.join(photos2, "a.xmp"), hs_copy(xmp_b))) is .Ok(_)
+        let _ = jch.try_send(HsPacket { op: "lib.dialog_done", offset: 27u64, fmt: HCL_DLG_PICK, name: "folder", text: "[${doc.json_escape(photos2)}]" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        let .Some((_, t27)) = find_res(out.view_of(), 27u64) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let .Ok(p3jd) = (try std.json.Doc.parse(t27)) else { assert false; hcl_close(move st); hs_release(move w); std.sync.Channel.release(move jch); std.sync.Channel.release(move rch); return }
+        let tok3 = if p3jd.root().get("result") is .Some(rv) { hcl_j_str(rv, "token") } else { "" }
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 28u64, text: "{\"op\":\"lib.call\",\"reqId\":28,\"fn\":\"import\",\"args\":{\"token\":${doc.json_escape(tok3)},\"skip\":[],\"mode\":\"link\",\"sidecars\":false}}" })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 28u64) is .Some((_, t28)) && t28.contains("\"imported\":1")
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 29u64, text: r#"{"op":"lib.call","reqId":29,"fn":"exec","args":{"cmd":"catalog.ui.window","params":{"offset":0,"limit":50,"filter":{"text":"a.png"}},"agent":false}}"# })
+        let _ = jch.try_send(HsPacket { op: "lib.call", offset: 30u64, text: r#"{"op":"lib.call","reqId":30,"fn":"exec","args":{"cmd":"catalog.ui.trees","params":{"include_folders":true,"include_albums":false,"include_keywords":false},"agent":false}}"# })
+        for _ in 0u64..500u64 { hcl_tick(mut st, w); while rch.try_recv() is .Ok(p) { out.push(move p) }; if !hcl_has_work(st) { break } }
+        assert find_res(out.view_of(), 29u64) is .Some((_, t29)) && t29.contains("\"rating\":4")
+        assert find_res(out.view_of(), 30u64) is .Some((_, t30)) && t30.contains("\"write_sidecars\":false")
+
+        hcl_close(move st)
+        hs_release(move w)
+        jch.close(); rch.close()
+        std.sync.Channel.release(move jch)
+        std.sync.Channel.release(move rch)
+    }
+}

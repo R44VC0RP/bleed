@@ -305,7 +305,7 @@ if [ "$DO_WORKERS" -eq 1 ]; then
     "apps/workers/photo:photo-worker.wasm:3:worker"
     "apps/workers/raw:raw.wasm:3:worker"
     "apps/workers/codecs:codecs.wasm:2:worker"
-    "apps/workers/catalog:catalog.wasm:2:catalog"
+    "apps/workers/catalog:catalog.wasm:z:catalog"
     "apps/workers/vector:vector-worker.wasm:3:worker"
     "apps/workers/ml:ml.wasm:2:worker"
   )
@@ -314,6 +314,8 @@ if [ "$DO_WORKERS" -eq 1 ]; then
     w_out="target/wasm/${w_file}"
     if [ "$MODE" = "dev" ]; then
       w_args=(--opt 1 --lto thin)
+    elif [ "$w_opt" = "z" ]; then
+      w_args=(--release --opt z --strip-blame --lto full)
     else
       w_args=(--release --opt "$w_opt")
     fi

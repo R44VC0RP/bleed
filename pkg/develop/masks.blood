@@ -1,0 +1,1384 @@
+/// Two-pass stacked boolean Develop masks (`C7a` geometric / `C7b` range, C-M9),
+/// XMP `mode 0/1 + inverted` mapping without double-invert (C-C7), local
+/// adjustment evaluation, `retouch_spots` (clean-room Clone / Heal / Remove) and
+/// `red_eye` (human + pet-eye + catchlight) specs, and byte-exact `std140`
+/// UBO / storage-buffer packers shared with `masks_wgsl.blood` and
+/// `pkg/photo_heavy/develop_cpu.blood`.
+namespace develop
+
+// ============================================================================
+// Constants, UBO sizes, and wire-record tags
+// ============================================================================
+
+pub const UBO_MASK_EVAL: u32 = 64u32
+pub const UBO_MASK_COMBINE: u32 = 64u32
+pub const UBO_LOCAL_ADJUST: u32 = 544u32
+pub const UBO_RETOUCH: u32 = 48u32
+pub const UBO_RED_EYE: u32 = 48u32
+
+pub const MAX_LOCAL_POINT_COLORS: u32 = 4u32
+pub const MAX_COLOR_RANGE_SAMPLES: u32 = 5u32
+pub const MAX_PACKED_MASK_COMPS: u32 = 64u32
+pub const MAX_PACKED_BRUSH_DABS: u32 = 4096u32
+/// Per-dispatch GPU chunk size for `WGSL_RETOUCH_SPOTS` (larger lists run in ordered chunks).
+pub const MAX_PACKED_RETOUCH_SPOTS: u32 = 512u32
+/// Per-dispatch GPU chunk size for `WGSL_RED_EYE` (larger lists run in ordered chunks).
+pub const MAX_PACKED_RED_EYE_SPOTS: u32 = 128u32
+/// Hard cap on expanded retouch descriptors (spots + brush-stroke dabs) before refusing.
+pub const MAX_RESOLVED_RETOUCH_SPOTS: u64 = 65_536u64
+
+// Packed component `kind` tags (stored as `u32` bits in `vec4f.x` / float).
+pub const MK_KIND_LINEAR: u32 = 1u32
+pub const MK_KIND_RADIAL: u32 = 2u32
+pub const MK_KIND_BRUSH: u32 = 3u32
+pub const MK_KIND_DEPTH: u32 = 4u32
+pub const MK_KIND_SEMANTIC: u32 = 5u32
+pub const MK_KIND_LUMA: u32 = 6u32
+pub const MK_KIND_COLOR: u32 = 7u32
+pub const MK_KIND_POINT_COLOR: u32 = 8u32
+
+// Packed boolean `op` tags.
+pub const MK_OP_ADD: u32 = 0u32
+pub const MK_OP_SUBTRACT: u32 = 1u32
+pub const MK_OP_INTERSECT: u32 = 2u32
+
+// `MaskEvalUbo` flags.
+pub const MK_FLAG_HAS_DEPTH: u32 = 1u32 << 0u32
+pub const MK_FLAG_HAS_MATTE: u32 = 1u32 << 1u32
+pub const MK_FLAG_MATTE_IS_SUBJECT: u32 = 1u32 << 2u32
+pub const MK_FLAG_GROUP_INVERT: u32 = 1u32 << 3u32
+pub const MK_FLAG_HAS_AUTO_MASK_SRC: u32 = 1u32 << 4u32
+/// Write each component `0..3` into its own `rgba` channel instead of folding.
+pub const MK_FLAG_PER_CHANNEL: u32 = 1u32 << 5u32
+
+// `MaskCombineUbo` flags.
+pub const MC_FLAG_GROUP_INVERT: u32 = 1u32 << 0u32
+pub const MC_FLAG_HAS_PREV_ACC: u32 = 1u32 << 1u32
+
+// `LocalAdjustUbo` flags.
+pub const LA_FLAG_HAS_CURVE_LUT: u32 = 1u32 << 0u32
+pub const LA_FLAG_HAS_CURVE: u32 = 1u32 << 1u32
+pub const LA_FLAG_HDR: u32 = 1u32 << 2u32
+pub const LA_FLAG_HAS_SPATIAL: u32 = 1u32 << 3u32
+pub const LA_FLAG_HAS_GRAIN: u32 = 1u32 << 4u32
+/// Preview-only mask overlay pass reusing `LocalAdjust` (no extra pipeline).
+pub const LA_FLAG_OVERLAY_ONLY: u32 = 1u32 << 5u32
+pub const LA_FLAG_OVERLAY_HATCH: u32 = 1u32 << 6u32
+
+// `RetouchSpot` packed kind tags.
+pub const RT_KIND_HEAL: u32 = 0u32
+pub const RT_KIND_CLONE: u32 = 1u32
+pub const RT_KIND_REMOVE: u32 = 2u32
+
+/// Each packed `MaskGeom` or `MaskRange` component record is `6 * vec4f` (96 B).
+pub const MASK_COMP_VEC4S: u32 = 6u32
+/// Each packed brush dab record is `2 * vec4f` (32 B).
+pub const BRUSH_DAB_VEC4S: u32 = 2u32
+/// Each packed `RetouchSpot` record is `4 * vec4f` (64 B).
+pub const RETOUCH_SPOT_VEC4S: u32 = 4u32
+/// Each packed `RedEyeSpot` record is `2 * vec4f` (32 B).
+pub const RED_EYE_SPOT_VEC4S: u32 = 2u32
+
+// ============================================================================
+// C-C7 Boolean mask stack & XMP `mode 0/1 + inverted` (no double-invert!)
+// ============================================================================
+
+/// Which evaluation pass owns a `MaskComponent` (C-M9).
+@derive(Copy, Eq, Show)
+pub enum MaskPassKind {
+    /// `C7a`: evaluated in the pre-warp sensor frame strictly before `C5`.
+    Geom
+    /// `C7b`: evaluated on global-only post-`C8` ROMM RGB strictly after `C8`.
+    Range
+}
+
+/// Classifies a `doc.MaskSource` into `C7a` (`Geom`) or `C7b` (`Range`).
+@inline
+pub fn mask_source_pass(src: doc.MaskSource) -> MaskPassKind {
+    match src {
+        .LumaRange { .. } | .ColorRange { .. } => .Range,
+        .LinearGrad { .. } | .RadialGrad { .. } | .Brush { .. }
+        | .DepthRange { .. } | .Semantic { .. } => .Geom,
+    }
+}
+
+/// Maps XMP `MaskBlendMode` (`0` or `1`; never `2`) and `MaskInverted` to
+/// `(doc.MaskOp, invert)` without double-inverting (C-C7):
+/// - `mode 0` -> `(Add, inverted)`
+/// - `mode 1 && inverted` -> `(Intersect, false)` (consumes `inverted`!)
+/// - `mode 1 && !inverted` -> `(Subtract, false)`
+@inline
+pub fn xmp_to_mask_op(blend_mode: u32, inverted: bool) -> (doc.MaskOp, bool) {
+    if blend_mode == 1u32 {
+        if inverted { (.Intersect, false) } else { (.Subtract, false) }
+    } else {
+        (.Add, inverted)
+    }
+}
+
+/// Inverse of `xmp_to_mask_op`: emits only `MaskBlendMode` `0` or `1` (never `2`).
+/// Uses the exact identity `m * (1 - (1 - v)) == m * v`.
+@inline
+pub fn mask_op_to_xmp(op: doc.MaskOp, invert: bool) -> (u32, bool) {
+    match op {
+        .Add => (0u32, invert),
+        .Subtract => (1u32, invert),
+        .Intersect => (1u32, !invert),
+    }
+}
+
+/// Resolves a component's single `invert` bit when a legacy mirror flag
+/// (`Flipped` / `CorrectionRangeMask.Invert`) is also present. Never XORs them.
+@inline
+pub fn resolve_component_invert(explicit_invert: Option<bool>, legacy_mirror: bool) -> bool {
+    match explicit_invert {
+        .Some(v) => v,
+        .None => legacy_mirror,
+    }
+}
+
+@inline
+pub fn mask_op_to_u32(op: doc.MaskOp) -> u32 {
+    match op {
+        .Add => MK_OP_ADD,
+        .Subtract => MK_OP_SUBTRACT,
+        .Intersect => MK_OP_INTERSECT,
+    }
+}
+
+/// Initial accumulator value before the first enabled component of a group.
+/// Starting at `1.0` for leading `Subtract`/`Intersect` keeps `mode=1` identity exact.
+@inline
+pub fn mask_initial_acc(first_op: doc.MaskOp) -> f64 {
+    match first_op {
+        .Add => 0.0,
+        .Subtract | .Intersect => 1.0,
+    }
+}
+
+/// Folds one component value `raw_v` in `[0, 1]` into `acc` using `op` and `invert`.
+@inline
+pub fn mask_combine_step(acc: f64, raw_v: f64, op: doc.MaskOp, invert: bool) -> f64 {
+    let a = clamp01_f64(sanitize_f64(acc))
+    let r = clamp01_f64(sanitize_f64(raw_v))
+    let v = if invert { 1.0 - r } else { r }
+    match op {
+        .Add => clamp01_f64(a + v - a * v),
+        .Subtract => clamp01_f64(a * (1.0 - v)),
+        .Intersect => clamp01_f64(a * v),
+    }
+}
+
+/// Evaluates the ordered boolean combination of pre-evaluated component values
+/// `(raw_v, op, invert)` and applies `group_invert` once at the end.
+pub fn mask_combine_values(
+    vals: [f32],
+    ops: [doc.MaskOp],
+    inverts: [bool],
+    group_invert: bool,
+) -> f32 {
+    let n = std.num.min(vals.len(), std.num.min(ops.len(), inverts.len()))
+    if n == 0u64 { return 0.0f32 }
+    let acc = mask_initial_acc(ops[0u64])
+    for i in 0u64..n {
+        acc = mask_combine_step(acc, vals[i].to_f64(), ops[i], inverts[i])
+    }
+    let out = if group_invert { 1.0 - acc } else { acc }
+    clamp01_f32(out.to_f32())
+}
+
+/// Summary of which mask passes are needed by a `DevelopSettings` snapshot.
+@derive(Copy, Eq, Show)
+pub struct MaskStackSummary {
+    pub active_masks: u32 = 0u32
+    pub geom_components: u32 = 0u32
+    pub range_components: u32 = 0u32
+    pub mixed_masks: u32 = 0u32
+    pub needs_depth: bool = false
+    pub needs_matte: bool = false
+    pub needs_auto_mask: bool = false
+}
+
+/// Inspects `s.masks` (gated by `DEV_SEC_BIT_MASKS`).
+pub fn summarize_masks(s: doc.DevelopSettings) -> MaskStackSummary {
+    let out = MaskStackSummary {}
+    if (s.section_enabled & doc.DEV_SEC_BIT_MASKS) == 0u16 { return out }
+    for mi in 0u64..s.masks.len() {
+        let mk = s.masks[mi]
+        if !mk.enabled { continue }
+        let gc = 0u32
+        let rc = 0u32
+        for ci in 0u64..mk.components.len() {
+            let cp = mk.components[ci]
+            if !cp.enabled { continue }
+            match cp.src {
+                .LinearGrad { .. } | .RadialGrad { .. } => { gc += 1u32 },
+                .DepthRange { .. } => { gc += 1u32; out.needs_depth = true },
+                .Semantic { .. } => { gc += 1u32; out.needs_matte = true },
+                .Brush { mask_asset, auto_mask, brush_strokes, .. } => {
+                    gc += 1u32
+                    if !mask_asset.is_empty() || cp.surface_id != 0u64 { out.needs_matte = true }
+                    if auto_mask { out.needs_auto_mask = true }
+                    for si in 0u64..brush_strokes.len() {
+                        if brush_strokes[si].auto_mask { out.needs_auto_mask = true }
+                    }
+                },
+                .LumaRange { .. } | .ColorRange { .. } => { rc += 1u32 },
+            }
+        }
+        if gc > 0u32 || rc > 0u32 {
+            out.active_masks += 1u32
+            out.geom_components += gc
+            out.range_components += rc
+            if gc > 0u32 && rc > 0u32 { out.mixed_masks += 1u32 }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `s` has at least one enabled mask with a `DepthRange` component.
+@inline
+pub fn masks_use_depth(s: doc.DevelopSettings) -> bool {
+    summarize_masks(s).needs_depth
+}
+
+/// Returns `true` when `retouch_spots` is enabled and non-empty.
+@inline
+pub fn needs_retouch_spots(s: doc.DevelopSettings) -> bool {
+    (s.section_enabled & doc.DEV_SEC_BIT_RETOUCH) != 0u16 && !s.retouch_spots.is_empty()
+}
+
+/// Returns `true` when `red_eye` is enabled and non-empty.
+@inline
+pub fn needs_red_eye(s: doc.DevelopSettings) -> bool {
+    (s.section_enabled & doc.DEV_SEC_BIT_RED_EYE) != 0u16 && !s.red_eye.is_empty()
+}
+
+/// Returns `true` when a `doc.LocalDevelop` has any spatial-neighborhood term.
+pub fn local_has_spatial(a: doc.LocalDevelop) -> bool {
+    std.f32.abs(sanitize_f32(a.texture)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.clarity)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.sharpen)) > 1.0e-4f32
+        || sanitize_f32(a.luma_nr) > 1.0e-4f32
+        || sanitize_f32(a.moire) > 1.0e-4f32
+        || sanitize_f32(a.defringe) > 1.0e-4f32
+}
+
+/// Returns `true` when a `doc.LocalDevelop` has any non-zero effect.
+pub fn local_is_active(a: doc.LocalDevelop) -> bool {
+    std.f32.abs(sanitize_f32(a.temp)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.tint)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.exposure)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.contrast)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.highlights)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.shadows)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.whites)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.blacks)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.dehaze)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.saturation)) > 1.0e-4f32
+        || std.f32.abs(sanitize_f32(a.hue_shift)) > 1.0e-4f32
+        || sanitize_f32(a.grain) > 1.0e-4f32
+        || sanitize_f32(a.local_tint[1u64]) > 1.0e-4f32
+        || !a.curve.is_default()
+        || !a.point_colors.is_empty()
+        || local_has_spatial(a)
+}
+
+// ============================================================================
+// Exact scalar evaluators (shared by CPU & tests; 1:1 with `masks_wgsl.blood`)
+// ============================================================================
+
+/// Outer-endpoint trapezoid `[fade_lo, lo, hi, fade_hi]` in `[0, 1]`.
+@inline
+pub fn eval_range_trapezoid(x_in: f64, lo_in: f64, hi_in: f64, fade_lo_in: f64, fade_hi_in: f64) -> f64 {
+    let x = clamp01_f64(sanitize_f64(x_in))
+    let l0 = clamp01_f64(sanitize_f64(lo_in))
+    let h0 = clamp01_f64(sanitize_f64_or(hi_in, 1.0))
+    let lo = std.f64.min(l0, h0)
+    let hi = std.f64.max(l0, h0)
+    let fl = std.f64.min(clamp01_f64(sanitize_f64_or(fade_lo_in, lo)), lo)
+    let fh = std.f64.max(clamp01_f64(sanitize_f64_or(fade_hi_in, hi)), hi)
+    let w_lo = if lo <= fl + 1.0e-6 { if x >= lo { 1.0 } else { 0.0 } } else { smoothstep_f64(fl, lo, x) }
+    let w_hi = if fh <= hi + 1.0e-6 { if x <= hi { 1.0 } else { 0.0 } } else { 1.0 - smoothstep_f64(hi, fh, x) }
+    w_lo * w_hi
+}
+
+/// Evaluates `LinearGrad` (`1.0` at `(x0, y0)`, `0.0` at `(x1, y1)`) in isotropic sensor space.
+@inline
+pub fn eval_linear_grad(u: f64, v: f64, x0: f64, y0: f64, x1: f64, y1: f64, img_aspect: f64) -> f64 {
+    let ia = clamp_f64_safe(sanitize_f64_or(img_aspect, 1.0), 0.05, 20.0)
+    let dx = (sanitize_f64(x1) - sanitize_f64(x0)) * ia
+    let dy = sanitize_f64(y1) - sanitize_f64(y0)
+    let len2 = dx * dx + dy * dy
+    if len2 < 1.0e-10 { return 0.0 }
+    let px = (sanitize_f64(u) - sanitize_f64(x0)) * ia
+    let py = sanitize_f64(v) - sanitize_f64(y0)
+    let t = (px * dx + py * dy) / len2
+    1.0 - smoothstep_f64(0.0, 1.0, t)
+}
+
+/// Evaluates `RadialGrad` (`1.0` inside, `0.0` outside) with pixel-isotropic rotation.
+@inline
+pub fn eval_radial_grad(
+    u: f64, v: f64,
+    cx: f64, cy: f64, rx: f64, ry: f64,
+    angle_deg: f64, feather_pct: f64, img_aspect: f64,
+) -> f64 {
+    let ia = clamp_f64_safe(sanitize_f64_or(img_aspect, 1.0), 0.05, 20.0)
+    let dx = (sanitize_f64(u) - sanitize_f64(cx)) * ia
+    let dy = sanitize_f64(v) - sanitize_f64(cy)
+    let (sn, cs) = std.f64.sin_cos(-sanitize_f64(angle_deg) * geom.DEG_TO_RAD)
+    let qx = (dx * cs - dy * sn) / (std.f64.max(sanitize_f64(rx), 1.0e-5) * ia)
+    let qy = (dx * sn + dy * cs) / std.f64.max(sanitize_f64(ry), 1.0e-5)
+    let r = std.f64.hypot(qx, qy)
+    let f = clamp01_f64(sanitize_f64(feather_pct) * 0.01)
+    let r0 = 1.0 - f
+    if r0 >= 1.0 - 1.0e-6 {
+        if r <= 1.0 { 1.0 } else { 0.0 }
+    } else {
+        1.0 - smoothstep_f64(r0, 1.0, r)
+    }
+}
+
+/// Evaluates `LumaRange` on global-only post-`C8` Linear ROMM RGB (perceptual ROMM-1.8 luma).
+@inline
+pub fn eval_luma_range(romm_rgb: [f32; 3], lo: f32, hi: f32, fade_lo: f32, fade_hi: f32) -> f64 {
+    let y = std.f64.max(0.0, luma_romm_f32(sanitize_rgb_f32(romm_rgb)).to_f64())
+    let ye = clamp01_f64(cms.romm_encode(y))
+    eval_range_trapezoid(ye, lo.to_f64(), hi.to_f64(), fade_lo.to_f64(), fade_hi.to_f64())
+}
+
+/// Evaluates `ColorRange` (up to 5 Oklab samples, `refine` in `0..100`) on post-`C8` ROMM RGB.
+pub fn eval_color_range(romm_rgb: [f32; 3], samples: [doc.ColorSample3], refine: f32) -> f64 {
+    if samples.is_empty() { return 0.0 }
+    let c = sanitize_rgb_f32(romm_rgb)
+    let lab = romm_to_oklab([c[0].to_f64(), c[1].to_f64(), c[2].to_f64()])
+    let r = 0.03 + 0.42 * clamp01_f64(sanitize_f32_or(refine, 50.0f32).to_f64() * 0.01)
+    let n = std.num.min(samples.len(), MAX_COLOR_RANGE_SAMPLES.to_u64())
+    let best = 0.0
+    for i in 0u64..n {
+        let s = samples[i]
+        let dl = lab[0] - sanitize_f32(s.l).to_f64()
+        let da = lab[1] - sanitize_f32(s.a).to_f64()
+        let db = lab[2] - sanitize_f32(s.b).to_f64()
+        let d = std.f64.sqrt(dl * dl + da * da + db * db)
+        let w = 1.0 - smoothstep_f64(r * 0.3, r, d)
+        if w > best { best = w }
+    }
+    best
+}
+
+/// Evaluates a `PointColorSwatch` as a `C7b` range mask on post-`C8` Linear ROMM RGB.
+pub fn eval_point_color_mask(romm_rgb: [f32; 3], sw: doc.PointColorSwatch) -> f64 {
+    let c = sanitize_rgb_f32(romm_rgb)
+    let hsv = rgb_to_hsv([std.f64.max(0.0, c[0].to_f64()), std.f64.max(0.0, c[1].to_f64()), std.f64.max(0.0, c[2].to_f64())])
+    eval_point_color_weight(sw, hsv[0] / 360.0, hsv[1], clamp01_f64(cms.romm_encode(hsv[2])))
+}
+
+/// Evaluates a single `DevBrushDab` radial weight (without `auto_mask`).
+@inline
+pub fn eval_brush_dab(
+    u: f64, v: f64,
+    dx_c: f64, dy_c: f64, radius: f64,
+    feather_01: f64, img_aspect: f64,
+) -> f64 {
+    let ia = clamp_f64_safe(sanitize_f64_or(img_aspect, 1.0), 0.05, 20.0)
+    let r = std.f64.max(sanitize_f64(radius), 1.0e-4)
+    let d = std.f64.hypot((u - dx_c) * ia, v - dy_c) / r
+    if d >= 1.0 { return 0.0 }
+    let r0 = 1.0 - clamp01_f64(feather_01)
+    if r0 >= 1.0 - 1.0e-6 { 1.0 } else { 1.0 - smoothstep_f64(r0, 1.0, d) }
+}
+
+/// Evaluates a `Brush` component's vector strokes at `(u, v)` with optional `base_matte`
+/// and optional `auto_mask` (using `px_lab` and per-dab reference `dab_labs` if supplied).
+pub fn eval_brush_strokes(
+    u: f64, v: f64,
+    base_matte: f64,
+    comp_auto: bool,
+    comp_feather: f32,
+    comp_flow: f32,
+    comp_density: f32,
+    strokes: [doc.DevBrushStroke],
+    img_aspect: f64,
+    px_lab: [f64; 3] = [0.0, 0.0, 0.0],
+    dab_labs: [[f64; 3]] = [],
+) -> f64 {
+    let acc = clamp01_f64(sanitize_f64(base_matte))
+    let cf = clamp01_f64(sanitize_f32_or(comp_feather, 50.0f32).to_f64() * 0.01)
+    let cfl = clamp01_f64(sanitize_f32_or(comp_flow, 100.0f32).to_f64() * 0.01)
+    let cd = clamp01_f64(sanitize_f32_or(comp_density, 100.0f32).to_f64() * 0.01)
+    let dab_idx = 0u64
+    let inv_2s2 = 0.5 / (0.08 * 0.08)
+    for si in 0u64..strokes.len() {
+        let st = strokes[si]
+        let fea = if st.feather >= 0.0f32 { clamp01_f64(sanitize_f32(st.feather).to_f64() * 0.01) } else { cf }
+        let flow = clamp01_f64(sanitize_f32_or(st.flow, 100.0f32).to_f64() * 0.01) * cfl
+        let dens = clamp01_f64(sanitize_f32_or(st.density, 100.0f32).to_f64() * 0.01) * cd
+        let use_am = (comp_auto || st.auto_mask) && !dab_labs.is_empty()
+        let def_r = std.f64.max(sanitize_f32_or(st.size, 0.05f32).to_f64() * 0.5, 1.0e-4)
+        let s_acc = 0.0
+        for di in 0u64..st.dabs.len() {
+            let db = st.dabs[di]
+            let rad = if sanitize_f32(db.radius) > 0.0f32 { db.radius.to_f64() } else { def_r }
+            let w = eval_brush_dab(u, v, sanitize_f32(db.x).to_f64(), sanitize_f32(db.y).to_f64(), rad, fea, img_aspect)
+            if w > 1.0e-6 {
+                let am_w = if use_am && dab_idx < dab_labs.len() {
+                    let rl = dab_labs[dab_idx]
+                    let dl = px_lab[0] - rl[0]
+                    let da = px_lab[1] - rl[1]
+                    let dbb = px_lab[2] - rl[2]
+                    exp_f64(-(dl * dl + da * da + dbb * dbb) * inv_2s2)
+                } else {
+                    1.0
+                }
+                let pr = clamp01_f64(sanitize_f32_or(db.pressure, 1.0f32).to_f64())
+                let dv = w * pr * flow * am_w
+                s_acc = std.f64.min(dens, s_acc + dv * (1.0 - s_acc))
+            }
+            dab_idx += 1u64
+        }
+        if st.erase {
+            acc = acc * (1.0 - s_acc)
+        } else {
+            acc = acc + s_acc * (1.0 - acc)
+        }
+    }
+    clamp01_f64(acc)
+}
+
+/// Evaluates the point-op portion of `doc.LocalDevelop` on a single Linear ROMM RGB
+/// pixel, scaled by `amount_02` (`0..2`, i.e. `mask.amount * 0.01`), and blended by
+/// `mask_w` in `[0, 1]`. Mirrors `WGSL_LOCAL_ADJUST` point-op math.
+pub fn eval_local_adjust_point(
+    romm_in: [f32; 3],
+    adj: doc.LocalDevelop,
+    mask_w: f32,
+    amount_pct: f32 = 100.0f32,
+    hdr: bool = false,
+) -> [f32; 3] {
+    let src = sanitize_rgb_f32(romm_in)
+    let m = clamp01_f64(sanitize_f32(mask_w).to_f64())
+    let amt = clamp_f64_safe(sanitize_f32_or(amount_pct, 100.0f32).to_f64() * 0.01, 0.0, 2.0)
+    if m <= 1.0e-6 || amt <= 1.0e-6 { return src }
+
+    let c: [f64; 3] = [
+        std.f64.max(0.0, src[0].to_f64()),
+        std.f64.max(0.0, src[1].to_f64()),
+        std.f64.max(0.0, src[2].to_f64()),
+    ]
+    let t_rel = clamp_f64_safe(sanitize_f32(adj.temp).to_f64() * amt, -200.0, 200.0)
+    let tn_rel = clamp_f64_safe(sanitize_f32(adj.tint).to_f64() * amt, -200.0, 200.0)
+    if std.f64.abs(t_rel) > 1.0e-4 || std.f64.abs(tn_rel) > 1.0e-4 {
+        let wb = relative_wb_romm_matrix(clamp_f64_safe(t_rel, -100.0, 100.0), clamp_f64_safe(tn_rel, -100.0, 100.0))
+        c = soft_gamut_compress_neg(cms.mat3_vec(wb, c), ROMM_LUMA_F64)
+    }
+
+    let ev = clamp_f64_safe(sanitize_f32(adj.exposure).to_f64() * amt, -8.0, 8.0)
+    if std.f64.abs(ev) > 1.0e-5 {
+        let g = std.f64.exp2(ev)
+        c = [c[0] * g, c[1] * g, c[2] * g]
+    }
+
+    // Local tone (highlights, shadows, whites, blacks, contrast) in log2-shaper space.
+    let hi = clamp_f64_safe(sanitize_f32(adj.highlights).to_f64() * 0.01 * amt, -1.5, 1.5)
+    let sh = clamp_f64_safe(sanitize_f32(adj.shadows).to_f64() * 0.01 * amt, -1.5, 1.5)
+    let wh = clamp_f64_safe(sanitize_f32(adj.whites).to_f64() * 0.01 * amt, -1.5, 1.5)
+    let bl = clamp_f64_safe(sanitize_f32(adj.blacks).to_f64() * 0.01 * amt, -1.5, 1.5)
+    let ct = clamp_f64_safe(sanitize_f32(adj.contrast).to_f64() * 0.01 * amt, -1.0, 1.5)
+    if std.f64.abs(hi) > 1.0e-5 || std.f64.abs(sh) > 1.0e-5 || std.f64.abs(wh) > 1.0e-5
+        || std.f64.abs(bl) > 1.0e-5 || std.f64.abs(ct) > 1.0e-5 {
+        let y0 = std.f64.max(luma_romm_f64(c), 0.0)
+        let u0 = log2_shaper_encode(y0, hdr)
+        let u1 = llf_residual_tone(u0, hi, sh)
+        let w_bl = 1.0 - smoothstep_f64(0.0, 0.45, u1)
+        let w_wh = smoothstep_f64(0.55, 1.0, u1)
+        let u2 = clamp01_f64(u1 + 0.12 * bl * w_bl * w_bl + 0.12 * wh * w_wh * w_wh)
+        if std.f64.abs(ct) > 1.0e-6 {
+            let piv = log2_shaper_encode(MID_GRAY_LINEAR, hdr)
+            let d = u2 - piv
+            let k = std.f64.max(0.2, 1.0 + ct * 0.65)
+            u2 = if ct >= 0.0 {
+                piv + 0.5 * tanh_f64(clamp_f64_safe(2.0 * k * d, -10.0, 10.0)) / std.f64.max(tanh_f64(k), 1.0e-5)
+            } else {
+                piv + d * k
+            }
+            u2 = clamp01_f64(u2)
+        }
+        let y1 = log2_shaper_decode(u2, hdr)
+        let ratio = if y0 > 1.0e-7 { y1 / std.f64.max(y0, SHAPER_FLOOR) } else { 1.0 }
+        c = [c[0] * ratio, c[1] * ratio, c[2] * ratio]
+    }
+
+    // Local dehaze (neutral atmospheric-veil removal/addition).
+    let dh = clamp_f64_safe(sanitize_f32(adj.dehaze).to_f64() * 0.01 * amt, -1.0, 1.0)
+    if std.f64.abs(dh) > 1.0e-5 {
+        let air = 0.88
+        let mn = std.f64.min(c[0], std.f64.min(c[1], c[2]))
+        let t = clamp_f64_safe(1.0 - 0.65 * std.f64.abs(dh) * clamp01_f64(mn / air), 0.25, 1.0)
+        if dh > 0.0 {
+            c = [(c[0] - air) / t + air, (c[1] - air) / t + air, (c[2] - air) / t + air]
+        } else {
+            let veil = clamp01_f64(-dh * 0.55 * (1.0 - 0.5 * t))
+            c = [c[0] + (air - c[0]) * veil, c[1] + (air - c[1]) * veil, c[2] + (air - c[2]) * veil]
+        }
+        c = soft_gamut_compress_neg(c, ROMM_LUMA_F64)
+    }
+
+    // Local tone curve (parametric + point, ROMM-1.8 domain, refine_sat).
+    if !adj.curve.is_default() {
+        let pre_lab = romm_to_oklab(c)
+        let e0 = cms.romm_encode(c[0]); let e1 = cms.romm_encode(c[1]); let e2 = cms.romm_encode(c[2])
+        let er = eval_tone_curve_1d(adj.curve.r.view_of(), eval_tone_curve_1d(adj.curve.rgb.view_of(), eval_parametric_curve(adj.curve, e0)))
+        let eg = eval_tone_curve_1d(adj.curve.g.view_of(), eval_tone_curve_1d(adj.curve.rgb.view_of(), eval_parametric_curve(adj.curve, e1)))
+        let eb = eval_tone_curve_1d(adj.curve.b.view_of(), eval_tone_curve_1d(adj.curve.rgb.view_of(), eval_parametric_curve(adj.curve, e2)))
+        let cc: [f64; 3] = [cms.romm_decode(er), cms.romm_decode(eg), cms.romm_decode(eb)]
+        let rs = clamp01_f64(sanitize_f32_or(adj.curve.refine_sat, 100.0f32).to_f64() * 0.01)
+        if rs < 0.999 {
+            let pl = romm_to_oklab(cc)
+            cc = soft_gamut_compress_neg(oklab_to_romm([
+                pl[0],
+                pre_lab[1] + (pl[1] - pre_lab[1]) * rs,
+                pre_lab[2] + (pl[2] - pre_lab[2]) * rs,
+            ]), ROMM_LUMA_F64)
+        }
+        let ca = clamp01_f64(amt)
+        c = [c[0] + (cc[0] - c[0]) * ca, c[1] + (cc[1] - c[1]) * ca, c[2] + (cc[2] - c[2]) * ca]
+    }
+
+    // Local hue shift + up to 4 PointColor swatches.
+    let hs = clamp_f64_safe(sanitize_f32(adj.hue_shift).to_f64() * amt, -180.0, 180.0)
+    let pt_n = std.num.min(adj.point_colors.len(), MAX_LOCAL_POINT_COLORS.to_u64())
+    if std.f64.abs(hs) > 1.0e-4 || pt_n > 0u64 {
+        let hsv = rgb_to_hsv(c)
+        let nh = std.f64.rem_euclid(hsv[0] + hs, 360.0)
+        let ns = hsv[1]
+        let nv = hsv[2]
+        for i in 0u64..pt_n {
+            let sw = adj.point_colors[i]
+            let h01 = nh / 360.0
+            let l01 = clamp01_f64(cms.romm_encode(nv))
+            let w = eval_point_color_weight(sw, h01, ns, l01) * clamp01_f64(amt)
+            if w > 1.0e-6 {
+                let vf = std.f64.exp2(clamp_f64_safe(sanitize_f32(sw.variance).to_f64(), -1.0, 1.0))
+                let h0 = sanitize_f32(sw.src_hue).to_f64()
+                let dhw = std.f64.rem_euclid(h01 - h0 + 0.5, 1.0) - 0.5
+                let th = std.f64.rem_euclid(h0 + sanitize_f32(sw.hue_shift).to_f64() + dhw * vf, 1.0) * 360.0
+                let ts = clamp01_f64(sanitize_f32(sw.src_sat).to_f64() + sanitize_f32(sw.sat_scale).to_f64() + (ns - sanitize_f32(sw.src_sat).to_f64()) * vf)
+                let tl = clamp01_f64(sanitize_f32(sw.src_lum).to_f64() + sanitize_f32(sw.lum_scale).to_f64() + (l01 - sanitize_f32(sw.src_lum).to_f64()) * vf)
+                let da = std.f64.rem_euclid(th - nh + 180.0, 360.0) - 180.0
+                nh = std.f64.rem_euclid(nh + da * w, 360.0)
+                ns = ns + (ts - ns) * w
+                nv = nv + (cms.romm_decode(tl) - nv) * w
+            }
+        }
+        c = hsv_to_rgb([nh, ns, nv])
+    }
+
+    // Local saturation & local_tint (Oklab).
+    let sat = clamp_f64_safe(sanitize_f32(adj.saturation).to_f64() * 0.01 * amt, -1.0, 2.0)
+    let lt_s = clamp01_f64(sanitize_f32(adj.local_tint[1u64]).to_f64() * 0.01 * amt)
+    if std.f64.abs(sat) > 1.0e-5 || lt_s > 1.0e-5 {
+        let lab = romm_to_oklab(c)
+        let sf = std.f64.max(0.0, 1.0 + sat)
+        let la = lab[1] * sf
+        let lb = lab[2] * sf
+        if lt_s > 1.0e-5 {
+            let (sn, cs) = std.f64.sin_cos(sanitize_f32(adj.local_tint[0u64]).to_f64() * geom.DEG_TO_RAD)
+            let amp = lt_s * 0.08
+            la += cs * amp
+            lb += sn * amp
+        }
+        c = soft_gamut_compress_neg(oklab_to_romm([lab[0], la, lb]), ROMM_LUMA_F64)
+    }
+
+    let out0 = src[0].to_f64() + (c[0] - src[0].to_f64()) * m
+    let out1 = src[1].to_f64() + (c[1] - src[1].to_f64()) * m
+    let out2 = src[2].to_f64() + (c[2] - src[2].to_f64()) * m
+    [sanitize_f16_range(out0.to_f32()), sanitize_f16_range(out1.to_f32()), sanitize_f16_range(out2.to_f32())]
+}
+
+/// Evaluates `red_eye` correction for a single pixel at sensor `(u, v)`.
+pub fn eval_red_eye_pixel(
+    romm_in: [f32; 3],
+    u: f64,
+    v: f64,
+    spots: [doc.RedEyeSpot],
+    img_aspect: f64,
+) -> [f32; 3] {
+    let ia = clamp_f64_safe(sanitize_f64_or(img_aspect, 1.0), 0.05, 20.0)
+    let c = sanitize_rgb_f32(romm_in)
+    let r = c[0].to_f64(); let g = c[1].to_f64(); let b = c[2].to_f64()
+    let n = spots.len()
+    for i in 0u64..n {
+        let sp = spots[i]
+        let sx = sanitize_f32(sp.x).to_f64()
+        let sy = sanitize_f32(sp.y).to_f64()
+        let ps = clamp01_f64(sanitize_f32_or(sp.pupil_size, 50.0f32).to_f64() * 0.01)
+        let dk = clamp01_f64(sanitize_f32_or(sp.darken, 50.0f32).to_f64() * 0.01)
+        let rp = std.f64.max(sanitize_f32(sp.radius).to_f64(), 1.0e-4) * (0.35 + 0.85 * ps)
+        let dx = (u - sx) * ia
+        let dy = v - sy
+        let d = std.f64.hypot(dx, dy)
+        if d >= rp { continue }
+        let ms = 1.0 - smoothstep_f64(rp * 0.55, rp, d)
+        if sp.pet_eye {
+            let pk = std.f64.max(r, std.f64.max(g, b))
+            let mp = smoothstep_f64(0.08, 0.30, pk) * ms
+            if mp > 1.0e-5 {
+                let lum = std.f64.max(0.0, luma_romm_f64([r, g, b]))
+                let tgt = lum * (1.0 - (0.55 + 0.40 * dk))
+                r += (tgt - r) * mp
+                g += (tgt - g) * mp
+                b += (tgt - b) * mp
+            }
+        } else {
+            let gb = 0.5 * (std.f64.max(g, 0.0) + std.f64.max(b, 0.0))
+            let ratio = std.f64.max(r, 0.0) / std.f64.max(gb, 1.0e-4)
+            let excess = r - std.f64.max(g, b)
+            let mr = smoothstep_f64(1.35, 2.2, ratio) * smoothstep_f64(0.02, 0.08, excess) * ms
+            if mr > 1.0e-5 {
+                let gain = 1.0 - 0.75 * dk
+                let tr = gb * gain
+                let tg = g * gain
+                let tb = b * gain
+                r += (tr - r) * mr
+                g += (tg - g) * mr
+                b += (tb - b) * mr
+            }
+        }
+        if sp.catchlight {
+            let cd = std.f64.hypot(dx + 0.22 * rp, dy + 0.22 * rp)
+            let cw = 1.0 - smoothstep_f64(0.06 * rp, 0.14 * rp, cd)
+            if cw > 1.0e-5 {
+                r += (0.95 - r) * cw
+                g += (0.95 - g) * cw
+                b += (0.95 - b) * cw
+            }
+        }
+    }
+    [sanitize_f16_range(r.to_f32()), sanitize_f16_range(g.to_f32()), sanitize_f16_range(b.to_f32())]
+}
+
+/// Deterministic fallback source offset for an `auto_source` `RetouchSpot`
+/// when no image-based search is performed.
+pub fn retouch_auto_source_uv(sp: doc.RetouchSpot, candidate: u32 = 0u32) -> (f32, f32) {
+    let cx = clamp01_f64(sanitize_f32(sp.cx).to_f64())
+    let cy = clamp01_f64(sanitize_f32(sp.cy).to_f64())
+    let rx = std.f64.max(sanitize_f32(sp.rx).to_f64(), 1.0e-3)
+    let ry = std.f64.max(sanitize_f32(sp.ry).to_f64(), 1.0e-3)
+    let base_idx = (sp.seed.wrapping_add(candidate)) & 7u32
+    let ang = base_idx.to_f64() * 0.7853981633974483 // PI / 4
+    let (sn, cs) = std.f64.sin_cos(ang)
+    let sx = cx + cs * rx * 2.6
+    let sy = cy + sn * ry * 2.6
+    if sx >= rx && sx <= 1.0 - rx && sy >= ry && sy <= 1.0 - ry {
+        return (sx.to_f32(), sy.to_f32())
+    }
+    // Flip to opposite side if near image border.
+    let ox = clamp_f64_safe(cx - cs * rx * 2.6, 0.0, 1.0)
+    let oy = clamp_f64_safe(cy - sn * ry * 2.6, 0.0, 1.0)
+    (ox.to_f32(), oy.to_f32())
+}
+
+/// Resolved flat retouch-spot descriptor (40 B, `Copy`-safe) for GPU/CPU packing.
+@derive(Copy, Eq, Show)
+pub struct ResolvedRetouchSpot {
+    pub kind: u32 = RT_KIND_HEAL
+    pub cx: f32 = 0.0f32
+    pub cy: f32 = 0.0f32
+    pub rx: f32 = 0.01f32
+    pub ry: f32 = 0.01f32
+    pub src_x: f32 = 0.0f32
+    pub src_y: f32 = 0.0f32
+    pub opacity: f32 = 1.0f32
+    pub feather: f32 = 0.5f32
+    pub seed: u32 = 0u32
+}
+
+/// Expands `doc.RetouchSpot`s (including brush-stroke dabs) into flat descriptors
+/// without silently dropping entries past a single GPU chunk (`512`). Returns
+/// `.Err(cap)` when expanded geometry exceeds `cap` (`MAX_RESOLVED_RETOUCH_SPOTS`).
+pub fn try_resolve_retouch_spots(
+    spots: [doc.RetouchSpot],
+    cap: u64 = MAX_RESOLVED_RETOUCH_SPOTS,
+) -> Result<Vec<ResolvedRetouchSpot>, u64> {
+    let out: Vec<ResolvedRetouchSpot> = Vec.new()
+    for i in 0u64..spots.len() {
+        let sp = spots[i]
+        let kind = match sp.kind {
+            .Heal => RT_KIND_HEAL,
+            .Clone => RT_KIND_CLONE,
+            .Remove => RT_KIND_REMOVE,
+        }
+        let op = clamp01_f32(sanitize_f32_or(sp.opacity, 100.0f32) * 0.01f32)
+        if op <= 1.0e-5f32 { continue }
+        let fea = clamp01_f32(sanitize_f32_or(sp.feather, 50.0f32) * 0.01f32)
+        let cx = clamp01_f32(sanitize_f32(sp.cx))
+        let cy = clamp01_f32(sanitize_f32(sp.cy))
+        let rx = clamp_f32_safe(sanitize_f32_or(sp.rx, 0.01f32), 1.0e-4f32, 0.5f32)
+        let ry = clamp_f32_safe(sanitize_f32_or(sp.ry, 0.01f32), 1.0e-4f32, 0.5f32)
+        let (sx, sy) = if sp.auto_source {
+            retouch_auto_source_uv(sp, 0u32)
+        } else {
+            (clamp01_f32(sanitize_f32(sp.src_x)), clamp01_f32(sanitize_f32(sp.src_y)))
+        }
+        let dx = sx - cx
+        let dy = sy - cy
+        if sp.strokes.is_empty() {
+            if out.len() >= cap { return .Err(cap) }
+            out.push(ResolvedRetouchSpot { kind, cx, cy, rx, ry, src_x: sx, src_y: sy, opacity: op, feather: fea, seed: sp.seed })
+        } else {
+            for si in 0u64..sp.strokes.len() {
+                let st = sp.strokes[si]
+                if st.erase { continue }
+                let dr = clamp_f32_safe(sanitize_f32_or(st.size, 0.02f32) * 0.5f32, 1.0e-4f32, 0.5f32)
+                for di in 0u64..st.dabs.len() {
+                    if out.len() >= cap { return .Err(cap) }
+                    let db = st.dabs[di]
+                    let bx = clamp01_f32(sanitize_f32(db.x))
+                    let by = clamp01_f32(sanitize_f32(db.y))
+                    let br = if sanitize_f32(db.radius) > 0.0f32 { clamp_f32_safe(db.radius, 1.0e-4f32, 0.5f32) } else { dr }
+                    out.push(ResolvedRetouchSpot {
+                        kind, cx: bx, cy: by, rx: br, ry: br,
+                        src_x: clamp01_f32(bx + dx), src_y: clamp01_f32(by + dy),
+                        opacity: op, feather: fea, seed: sp.seed,
+                    })
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Expands `doc.RetouchSpot`s (including brush-stroke dabs) into flat descriptors
+/// (up to `MAX_RESOLVED_RETOUCH_SPOTS`; prefer `try_resolve_retouch_spots` when
+/// callers can report overflow).
+pub fn resolve_retouch_spots(spots: [doc.RetouchSpot]) -> Vec<ResolvedRetouchSpot> {
+    match try_resolve_retouch_spots(spots, MAX_RESOLVED_RETOUCH_SPOTS) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+// ============================================================================
+// Byte-exact `std140` UBO & storage-buffer packers
+// ============================================================================
+
+/// Packed `C7a` or `C7b` storage buffer payload (`array<vec4f>`).
+@derive(Eq, Show)
+pub struct PackedMaskBuf {
+    pub comp_count: u32 = 0u32
+    pub dab_count: u32 = 0u32
+    pub dab_base_vec4: u32 = 0u32
+    pub bytes: Vec<u8> = []
+}
+
+/// Packs the 64-byte `MaskEvalUbo` shared by `MaskGeom` (`C7a`) and `MaskRange` (`C7b`).
+pub fn pack_mask_eval_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32,
+    comp_count: u32, flags: u32,
+    dab_base_vec4: u32, dab_count: u32,
+    tile_x: u32 = 0u32, tile_y: u32 = 0u32,
+    full_w: u32 = 0u32, full_h: u32 = 0u32,
+    dst_channel: u32 = 0u32,
+) {
+    let fw = std.f32.max((if full_w == 0u32 { w } else { full_w }).to_f32(), 1.0f32)
+    let fh = std.f32.max((if full_h == 0u32 { h } else { full_h }).to_f32(), 1.0f32)
+    push_vec4u(mut b, w, h, comp_count, flags)
+    push_vec4u(mut b, dab_base_vec4, dab_count, tile_x, tile_y)
+    push_vec4f(mut b, fw, fh, fw / fh, 0.0f32)
+    push_vec4u(mut b, dst_channel & 3u32, 0u32, 0u32, 0u32)
+}
+
+/// Packs a mask's enabled `C7a` (`Geom`) or `C7b` (`Range`) components into `array<vec4f>`.
+/// Each component is `6 * vec4f` (96 B):
+/// - `v0`: `(kind, op, invert, aux_u)` encoded as `f32` integers
+/// - `v1..v5`: kind-specific parameters (for `Brush`, `v1 = (dab_start, dab_len, has_matte, 0)`).
+/// Trailing brush dabs start at `dab_base_vec4`, each `2 * vec4f` (32 B):
+/// - `d0`: `(x, y, radius, feather_01)`
+/// - `d1`: `(flow_pressure, density_01, stroke_id, flags)` (`bit0=erase, bit1=auto_mask`).
+pub fn pack_mask_components(mk: doc.DevelopMask, pass: MaskPassKind) -> PackedMaskBuf {
+    let comps = std.bytes.Bytes.new()
+    let dabs = std.bytes.Bytes.new()
+    let cc = 0u32
+    let dc = 0u32
+    let stroke_seq = 0u32
+    for ci in 0u64..mk.components.len() {
+        if cc >= MAX_PACKED_MASK_COMPS { break }
+        let cp = mk.components[ci]
+        if !cp.enabled || mask_source_pass(cp.src) != pass { continue }
+        let op_f = mask_op_to_u32(cp.op).to_f32()
+        let inv_f = if cp.invert { 1.0f32 } else { 0.0f32 }
+        match cp.src {
+            .LinearGrad { x0, y0, x1, y1 } => {
+                push_vec4f(mut comps, MK_KIND_LINEAR.to_f32(), op_f, inv_f, 0.0f32)
+                push_vec4f(mut comps, x0, y0, x1, y1)
+                for _k in 0u64..4u64 { push_vec4f(mut comps, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+            },
+            .RadialGrad { cx, cy, rx, ry, angle_deg, feather } => {
+                push_vec4f(mut comps, MK_KIND_RADIAL.to_f32(), op_f, inv_f, 0.0f32)
+                push_vec4f(mut comps, cx, cy, std.f32.max(sanitize_f32(rx), 1.0e-5f32), std.f32.max(sanitize_f32(ry), 1.0e-5f32))
+                push_vec4f(mut comps, angle_deg, clamp01_f32(sanitize_f32(feather) * 0.01f32), 0.0f32, 0.0f32)
+                for _k in 0u64..3u64 { push_vec4f(mut comps, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+            },
+            .DepthRange { lo, hi, fade_lo, fade_hi } => {
+                push_vec4f(mut comps, MK_KIND_DEPTH.to_f32(), op_f, inv_f, 0.0f32)
+                push_vec4f(mut comps, lo, hi, fade_lo, fade_hi)
+                for _k in 0u64..4u64 { push_vec4f(mut comps, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+            },
+            .Semantic { kind, .. } => {
+                let is_bg = if kind is .Background { 1.0f32 } else { 0.0f32 }
+                push_vec4f(mut comps, MK_KIND_SEMANTIC.to_f32(), op_f, inv_f, is_bg)
+                for _k in 0u64..5u64 { push_vec4f(mut comps, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+            },
+            .Brush { mask_asset, auto_mask, feather, flow, density, brush_strokes } => {
+                let d_start = dc
+                let cf = clamp01_f32(sanitize_f32_or(feather, 50.0f32) * 0.01f32)
+                let cfl = clamp01_f32(sanitize_f32_or(flow, 100.0f32) * 0.01f32)
+                let cd = clamp01_f32(sanitize_f32_or(density, 100.0f32) * 0.01f32)
+                for si in 0u64..brush_strokes.len() {
+                    let st = brush_strokes[si]
+                    let fea = if st.feather >= 0.0f32 { clamp01_f32(sanitize_f32(st.feather) * 0.01f32) } else { cf }
+                    let fl = clamp01_f32(sanitize_f32_or(st.flow, 100.0f32) * 0.01f32) * cfl
+                    let dn = clamp01_f32(sanitize_f32_or(st.density, 100.0f32) * 0.01f32) * cd
+                    let def_r = std.f32.max(sanitize_f32_or(st.size, 0.05f32) * 0.5f32, 1.0e-4f32)
+                    let sfl = (if st.erase { 1u32 } else { 0u32 }) | (if auto_mask || st.auto_mask { 2u32 } else { 0u32 })
+                    for di in 0u64..st.dabs.len() {
+                        if dc >= MAX_PACKED_BRUSH_DABS { break }
+                        let db = st.dabs[di]
+                        let rad = if sanitize_f32(db.radius) > 0.0f32 { db.radius } else { def_r }
+                        let pr = clamp01_f32(sanitize_f32_or(db.pressure, 1.0f32))
+                        push_vec4f(mut dabs, db.x, db.y, rad, fea)
+                        push_vec4f(mut dabs, fl * pr, dn, stroke_seq.to_f32(), sfl.to_f32())
+                        dc += 1u32
+                    }
+                    stroke_seq += 1u32
+                }
+                let has_m = if !mask_asset.is_empty() || cp.surface_id != 0u64 { 1.0f32 } else { 0.0f32 }
+                push_vec4f(mut comps, MK_KIND_BRUSH.to_f32(), op_f, inv_f, 0.0f32)
+                push_vec4f(mut comps, d_start.to_f32(), (dc - d_start).to_f32(), has_m, 0.0f32)
+                for _k in 0u64..4u64 { push_vec4f(mut comps, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+            },
+            .LumaRange { lo, hi, fade_lo, fade_hi } => {
+                push_vec4f(mut comps, MK_KIND_LUMA.to_f32(), op_f, inv_f, 0.0f32)
+                push_vec4f(mut comps, lo, hi, fade_lo, fade_hi)
+                for _k in 0u64..4u64 { push_vec4f(mut comps, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+            },
+            .ColorRange { samples, refine } => {
+                let sn = std.num.min(samples.len(), MAX_COLOR_RANGE_SAMPLES.to_u64())
+                let rad = 0.03f32 + 0.42f32 * clamp01_f32(sanitize_f32_or(refine, 50.0f32) * 0.01f32)
+                push_vec4f(mut comps, MK_KIND_COLOR.to_f32(), op_f, inv_f, sn.to_f32())
+                for si in 0u64..5u64 {
+                    if si < sn {
+                        let s = samples[si]
+                        push_vec4f(mut comps, s.l, s.a, s.b, rad)
+                    } else {
+                        push_vec4f(mut comps, 0.0f32, 0.0f32, 0.0f32, rad)
+                    }
+                }
+            },
+        }
+        cc += 1u32
+    }
+    let base_v4 = cc * MASK_COMP_VEC4S
+    if comps.is_empty() {
+        // Ensure non-empty storage buffer (minimum 16 B) for WebGPU validation.
+        push_vec4f(mut comps, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    comps.push_bytes(dabs.view_of())
+    PackedMaskBuf { comp_count: cc, dab_count: dc, dab_base_vec4: base_v4, bytes: comps.into_vec() }
+}
+
+/// Packs a single `PointColorSwatch` as a `C7b` `MK_KIND_POINT_COLOR` record (96 B).
+pub fn pack_point_color_mask_buf(sw: doc.PointColorSwatch, op: doc.MaskOp, invert: bool) -> PackedMaskBuf {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    push_vec4f(mut b, MK_KIND_POINT_COLOR.to_f32(), mask_op_to_u32(op).to_f32(), if invert { 1.0f32 } else { 0.0f32 }, 0.0f32)
+    push_vec4f(mut b, sw.src_hue, sw.src_sat, sw.src_lum, clamp01_f32(sanitize_f32_or(sw.range_amount, 0.5f32)))
+    push_vec4f(mut b, sw.hue_range[0], sw.hue_range[1], sw.hue_range[2], sw.hue_range[3])
+    push_vec4f(mut b, sw.sat_range[0], sw.sat_range[1], sw.sat_range[2], sw.sat_range[3])
+    push_vec4f(mut b, sw.lum_range[0], sw.lum_range[1], sw.lum_range[2], sw.lum_range[3])
+    push_vec4f(mut b, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    PackedMaskBuf { comp_count: 1u32, dab_count: 0u32, dab_base_vec4: MASK_COMP_VEC4S, bytes: b.into_vec() }
+}
+
+/// One ordered step for `MaskCombine` (`t_geom` = 0, `t_range` = 1).
+@derive(Copy, Eq, Show)
+pub struct MaskCombineStep {
+    pub is_range: bool = false
+    pub channel: u8 = 0u8
+    pub op: doc.MaskOp = .Add
+    pub invert: bool = false
+}
+
+/// Packs the 64-byte `MaskCombineUbo` (up to 8 ordered steps packed into 2 `vec4u`s,
+/// each step as `is_range | (ch << 1) | (op << 3) | (invert << 5)`).
+pub fn pack_mask_combine_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32,
+    steps: [MaskCombineStep],
+    flags: u32 = 0u32,
+    dst_channel: u32 = 0u32,
+    prev_channel: u32 = 0u32,
+) {
+    let n = if steps.len() > 8u64 { 8u64 } else { steps.len() }
+    let s: [u32; 8] = [0u32; 8]
+    for i in 0u64..n {
+        let st = steps[i]
+        s[i] = (if st.is_range { 1u32 } else { 0u32 })
+            | (((st.channel & 3u8).to_u32()) << 1u32)
+            | (mask_op_to_u32(st.op) << 3u32)
+            | (if st.invert { 1u32 << 5u32 } else { 0u32 })
+    }
+    push_vec4u(mut b, w, h, n.to_u32(), flags)
+    push_vec4u(mut b, dst_channel & 3u32, prev_channel & 3u32, 0u32, 0u32)
+    push_vec4u(mut b, s[0], s[1], s[2], s[3])
+    push_vec4u(mut b, s[4], s[5], s[6], s[7])
+}
+
+/// Builds ordered `MaskCombineStep`s for a `DevelopMask` whose `C7a` and `C7b`
+/// components were packed with `MK_FLAG_PER_CHANNEL` (up to 4 geom + 4 range).
+pub fn build_mask_combine_steps(mk: doc.DevelopMask) -> Vec<MaskCombineStep> {
+    let out: Vec<MaskCombineStep> = Vec.new()
+    let gi = 0u32
+    let ri = 0u32
+    for ci in 0u64..mk.components.len() {
+        let cp = mk.components[ci]
+        if !cp.enabled { continue }
+        match mask_source_pass(cp.src) {
+            .Geom => {
+                out.push(MaskCombineStep { is_range: false, channel: (gi & 3u32).to_u8(), op: cp.op, invert: cp.invert })
+                gi += 1u32
+            },
+            .Range => {
+                out.push(MaskCombineStep { is_range: true, channel: (ri & 3u32).to_u8(), op: cp.op, invert: cp.invert })
+                ri += 1u32
+            },
+        }
+    }
+    out
+}
+
+/// Returns `(uses_matte, matte_key)` for a mask component. Two components with
+/// `uses_matte == true` and different `matte_key` values cannot share a single
+/// `MaskGeom` `t_matte` binding (including `""` for a missing/surface-only matte).
+pub fn mask_comp_matte_key(cp: doc.MaskComponent) -> (bool, str) {
+    match cp.src {
+        // Never bind a stale or source-photo matte while a semantic mask awaits recompute.
+        .Semantic { mask_asset, .. } => (true, if cp.needs_recompute { "" } else { mask_asset.clone() }),
+        .Brush { mask_asset, .. } => (!mask_asset.is_empty() || cp.surface_id != 0u64, mask_asset.clone()),
+        _ => (false, ""),
+    }
+}
+
+/// One `C7a` `MaskGeom` (`MK_FLAG_PER_CHANNEL`) batch of 1..=4 components
+/// sharing at most one distinct external matte key.
+@derive(Eq, Show)
+pub struct MaskGeomBatch {
+    pub comp_indices: Vec<u64> = []
+    pub has_matte: bool = false
+    pub matte_key: str = ""
+}
+
+/// One ordered `MaskCombine` dispatch (1..=8 steps) reading from at most one
+/// `MaskGeomBatch` texture, at most 4 `C7b` range components (evaluated into
+/// `t_range` with `MK_FLAG_PER_CHANNEL`), and the prior run's accumulator.
+@derive(Eq, Show)
+pub struct MaskCombineRun {
+    pub geom_batch: Option<u64> = .None
+    pub range_comp_indices: Vec<u64> = []
+    pub steps: Vec<MaskCombineStep> = []
+}
+
+/// Alias-free, truncation-free multi-pass GPU plan for a mixed `C7a`/`C7b` mask
+/// (handles all 64 components and arbitrary distinct semantic/brush mattes).
+@derive(Eq, Show)
+pub struct MixedMaskPlan {
+    pub geom_batches: Vec<MaskGeomBatch> = []
+    pub runs: Vec<MaskCombineRun> = []
+}
+
+/// Plans `C7a` geometry batches and ordered `C7b` `MaskCombine` runs for `mk`
+/// without aliasing past 4 channels, truncating past 8 steps, or mixing distinct
+/// external matte keys in one `MaskGeom` dispatch.
+pub fn plan_mixed_mask(mk: doc.DevelopMask) -> MixedMaskPlan {
+    let batches: Vec<MaskGeomBatch> = Vec.new()
+    let runs: Vec<MaskCombineRun> = Vec.new()
+    let cur = MaskCombineRun {}
+    for ci in 0u64..mk.components.len() {
+        let cp = mk.components[ci]
+        if !cp.enabled { continue }
+        match mask_source_pass(cp.src) {
+            .Geom => {
+                let (uses_m, mkey) = mask_comp_matte_key(cp)
+                let (bi, ch) = if !batches.is_empty() {
+                    let li = batches.len() - 1u64
+                    let fits_len = batches[li].comp_indices.len() < 4u64
+                    let fits_m = !uses_m || !batches[li].has_matte || batches[li].matte_key == mkey
+                    if fits_len && fits_m {
+                        let c = batches[li].comp_indices.len().to_u8()
+                        batches[li].comp_indices.push(ci)
+                        if uses_m && !batches[li].has_matte {
+                            batches[li].has_matte = true
+                            batches[li].matte_key = mkey
+                        }
+                        (li, c)
+                    } else {
+                        let ni = batches.len()
+                        batches.push(MaskGeomBatch { comp_indices: [ci], has_matte: uses_m, matte_key: if uses_m { mkey } else { "" } })
+                        (ni, 0u8)
+                    }
+                } else {
+                    batches.push(MaskGeomBatch { comp_indices: [ci], has_matte: uses_m, matte_key: if uses_m { mkey } else { "" } })
+                    (0u64, 0u8)
+                }
+                let diff_gb = match cur.geom_batch { .Some(gb) => gb != bi, .None => false }
+                if cur.steps.len() >= 8u64 || diff_gb {
+                    runs.push(std.mem.replace(mut cur, MaskCombineRun {}))
+                }
+                cur.geom_batch = .Some(bi)
+                cur.steps.push(MaskCombineStep { is_range: false, channel: ch, op: cp.op, invert: cp.invert })
+            },
+            .Range => {
+                if cur.steps.len() >= 8u64 || cur.range_comp_indices.len() >= 4u64 {
+                    runs.push(std.mem.replace(mut cur, MaskCombineRun {}))
+                }
+                let rch = cur.range_comp_indices.len().to_u8()
+                cur.range_comp_indices.push(ci)
+                cur.steps.push(MaskCombineStep { is_range: true, channel: rch, op: cp.op, invert: cp.invert })
+            },
+        }
+    }
+    if !cur.steps.is_empty() { runs.push(move cur) }
+    MixedMaskPlan { geom_batches: move batches, runs: move runs }
+}
+
+/// Packs a selected ordered subset of `mk.components` for one `MaskGeom` or
+/// `MaskRange` `MK_FLAG_PER_CHANNEL` dispatch.
+pub fn pack_mask_component_subset(mk: doc.DevelopMask, indices: [u64], pass: MaskPassKind) -> PackedMaskBuf {
+    let sub: Vec<doc.MaskComponent> = Vec.with_capacity(indices.len())
+    for i in 0u64..indices.len() {
+        let idx = indices[i]
+        if idx < mk.components.len() { sub.push(mk.components[idx].clone()) }
+    }
+    let smk = doc.DevelopMask { id: mk.id, name: "", order_key: "", components: move sub }
+    pack_mask_components(smk, pass)
+}
+/// Options for `pack_local_adjust_ubo` (`Copy`-safe).
+@derive(Copy, Eq, Show)
+pub struct LocalAdjustPackOptions {
+    pub mask_channel: u32 = 0u32
+    pub grain_seed: u32 = 1u32
+    pub tile_x: u32 = 0u32
+    pub tile_y: u32 = 0u32
+    pub full_w: u32 = 0u32
+    pub full_h: u32 = 0u32
+    pub hdr: bool = false
+    pub has_curve_lut: bool = false
+    /// When true, `LocalAdjust` draws a preview-only mask overlay (`grain_seed` = mode 0..4,
+    /// `overlay_rgba` = linear ROMM RGB + opacity in `pad0`, `hatch_px` in `full.w`).
+    pub overlay_only: bool = false
+    pub overlay_hatch: bool = false
+    pub overlay_rgba: [f32; 4] = [0.0f32; 4]
+    pub hatch_px: f32 = 6.0f32
+}
+
+/// Packs the 544-byte `std140` `LocalAdjustUbo` (34 `vec4`s: 14 header/params + 4*5 PointColor).
+pub fn pack_local_adjust_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32,
+    adj: doc.LocalDevelop,
+    amount_pct: f32,
+    options: LocalAdjustPackOptions = LocalAdjustPackOptions {},
+) {
+    let hdr = options.hdr
+    let amt = clamp_f32_safe(sanitize_f32_or(amount_pct, 100.0f32) * 0.01f32, 0.0f32, 2.0f32)
+    let has_c = !adj.curve.is_default()
+    let has_sp = local_has_spatial(adj)
+    let gr = clamp01_f32(sanitize_f32(adj.grain) * 0.01f32 * amt)
+    let flags = (if options.has_curve_lut { LA_FLAG_HAS_CURVE_LUT } else { 0u32 })
+        | (if has_c { LA_FLAG_HAS_CURVE } else { 0u32 })
+        | (if hdr { LA_FLAG_HDR } else { 0u32 })
+        | (if has_sp { LA_FLAG_HAS_SPATIAL } else { 0u32 })
+        | (if gr > 1.0e-5f32 { LA_FLAG_HAS_GRAIN } else { 0u32 })
+        | (if options.overlay_only { LA_FLAG_OVERLAY_ONLY } else { 0u32 })
+        | (if options.overlay_hatch { LA_FLAG_OVERLAY_HATCH } else { 0u32 })
+    let pt_n = std.num.min(adj.point_colors.len(), MAX_LOCAL_POINT_COLORS.to_u64()).to_u32()
+    let t_rel = clamp_f64_safe(sanitize_f32(adj.temp).to_f64() * amt.to_f64(), -100.0, 100.0)
+    let tn_rel = clamp_f64_safe(sanitize_f32(adj.tint).to_f64() * amt.to_f64(), -100.0, 100.0)
+    let wb = relative_wb_romm_matrix(t_rel, tn_rel)
+    let ev = clamp_f32_safe(sanitize_f32(adj.exposure) * amt, -8.0f32, 8.0f32)
+    let fw = std.f32.max((if options.full_w == 0u32 { w } else { options.full_w }).to_f32(), 1.0f32)
+    let fh = std.f32.max((if options.full_h == 0u32 { h } else { options.full_h }).to_f32(), 1.0f32)
+    let s0 = clamp_f32_safe(sanitize_f32_or(adj.curve.splits[0], 25.0f32) * 0.01f32, 0.05f32, 0.85f32)
+    let s1 = clamp_f32_safe(sanitize_f32_or(adj.curve.splits[1], 50.0f32) * 0.01f32, s0 + 0.05f32, 0.90f32)
+    let s2 = clamp_f32_safe(sanitize_f32_or(adj.curve.splits[2], 75.0f32) * 0.01f32, s1 + 0.05f32, 0.95f32)
+
+    push_vec4u(mut b, w, h, flags, pt_n)
+    push_vec4u(mut b, options.mask_channel & 3u32, options.grain_seed, options.tile_x, options.tile_y)
+    push_mat3_rows(mut b, wb)
+    push_vec4f(mut b,
+        std.f32.exp2(ev),
+        clamp_f32_safe(sanitize_f32(adj.contrast) * 0.01f32 * amt, -1.0f32, 1.5f32),
+        clamp_f32_safe(sanitize_f32(adj.dehaze) * 0.01f32 * amt, -1.0f32, 1.0f32),
+        amt)
+    push_vec4f(mut b,
+        clamp_f32_safe(sanitize_f32(adj.highlights) * 0.01f32 * amt, -1.5f32, 1.5f32),
+        clamp_f32_safe(sanitize_f32(adj.shadows) * 0.01f32 * amt, -1.5f32, 1.5f32),
+        clamp_f32_safe(sanitize_f32(adj.whites) * 0.01f32 * amt, -1.5f32, 1.5f32),
+        clamp_f32_safe(sanitize_f32(adj.blacks) * 0.01f32 * amt, -1.5f32, 1.5f32))
+    push_vec4f(mut b,
+        clamp_f32_safe(sanitize_f32(adj.texture) * 0.01f32 * amt, -1.5f32, 1.5f32),
+        clamp_f32_safe(sanitize_f32(adj.clarity) * 0.01f32 * amt, -1.5f32, 1.5f32),
+        clamp_f32_safe(sanitize_f32(adj.sharpen) * 0.01f32 * amt, -1.0f32, 1.5f32),
+        clamp01_f32(sanitize_f32(adj.luma_nr) * 0.01f32 * amt))
+    push_vec4f(mut b,
+        clamp01_f32(sanitize_f32(adj.moire) * 0.01f32 * amt),
+        clamp01_f32(sanitize_f32(adj.defringe) * 0.01f32 * amt),
+        gr,
+        shaper_span_ev(hdr).to_f32())
+    push_vec4f(mut b,
+        clamp_f32_safe(sanitize_f32(adj.saturation) * 0.01f32 * amt, -1.0f32, 2.0f32),
+        clamp_f32_safe(sanitize_f32(adj.hue_shift) * amt, -180.0f32, 180.0f32),
+        sanitize_f32(adj.local_tint[0u64]) * 0.0174532925f32,
+        clamp01_f32(sanitize_f32(adj.local_tint[1u64]) * 0.01f32 * amt))
+    push_vec4f(mut b,
+        clamp_f32_safe(sanitize_f32(adj.curve.shadows) * 0.01f32, -1.0f32, 1.0f32),
+        clamp_f32_safe(sanitize_f32(adj.curve.darks) * 0.01f32, -1.0f32, 1.0f32),
+        clamp_f32_safe(sanitize_f32(adj.curve.lights) * 0.01f32, -1.0f32, 1.0f32),
+        clamp_f32_safe(sanitize_f32(adj.curve.highlights) * 0.01f32, -1.0f32, 1.0f32))
+    push_vec4f(mut b, s0, s1, s2, clamp01_f32(sanitize_f32_or(adj.curve.refine_sat, 100.0f32) * 0.01f32))
+    push_vec4f(mut b, fw, fh, std.f32.min(fw, fh), if options.overlay_only { sanitize_f32_or(options.hatch_px, 6.0f32) } else { 0.0f32 })
+    push_vec4f(mut b, sanitize_f32(options.overlay_rgba[0]), sanitize_f32(options.overlay_rgba[1]), sanitize_f32(options.overlay_rgba[2]), sanitize_f32(options.overlay_rgba[3]))
+    for i in 0u32..MAX_LOCAL_POINT_COLORS {
+        if i < pt_n {
+            let sw = adj.point_colors[i.to_u64()]
+            push_vec4f(mut b, sw.src_hue, sw.src_sat, sw.src_lum, clamp01_f32(sanitize_f32_or(sw.range_amount, 0.5f32)))
+            push_vec4f(mut b, sw.hue_shift, sw.sat_scale, sw.lum_scale, clamp_f32_safe(sanitize_f32(sw.variance), -1.0f32, 1.0f32))
+            push_vec4f(mut b, sw.hue_range[0], sw.hue_range[1], sw.hue_range[2], sw.hue_range[3])
+            push_vec4f(mut b, sw.sat_range[0], sw.sat_range[1], sw.sat_range[2], sw.sat_range[3])
+            push_vec4f(mut b, sw.lum_range[0], sw.lum_range[1], sw.lum_range[2], sw.lum_range[3])
+        } else {
+            for _k in 0u64..5u64 { push_vec4f(mut b, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+        }
+    }
+}
+
+/// Packs the 48-byte `RetouchUbo` (or `RedEyeUbo`, identical header layout).
+pub fn pack_spot_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, count: u32, flags: u32 = 0u32,
+    tile_x: u32 = 0u32, tile_y: u32 = 0u32,
+    full_w: u32 = 0u32, full_h: u32 = 0u32,
+) {
+    let fw = std.f32.max((if full_w == 0u32 { w } else { full_w }).to_f32(), 1.0f32)
+    let fh = std.f32.max((if full_h == 0u32 { h } else { full_h }).to_f32(), 1.0f32)
+    push_vec4u(mut b, w, h, count, flags)
+    push_vec4u(mut b, tile_x, tile_y, 0u32, 0u32)
+    push_vec4f(mut b, fw, fh, fw / fh, 0.0f32)
+}
+
+/// Packs resolved `RetouchSpot`s into `array<vec4f>` (`4 * vec4f` = 64 B each).
+pub fn pack_retouch_spots_buf(spots: [ResolvedRetouchSpot]) -> Vec<u8> {
+    let n = std.num.min(spots.len(), MAX_PACKED_RETOUCH_SPOTS.to_u64())
+    let b = std.bytes.Bytes.with_capacity(if n == 0u64 { 16u64 } else { n * 64u64 })
+    if n == 0u64 {
+        push_vec4f(mut b, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        return b.into_vec()
+    }
+    for i in 0u64..n {
+        let s = spots[i]
+        push_vec4f(mut b, s.cx, s.cy, std.f32.max(s.rx, 1.0e-4f32), std.f32.max(s.ry, 1.0e-4f32))
+        push_vec4f(mut b, s.src_x, s.src_y, clamp01_f32(s.opacity), clamp01_f32(s.feather))
+        push_vec4f(mut b, s.kind.to_f32(), (s.seed & 0xffffu32).to_f32(), 0.0f32, 0.0f32)
+        push_vec4f(mut b, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    b.into_vec()
+}
+
+/// Packs `doc.RedEyeSpot`s into `array<vec4f>` (`2 * vec4f` = 32 B each).
+pub fn pack_red_eye_buf(spots: [doc.RedEyeSpot]) -> Vec<u8> {
+    let n = std.num.min(spots.len(), MAX_PACKED_RED_EYE_SPOTS.to_u64())
+    let b = std.bytes.Bytes.with_capacity(if n == 0u64 { 16u64 } else { n * 32u64 })
+    if n == 0u64 {
+        push_vec4f(mut b, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        return b.into_vec()
+    }
+    for i in 0u64..n {
+        let s = spots[i]
+        let fl = (if s.pet_eye { 1u32 } else { 0u32 }) | (if s.catchlight { 2u32 } else { 0u32 })
+        push_vec4f(mut b, s.x, s.y, std.f32.max(sanitize_f32(s.radius), 1.0e-4f32), clamp01_f32(sanitize_f32_or(s.pupil_size, 50.0f32) * 0.01f32))
+        push_vec4f(mut b, clamp01_f32(sanitize_f32_or(s.darken, 50.0f32) * 0.01f32), fl.to_f32(), 0.0f32, 0.0f32)
+    }
+    b.into_vec()
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "develop.masks C-C7 boolean stack no-double-invert and XMP round-trip" {
+    // mode 0 -> Add; mode 1 + inverted -> Intersect (invert=false!); mode 1 -> Subtract.
+    assert xmp_to_mask_op(0u32, false) == (.Add, false)
+    assert xmp_to_mask_op(0u32, true) == (.Add, true)
+    assert xmp_to_mask_op(1u32, false) == (.Subtract, false)
+    assert xmp_to_mask_op(1u32, true) == (.Intersect, false)
+
+    // Never emits mode 2.
+    assert mask_op_to_xmp(.Add, false) == (0u32, false)
+    assert mask_op_to_xmp(.Add, true) == (0u32, true)
+    assert mask_op_to_xmp(.Subtract, false) == (1u32, false)
+    assert mask_op_to_xmp(.Intersect, false) == (1u32, true)
+    assert mask_op_to_xmp(.Intersect, true) == (1u32, false)
+
+    // Legacy mirror flag is never XORed with explicit invert.
+    assert resolve_component_invert(.Some(true), true)
+    assert !resolve_component_invert(.Some(false), true)
+    assert resolve_component_invert(.None, true)
+
+    // Exact algebraic identity: Subtract(1 - B) == Intersect(B) for soft masks.
+    let a = 0.7
+    let b = 0.4
+    let (op_i, inv_i) = xmp_to_mask_op(1u32, true)
+    let r_int = mask_combine_step(a, b, op_i, inv_i)
+    let r_sub_inv = mask_combine_step(a, b, .Subtract, true)
+    assert std.f64.abs(r_int - 0.28) < 1.0e-12
+    assert std.f64.abs(r_int - r_sub_inv) < 1.0e-12
+
+    // Leading Subtract starts from 1.0; group_invert applies once.
+    let v_sub = mask_combine_values([0.25f32], [.Subtract], [false], false)
+    assert std.f32.abs(v_sub - 0.75f32) < 1.0e-6f32
+    let v_sub_gi = mask_combine_values([0.25f32], [.Subtract], [false], true)
+    assert std.f32.abs(v_sub_gi - 0.25f32) < 1.0e-6f32
+
+    // Add + Subtract + Intersect soft union.
+    let v_mix = mask_combine_values([0.5f32, 0.5f32, 0.2f32, 0.5f32], [.Add, .Add, .Subtract, .Intersect], [false, false, false, false], false)
+    // 0.5 -> 0.75 -> 0.75*0.8=0.6 -> 0.6*0.5=0.3
+    assert std.f32.abs(v_mix - 0.3f32) < 1.0e-6f32
+}
+
+test "develop.masks C7a/C7b evaluators, local adjust, red-eye, and UBO sizes" {
+    // LinearGrad & RadialGrad.
+    assert std.f64.abs(eval_linear_grad(0.5, 0.0, 0.5, 0.0, 0.5, 1.0, 1.5) - 1.0) < 1.0e-9
+    assert std.f64.abs(eval_linear_grad(0.5, 1.0, 0.5, 0.0, 0.5, 1.0, 1.5) - 0.0) < 1.0e-9
+    assert std.f64.abs(eval_linear_grad(0.5, 0.5, 0.5, 0.0, 0.5, 1.0, 1.5) - 0.5) < 1.0e-9
+    assert std.f64.abs(eval_radial_grad(0.5, 0.5, 0.5, 0.5, 0.2, 0.2, 30.0, 50.0, 1.0) - 1.0) < 1.0e-9
+    assert std.f64.abs(eval_radial_grad(0.9, 0.5, 0.5, 0.5, 0.2, 0.2, 30.0, 50.0, 1.0) - 0.0) < 1.0e-9
+
+    // Trapezoid outer endpoints (matches ext_json.blood: lo=0.2, hi=0.8, fade_lo=0.1, fade_hi=0.9).
+    assert eval_range_trapezoid(0.05, 0.2, 0.8, 0.1, 0.9) == 0.0
+    assert std.f64.abs(eval_range_trapezoid(0.15, 0.2, 0.8, 0.1, 0.9) - 0.5) < 1.0e-9
+    assert eval_range_trapezoid(0.5, 0.2, 0.8, 0.1, 0.9) == 1.0
+    assert eval_range_trapezoid(0.95, 0.2, 0.8, 0.1, 0.9) == 0.0
+
+    // ColorRange.
+    let lab = romm_to_oklab([0.6, 0.1, 0.1])
+    let smp = [doc.ColorSample3 { l: lab[0].to_f32(), a: lab[1].to_f32(), b: lab[2].to_f32() }]
+    assert eval_color_range([0.6f32, 0.1f32, 0.1f32], smp, 20.0f32) > 0.99
+    assert eval_color_range([0.05f32, 0.5f32, 0.5f32], smp, 20.0f32) < 0.01
+
+    // LocalAdjust: +1 EV at mask=1 doubles linear RGB; amount=0 is identity.
+    let adj = doc.LocalDevelop { exposure: 1.0f32 }
+    let p_on = eval_local_adjust_point([0.2f32, 0.2f32, 0.2f32], adj, 1.0f32, 100.0f32, false)
+    assert std.f32.abs(p_on[0] - 0.4f32) < 1.0e-5f32
+    let p_off = eval_local_adjust_point([0.2f32, 0.2f32, 0.2f32], adj, 1.0f32, 0.0f32, false)
+    assert std.f32.abs(p_off[0] - 0.2f32) < 1.0e-6f32
+
+    // Red-eye (human & pet-eye + catchlight).
+    let re = [doc.RedEyeSpot { id: geom.NodeId { peer: 1u64, seq: 1u64 }, x: 0.5f32, y: 0.5f32, radius: 0.1f32, pupil_size: 50.0f32, darken: 60.0f32 }]
+    let fixed = eval_red_eye_pixel([0.8f32, 0.05f32, 0.05f32], 0.5, 0.5, re, 1.0)
+    assert fixed[0] < 0.1f32
+    let neutral = eval_red_eye_pixel([0.9f32, 0.9f32, 0.9f32], 0.5, 0.5, re, 1.0)
+    assert std.f32.abs(neutral[0] - 0.9f32) < 1.0e-5f32
+    let pe = [doc.RedEyeSpot { id: geom.NodeId { peer: 1u64, seq: 2u64 }, x: 0.5f32, y: 0.5f32, radius: 0.1f32, pupil_size: 50.0f32, darken: 80.0f32, pet_eye: true, catchlight: true }]
+    let pf = eval_red_eye_pixel([0.2f32, 0.9f32, 0.3f32], 0.5, 0.5, pe, 1.0)
+    assert pf[1] < 0.2f32
+
+    // Exact std140 UBO byte sizes.
+    let b = std.bytes.Bytes.new()
+    pack_mask_eval_ubo(mut b, 64u32, 64u32, 1u32, 0u32, 6u32, 0u32)
+    assert b.len() == UBO_MASK_EVAL.to_u64()
+    b.clear()
+    pack_mask_combine_ubo(mut b, 64u32, 64u32, [MaskCombineStep {}])
+    assert b.len() == UBO_MASK_COMBINE.to_u64()
+    b.clear()
+    pack_local_adjust_ubo(mut b, 64u32, 64u32, adj, 100.0f32)
+    assert b.len() == UBO_LOCAL_ADJUST.to_u64()
+    b.clear()
+    pack_spot_ubo(mut b, 64u32, 64u32, 2u32)
+    assert b.len() == UBO_RETOUCH.to_u64() && UBO_RETOUCH == UBO_RED_EYE
+    b.clear()
+    let ds = doc.DevelopSettings.for_rendered()
+    ds.blur_enabled = true
+    pack_lens_blur_ubo(mut b, 64u32, 64u32, ds, CoordTransform {})
+    assert b.len() == UBO_LENS_BLUR.to_u64()
+}
+
+test "develop.masks: C16 uncapped red-eye/retouch resolution and M12/M13 mixed-mask plan" {
+    // 129th red-eye spot (past 128 GPU chunk) is evaluated.
+    let res_spots: Vec<doc.RedEyeSpot> = Vec.with_capacity(129u64)
+    for i in 0u64..128u64 {
+        res_spots.push(doc.RedEyeSpot { id: geom.NodeId { peer: 1u64, seq: 10u64 + i }, x: 0.0f32, y: 0.0f32, radius: 0.001f32, pupil_size: 0.0f32, darken: 0.0f32 })
+    }
+    res_spots.push(doc.RedEyeSpot { id: geom.NodeId { peer: 1u64, seq: 1u64 }, x: 0.5f32, y: 0.5f32, radius: 0.1f32, pupil_size: 50.0f32, darken: 60.0f32 })
+    let fx = eval_red_eye_pixel([0.8f32, 0.05f32, 0.05f32], 0.5, 0.5, res_spots.view_of(), 1.0)
+    assert fx[0] < 0.1f32
+
+    // 600 retouch spots (past 512 GPU chunk) all resolve; exceeding cap errors instead of truncating.
+    let rts: Vec<doc.RetouchSpot> = Vec.with_capacity(600u64)
+    for i in 0u64..600u64 {
+        rts.push(doc.RetouchSpot { id: geom.NodeId { peer: 1u64, seq: i + 1u64 }, cx: 0.5f32, cy: 0.5f32, rx: 0.02f32, ry: 0.02f32, src_x: 0.2f32, src_y: 0.2f32, opacity: 100.0f32 })
+    }
+    assert try_resolve_retouch_spots(rts.view_of()) is .Ok(rv) && rv.len() == 600u64
+    assert try_resolve_retouch_spots(rts.view_of(), 512u64) == .Err(512u64)
+
+    // M12: 5 gradients + 6 luma ranges (11 steps) -> 2 geom batches, >= 3 runs, zero aliasing/drop.
+    let comps: Vec<doc.MaskComponent> = []
+    for i in 0u64..5u64 {
+        comps.push(doc.MaskComponent {
+            id: geom.NodeId { peer: 1u64, seq: i + 1u64 },
+            op: if i == 4u64 { .Subtract } else { .Add },
+            enabled: true,
+            src: .LinearGrad { x0: 0.0f32, y0: 0.0f32, x1: 1.0f32, y1: 0.0f32 },
+        })
+    }
+    for i in 0u64..6u64 {
+        comps.push(doc.MaskComponent {
+            id: geom.NodeId { peer: 1u64, seq: 20u64 + i },
+            op: .Intersect, enabled: true,
+            src: .LumaRange { lo: 0.1f32, hi: 0.9f32, fade_lo: 0.05f32, fade_hi: 0.05f32 },
+        })
+    }
+    let mk12 = doc.DevelopMask { id: geom.NodeId { peer: 1u64, seq: 99u64 }, enabled: true, components: move comps }
+    let p12 = plan_mixed_mask(mk12)
+    assert p12.geom_batches.len() == 2u64
+    assert p12.geom_batches[0u64].comp_indices.len() == 4u64 && p12.geom_batches[1u64].comp_indices == [4u64]
+    let tot_steps = 0u64
+    for ri in 0u64..p12.runs.len() {
+        assert p12.runs[ri].steps.len() <= 8u64 && p12.runs[ri].range_comp_indices.len() <= 4u64
+        tot_steps += p12.runs[ri].steps.len()
+    }
+    assert tot_steps == 11u64
+    assert p12.runs[1u64].geom_batch == .Some(1u64) && p12.runs[1u64].steps[0u64].channel == 0u8 && (p12.runs[1u64].steps[0u64].op is .Subtract)
+
+    // M13: Subject A - Semantic B & Luma -> 2 separate geom batches with distinct matte keys.
+    let mk13 = doc.DevelopMask {
+        id: geom.NodeId { peer: 1u64, seq: 100u64 }, enabled: true,
+        components: [
+            doc.MaskComponent { id: geom.NodeId { peer: 1u64, seq: 1u64 }, op: .Add, enabled: true, src: .Semantic { kind: .Subject, name: "Subject", mask_asset: "matte_a", sub_category: 0u32, mask_instance: "", gesture: .None } },
+            doc.MaskComponent { id: geom.NodeId { peer: 1u64, seq: 2u64 }, op: .Subtract, enabled: true, src: .Semantic { kind: .Sky, name: "Sky", mask_asset: "matte_b", sub_category: 0u32, mask_instance: "", gesture: .None } },
+            doc.MaskComponent { id: geom.NodeId { peer: 1u64, seq: 3u64 }, op: .Intersect, enabled: true, src: .LumaRange { lo: 0.2f32, hi: 0.8f32, fade_lo: 0.1f32, fade_hi: 0.1f32 } },
+        ],
+    }
+    let p13 = plan_mixed_mask(mk13)
+    assert p13.geom_batches.len() == 2u64
+    assert p13.geom_batches[0u64].matte_key == "matte_a" && p13.geom_batches[1u64].matte_key == "matte_b"
+    assert p13.runs.len() == 2u64 && p13.runs[0u64].geom_batch == .Some(0u64) && p13.runs[1u64].geom_batch == .Some(1u64)
+
+    // Radial distortion table (M17).
+    let rd = LensDistortion { radial_knots: [0.0, 0.0, 0.5, 0.45, 1.0, 0.80], radial_aspect: 1.0, radial_scale: 1.0 }
+    assert !rd.is_identity()
+    let (du, dv) = rd.distort_uv(1.0, 1.0, 1u8)
+    assert std.f64.abs(du - 0.9) < 1.0e-6 && std.f64.abs(dv - 0.9) < 1.0e-6
+}

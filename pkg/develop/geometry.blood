@@ -1,0 +1,1792 @@
+/// Perspective rectification (`Off | Auto | Level | Vertical | Full | Guided`),
+/// 4-point DLT homography solver, `constrain_crop` (largest inscribed rotated
+/// rectangle inside the warped & lens-distorted valid image), uncropped sensor
+/// `[0, 1]^2` lens distortion/vignette/CA helpers, `section_enabled: u16`
+/// toggles, relative/absolute sync with `C-m37` default exclusions, and sparse
+/// `DevDelta` undo/redo/goto history (C-M26).
+///
+/// All solvers are deterministic, iterative (zero recursion), finite-guarded,
+/// and 1 MiB wasm32 shadow-stack safe.
+namespace develop
+
+// ============================================================================
+// Perspective & Homography Solver
+// ============================================================================
+
+/// One 2D line segment in oriented normalized `[0, 1]^2` coordinates (40 B, `Copy`-safe).
+@derive(Copy, Eq, Show)
+pub struct LineSegment {
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub weight: f64 = 1.0
+}
+
+/// Result of a perspective solve (`homography` maps unwarped oriented `[0, 1]^2`
+/// to rectified oriented `[0, 1]^2`, matching `SensorFrame.homography`).
+@derive(Eq, Show)
+pub struct PerspectiveSolveResult {
+    pub homography: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    pub valid: bool = true
+    pub degenerate: bool = false
+    pub roll_deg: f64 = 0.0
+    pub pitch_deg: f64 = 0.0
+    pub yaw_deg: f64 = 0.0
+    pub vertical_count: u32 = 0u32
+    pub horizontal_count: u32 = 0u32
+}
+
+@inline
+priv fn gm_cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+@inline
+priv fn gm_dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+@inline
+priv fn gm_norm3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = std.f64.sqrt(gm_dot3(a, a))
+    if is_non_finite_f64(n) || n < 1.0e-12 { return .None }
+    .Some([a[0] / n, a[1] / n, a[2] / n])
+}
+
+@inline
+priv fn gm_normalize_h(m: [f64; 9]) -> Option<[f64; 9]> {
+    if !mat3_is_finite(m) { return .None }
+    let s = m[8]
+    if std.f64.abs(s) < 1.0e-9 { return .None }
+    let inv = 1.0 / s
+    let out: [f64; 9] = [
+        m[0] * inv, m[1] * inv, m[2] * inv,
+        m[3] * inv, m[4] * inv, m[5] * inv,
+        m[6] * inv, m[7] * inv, 1.0,
+    ]
+    if mat3_is_finite(out) { .Some(out) } else { .None }
+}
+
+@inline
+priv fn gm_cross2(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    ax * by - ay * bx
+}
+
+/// Validates that `h` is finite, invertible, keeps all 4 corners of `[0, 1]^2`
+/// strictly in front of the projection plane (`w > 0.1`), and maps `[0, 1]^2`
+/// to a strictly convex, orientation-preserving quad with bounded area.
+pub fn is_safe_homography(h_in: [f64; 9]) -> bool {
+    let .Some(h) = gm_normalize_h(h_in) else { return false }
+    let .Some(_inv) = homography_inv(h) else { return false }
+    let cs: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    let qs: [(f64, f64); 4] = [(0.0, 0.0); 4]
+    for i in 0u64..4u64 {
+        let (u, v) = cs[i]
+        let w = h[6] * u + h[7] * v + h[8]
+        if is_non_finite_f64(w) || w <= 0.12 { return false }
+        let x = (h[0] * u + h[1] * v + h[2]) / w
+        let y = (h[3] * u + h[4] * v + h[5]) / w
+        if is_non_finite_f64(x) || is_non_finite_f64(y) || std.f64.abs(x) > 8.0 || std.f64.abs(y) > 8.0 {
+            return false
+        }
+        qs[i] = (x, y)
+    }
+    let area2 = 0.0
+    for i in 0u64..4u64 {
+        let (x0, y0) = qs[i]
+        let (x1, y1) = qs[(i + 1u64) & 3u64]
+        let (x2, y2) = qs[(i + 2u64) & 3u64]
+        if gm_cross2(x1 - x0, y1 - y0, x2 - x1, y2 - y1) <= 1.0e-4 { return false }
+        area2 += x0 * y1 - x1 * y0
+    }
+    let area = 0.5 * area2
+    area >= 0.08 && area <= 12.0
+}
+
+/// Computes the approximate aspect-distortion ratio (`>= 1.0`) of `h` on `[0, 1]^2`.
+priv fn gm_aspect_distortion(h: [f64; 9], ia: f64) -> f64 {
+    let .Some((x0, y0)) = project_uv(h, 0.0, 0.0) else { return 100.0 }
+    let .Some((x1, y1)) = project_uv(h, 1.0, 0.0) else { return 100.0 }
+    let .Some((x2, y2)) = project_uv(h, 1.0, 1.0) else { return 100.0 }
+    let .Some((x3, y3)) = project_uv(h, 0.0, 1.0) else { return 100.0 }
+    let wt = std.f64.hypot((x1 - x0) * ia, y1 - y0)
+    let wb = std.f64.hypot((x2 - x3) * ia, y2 - y3)
+    let hl = std.f64.hypot((x3 - x0) * ia, y3 - y0)
+    let hr = std.f64.hypot((x2 - x1) * ia, y2 - y1)
+    let wm = 0.5 * (wt + wb)
+    let hm = 0.5 * (hl + hr)
+    if wm < 1.0e-6 || hm < 1.0e-6 { return 100.0 }
+    let r = (wm / hm) / std.f64.max(ia, 1.0e-4)
+    if r < 1.0 { 1.0 / r } else { r }
+}
+
+/// Solves the exact 8-DOF homography mapping 4 `src` points to 4 `dst` points
+/// via 8x8 Gaussian elimination with partial pivoting (DLT, `h[8] = 1`).
+pub fn solve_homography_4pt(src: [(f64, f64); 4], dst: [(f64, f64); 4]) -> Option<[f64; 9]> {
+    let a: [f64; 72] = [0.0; 72] // 8 rows x 9 cols (576 B)
+    for i in 0u64..4u64 {
+        let (x, y) = src[i]
+        let (u, v) = dst[i]
+        if is_non_finite_f64(x) || is_non_finite_f64(y) || is_non_finite_f64(u) || is_non_finite_f64(v) {
+            return .None
+        }
+        let r0 = (i * 2u64) * 9u64
+        a[r0 + 0u64] = x; a[r0 + 1u64] = y; a[r0 + 2u64] = 1.0
+        a[r0 + 6u64] = -x * u; a[r0 + 7u64] = -y * u; a[r0 + 8u64] = u
+        let r1 = r0 + 9u64
+        a[r1 + 3u64] = x; a[r1 + 4u64] = y; a[r1 + 5u64] = 1.0
+        a[r1 + 6u64] = -x * v; a[r1 + 7u64] = -y * v; a[r1 + 8u64] = v
+    }
+    for col in 0u64..8u64 {
+        let piv = col
+        let best = std.f64.abs(a[col * 9u64 + col])
+        for row in (col + 1u64)..8u64 {
+            let v = std.f64.abs(a[row * 9u64 + col])
+            if v > best { best = v; piv = row }
+        }
+        if best < 1.0e-10 || is_non_finite_f64(best) { return .None }
+        if piv != col {
+            for k in col..9u64 {
+                let t = a[col * 9u64 + k]
+                a[col * 9u64 + k] = a[piv * 9u64 + k]
+                a[piv * 9u64 + k] = t
+            }
+        }
+        let diag = a[col * 9u64 + col]
+        for row in (col + 1u64)..8u64 {
+            let f = a[row * 9u64 + col] / diag
+            a[row * 9u64 + col] = 0.0
+            for k in (col + 1u64)..9u64 {
+                a[row * 9u64 + k] -= f * a[col * 9u64 + k]
+            }
+        }
+    }
+    let x: [f64; 8] = [0.0; 8]
+    for ri in 0u64..8u64 {
+        let row = 7u64 - ri
+        let sum = a[row * 9u64 + 8u64]
+        for k in (row + 1u64)..8u64 {
+            sum -= a[row * 9u64 + k] * x[k]
+        }
+        let d = a[row * 9u64 + row]
+        if std.f64.abs(d) < 1.0e-10 { return .None }
+        x[row] = sum / d
+    }
+    let h: [f64; 9] = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 1.0]
+    if mat3_is_finite(h) && homography_inv(h) is .Some(_) { .Some(h) } else { .None }
+}
+
+/// Smallest-eigenvalue unit eigenvector of a 3x3 real symmetric matrix via
+/// cyclic Jacobi rotations (deterministic, zero recursion).
+priv fn gm_sym3_min_eigvec(m_in: [f64; 9]) -> [f64; 3] {
+    let a = m_in
+    let v: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let pairs: [(u64, u64); 3] = [(0u64, 1u64), (0u64, 2u64), (1u64, 2u64)]
+    for _it in 0u64..20u64 {
+        let off = std.f64.abs(a[1]) + std.f64.abs(a[2]) + std.f64.abs(a[5])
+        if off < 1.0e-14 { break }
+        for pi in 0u64..3u64 {
+            let (p, q) = pairs[pi]
+            let apq = a[p * 3u64 + q]
+            if std.f64.abs(apq) < 1.0e-15 { continue }
+            let app = a[p * 3u64 + p]
+            let aqq = a[q * 3u64 + q]
+            let tau = (aqq - app) / (2.0 * apq)
+            let t = if tau >= 0.0 {
+                1.0 / (tau + std.f64.sqrt(1.0 + tau * tau))
+            } else {
+                -1.0 / (-tau + std.f64.sqrt(1.0 + tau * tau))
+            }
+            let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+            let s = t * c
+            a[p * 3u64 + p] = app - t * apq
+            a[q * 3u64 + q] = aqq + t * apq
+            a[p * 3u64 + q] = 0.0
+            a[q * 3u64 + p] = 0.0
+            for r in 0u64..3u64 {
+                if r != p && r != q {
+                    let arp = a[r * 3u64 + p]
+                    let arq = a[r * 3u64 + q]
+                    let nrp = c * arp - s * arq
+                    let nrq = s * arp + c * arq
+                    a[r * 3u64 + p] = nrp; a[p * 3u64 + r] = nrp
+                    a[r * 3u64 + q] = nrq; a[q * 3u64 + r] = nrq
+                }
+                let vrp = v[r * 3u64 + p]
+                let vrq = v[r * 3u64 + q]
+                v[r * 3u64 + p] = c * vrp - s * vrq
+                v[r * 3u64 + q] = s * vrp + c * vrq
+            }
+        }
+    }
+    let bi = 0u64
+    if a[4] < a[0] { bi = 1u64 }
+    if a[8] < a[bi * 3u64 + bi] { bi = 2u64 }
+    [v[bi], v[3u64 + bi], v[6u64 + bi]]
+}
+
+priv fn gm_to_iso_line(seg: LineSegment, ia: f64) -> Option<([f64; 3], f64, f64, f64)> {
+    if is_non_finite_f64(seg.x0) || is_non_finite_f64(seg.y0)
+        || is_non_finite_f64(seg.x1) || is_non_finite_f64(seg.y1) {
+        return .None
+    }
+    let x0 = (seg.x0 - 0.5) * ia
+    let y0 = seg.y0 - 0.5
+    let x1 = (seg.x1 - 0.5) * ia
+    let y1 = seg.y1 - 0.5
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f64.hypot(dx, dy)
+    if len < 1.0e-3 || is_non_finite_f64(len) { return .None }
+    // Normalized homogeneous line ax + by + c = 0 with a^2 + b^2 = 1.
+    let a = -dy / len
+    let b = dx / len
+    let c = -(a * x0 + b * y0)
+    let w = std.f64.max(sanitize_f64_or(seg.weight, 1.0), 1.0e-4) * len
+    .Some(([a, b, c], dx / len, dy / len, w))
+}
+
+/// Builds a centered `K * R_y(yaw) * R_x(pitch) * R_z(roll) * K^-1` homography
+/// in oriented `[0, 1]^2` keeping `(0.5, 0.5)` fixed and local scale near `1`.
+priv fn gm_rot_homography(roll: f64, pitch: f64, yaw: f64, ia: f64, f: f64) -> [f64; 9] {
+    let (sr, cr) = std.f64.sin_cos(roll)
+    let (sp, cp) = std.f64.sin_cos(pitch)
+    let (sy, cy) = std.f64.sin_cos(yaw)
+    let rz: [f64; 9] = [cr, -sr, 0.0, sr, cr, 0.0, 0.0, 0.0, 1.0]
+    let rx: [f64; 9] = [1.0, 0.0, 0.0, 0.0, cp, -sp, 0.0, sp, cp]
+    let ry: [f64; 9] = [cy, 0.0, sy, 0.0, 1.0, 0.0, -sy, 0.0, cy]
+    let r = cms.mat3_mul(ry, cms.mat3_mul(rx, rz))
+    let k: [f64; 9] = [f, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 1.0]
+    let ki: [f64; 9] = [1.0 / f, 0.0, 0.0, 0.0, 1.0 / f, 0.0, 0.0, 0.0, 1.0]
+    let hp = cms.mat3_mul(k, cms.mat3_mul(r, ki))
+    // Keep image center (0, 0) mapped to (0, 0) with unit-ish scale (preserves H/V lines!).
+    let cw = if std.f64.abs(hp[8]) > 1.0e-6 { hp[8] } else { 1.0 }
+    let cx = hp[2] / cw
+    let cy0 = hp[5] / cw
+    let sc = clamp_f64_safe(std.f64.abs(cp * cy), 0.5, 1.0)
+    let recenter: [f64; 9] = [sc, 0.0, -sc * cx, 0.0, sc, -sc * cy0, 0.0, 0.0, 1.0]
+    let to_iso: [f64; 9] = [ia, 0.0, -0.5 * ia, 0.0, 1.0, -0.5, 0.0, 0.0, 1.0]
+    let from_iso: [f64; 9] = [1.0 / ia, 0.0, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 1.0]
+    let h = cms.mat3_mul(from_iso, cms.mat3_mul(recenter, cms.mat3_mul(hp, to_iso)))
+    match gm_normalize_h(h) { .Some(nh) => nh, .None => MAT3_ID_F64 }
+}
+
+/// Estimates a homogeneous vanishing point `(vx, vy, vz)` in isotropic coords
+/// from weighted lines via deterministic pairwise consensus + Jacobi refinement.
+priv fn gm_estimate_vp(lines: [[f64; 3]], weights: [f64], f: f64) -> Option<[f64; 3]> {
+    let n = lines.len()
+    if n < 2u64 { return .None }
+    if n == 2u64 {
+        let vp = gm_cross3(lines[0], lines[1])
+        return gm_norm3([vp[0] / f, vp[1] / f, vp[2]])
+    }
+    // Work in camera-ray dual space: l_cam = K^T * l = (f*a, f*b, c), normalized.
+    let cap = if n > 24u64 { 24u64 } else { n }
+    let lc: Vec<[f64; 3]> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let l = lines[i]
+        let nl: [f64; 3] = match gm_norm3([f * l[0], f * l[1], l[2]]) {
+            .Some(v) => v,
+            .None => [0.0f64, 0.0f64, 0.0f64],
+        }
+        lc.push(nl)
+    }
+    let best_d: [f64; 3] = [0.0, 0.0, 0.0]
+    let best_score = -1.0
+    let tau = 0.03
+    for i in 0u64..cap {
+        for j in (i + 1u64)..cap {
+            let .Some(d) = gm_norm3(gm_cross3(lc[i], lc[j])) else { continue }
+            let sc = 0.0
+            for k in 0u64..n {
+                let err = std.f64.abs(gm_dot3(lc[k], d))
+                if err < tau {
+                    sc += weights[k] * (1.0 - err / tau)
+                }
+            }
+            if sc > best_score {
+                best_score = sc
+                best_d = d
+            }
+        }
+    }
+    if best_score <= 0.0 { return .None }
+    // Weighted least-squares refinement over inliers (2 IRLS passes).
+    let cur = best_d
+    for _it in 0u64..2u64 {
+        let ata: [f64; 9] = [0.0; 9]
+        let cnt = 0u32
+        for k in 0u64..n {
+            let lk = lc[k]
+            let err = std.f64.abs(gm_dot3(lk, cur))
+            if err < tau * 1.5 {
+                let wk = weights[k] / (1.0 + (err / 0.01) * (err / 0.01))
+                for r in 0u64..3u64 {
+                    for c in 0u64..3u64 {
+                        ata[r * 3u64 + c] += wk * lk[r] * lk[c]
+                    }
+                }
+                cnt += 1u32
+            }
+        }
+        if cnt < 2u32 { break }
+        let ev = gm_sym3_min_eigvec(ata)
+        if gm_norm3(ev) is .Some(nv) { cur = nv }
+    }
+    .Some(cur)
+}
+
+priv fn gm_vp_to_vert_angles(d_in: [f64; 3]) -> Option<(f64, f64)> {
+    let d = if d_in[1] < 0.0 { [-d_in[0], -d_in[1], -d_in[2]] } else { d_in }
+    let xy = std.f64.hypot(d[0], d[1])
+    if xy < 0.25 { return .None }
+    let roll = std.f64.atan2(d[0], d[1])
+    let pitch = -std.f64.atan2(d[2], xy)
+    .Some((roll, pitch))
+}
+
+priv fn gm_vp_to_horiz_angles(d_in: [f64; 3]) -> Option<(f64, f64)> {
+    let d = if d_in[0] < 0.0 { [-d_in[0], -d_in[1], -d_in[2]] } else { d_in }
+    let xy = std.f64.hypot(d[0], d[1])
+    if xy < 0.25 { return .None }
+    let roll = -std.f64.atan2(d[1], d[0])
+    let yaw = std.f64.atan2(d[2], xy)
+    .Some((roll, yaw))
+}
+
+priv fn gm_intersect_lines(l0: [f64; 3], l1: [f64; 3]) -> Option<(f64, f64)> {
+    let p = gm_cross3(l0, l1)
+    if std.f64.abs(p[2]) < 1.0e-5 || is_non_finite_f64(p[2]) { return .None }
+    let x = p[0] / p[2]
+    let y = p[1] / p[2]
+    if is_non_finite_f64(x) || is_non_finite_f64(y) || std.f64.abs(x) > 10.0 || std.f64.abs(y) > 10.0 {
+        return .None
+    }
+    .Some((x, y))
+}
+
+/// Solves `PerspectiveMode.Guided` from 2..=4 user guide segments in oriented `[0, 1]^2`.
+/// Degenerate, collinear, overlapping, or extreme inputs return identity with `degenerate = true`.
+pub fn solve_guided_perspective(
+    guides: [doc.GuideSeg],
+    img_aspect: f64,
+    focal_norm: f64 = 0.0,
+) -> PerspectiveSolveResult {
+    let ia = clamp_f64_safe(sanitize_f64_or(img_aspect, 1.0), 0.05, 20.0)
+    let f = if sanitize_f64(focal_norm) > 0.1 {
+        clamp_f64_safe(focal_norm, 0.2, 20.0)
+    } else {
+        std.f64.hypot(ia, 1.0)
+    }
+    let v_lines: Vec<[f64; 3]> = Vec.new()
+    let v_dirs: Vec<(f64, f64)> = Vec.new()
+    let v_segs: Vec<LineSegment> = Vec.new()
+    let v_w: Vec<f64> = Vec.new()
+    let h_lines: Vec<[f64; 3]> = Vec.new()
+    let h_dirs: Vec<(f64, f64)> = Vec.new()
+    let h_segs: Vec<LineSegment> = Vec.new()
+    let h_w: Vec<f64> = Vec.new()
+
+    let n = std.num.min(guides.len(), doc.MAX_DEV_GUIDES)
+    for i in 0u64..n {
+        let g = guides[i]
+        let seg = LineSegment { x0: g.x0.to_f64(), y0: g.y0.to_f64(), x1: g.x1.to_f64(), y1: g.y1.to_f64(), weight: 1.0 }
+        let .Some((ln, dx, dy, w)) = gm_to_iso_line(seg, ia) else { continue }
+        if std.f64.abs(dy) >= std.f64.abs(dx) {
+            let (ux, uy) = if dy < 0.0 { (-dx, -dy) } else { (dx, dy) }
+            v_lines.push(ln); v_dirs.push((ux, uy)); v_segs.push(seg); v_w.push(w)
+        } else {
+            let (ux, uy) = if dx < 0.0 { (-dx, -dy) } else { (dx, dy) }
+            h_lines.push(ln); h_dirs.push((ux, uy)); h_segs.push(seg); h_w.push(w)
+        }
+    }
+    let nv = v_lines.len()
+    let nh = h_lines.len()
+    if nv + nh < 2u64 {
+        return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+    }
+
+    let rad2deg = 180.0 / 3.141592653589793
+    let max_tilt = 35.0 * geom.DEG_TO_RAD
+    let max_roll = 45.0 * geom.DEG_TO_RAD
+
+    // Case 1: 2 verticals + 2 horizontals -> exact 4-corner DLT homography.
+    if nv >= 2u64 && nh >= 2u64 {
+        let .Some(p00) = gm_intersect_lines(v_lines[0], h_lines[0]) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let .Some(p10) = gm_intersect_lines(v_lines[1], h_lines[0]) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let .Some(p11) = gm_intersect_lines(v_lines[1], h_lines[1]) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let .Some(p01) = gm_intersect_lines(v_lines[0], h_lines[1]) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        // Order left/right and top/bottom.
+        let tl = p00; let tr = p10; let br = p11; let bl = p01
+        if 0.5 * (tl.0 + bl.0) > 0.5 * (tr.0 + br.0) {
+            let t0 = tl; tl = tr; tr = t0
+            let t1 = bl; bl = br; br = t1
+        }
+        if 0.5 * (tl.1 + tr.1) > 0.5 * (bl.1 + br.1) {
+            let t0 = tl; tl = bl; bl = t0
+            let t1 = tr; tr = br; br = t1
+        }
+        let src_q: [(f64, f64); 4] = [tl, tr, br, bl]
+        for i in 0u64..4u64 {
+            let a = src_q[i]; let b = src_q[(i + 1u64) & 3u64]; let c = src_q[(i + 2u64) & 3u64]
+            if gm_cross2(b.0 - a.0, b.1 - a.1, c.0 - b.0, c.1 - b.1) <= 1.0e-5 {
+                return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+            }
+        }
+        let w_avg = 0.5 * (std.f64.hypot(tr.0 - tl.0, tr.1 - tl.1) + std.f64.hypot(br.0 - bl.0, br.1 - bl.1))
+        let h_avg = 0.5 * (std.f64.hypot(bl.0 - tl.0, bl.1 - tl.1) + std.f64.hypot(br.0 - tr.0, br.1 - tr.1))
+        if w_avg < 0.02 || h_avg < 0.02 {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let cx = 0.25 * (tl.0 + tr.0 + br.0 + bl.0)
+        let cy = 0.25 * (tl.1 + tr.1 + br.1 + bl.1)
+        let hw = 0.5 * w_avg; let hh = 0.5 * h_avg
+        let dst_q: [(f64, f64); 4] = [(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)]
+        let .Some(h_iso) = solve_homography_4pt(src_q, dst_q) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let to_iso: [f64; 9] = [ia, 0.0, -0.5 * ia, 0.0, 1.0, -0.5, 0.0, 0.0, 1.0]
+        let from_iso: [f64; 9] = [1.0 / ia, 0.0, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 1.0]
+        let h_uv = cms.mat3_mul(from_iso, cms.mat3_mul(h_iso, to_iso))
+        let .Some(hn) = gm_normalize_h(h_uv) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        if !is_safe_homography(hn) {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        return PerspectiveSolveResult { homography: hn, valid: true, degenerate: false, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+    }
+
+    // Case 2: >= 2 verticals (and 0 or 1 horizontal).
+    if nv >= 2u64 {
+        // Guard against coincident/duplicate lines.
+        let .Some(dv) = gm_estimate_vp(v_lines.view_of(), v_w.view_of(), f) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let .Some((r0, p0)) = gm_vp_to_vert_angles(dv) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        if std.f64.abs(p0) > 60.0 * geom.DEG_TO_RAD {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let roll = clamp_f64_safe(r0, -max_roll, max_roll)
+        let pitch = clamp_f64_safe(p0, -max_tilt, max_tilt)
+        let h = gm_rot_homography(roll, pitch, 0.0, ia, f)
+        if nh == 1u64 {
+            let hs = h_segs[0]
+            if project_uv(h, hs.x0, hs.y0) is .Some((ax, ay)) && project_uv(h, hs.x1, hs.y1) is .Some((bx, by)) {
+                let ddx = (bx - ax) * ia
+                let ddy = by - ay
+                if std.f64.abs(ddx) > 1.0e-3 {
+                    let slope = clamp_f64_safe(ddy / ddx, -0.6, 0.6)
+                    // Vertical shear centered at (0.5, 0.5) preserves all vertical lines.
+                    let sh: [f64; 9] = [1.0, 0.0, 0.0, -slope * ia, 1.0, 0.5 * slope * ia, 0.0, 0.0, 1.0]
+                    let hc = cms.mat3_mul(sh, h)
+                    if is_safe_homography(hc) { h = hc }
+                }
+            }
+        }
+        if !is_safe_homography(h) {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        return PerspectiveSolveResult {
+            homography: h, valid: true, degenerate: false,
+            roll_deg: roll * rad2deg, pitch_deg: pitch * rad2deg,
+            vertical_count: nv.to_u32(), horizontal_count: nh.to_u32(),
+        }
+    }
+
+    // Case 3: >= 2 horizontals (and 0 or 1 vertical).
+    if nh >= 2u64 {
+        let .Some(dh) = gm_estimate_vp(h_lines.view_of(), h_w.view_of(), f) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let .Some((r0, y0)) = gm_vp_to_horiz_angles(dh) else {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        if std.f64.abs(y0) > 60.0 * geom.DEG_TO_RAD {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        let roll = clamp_f64_safe(r0, -max_roll, max_roll)
+        let yaw = clamp_f64_safe(y0, -max_tilt, max_tilt)
+        let h = gm_rot_homography(roll, 0.0, yaw, ia, f)
+        if nv == 1u64 {
+            let vs = v_segs[0]
+            if project_uv(h, vs.x0, vs.y0) is .Some((ax, ay)) && project_uv(h, vs.x1, vs.y1) is .Some((bx, by)) {
+                let ddx = (bx - ax) * ia
+                let ddy = by - ay
+                if std.f64.abs(ddy) > 1.0e-3 {
+                    let slope = clamp_f64_safe(ddx / ddy, -0.6, 0.6)
+                    let sh: [f64; 9] = [1.0, -slope / ia, 0.5 * slope / ia, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+                    let hc = cms.mat3_mul(sh, h)
+                    if is_safe_homography(hc) { h = hc }
+                }
+            }
+        }
+        if !is_safe_homography(h) {
+            return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv.to_u32(), horizontal_count: nh.to_u32() }
+        }
+        return PerspectiveSolveResult {
+            homography: h, valid: true, degenerate: false,
+            roll_deg: roll * rad2deg, yaw_deg: yaw * rad2deg,
+            vertical_count: nv.to_u32(), horizontal_count: nh.to_u32(),
+        }
+    }
+
+    // Case 4: 1 vertical + 1 horizontal -> area-preserving affine rectification.
+    let (hx, hy) = h_dirs[0]
+    let (vx, vy) = v_dirs[0]
+    let det = hx * vy - hy * vx
+    if std.f64.abs(det) < 0.25 {
+        return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: 1u32, horizontal_count: 1u32 }
+    }
+    let sc = std.f64.sqrt(std.f64.abs(det))
+    let inv_d = sc / det
+    let a_iso: [f64; 9] = [vy * inv_d, -vx * inv_d, 0.0, -hy * inv_d, hx * inv_d, 0.0, 0.0, 0.0, 1.0]
+    let to_iso: [f64; 9] = [ia, 0.0, -0.5 * ia, 0.0, 1.0, -0.5, 0.0, 0.0, 1.0]
+    let from_iso: [f64; 9] = [1.0 / ia, 0.0, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 1.0]
+    let h = cms.mat3_mul(from_iso, cms.mat3_mul(a_iso, to_iso))
+    if !is_safe_homography(h) {
+        return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: 1u32, horizontal_count: 1u32 }
+    }
+    let roll = -std.f64.atan2(hy, hx) * rad2deg
+    PerspectiveSolveResult { homography: h, valid: true, degenerate: false, roll_deg: roll, vertical_count: 1u32, horizontal_count: 1u32 }
+}
+
+/// Robust Huber-IRLS weighted mean of small angles (radians).
+priv fn gm_robust_angle(angs: [f64], ws: [f64]) -> f64 {
+    if angs.is_empty() { return 0.0 }
+    let s = 0.0; let sw = 0.0
+    for i in 0u64..angs.len() { s += angs[i] * ws[i]; sw += ws[i] }
+    let mu = if sw > 1.0e-12 { s / sw } else { 0.0 }
+    let delta = 0.035 // ~2 deg
+    for _it in 0u64..6u64 {
+        let ns = 0.0; let nw = 0.0
+        for i in 0u64..angs.len() {
+            let r = std.f64.abs(angs[i] - mu)
+            let hw = if r <= delta { 1.0 } else { delta / r }
+            let w = ws[i] * hw
+            ns += angs[i] * w; nw += w
+        }
+        if nw > 1.0e-12 { mu = ns / nw }
+    }
+    mu
+}
+
+/// Solves any `doc.PerspectiveMode` from detected `lines` (and `guides` for `.Guided`).
+pub fn solve_perspective_from_lines(
+    mode: doc.PerspectiveMode,
+    lines: [LineSegment],
+    guides: [doc.GuideSeg],
+    img_aspect: f64,
+    focal_norm: f64 = 0.0,
+) -> PerspectiveSolveResult {
+    if mode is .Off { return PerspectiveSolveResult {} }
+    if mode is .Guided { return solve_guided_perspective(guides, img_aspect, focal_norm) }
+
+    let ia = clamp_f64_safe(sanitize_f64_or(img_aspect, 1.0), 0.05, 20.0)
+    let f = if sanitize_f64(focal_norm) > 0.1 {
+        clamp_f64_safe(focal_norm, 0.2, 20.0)
+    } else {
+        std.f64.hypot(ia, 1.0)
+    }
+    let lim = 30.0 * geom.DEG_TO_RAD
+    let v_lines: Vec<[f64; 3]> = Vec.new()
+    let v_w: Vec<f64> = Vec.new()
+    let h_lines: Vec<[f64; 3]> = Vec.new()
+    let h_w: Vec<f64> = Vec.new()
+    let r_angs: Vec<f64> = Vec.new()
+    let r_ws: Vec<f64> = Vec.new()
+
+    for i in 0u64..lines.len() {
+        let .Some((ln, dx, dy, w)) = gm_to_iso_line(lines[i], ia) else { continue }
+        let (hx, hy) = if dx < 0.0 { (-dx, -dy) } else { (dx, dy) }
+        let ah = std.f64.atan2(hy, hx)
+        if std.f64.abs(ah) <= lim {
+            h_lines.push(ln); h_w.push(w)
+            r_angs.push(-ah); r_ws.push(w)
+            continue
+        }
+        let (vx, vy) = if dy < 0.0 { (-dx, -dy) } else { (dx, dy) }
+        let av = std.f64.atan2(vx, vy)
+        if std.f64.abs(av) <= lim {
+            v_lines.push(ln); v_w.push(w)
+            r_angs.push(av); r_ws.push(w * 0.75)
+        }
+    }
+
+    let nv = v_lines.len().to_u32()
+    let nh = h_lines.len().to_u32()
+    if nv == 0u32 && nh == 0u32 {
+        return PerspectiveSolveResult { valid: false, degenerate: true }
+    }
+
+    let rad2deg = 180.0 / 3.141592653589793
+    let roll = 0.0; let pitch = 0.0; let yaw = 0.0
+    let max_roll = if mode is .Auto { 10.0 } else { 15.0 } * geom.DEG_TO_RAD
+    let max_pitch = if mode is .Auto { 20.0 } else { 30.0 } * geom.DEG_TO_RAD
+    let max_yaw = if mode is .Auto { 15.0 } else { 30.0 } * geom.DEG_TO_RAD
+
+    if mode is .Level {
+        roll = clamp_f64_safe(gm_robust_angle(r_angs.view_of(), r_ws.view_of()), -max_roll, max_roll)
+    } else {
+        let got_v = false
+        if v_lines.len() >= 2u64 {
+            if gm_estimate_vp(v_lines.view_of(), v_w.view_of(), f) is .Some(dv) {
+                if gm_vp_to_vert_angles(dv) is .Some((rv, pv)) {
+                    if std.f64.abs(pv) <= 50.0 * geom.DEG_TO_RAD {
+                        roll = rv; pitch = pv; got_v = true
+                    }
+                }
+            }
+        }
+        if !got_v {
+            roll = gm_robust_angle(r_angs.view_of(), r_ws.view_of())
+        }
+        if (mode is .Full || mode is .Auto) && h_lines.len() >= 2u64 {
+            if gm_estimate_vp(h_lines.view_of(), h_w.view_of(), f) is .Some(dh) {
+                // Rotate dh into the pitch+roll-corrected frame; R_y leaves (0, 1, 0) invariant.
+                let (sr, cr) = std.f64.sin_cos(roll)
+                let (sp, cp) = std.f64.sin_cos(pitch)
+                let x1 = cr * dh[0] - sr * dh[1]
+                let y1 = sr * dh[0] + cr * dh[1]
+                let z2 = sp * y1 + cp * dh[2]
+                let (xh, zh) = if x1 < 0.0 { (-x1, -z2) } else { (x1, z2) }
+                if xh > 0.25 {
+                    let yw = std.f64.atan2(zh, xh)
+                    if std.f64.abs(yw) <= 50.0 * geom.DEG_TO_RAD { yaw = yw }
+                }
+            }
+        }
+        if mode is .Auto {
+            // Damped balanced correction.
+            pitch *= 0.75
+            yaw *= 0.75
+        }
+        roll = clamp_f64_safe(roll, -max_roll, max_roll)
+        pitch = clamp_f64_safe(pitch, -max_pitch, max_pitch)
+        yaw = clamp_f64_safe(yaw, -max_yaw, max_yaw)
+    }
+
+    let h = gm_rot_homography(roll, pitch, yaw, ia, f)
+    if mode is .Auto && gm_aspect_distortion(h, ia) > 1.35 {
+        // Reject extreme aspect distortion; fall back to gentle level only.
+        pitch = 0.0; yaw = 0.0
+        h = gm_rot_homography(roll, 0.0, 0.0, ia, f)
+    }
+    if !is_safe_homography(h) {
+        return PerspectiveSolveResult { valid: false, degenerate: true, vertical_count: nv, horizontal_count: nh }
+    }
+    PerspectiveSolveResult {
+        homography: h, valid: true, degenerate: false,
+        roll_deg: roll * rad2deg, pitch_deg: pitch * rad2deg, yaw_deg: yaw * rad2deg,
+        vertical_count: nv, horizontal_count: nh,
+    }
+}
+
+/// Deterministic, clean-room Sobel-gradient segment extractor for `Auto`/`Level`/
+/// `Vertical`/`Full` on a luminance proxy (`w * h`). Samples at a bounded grid
+/// (`<= 256` px) and fits local edge-orientation segments in `16x16` blocks
+/// (returns up to 128 strongest near-H / near-V segments, zero recursion).
+pub fn detect_perspective_lines(luma: [f32], w: u32, h: u32) -> Vec<LineSegment> {
+    let out: Vec<LineSegment> = Vec.new()
+    let n = w.to_u64() * h.to_u64()
+    if w < 12u32 || h < 12u32 || luma.len() < n { return out }
+    let mx = if w > h { w } else { h }
+    let step = if mx > 256u32 { (mx + 255u32) / 256u32 } else { 1u32 }
+    let gw = w / step
+    let gh = h / step
+    if gw < 8u32 || gh < 8u32 { return out }
+    let cell = if gw < 64u32 || gh < 64u32 { 8u32 } else { 16u32 }
+    let bx_n = gw / cell
+    let by_n = gh / cell
+    let wu = w.to_u64()
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+
+    for by in 0u32..by_n {
+        for bx in 0u32..bx_n {
+            // Structure tensor J = sum [gx^2, gx*gy; gx*gy, gy^2] + centroid.
+            let jxx = 0.0; let jxy = 0.0; let jyy = 0.0
+            let sx = 0.0; let sy = 0.0; let sw = 0.0
+            let y0 = std.num.max(1u32, by * cell)
+            let y1 = std.num.min(gh - 1u32, (by + 1u32) * cell)
+            let x0 = std.num.max(1u32, bx * cell)
+            let x1 = std.num.min(gw - 1u32, (bx + 1u32) * cell)
+            for gy in y0..y1 {
+                let py = gy * step
+                let ym = (py - step).to_u64() * wu
+                let yc = py.to_u64() * wu
+                let yp = (py + step).to_u64() * wu
+                for gx in x0..x1 {
+                    let px = gx * step
+                    let xm = (px - step).to_u64()
+                    let xc = px.to_u64()
+                    let xp = (px + step).to_u64()
+                    let tl = sanitize_f32(luma[ym + xm]).to_f64()
+                    let tc = sanitize_f32(luma[ym + xc]).to_f64()
+                    let tr = sanitize_f32(luma[ym + xp]).to_f64()
+                    let ml = sanitize_f32(luma[yc + xm]).to_f64()
+                    let mr = sanitize_f32(luma[yc + xp]).to_f64()
+                    let bl = sanitize_f32(luma[yp + xm]).to_f64()
+                    let bc = sanitize_f32(luma[yp + xc]).to_f64()
+                    let br = sanitize_f32(luma[yp + xp]).to_f64()
+                    let dx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)
+                    let dy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)
+                    let mag = std.f64.hypot(dx, dy)
+                    if mag < 0.08 { continue }
+                    jxx += dx * dx; jxy += dx * dy; jyy += dy * dy
+                    sx += (px.to_f64() + 0.5) * mag
+                    sy += (py.to_f64() + 0.5) * mag
+                    sw += mag
+                }
+            }
+            let tr_j = jxx + jyy
+            if sw < 0.5 || tr_j < 1.0e-3 { continue }
+            let diff = std.f64.hypot(jxx - jyy, 2.0 * jxy)
+            let coh = diff / tr_j
+            if coh < 0.72 { continue }
+            // Dominant gradient normal angle -> tangent is perpendicular.
+            let n_ang = 0.5 * std.f64.atan2(2.0 * jxy, jxx - jyy)
+            let (sn, cs) = std.f64.sin_cos(n_ang)
+            let tx = -sn; let ty = cs
+            let cx = sx / sw; let cy = sy / sw
+            let half_l = 0.45 * (cell * step).to_f64()
+            let seg = LineSegment {
+                x0: (cx - tx * half_l) / wf,
+                y0: (cy - ty * half_l) / hf,
+                x1: (cx + tx * half_l) / wf,
+                y1: (cy + ty * half_l) / hf,
+                weight: sw * coh,
+            }
+            out.push(seg)
+            if out.len() >= 128u64 { return out }
+        }
+    }
+    out
+}
+
+/// Convenience wrapper: detects segments on `luma` (when needed) and solves `mode`.
+pub fn solve_perspective_from_luma(
+    mode: doc.PerspectiveMode,
+    luma: [f32],
+    w: u32,
+    h: u32,
+    guides: [doc.GuideSeg] = [],
+    focal_norm: f64 = 0.0,
+) -> PerspectiveSolveResult {
+    let ia = if h == 0u32 { 1.0 } else { std.f64.max(w.to_f64(), 1.0) / h.to_f64() }
+    if mode is .Off { return PerspectiveSolveResult {} }
+    if mode is .Guided { return solve_guided_perspective(guides, ia, focal_norm) }
+    let segs = detect_perspective_lines(luma, w, h)
+    solve_perspective_from_lines(mode, segs.view_of(), guides, ia, focal_norm)
+}
+
+/// Resolves the combined oriented-frame perspective homography from
+/// `stored_homography` (or `perspective` + `guides` / `detected_lines`) and
+/// manual geometry sliders (`geom_vert/horiz/rot/aspect/scale/ox/oy`).
+pub fn resolve_perspective_homography(
+    s: doc.DevelopSettings,
+    img_aspect: f64,
+    detected_lines: [LineSegment] = [],
+) -> [f64; 9] {
+    if !s.is_section_enabled(.Geometry) { return MAT3_ID_F64 }
+    let ia = clamp_f64_safe(sanitize_f64_or(img_aspect, 1.0), 0.05, 20.0)
+    let base = match s.stored_homography {
+        .Some(sh) => if is_safe_homography(sh.m) { sh.m } else { MAT3_ID_F64 },
+        .None => {
+            if s.perspective is .Guided {
+                let r = solve_guided_perspective(s.guides.view_of(), ia)
+                if r.valid { r.homography } else { MAT3_ID_F64 }
+            } else if !(s.perspective is .Off) && !detected_lines.is_empty() {
+                let r = solve_perspective_from_lines(s.perspective, detected_lines, s.guides.view_of(), ia)
+                if r.valid { r.homography } else { MAT3_ID_F64 }
+            } else {
+                MAT3_ID_F64
+            }
+        },
+    }
+    let man = manual_geometry_homography(
+        s.geom_vert.to_f64(), s.geom_horiz.to_f64(), s.geom_rot.to_f64(),
+        s.geom_aspect.to_f64(), s.geom_scale.to_f64(),
+        s.geom_ox.to_f64(), s.geom_oy.to_f64(), ia,
+    )
+    let combined = cms.mat3_mul(man, base)
+    if is_safe_homography(combined) {
+        match gm_normalize_h(combined) { .Some(nh) => nh, .None => MAT3_ID_F64 }
+    } else if is_safe_homography(man) {
+        man
+    } else {
+        MAT3_ID_F64
+    }
+}
+
+// ============================================================================
+// Lens Distortion / Vignette / CA Helpers (uncropped sensor `[0, 1]^2`)
+// ============================================================================
+
+@inline
+pub fn sensor_uv_in_bounds(u: f64, v: f64, margin: f64 = 0.0) -> bool {
+    let m = clamp_f64_safe(sanitize_f64(margin), 0.0, 0.25)
+    !is_non_finite_f64(u) && !is_non_finite_f64(v)
+        && u >= m && u <= 1.0 - m && v >= m && v <= 1.0 - m
+}
+
+@inline
+pub fn lens_has_tca(d: LensDistortion) -> bool {
+    std.f64.abs(d.tca_r[0] - 1.0) > 1.0e-9 || std.f64.abs(d.tca_r[1]) > 1.0e-9 || std.f64.abs(d.tca_r[2]) > 1.0e-9
+        || std.f64.abs(d.tca_b[0] - 1.0) > 1.0e-9 || std.f64.abs(d.tca_b[1]) > 1.0e-9 || std.f64.abs(d.tca_b[2]) > 1.0e-9
+}
+
+/// Returns per-channel `(R, G, B)` distorted sensor UVs in `[0, 1]^2`.
+@inline
+pub fn lens_ca_uvs(dist: LensDistortion, u: f64, v: f64) -> [(f64, f64); 3] {
+    [dist.distort_uv(u, v, 0u8), dist.distort_uv(u, v, 1u8), dist.distort_uv(u, v, 2u8)]
+}
+
+/// Builds the effective `LensDistortion` honoring `DevSection.Optics`,
+/// `lens_dist_amt` (`0..200`), `manual_dist` (`-100..100`), and `remove_ca`.
+pub fn effective_lens_distortion(base: LensDistortion, s: doc.DevelopSettings) -> LensDistortion {
+    if !s.is_section_enabled(.Optics) { return LensDistortion {} }
+    let sc = clamp_f64_safe(sanitize_f32_or(s.lens_dist_amt, 100.0f32).to_f64() * 0.01, 0.0, 2.0)
+    let md = clamp_f64_safe(sanitize_f32(s.manual_dist).to_f64() * 0.01, -1.0, 1.0) * 0.25
+    let use_prof = s.use_embedded_lens || !s.lens_profile_id.is_empty() || !s.lcp_asset.is_empty()
+    let ps = if use_prof { sc } else { 0.0 }
+    let tca_r: [f64; 3] = if s.remove_ca && use_prof { base.tca_r } else { [1.0f64, 0.0f64, 0.0f64] }
+    let tca_b: [f64; 3] = if s.remove_ca && use_prof { base.tca_b } else { [1.0f64, 0.0f64, 0.0f64] }
+    LensDistortion {
+        k1: sanitize_f64(base.k1) * ps + md,
+        k2: sanitize_f64(base.k2) * ps,
+        k3: sanitize_f64(base.k3) * ps,
+        p1: sanitize_f64(base.p1) * ps,
+        p2: sanitize_f64(base.p2) * ps,
+        fx: clamp_f64_safe(sanitize_f64_or(base.fx, 1.0), 0.05, 100.0),
+        fy: clamp_f64_safe(sanitize_f64_or(base.fy, 1.0), 0.05, 100.0),
+        cx: sanitize_f64_or(base.cx, 0.5),
+        cy: sanitize_f64_or(base.cy, 0.5),
+        fisheye: use_prof && base.fisheye,
+        tca_r,
+        tca_b,
+        radial_knots: if use_prof && ps > 1.0e-12 { base.radial_knots.clone() } else { [] },
+        radial_aspect: clamp_f64_safe(sanitize_f64_or(base.radial_aspect, 1.0), 0.05, 20.0),
+        radial_scale: ps,
+    }
+}
+
+/// Linear-light lens + manual vignette multiplier in uncropped sensor `[0, 1]^2`
+/// (exact match to `WGSL_DCP_COLOR`).
+pub fn lens_vignette_gain(
+    u: f64, v: f64,
+    vig_k: [f32; 5], cx: f64, cy: f64,
+    lens_vig_amt_pct: f64, manual_vig_ui: f64, manual_vig_mid_pct: f64,
+) -> f64 {
+    let vcx = sanitize_f64_or(cx, 0.5)
+    let vcy = sanitize_f64_or(cy, 0.5)
+    let dx = sanitize_f64(u) - vcx
+    let dy = sanitize_f64(v) - vcy
+    let mx_x = std.f64.max(vcx, 1.0 - vcx)
+    let mx_y = std.f64.max(vcy, 1.0 - vcy)
+    let mx_d = std.f64.max(std.f64.hypot(mx_x, mx_y), 1.0e-4)
+    let r2 = clamp_f64_safe((dx * dx + dy * dy) / (mx_d * mx_d), 0.0, 4.0)
+    let k0 = sanitize_f32(vig_k[0]).to_f64()
+    let k1 = sanitize_f32(vig_k[1]).to_f64()
+    let k2 = sanitize_f32(vig_k[2]).to_f64()
+    let k3 = sanitize_f32(vig_k[3]).to_f64()
+    let k4 = sanitize_f32(vig_k[4]).to_f64()
+    let g_raw = 1.0 + r2 * (k0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4))))
+    let lv = clamp_f64_safe(sanitize_f64_or(lens_vig_amt_pct, 100.0) * 0.01, 0.0, 2.0)
+    let g_lens = std.f64.max(0.05, 1.0 + (g_raw - 1.0) * lv)
+    let mv = clamp_f64_safe(sanitize_f64(manual_vig_ui) * 0.01, -1.0, 1.0)
+    let mid = clamp01_f64(sanitize_f64_or(manual_vig_mid_pct, 50.0) * 0.01)
+    let mv_w = smoothstep_f64(mid * 0.8, 1.05, std.f64.sqrt(r2))
+    let g_man = std.f64.max(0.0, 1.0 + mv * mv_w)
+    g_lens * g_man
+}
+
+// ============================================================================
+// `constrain_crop` (largest inscribed axis-aligned / rotated rectangle)
+// ============================================================================
+
+priv fn gm_ori_pt_valid(
+    ou: f64, ov: f64,
+    h_inv: [f64; 9], ori: u8,
+    dist: LensDistortion, has_dist: bool, has_tca: bool,
+    margin: f64,
+) -> bool {
+    let w = h_inv[6] * ou + h_inv[7] * ov + h_inv[8]
+    if is_non_finite_f64(w) || w <= 1.0e-5 { return false }
+    let pu = (h_inv[0] * ou + h_inv[1] * ov + h_inv[2]) / w
+    let pv = (h_inv[3] * ou + h_inv[4] * ov + h_inv[5]) / w
+    let (su, sv) = unorient_uv(pu, pv, ori)
+    if !has_dist { return sensor_uv_in_bounds(su, sv, margin) }
+    let (gu, gv) = dist.distort_uv(su, sv, 1u8)
+    if !sensor_uv_in_bounds(gu, gv, margin) { return false }
+    if has_tca {
+        let (ru, rv) = dist.distort_uv(su, sv, 0u8)
+        let (bu, bv) = dist.distort_uv(su, sv, 2u8)
+        if !sensor_uv_in_bounds(ru, rv, margin) || !sensor_uv_in_bounds(bu, bv, margin) {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether a rotated box `(cx, cy, hw, hh)` (in oriented square pixels)
+/// stays strictly inside the warped + lens-distorted valid image (16 samples/edge).
+priv fn gm_box_valid(
+    cx: f64, cy: f64, hw: f64, hh: f64,
+    cs: f64, sn: f64, pw: f64, ph: f64,
+    h_inv: [f64; 9], ori: u8,
+    dist: LensDistortion, has_dist: bool, has_tca: bool,
+    margin: f64,
+) -> bool {
+    if !gm_ori_pt_valid(cx / pw, cy / ph, h_inv, ori, dist, has_dist, has_tca, margin) {
+        return false
+    }
+    let steps = if has_dist { 16u32 } else { 4u32 }
+    let inv_s = 2.0 / steps.to_f64()
+    for i in 0u32..=steps {
+        let t = -1.0 + i.to_f64() * inv_s
+        let pts: [(f64, f64); 4] = [
+            (t * hw, -hh), (t * hw, hh), (-hw, t * hh), (hw, t * hh),
+        ]
+        for k in 0u64..4u64 {
+            let (lx, ly) = pts[k]
+            let ou = (cx + lx * cs - ly * sn) / pw
+            let ov = (cy + lx * sn + ly * cs) / ph
+            if !gm_ori_pt_valid(ou, ov, h_inv, ori, dist, has_dist, has_tca, margin) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn gm_max_scale_at(
+    cx: f64, cy: f64, base_hw: f64, base_hh: f64,
+    cs: f64, sn: f64, pw: f64, ph: f64,
+    h_inv: [f64; 9], ori: u8,
+    dist: LensDistortion, has_dist: bool, has_tca: bool,
+    margin: f64,
+) -> f64 {
+    if !gm_ori_pt_valid(cx / pw, cy / ph, h_inv, ori, dist, has_dist, has_tca, margin) {
+        return 0.0
+    }
+    let lo = 0.0
+    let hi = 1.0
+    if gm_box_valid(cx, cy, base_hw, base_hh, cs, sn, pw, ph, h_inv, ori, dist, has_dist, has_tca, margin) {
+        return 1.0
+    }
+    for _it in 0u64..24u64 {
+        let mid = 0.5 * (lo + hi)
+        if gm_box_valid(cx, cy, base_hw * mid, base_hh * mid, cs, sn, pw, ph, h_inv, ori, dist, has_dist, has_tca, margin) {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns `true` when every boundary sample (16/edge) of `crop` (opposite corners
+/// in uncropped sensor `[0, 1]^2`) maps back inside `[0, 1]^2`.
+pub fn is_crop_inside_valid_image(
+    crop: [f64; 4],
+    crop_angle_deg: f64,
+    homography: [f64; 9],
+    dist: LensDistortion,
+    sensor_w: u32,
+    sensor_h: u32,
+    orientation: u8 = 1u8,
+) -> bool {
+    let .Some(h_inv) = homography_inv(homography) else { return false }
+    let sw = if sensor_w == 0u32 { 1u32 } else { sensor_w }
+    let sh = if sensor_h == 0u32 { 1u32 } else { sensor_h }
+    let ori = normalize_orientation(orientation)
+    let (ow, oh) = orient_dims(sw, sh, ori)
+    let pw = ow.to_f64(); let ph = oh.to_f64()
+    let (ou0, ov0) = orient_uv(crop[0], crop[1], ori)
+    let (ou1, ov1) = orient_uv(crop[2], crop[3], ori)
+    let cx = 0.5 * (ou0 + ou1) * pw
+    let cy = 0.5 * (ov0 + ov1) * ph
+    let dx = (ou1 - ou0) * pw
+    let dy = (ov1 - ov0) * ph
+    let (sn, cs) = std.f64.sin_cos(geom.norm_deg(sanitize_f64(crop_angle_deg)) * geom.DEG_TO_RAD)
+    let hw = 0.5 * std.f64.abs(dx * cs + dy * sn)
+    let hh = 0.5 * std.f64.abs(-dx * sn + dy * cs)
+    gm_box_valid(cx, cy, hw, hh, cs, sn, pw, ph, h_inv, ori, dist, !dist.is_identity(), lens_has_tca(dist), 0.0)
+}
+
+/// Shrinks and gently shifts `crop` (preserving its aspect ratio and `crop_angle_deg`)
+/// to the largest inscribed rectangle strictly inside the warped + lens-distorted
+/// valid image. Returns opposite corners `[x0, y0, x1, y1]` in sensor `[0, 1]^2`.
+pub fn constrain_crop_rect(
+    crop: [f64; 4],
+    crop_angle_deg: f64,
+    homography: [f64; 9],
+    dist: LensDistortion,
+    sensor_w: u32,
+    sensor_h: u32,
+    orientation: u8 = 1u8,
+    aspect_lock: f64 = 0.0,
+) -> [f64; 4] {
+    let sw = if sensor_w == 0u32 { 1u32 } else { sensor_w }
+    let sh = if sensor_h == 0u32 { 1u32 } else { sensor_h }
+    let ori = normalize_orientation(orientation)
+    let h = if mat3_is_finite(homography) { homography } else { MAT3_ID_F64 }
+    let .Some(h_inv) = homography_inv(h) else { return crop }
+    let (ow, oh) = orient_dims(sw, sh, ori)
+    let pw = ow.to_f64(); let ph = oh.to_f64()
+    let has_dist = !dist.is_identity()
+    let has_tca = lens_has_tca(dist)
+    let margin = 1.0e-4
+
+    let (ou0, ov0) = orient_uv(sanitize_f64_or(crop[0], 0.0), sanitize_f64_or(crop[1], 0.0), ori)
+    let (ou1, ov1) = orient_uv(sanitize_f64_or(crop[2], 1.0), sanitize_f64_or(crop[3], 1.0), ori)
+    let orig_cx = clamp01_f64(0.5 * (ou0 + ou1)) * pw
+    let orig_cy = clamp01_f64(0.5 * (ov0 + ov1)) * ph
+    let dx = (ou1 - ou0) * pw
+    let dy = (ov1 - ov0) * ph
+    let (sn, cs) = std.f64.sin_cos(geom.norm_deg(sanitize_f64(crop_angle_deg)) * geom.DEG_TO_RAD)
+    let cw = std.f64.max(std.f64.abs(dx * cs + dy * sn), 1.0e-3 * pw)
+    let ch = std.f64.max(std.f64.abs(-dx * sn + dy * cs), 1.0e-3 * ph)
+    if !is_non_finite_f64(aspect_lock) && aspect_lock > 1.0e-4 {
+        let tgt = clamp_f64_safe(aspect_lock, 0.01, 100.0)
+        if cw / ch > tgt { cw = ch * tgt } else { ch = cw / tgt }
+    }
+    let base_hw = 0.5 * cw
+    let base_hh = 0.5 * ch
+
+    if gm_box_valid(orig_cx, orig_cy, base_hw, base_hh, cs, sn, pw, ph, h_inv, ori, dist, has_dist, has_tca, 0.0) {
+        return crop
+    }
+
+    // Seed center search at original crop center and warped image center.
+    let best_cx = orig_cx
+    let best_cy = orig_cy
+    let best_s = gm_max_scale_at(orig_cx, orig_cy, base_hw, base_hh, cs, sn, pw, ph, h_inv, ori, dist, has_dist, has_tca, margin)
+
+    if project_uv(h, 0.5, 0.5) is .Some((wu, wv)) {
+        let wcx = clamp01_f64(wu) * pw
+        let wcy = clamp01_f64(wv) * ph
+        let ws = gm_max_scale_at(wcx, wcy, base_hw, base_hh, cs, sn, pw, ph, h_inv, ori, dist, has_dist, has_tca, margin)
+        if ws > best_s { best_s = ws; best_cx = wcx; best_cy = wcy }
+    }
+    // Coarse-to-fine 3x3 coordinate search on center (keeps search strictly bounded).
+    let step_x = 0.12 * pw
+    let step_y = 0.12 * ph
+    for _rd in 0u64..4u64 {
+        let cur_cx = best_cx
+        let cur_cy = best_cy
+        for oy in -1i32..=1i32 {
+            for ox in -1i32..=1i32 {
+                if ox == 0i32 && oy == 0i32 { continue }
+                let ncx = clamp_f64_safe(cur_cx + ox.to_f64() * step_x, 0.02 * pw, 0.98 * pw)
+                let ncy = clamp_f64_safe(cur_cy + oy.to_f64() * step_y, 0.02 * ph, 0.98 * ph)
+                let ns = gm_max_scale_at(ncx, ncy, base_hw, base_hh, cs, sn, pw, ph, h_inv, ori, dist, has_dist, has_tca, margin)
+                if ns > best_s + 1.0e-5 {
+                    best_s = ns; best_cx = ncx; best_cy = ncy
+                }
+            }
+        }
+        step_x *= 0.45
+        step_y *= 0.45
+    }
+
+    let s_eff = std.f64.max(best_s, 1.0e-3)
+    let wf = (2.0 * base_hw * s_eff) / pw
+    let hf = (2.0 * base_hh * s_eff) / ph
+    crop_from_oriented_box(sw, sh, ori, best_cx / pw, best_cy / ph, wf, hf, crop_angle_deg)
+}
+
+/// Computes the largest inscribed rotated rectangle inside the warped valid frame.
+pub fn largest_inscribed_rect(
+    homography: [f64; 9],
+    dist: LensDistortion,
+    sensor_w: u32,
+    sensor_h: u32,
+    orientation: u8 = 1u8,
+    angle_deg: f64 = 0.0,
+    aspect: f64 = 0.0,
+) -> [f64; 4] {
+    let full = crop_from_oriented_box(sensor_w, sensor_h, orientation, 0.5, 0.5, 1.0, 1.0, angle_deg)
+    constrain_crop_rect(full, angle_deg, homography, dist, sensor_w, sensor_h, orientation, aspect)
+}
+
+/// Builds a `CoordTransform` incorporating `Perspective` (incl. `Guided` /
+/// `stored_homography` / optional `detected_lines`), manual geometry sliders,
+/// and `constrain_crop` (when enabled on `s`).
+pub fn compose_geometry_transform(
+    s: doc.DevelopSettings,
+    sensor_w: u32,
+    sensor_h: u32,
+    orientation: u8 = 1u8,
+    flip: FlipFlags = FlipFlags {},
+    dist: LensDistortion = LensDistortion {},
+    default_scale: [f64; 2] = [1.0, 1.0],
+    aspect_lock: f64 = 0.0,
+    detected_lines: [LineSegment] = [],
+) -> CoordTransform {
+    let sw = if sensor_w == 0u32 { 1u32 } else { sensor_w }
+    let sh = if sensor_h == 0u32 { 1u32 } else { sensor_h }
+    let ori = normalize_orientation(orientation)
+    let (ow, oh) = orient_dims(sw, sh, ori)
+    let dsx = clamp_f64_safe(sanitize_f64_or(default_scale[0], 1.0), 0.1, 10.0)
+    let dsy = clamp_f64_safe(sanitize_f64_or(default_scale[1], 1.0), 0.1, 10.0)
+    let (pw, ph) = if orientation_swaps_axes(ori) {
+        (ow.to_f64() * dsy, oh.to_f64() * dsx)
+    } else {
+        (ow.to_f64() * dsx, oh.to_f64() * dsy)
+    }
+    let h = resolve_perspective_homography(s, pw / std.f64.max(ph, 1.0), detected_lines)
+    let raw_crop: [f64; 4] = [s.crop[0].to_f64(), s.crop[1].to_f64(), s.crop[2].to_f64(), s.crop[3].to_f64()]
+    let crop = if s.is_section_enabled(.Geometry) && s.constrain_crop {
+        constrain_crop_rect(raw_crop, s.crop_angle.to_f64(), h, dist, sw, sh, ori, aspect_lock)
+    } else {
+        raw_crop
+    }
+    CoordTransform.from_frame(SensorFrame {
+        sensor_w: sw,
+        sensor_h: sh,
+        orientation: ori,
+        flip_h: flip.h,
+        flip_v: flip.v,
+        crop,
+        crop_angle_deg: s.crop_angle.to_f64(),
+        aspect: aspect_lock,
+        default_scale,
+        homography: h,
+    })
+}
+
+// ============================================================================
+// Section Toggles (`section_enabled: u16`)
+// ============================================================================
+
+@inline
+pub fn is_retouch_enabled(s: doc.DevelopSettings) -> bool {
+    (s.section_enabled & doc.DEV_SEC_BIT_RETOUCH) != 0u16
+}
+
+@inline
+pub fn is_red_eye_enabled(s: doc.DevelopSettings) -> bool {
+    (s.section_enabled & doc.DEV_SEC_BIT_RED_EYE) != 0u16
+}
+
+@inline
+pub fn is_masks_enabled(s: doc.DevelopSettings) -> bool {
+    (s.section_enabled & doc.DEV_SEC_BIT_MASKS) != 0u16
+}
+
+@inline
+pub fn set_section_bit(mut s: doc.DevelopSettings, bit: u16, on: bool) {
+    let b = bit & doc.DEV_SECTIONS_ALL
+    s.section_enabled = if on { s.section_enabled | b } else { s.section_enabled & (doc.DEV_SECTIONS_ALL ^ b) }
+}
+
+/// Toggles one `doc.DevSection` bit and returns its new enabled state.
+@inline
+pub fn toggle_section(mut s: doc.DevelopSettings, sec: doc.DevSection) -> bool {
+    let next = !s.is_section_enabled(sec)
+    s.set_section_enabled(sec, next)
+    next
+}
+
+/// Toggles an arbitrary `DEV_SEC_BIT_*` (e.g. retouch, red-eye, masks) and returns its new state.
+@inline
+pub fn toggle_section_bit(mut s: doc.DevelopSettings, bit: u16) -> bool {
+    let b = bit & doc.DEV_SECTIONS_ALL
+    let next = (s.section_enabled & b) == 0u16
+    set_section_bit(mut s, b, next)
+    next
+}
+
+/// Returns the `section_enabled` bit governing `p` (`0` for global/unsectioned params).
+pub fn section_bit_for_param(p: doc.DevParam) -> u16 {
+    let id = p.id
+    if (id >= 1u16 && id <= 4u16) || (id >= 10u16 && id <= 12u16) { return doc.DevSection.Profile.bit() }
+    if id >= 20u16 && id <= 33u16 { return doc.DevSection.Basic.bit() }
+    if id >= 40u16 && id <= 51u16 { return doc.DevSection.ToneCurve.bit() }
+    if id >= 60u16 && id <= 98u16 { return doc.DevSection.ColorMixer.bit() }
+    if id >= 100u16 && id <= 113u16 { return doc.DevSection.ColorGrading.bit() }
+    if id >= 120u16 && id <= 129u16 { return doc.DevSection.Detail.bit() }
+    if id >= 140u16 && id <= 154u16 { return doc.DevSection.Optics.bit() }
+    if id >= 160u16 && id <= 170u16 { return doc.DevSection.Geometry.bit() }
+    if id >= 180u16 && id <= 189u16 { return doc.DevSection.Effects.bit() }
+    if id >= 200u16 && id <= 206u16 { return doc.DevSection.Calibration.bit() }
+    if id >= 210u16 && id <= 218u16 { return doc.DevSection.LensBlur.bit() }
+    if id == 240u16 { return doc.DEV_SEC_BIT_RETOUCH }
+    if id == 241u16 { return doc.DEV_SEC_BIT_RED_EYE }
+    if id == 242u16 { return doc.DEV_SEC_BIT_MASKS }
+    0u16
+}
+
+/// Returns a copy of `s` with every disabled section neutralized to no-op defaults.
+pub fn apply_section_toggles(s: doc.DevelopSettings) -> doc.DevelopSettings {
+    let out = s.clone()
+    let def = if s.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() }
+    if !s.is_section_enabled(.Profile) {
+        out.profile_id = doc.DEV_PROFILE_NEUTRAL.clone()
+        out.profile_amount = 0.0f32
+        out.look_id = ""
+        out.lut_asset = ""
+    }
+    if !s.is_section_enabled(.Basic) {
+        out.wb_preset = def.wb_preset; out.temp = def.temp; out.tint = def.tint
+        out.exposure = 0.0f32; out.contrast = 0.0f32
+        out.highlights = 0.0f32; out.shadows = 0.0f32; out.whites = 0.0f32; out.blacks = 0.0f32
+        out.texture = 0.0f32; out.clarity = 0.0f32; out.dehaze = 0.0f32
+        out.vibrance = 0.0f32; out.saturation = 0.0f32
+    }
+    if !s.is_section_enabled(.ToneCurve) { out.curve = doc.ToneCurve {} }
+    if !s.is_section_enabled(.ColorMixer) {
+        out.hsl_h = [0.0f32; 8]; out.hsl_s = [0.0f32; 8]; out.hsl_l = [0.0f32; 8]
+        out.bw_mix = [0.0f32; 8]; out.point_colors = []
+    }
+    if !s.is_section_enabled(.ColorGrading) {
+        out.grade_sh = doc.ColorWheel {}; out.grade_mid = doc.ColorWheel {}
+        out.grade_hi = doc.ColorWheel {}; out.grade_global = doc.ColorWheel {}
+        out.grade_blending = 50.0f32; out.grade_balance = 0.0f32
+    }
+    if !s.is_section_enabled(.Detail) {
+        out.sharp_amount = 0.0f32; out.nr_luma = 0.0f32; out.nr_color = 0.0f32
+    }
+    if !s.is_section_enabled(.Optics) {
+        out.use_embedded_lens = false; out.lens_profile_id = ""; out.lcp_asset = ""
+        out.lens_dist_amt = 0.0f32; out.lens_vig_amt = 0.0f32; out.remove_ca = false
+        out.manual_dist = 0.0f32; out.manual_vig = 0.0f32
+        out.defringe_purple = 0.0f32; out.defringe_green = 0.0f32
+    }
+    if !s.is_section_enabled(.Geometry) {
+        out.perspective = .Off; out.guides = []; out.stored_homography = .None
+        out.geom_vert = 0.0f32; out.geom_horiz = 0.0f32; out.geom_rot = 0.0f32
+        out.geom_aspect = 0.0f32; out.geom_scale = 100.0f32
+        out.geom_ox = 0.0f32; out.geom_oy = 0.0f32; out.constrain_crop = false
+    }
+    if !s.is_section_enabled(.Effects) { out.vig_amount = 0.0f32; out.grain_amount = 0.0f32 }
+    if !s.is_section_enabled(.Calibration) {
+        out.cal_shadow_tint = 0.0f32
+        out.cal_r = [0.0f32; 2]; out.cal_g = [0.0f32; 2]; out.cal_b = [0.0f32; 2]
+    }
+    if !s.is_section_enabled(.LensBlur) { out.blur_enabled = false; out.blur_amount = 0.0f32 }
+    if !is_retouch_enabled(s) { out.retouch_spots = [] }
+    if !is_red_eye_enabled(s) { out.red_eye = [] }
+    if !is_masks_enabled(s) { out.masks = [] }
+    out
+}
+
+// ============================================================================
+// Relative & Absolute Sync (C-m37 default exclusions!)
+// ============================================================================
+
+/// Copy/sync options (24 B, `Copy`-safe). Per C-m37, `crop`, `perspective`,
+/// `retouch_spots`, `red_eye`, and `masks` are ALL excluded by default.
+@derive(Copy, Eq, Show)
+pub struct SyncOptions {
+    pub relative: bool = false
+    pub include_crop: bool = false
+    pub include_perspective: bool = false
+    pub include_retouch_spots: bool = false
+    pub include_red_eye: bool = false
+    pub include_masks: bool = false
+    pub section_mask: u16 = 0x3fffu16
+    pub amount_pct: f64 = 100.0
+}
+
+@inline
+priv fn gm_is_hue_param(id: u16) -> bool {
+    id == 100u16 || id == 103u16 || id == 106u16 || id == 109u16
+}
+
+/// Returns `true` when `p` is permitted by `options` (enforcing C-m37 defaults).
+pub fn is_param_sync_allowed(p: doc.DevParam, options: SyncOptions) -> bool {
+    let id = p.id
+    if id >= 160u16 && id <= 170u16 && !options.include_perspective { return false }
+    if id >= 171u16 && id <= 179u16 && !options.include_crop { return false }
+    if id == 240u16 && !options.include_retouch_spots { return false }
+    if id == 241u16 && !options.include_red_eye { return false }
+    if id == 242u16 && !options.include_masks { return false }
+    if id >= 243u16 && id <= 249u16 { return false }
+    let sb = section_bit_for_param(p)
+    if sb != 0u16 && (options.section_mask & sb) == 0u16 { return false }
+    true
+}
+
+/// Filters a `doc.DevDelta` using `is_param_sync_allowed`.
+pub fn filter_sync_delta(delta: doc.DevDelta, options: SyncOptions) -> doc.DevDelta {
+    let out = doc.DevDelta.new()
+    for i in 0u64..delta.entries.len() {
+        let e = delta.entries[i]
+        if is_param_sync_allowed(e.param, options) {
+            out.set(e.param, e.value.clone())
+        }
+    }
+    out
+}
+
+priv fn gm_clamp_param_num(p: doc.DevParam, val: f64, specs: [doc.ParamSpec]) -> f64 {
+    if gm_is_hue_param(p.id) { return std.f64.rem_euclid(val, 360.0) }
+    for i in 0u64..specs.len() {
+        if specs[i].id == p {
+            return clamp_f64_safe(val, specs[i].min, specs[i].max)
+        }
+    }
+    let id = p.id
+    if id == 8u16 { return clamp_f64_safe(val, 0.0, 100.0) }
+    if id >= 171u16 && id <= 174u16 { return clamp01_f64(val) }
+    if id == 175u16 { return clamp_f64_safe(val, -45.0, 45.0) }
+    if id >= 215u16 && id <= 218u16 { return clamp01_f64(val) }
+    if id == 221u16 { return clamp_f64_safe(val, 0.0, 10.0) }
+    if id >= 222u16 && id <= 228u16 { return clamp_f64_safe(val, -100.0, 100.0) }
+    val
+}
+
+/// Computes a relative `DevDelta` whose `.Num` entries store signed offsets
+/// `after - before` (shortest-arc for color-grading wheel hues), filtered by
+/// `options` (C-m37 exclusions active by default).
+pub fn compute_relative_delta(
+    src_before: doc.DevelopSettings,
+    src_after: doc.DevelopSettings,
+    options: SyncOptions = SyncOptions {},
+) -> doc.DevDelta {
+    let raw = doc.DevDelta.diff(src_before, src_after, true)
+    let out = doc.DevDelta.new()
+    for i in 0u64..raw.entries.len() {
+        let e = raw.entries[i]
+        if !is_param_sync_allowed(e.param, options) { continue }
+        match e.value {
+            .Num(after_v) => {
+                if src_before.get_num(e.param) is .Some(before_v) {
+                    let diff = if gm_is_hue_param(e.param.id) {
+                        std.f64.rem_euclid(after_v - before_v + 180.0, 360.0) - 180.0
+                    } else {
+                        after_v - before_v
+                    }
+                    if std.f64.is_finite(diff) && diff != 0.0 {
+                        out.set_num(e.param, diff)
+                    }
+                }
+            },
+            _ => out.set(e.param, e.value.clone()),
+        }
+    }
+    out
+}
+
+/// Applies a relative `DevDelta` (from `compute_relative_delta`) onto `dst`,
+/// adding `offset * (amount_pct / 100)` to each numeric param and clamping to
+/// `dst`'s canonical `ParamSpec` (wrapping wheel hues modulo 360).
+pub fn apply_relative_delta(
+    delta: doc.DevDelta,
+    mut dst: doc.DevelopSettings,
+    options: SyncOptions = SyncOptions {},
+) {
+    if !std.f64.is_finite(options.amount_pct) { return }
+    let t = clamp_f64_safe(options.amount_pct, 0.0, 200.0) * 0.01
+    let specs = doc.param_specs_for(dst.is_raw)
+    let non_num = doc.DevDelta.new()
+    for i in 0u64..delta.entries.len() {
+        let e = delta.entries[i]
+        if !is_param_sync_allowed(e.param, options) { continue }
+        match e.value {
+            .Num(off) => {
+                if !std.f64.is_finite(off) { continue }
+                let .Some(cur) = dst.get_num(e.param) else { continue }
+                let next = gm_clamp_param_num(e.param, cur + off * t, specs.view_of())
+                let _ = dst.set_num(e.param, next)
+            },
+            _ => non_num.set(e.param, e.value.clone()),
+        }
+    }
+    if !non_num.is_empty() {
+        non_num.apply(mut dst, options.amount_pct)
+    }
+    // Keep parametric curve splits ordered.
+    if dst.curve.splits[1u64] < dst.curve.splits[0u64] { dst.curve.splits[1u64] = dst.curve.splits[0u64] }
+    if dst.curve.splits[2u64] < dst.curve.splits[1u64] { dst.curve.splits[2u64] = dst.curve.splits[1u64] }
+}
+
+/// Syncs edits from `(src_before -> src_after)` onto `dst` (relative or absolute),
+/// respecting `C-m37` default exclusions (`crop`, `perspective`, `retouch_spots`,
+/// `red_eye`, `masks`).
+pub fn sync_settings(
+    src_before: doc.DevelopSettings,
+    src_after: doc.DevelopSettings,
+    mut dst: doc.DevelopSettings,
+    options: SyncOptions = SyncOptions {},
+) {
+    if options.relative {
+        let rel = compute_relative_delta(src_before, src_after, options)
+        // Skip mismatched RAW Kelvin <-> rendered relative Temp units.
+        if src_after.is_raw != dst.is_raw { let _ = rel.remove(doc.DP_TEMP) }
+        apply_relative_delta(rel, mut dst, options)
+    } else {
+        let abs_d = filter_sync_delta(doc.DevDelta.diff(src_before, src_after, true), options)
+        if src_after.is_raw != dst.is_raw { let _ = abs_d.remove(doc.DP_TEMP) }
+        abs_d.apply(mut dst, options.amount_pct)
+    }
+    if options.amount_pct <= 0.0 || !std.f64.is_finite(options.amount_pct) { return }
+    if options.include_perspective && (options.section_mask & doc.DevSection.Geometry.bit()) != 0u16 {
+        if src_before.stored_homography != src_after.stored_homography {
+            dst.stored_homography = src_after.stored_homography
+        }
+    }
+    if options.include_retouch_spots && (options.section_mask & doc.DEV_SEC_BIT_RETOUCH) != 0u16 {
+        if src_before.retouch_spots != src_after.retouch_spots {
+            dst.retouch_spots = src_after.retouch_spots.clone()
+        }
+    }
+    if options.include_red_eye && (options.section_mask & doc.DEV_SEC_BIT_RED_EYE) != 0u16 {
+        if src_before.red_eye != src_after.red_eye {
+            dst.red_eye = src_after.red_eye.clone()
+        }
+    }
+    if options.include_masks && (options.section_mask & doc.DEV_SEC_BIT_MASKS) != 0u16 {
+        if src_before.masks != src_after.masks {
+            dst.masks = src_after.masks.clone()
+        }
+    }
+}
+
+/// Copies `src`'s settings onto `dst` (absolute sync against `dst` as base).
+pub fn sync_settings_from(
+    src: doc.DevelopSettings,
+    mut dst: doc.DevelopSettings,
+    options: SyncOptions = SyncOptions {},
+) {
+    let snap = dst.clone()
+    let abs_options = SyncOptions {
+        relative: false,
+        include_crop: options.include_crop,
+        include_perspective: options.include_perspective,
+        include_retouch_spots: options.include_retouch_spots,
+        include_red_eye: options.include_red_eye,
+        include_masks: options.include_masks,
+        section_mask: options.section_mask,
+        amount_pct: options.amount_pct,
+    }
+    sync_settings(snap, src, mut dst, abs_options)
+}
+
+// ============================================================================
+// Sparse `DevDelta` History (undo / redo / goto / coalesce, C-M26)
+// ============================================================================
+
+/// One reversible Develop history step. Ordinary slider edits store only sparse
+/// `forward`/`backward` `DevDelta`s; list fields and `stored_homography` clears
+/// are captured only when they actually changed.
+@derive(Eq, Show)
+pub struct DevHistoryEntry {
+    pub label: str = ""
+    pub forward: doc.DevDelta = doc.DevDelta {}
+    pub backward: doc.DevDelta = doc.DevDelta {}
+    pub homography_changed: bool = false
+    pub prev_homography: Option<doc.Homography3> = .None
+    pub next_homography: Option<doc.Homography3> = .None
+    pub prev_spots: Option<Vec<doc.RetouchSpot>> = .None
+    pub next_spots: Option<Vec<doc.RetouchSpot>> = .None
+    pub prev_red_eye: Option<Vec<doc.RedEyeSpot>> = .None
+    pub next_red_eye: Option<Vec<doc.RedEyeSpot>> = .None
+    pub prev_masks: Option<Vec<doc.DevelopMask>> = .None
+    pub next_masks: Option<Vec<doc.DevelopMask>> = .None
+}
+
+/// Bounded linear undo/redo stack of sparse `DevHistoryEntry` records.
+@derive(Eq, Show)
+pub struct DevHistory {
+    pub entries: Vec<DevHistoryEntry> = []
+    pub cursor: u64 = 0u64
+    pub max_entries: u64 = 200u64
+}
+
+pub fn DevHistory.new(max_entries: u64 = 200u64) -> DevHistory {
+    DevHistory { max_entries: if max_entries == 0u64 { 1u64 } else { max_entries } }
+}
+
+@inline
+pub fn DevHistory.len(h: DevHistory) -> u64 { h.entries.len() }
+
+@inline
+pub fn DevHistory.can_undo(h: DevHistory) -> bool { h.cursor > 0u64 }
+
+@inline
+pub fn DevHistory.can_redo(h: DevHistory) -> bool { h.cursor < h.entries.len() }
+
+pub fn DevHistory.clear(mut h: DevHistory) {
+    h.entries.clear()
+    h.cursor = 0u64
+}
+
+priv fn gm_make_history_entry(label: str, before: doc.DevelopSettings, after: doc.DevelopSettings) -> Option<DevHistoryEntry> {
+    let fwd = doc.DevDelta.diff(before, after, true)
+    let bwd = doc.DevDelta.diff(after, before, true)
+    let hc = before.stored_homography != after.stored_homography
+    let sc = before.retouch_spots != after.retouch_spots
+    let rc = before.red_eye != after.red_eye
+    let mc = before.masks != after.masks
+    if fwd.is_empty() && bwd.is_empty() && !hc && !sc && !rc && !mc {
+        return .None
+    }
+    .Some(DevHistoryEntry {
+        label: label.clone(),
+        forward: move fwd,
+        backward: move bwd,
+        homography_changed: hc,
+        prev_homography: if hc { before.stored_homography } else { .None },
+        next_homography: if hc { after.stored_homography } else { .None },
+        prev_spots: if sc { .Some(before.retouch_spots.clone()) } else { .None },
+        next_spots: if sc { .Some(after.retouch_spots.clone()) } else { .None },
+        prev_red_eye: if rc { .Some(before.red_eye.clone()) } else { .None },
+        next_red_eye: if rc { .Some(after.red_eye.clone()) } else { .None },
+        prev_masks: if mc { .Some(before.masks.clone()) } else { .None },
+        next_masks: if mc { .Some(after.masks.clone()) } else { .None },
+    })
+}
+
+/// Records `before -> after`, truncating any redo tail. Optionally coalesces
+/// consecutive single-parameter slider drags with the same `DevParam` and `label`.
+pub fn DevHistory.record(
+    mut h: DevHistory,
+    label: str,
+    before: doc.DevelopSettings,
+    after: doc.DevelopSettings,
+    coalesce_same_param: bool = false,
+) -> bool {
+    let .Some(entry) = gm_make_history_entry(label, before, after) else { return false }
+    while h.entries.len() > h.cursor {
+        let _ = h.entries.try_pop()
+    }
+    if coalesce_same_param && h.cursor > 0u64 {
+        let last_i = h.cursor - 1u64
+        let is_single = entry.forward.len() == 1u64 && !entry.homography_changed
+            && entry.prev_spots is .None && entry.prev_red_eye is .None && entry.prev_masks is .None
+        if is_single && h.entries[last_i].label == entry.label
+            && h.entries[last_i].forward.len() == 1u64
+            && !h.entries[last_i].homography_changed
+            && h.entries[last_i].prev_spots is .None
+            && h.entries[last_i].prev_red_eye is .None
+            && h.entries[last_i].prev_masks is .None
+            && h.entries[last_i].forward.entries[0u64].param == entry.forward.entries[0u64].param {
+            h.entries[last_i].forward = entry.forward.clone()
+            return true
+        }
+    }
+    let cap = if h.max_entries == 0u64 { 1u64 } else { h.max_entries }
+    while h.entries.len() >= cap {
+        let _ = h.entries.try_remove(0u64)
+        if h.cursor > 0u64 { h.cursor -= 1u64 }
+    }
+    h.entries.push(move entry)
+    h.cursor = h.entries.len()
+    true
+}
+
+priv fn gm_apply_entry(e: DevHistoryEntry, mut s: doc.DevelopSettings, is_fwd: bool) {
+    if is_fwd {
+        e.forward.apply(mut s, 100.0)
+        if e.homography_changed { s.stored_homography = e.next_homography }
+        if e.next_spots is .Some(v) { s.retouch_spots = v.clone() }
+        if e.next_red_eye is .Some(v) { s.red_eye = v.clone() }
+        if e.next_masks is .Some(v) { s.masks = v.clone() }
+    } else {
+        e.backward.apply(mut s, 100.0)
+        if e.homography_changed { s.stored_homography = e.prev_homography }
+        if e.prev_spots is .Some(v) { s.retouch_spots = v.clone() }
+        if e.prev_red_eye is .Some(v) { s.red_eye = v.clone() }
+        if e.prev_masks is .Some(v) { s.masks = v.clone() }
+    }
+    s.rev = s.rev.wrapping_add(1u64)
+}
+
+/// Undoes the last recorded step, returning its label.
+pub fn DevHistory.undo(mut h: DevHistory, mut s: doc.DevelopSettings) -> Option<str> {
+    if h.cursor == 0u64 { return .None }
+    h.cursor -= 1u64
+    let lbl = h.entries[h.cursor].label.clone()
+    gm_apply_entry(h.entries[h.cursor], mut s, false)
+    .Some(lbl)
+}
+
+/// Redoes the next undone step, returning its label.
+pub fn DevHistory.redo(mut h: DevHistory, mut s: doc.DevelopSettings) -> Option<str> {
+    if h.cursor >= h.entries.len() { return .None }
+    let lbl = h.entries[h.cursor].label.clone()
+    gm_apply_entry(h.entries[h.cursor], mut s, true)
+    h.cursor += 1u64
+    .Some(lbl)
+}
+
+/// Jumps `s` to `target_cursor` (`0..=len()`) by replaying sparse deltas.
+pub fn DevHistory.goto(mut h: DevHistory, target_cursor: u64, mut s: doc.DevelopSettings) -> bool {
+    if target_cursor > h.entries.len() { return false }
+    while h.cursor > target_cursor { let _ = h.undo(mut s) }
+    while h.cursor < target_cursor { let _ = h.redo(mut s) }
+    true
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "develop.geometry Perspective Auto/Level/Vertical/Full/Guided, degenerate guard, and constrain_crop" {
+    let ia = 1.5
+    // 1. Guided 2 converging verticals (~25 deg pitch, within 35 deg clamp) -> strictly vertical.
+    let g2 = [
+        doc.GuideSeg { x0: 0.28f32, y0: 0.20f32, x1: 0.24f32, y1: 0.85f32 },
+        doc.GuideSeg { x0: 0.72f32, y0: 0.20f32, x1: 0.76f32, y1: 0.85f32 },
+    ]
+    let r2 = solve_guided_perspective(g2, ia)
+    assert r2.valid && !r2.degenerate && r2.vertical_count == 2u32
+    let .Some((a0x, _a0y)) = project_uv(r2.homography, 0.28, 0.20) else { assert false; return }
+    let .Some((a1x, _a1y)) = project_uv(r2.homography, 0.24, 0.85) else { assert false; return }
+    let .Some((b0x, _b0y)) = project_uv(r2.homography, 0.72, 0.20) else { assert false; return }
+    let .Some((b1x, _b1y)) = project_uv(r2.homography, 0.76, 0.85) else { assert false; return }
+    assert std.f64.abs(a0x - a1x) < 1.0e-5
+    assert std.f64.abs(b0x - b1x) < 1.0e-5
+
+    // 1b. Steeper 43 deg converging pair is safely clamped to 35 deg.
+    let g_steep = [
+        doc.GuideSeg { x0: 0.30f32, y0: 0.20f32, x1: 0.22f32, y1: 0.85f32 },
+        doc.GuideSeg { x0: 0.70f32, y0: 0.20f32, x1: 0.78f32, y1: 0.85f32 },
+    ]
+    let r_steep = solve_guided_perspective(g_steep, ia)
+    assert r_steep.valid && is_safe_homography(r_steep.homography)
+    assert std.f64.abs(std.f64.abs(r_steep.pitch_deg) - 35.0) < 1.0e-6
+
+    // 2. Guided 4 segments (2V + 2H) -> exact rectangle via 8x8 DLT.
+    let g4 = [
+        doc.GuideSeg { x0: 0.28f32, y0: 0.20f32, x1: 0.22f32, y1: 0.80f32 },
+        doc.GuideSeg { x0: 0.72f32, y0: 0.22f32, x1: 0.78f32, y1: 0.82f32 },
+        doc.GuideSeg { x0: 0.25f32, y0: 0.22f32, x1: 0.75f32, y1: 0.26f32 },
+        doc.GuideSeg { x0: 0.20f32, y0: 0.78f32, x1: 0.80f32, y1: 0.80f32 },
+    ]
+    let r4 = solve_guided_perspective(g4, ia)
+    assert r4.valid && !r4.degenerate
+    let .Some((q0x, _)) = project_uv(r4.homography, 0.28, 0.20) else { assert false; return }
+    let .Some((q1x, _)) = project_uv(r4.homography, 0.22, 0.80) else { assert false; return }
+    let .Some((_, h0y)) = project_uv(r4.homography, 0.25, 0.22) else { assert false; return }
+    let .Some((_, h1y)) = project_uv(r4.homography, 0.75, 0.26) else { assert false; return }
+    assert std.f64.abs(q0x - q1x) < 1.0e-5
+    assert std.f64.abs(h0y - h1y) < 1.0e-5
+
+    // 3. Degenerate guards: <2 guides, zero-length, duplicate/collinear, NaN.
+    assert solve_guided_perspective([g2[0]], ia).degenerate
+    let dup = [g2[0], g2[0]]
+    let rd = solve_guided_perspective(dup, ia)
+    assert !rd.valid && rd.degenerate && rd.homography == MAT3_ID_F64
+    let zero = [
+        doc.GuideSeg { x0: 0.5f32, y0: 0.5f32, x1: 0.5f32, y1: 0.5f32 },
+        doc.GuideSeg { x0: 0.2f32, y0: 0.2f32, x1: 0.2f32, y1: 0.2f32 },
+    ]
+    assert solve_guided_perspective(zero, ia).degenerate
+
+    // 4. Level / Vertical / Full / Auto from synthetic tilted & converging lines.
+    let segs = [
+        LineSegment { x0: 0.1, y0: 0.30, x1: 0.9, y1: 0.38, weight: 2.0 },
+        LineSegment { x0: 0.1, y0: 0.70, x1: 0.9, y1: 0.74, weight: 2.0 },
+        LineSegment { x0: 0.28, y0: 0.15, x1: 0.22, y1: 0.85, weight: 2.0 },
+        LineSegment { x0: 0.72, y0: 0.15, x1: 0.78, y1: 0.85, weight: 2.0 },
+    ]
+    let empty_g: Vec<doc.GuideSeg> = []
+    let rl = solve_perspective_from_lines(.Level, segs, empty_g.view_of(), ia)
+    assert rl.valid && std.f64.abs(rl.roll_deg) > 0.5 && rl.pitch_deg == 0.0 && rl.yaw_deg == 0.0
+    let rv = solve_perspective_from_lines(.Vertical, segs, empty_g.view_of(), ia)
+    assert rv.valid && std.f64.abs(rv.pitch_deg) > 1.0 && rv.yaw_deg == 0.0
+    let rf = solve_perspective_from_lines(.Full, segs, empty_g.view_of(), ia)
+    assert rf.valid && std.f64.abs(rf.pitch_deg) > 1.0 && std.f64.abs(rf.yaw_deg) > 0.5
+    let ra = solve_perspective_from_lines(.Auto, segs, empty_g.view_of(), ia)
+    assert ra.valid && std.f64.abs(ra.pitch_deg) < std.f64.abs(rf.pitch_deg)
+
+    // 5. constrain_crop (axis-aligned, rotated, and with barrel distortion).
+    let dist = LensDistortion { k1: 0.12 }
+    let full_c: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+    assert !is_crop_inside_valid_image(full_c, 0.0, r2.homography, dist, 1500u32, 1000u32, 1u8)
+    let cc = constrain_crop_rect(full_c, 0.0, r2.homography, dist, 1500u32, 1000u32, 1u8)
+    assert is_crop_inside_valid_image(cc, 0.0, r2.homography, dist, 1500u32, 1000u32, 1u8)
+    assert (cc[2] - cc[0]) > 0.4 && (cc[3] - cc[1]) > 0.4
+    let ccr = largest_inscribed_rect(r2.homography, LensDistortion {}, 1500u32, 1000u32, 1u8, 8.0)
+    assert is_crop_inside_valid_image(ccr, 8.0, r2.homography, LensDistortion {}, 1500u32, 1000u32, 1u8)
+}
+
+test "develop.geometry section toggles, relative sync C-m37 exclusions, and DevDelta history" {
+    let s0 = doc.DevelopSettings.for_raw()
+    let s1 = s0.clone()
+    s1.exposure = 1.0f32
+    s1.contrast = 20.0f32
+    s1.grade_sh.hue = 350.0f32
+    s1.crop = [0.1f32, 0.1f32, 0.9f32, 0.9f32]
+    s1.geom_vert = 30.0f32
+    s1.perspective = .Vertical
+    s1.stored_homography = .Some(doc.Homography3 { m: [1.0, 0.0, 0.02, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] })
+    s1.retouch_spots.push(doc.RetouchSpot { id: geom.NodeId { peer: 1u64, seq: 1u64 }, cx: 0.5f32, cy: 0.5f32 })
+    s1.red_eye.push(doc.RedEyeSpot { id: geom.NodeId { peer: 1u64, seq: 2u64 }, x: 0.4f32, y: 0.4f32 })
+    s1.masks.push(doc.DevelopMask { id: geom.NodeId { peer: 1u64, seq: 3u64 }, name: "Sky" })
+
+    // Relative sync preserves dst's own baseline and excludes all 5 C-m37 groups by default.
+    let dst = doc.DevelopSettings.for_raw()
+    dst.exposure = -0.5f32
+    dst.contrast = 90.0f32 // 90 + 20 clamps to 100
+    dst.grade_sh.hue = 5.0f32 // 5 + (-10 shortest arc) wraps to 355
+    sync_settings(s0, s1, mut dst, SyncOptions { relative: true })
+    assert std.f32.abs(dst.exposure - 0.5f32) < 1.0e-5f32
+    assert std.f32.abs(dst.contrast - 100.0f32) < 1.0e-5f32
+    assert std.f32.abs(dst.grade_sh.hue - 355.0f32) < 1.0e-4f32
+    assert dst.crop == [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    assert dst.geom_vert == 0.0f32 && dst.perspective is .Off && dst.stored_homography is .None
+    assert dst.retouch_spots.is_empty() && dst.red_eye.is_empty() && dst.masks.is_empty()
+
+    // Explicit opt-in copies excluded groups.
+    let dst2 = doc.DevelopSettings.for_raw()
+    sync_settings(s0, s1, mut dst2, SyncOptions {
+        include_crop: true, include_perspective: true,
+        include_retouch_spots: true, include_red_eye: true, include_masks: true,
+    })
+    assert dst2.crop == s1.crop && dst2.geom_vert == 30.0f32
+    assert dst2.retouch_spots.len() == 1u64 && dst2.red_eye.len() == 1u64 && dst2.masks.len() == 1u64
+
+    // Section toggles neutralize disabled sections without mutating original.
+    let st = s1.clone()
+    assert !toggle_section(mut st, .Basic)
+    assert !toggle_section_bit(mut st, doc.DEV_SEC_BIT_MASKS)
+    let eff = apply_section_toggles(st)
+    assert eff.exposure == 0.0f32 && eff.masks.is_empty()
+    assert st.exposure == 1.0f32 && st.masks.len() == 1u64
+
+    // DevDelta history: record, coalesce, undo, redo, goto, and stored_homography clear.
+    let hist = DevHistory.new(16u64)
+    let cur = s0.clone()
+    let step1 = cur.clone(); step1.exposure = 0.5f32
+    assert hist.record("Exposure", cur, step1, true)
+    let step2 = step1.clone(); step2.exposure = 1.25f32
+    assert hist.record("Exposure", step1, step2, true)
+    assert hist.len() == 1u64 // coalesced!
+    cur = step2.clone()
+    assert hist.record("Full edit", cur, s1, false)
+    cur = s1.clone()
+    let s_clear = cur.clone(); s_clear.stored_homography = .None
+    assert hist.record("Clear H", cur, s_clear, false)
+    cur = s_clear.clone()
+    assert hist.len() == 3u64 && hist.can_undo() && !hist.can_redo()
+
+    assert hist.undo(mut cur) == .Some("Clear H")
+    assert cur.stored_homography is .Some(_)
+    assert hist.goto(0u64, mut cur)
+    assert cur.exposure == 0.0f32 && cur.masks.is_empty() && cur.retouch_spots.is_empty() && cur.stored_homography is .None
+    assert hist.goto(2u64, mut cur)
+    assert cur.exposure == 1.0f32 && cur.masks.len() == 1u64 && cur.red_eye.len() == 1u64
+    assert hist.redo(mut cur) == .Some("Clear H")
+    assert cur.stored_homography is .None
+}

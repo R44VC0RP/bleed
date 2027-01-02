@@ -109,8 +109,8 @@ export BLOOD_PKG_ALLOW_LOCAL=1
 # 3. Stage workspace (keep .blood/store across incremental rebuilds).
 mkdir -p "$STAGE_DIR"
 STAGE_DIR="$(cd "$STAGE_DIR" && pwd)"
-rm -rf "${STAGE_DIR}/pkg" "${STAGE_DIR}/apps" "${STAGE_DIR}/workspace.blood" "${STAGE_DIR}/package.lock"
-mkdir -p "${STAGE_DIR}/apps/desktop/bleed"
+rm -rf "${STAGE_DIR}/pkg" "${STAGE_DIR}/apps" "${STAGE_DIR}/tools" "${STAGE_DIR}/workspace.blood" "${STAGE_DIR}/package.lock"
+mkdir -p "${STAGE_DIR}/apps/desktop/bleed" "${STAGE_DIR}/tools"
 
 cp "${ROOT}/apps/desktop/bleed/stage/workspace.blood" "${STAGE_DIR}/workspace.blood"
 cp "${ROOT}/package.lock" "${STAGE_DIR}/package.lock"
@@ -121,6 +121,7 @@ for app in editor server site_build; do
     cp "${ROOT}/apps/${app}"/*.blood "${STAGE_DIR}/apps/${app}/"
 done
 cp -R "${ROOT}/apps/workers" "${STAGE_DIR}/apps/workers"
+cp -R "${ROOT}/tools/camdb_build" "${STAGE_DIR}/tools/camdb_build"
 # Swap editor's manifest for the native desktop variant and add the desktop bridge API.
 cp "${ROOT}/apps/desktop/bleed/stage/editor.package.blood" "${STAGE_DIR}/apps/editor/package.blood"
 cp "${ROOT}/apps/desktop/bleed/stage/editor_desktop_api.blood" "${STAGE_DIR}/apps/editor/editor_desktop_api.blood"
@@ -158,13 +159,13 @@ STAGE_ABS="$(cd "$STAGE_DIR" && pwd)"
 # BSD tar can finish before git writes the final padding and raise SIGPIPE under pipefail.
 archive="$(mktemp "${STAGE_ABS}/.blood-pkgs.XXXXXX")"
 trap 'rm -f "$archive"' EXIT
-git -C "$BLOOD_SRC" archive --format=tar --output="$archive" "$BLOOD_COMMIT" pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui
+git -C "$BLOOD_SRC" archive --format=tar --output="$archive" "$BLOOD_COMMIT" pkg/abi pkg/verify pkg/gpu pkg/svg pkg/walk pkg/watch pkg/ui
 tar -xf "$archive" -C "$STAGE_DIR"
 rm -f "$archive"
 trap - EXIT
 # Prevent git from walking up into the enclosing repo (which causes git apply to
 # skip paths that do not start with the stage subdirectory prefix).
-for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch pkg-ui-dawn-cache.patch pkg-ui-xlib-surface.patch pkg-ui-startup.patch pkg-ui-linux-trackpad.patch pkg-ui-a11y-roles.patch pkg-ui-pen.patch; do
+for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch pkg-ui-clipboard.patch pkg-ui-cursor.patch pkg-ui-open-urls.patch pkg-ui-dawn-cache.patch pkg-ui-xlib-surface.patch pkg-ui-startup.patch pkg-ui-linux-trackpad.patch pkg-ui-a11y-roles.patch pkg-ui-pen.patch pkg-ui-max-images.patch pkg-ui-file-drop.patch; do
     GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "${ROOT}/apps/desktop/patches/${patch_name}"
 done
 grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
@@ -213,6 +214,14 @@ grep -q "UI_A11Y_ROLE_RADIO_GROUP" "${STAGE_ABS}/pkg/ui/ui_host_abi.h" || {
 }
 grep -q "UI_EV_PEN" "${STAGE_ABS}/pkg/ui/ui_host_abi.h" || {
     echo "error: pkg-ui-pen.patch did not apply cleanly" >&2
+    exit 1
+}
+grep -q "MAX_IMAGES       1024" "${STAGE_ABS}/pkg/ui/mac/metal_mac.m" || {
+    echo "error: pkg-ui-max-images.patch did not apply cleanly" >&2
+    exit 1
+}
+grep -q "registerForDraggedTypes" "${STAGE_ABS}/pkg/ui/mac/shell_mac.m" || {
+    echo "error: pkg-ui-file-drop.patch did not apply cleanly" >&2
     exit 1
 }
 

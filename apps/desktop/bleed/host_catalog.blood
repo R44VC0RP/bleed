@@ -1,0 +1,1240 @@
+/// Desktop `HS_CATALOG` helper module: `fs_guard` `DirFd`-pinned read-only photo
+/// root scanning and reads, opt-in atomic `.xmp` sidecar writes preserving POSIX
+/// permission modes (`C-m14`), debounced `CatalogWatchEvent` sink with
+/// focus/explicit rescan (no 3-second polling loop), and
+/// `bleed://open#catalog=<32hex>` handoff validation and lookup.
+///
+/// Safety invariants:
+/// - Every root and descendant is opened component-by-component via `fs_guard`
+///   (`std.os.DirFd` + `O_NOFOLLOW`), rejecting `..`, NUL, UNC paths, and
+///   symlinks/reparse points.
+/// - User photo/RAW files are strictly read-only (never opened writable) and
+///   may have `nlink > 1` (e.g. hard-linked backups).
+/// - `.xmp` sidecar writes are strictly off by default (`enabled: false`),
+///   require `nlink == 1`, never alias the original file, never create missing
+///   parent directories, refuse `rules.json`, and preserve the existing `.xmp`
+///   file's `0o777` mode bits (`C-m14`).
+/// - Live filesystem watching is exposed as a pure `CatalogWatchEvent` /
+///   `on_watch_events` sink ready for `pkg/watch` wiring in `W6.11` (once
+///   `watch` is added to `package.lock` with its `allow_ffi` grant).
+/// - Zero browser-limit nudges (desktop never imports or emits limit prompts).
+namespace bleed_desktop
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Reserved `HostServices` worker lane index (immediately after `HS_ICC = 13`).
+pub const HS_CATALOG_LANE: u64 = 14u64
+/// Hard maximum photo files returned by one root scan.
+pub const HOST_CAT_MAX_SCAN_FILES: u64 = 500_000u64
+/// Hard maximum directory entries inspected by one root scan.
+pub const HOST_CAT_MAX_SCAN_ENTRIES: u64 = 1_000_000u64
+/// Hard maximum subdirectory depth below a linked photo root.
+pub const HOST_CAT_MAX_SCAN_DEPTH: u64 = 64u64
+/// Default debounce interval for coalesced `CatalogWatchEvent` batches (500 ms).
+pub const HOST_CAT_WATCH_DEBOUNCE_MS: i64 = 500i64
+/// Minimum interval between automatic window-focus rescans (60 s; never 3 s!).
+pub const HOST_CAT_FOCUS_COOLDOWN_MS: i64 = 60_000i64
+/// Hard cap on queued dirty paths before promoting a root to a full rescan.
+pub const HOST_CAT_MAX_PENDING_EVENTS: u64 = 8_192u64
+/// Hard cap on `.xmp` sidecar read/write size (16 MiB).
+pub const HOST_CAT_MAX_SIDECAR_BYTES: u64 = 16_777_216u64
+/// Default maximum single photo file size accepted by read/hash helpers (64 GiB).
+pub const HOST_CAT_MAX_PHOTO_BYTES: u64 = 68_719_476_736u64
+/// Maximum single `read_catalog_photo_range` slice (16 MiB).
+pub const HOST_CAT_MAX_RANGE_READ_BYTES: u64 = 16_777_216u64
+/// Maximum newest `.bleedcat` files inspected during a Downloads handoff scan.
+pub const HOST_CAT_HANDOFF_MAX_FILES: u64 = 64u64
+/// Maximum age (24 h in ns) of a `.bleedcat` candidate during handoff scan.
+pub const HOST_CAT_HANDOFF_MAX_AGE_NS: i64 = 86_400_000_000_000i64
+
+priv const HC_IO_CHUNK_BYTES: u64 = 262_144u64
+
+// ---------------------------------------------------------------------------
+// Errors & canonical desktop paths
+// ---------------------------------------------------------------------------
+
+/// Error categories for `host_catalog` operations.
+@derive(Eq, Show)
+pub enum HostCatalogError {
+    InvalidPath { pub detail: str }
+    Symlink
+    HardLinked { pub nlink: u64 }
+    NotFound
+    NotRegularFile
+    SidecarDisabled
+    OriginalImmutable
+    TooLarge { pub len: u64, pub limit: u64 }
+    Unsupported { pub detail: str }
+    Catalog { pub detail: str }
+    Io { pub detail: str }
+}
+
+pub fn HostCatalogError.message(e: HostCatalogError) -> str {
+    match e {
+        .InvalidPath { detail } => "invalid catalog path: $detail",
+        .Symlink => "refusing symbolic link or reparse point",
+        .HardLinked { nlink } => "refusing hard-linked mutable file (nlink=$nlink)",
+        .NotFound => "catalog file or directory not found",
+        .NotRegularFile => "path is not a regular file",
+        .SidecarDisabled => catalog.SIDECAR_DEFAULT_COPY,
+        .OriginalImmutable => "refusing to modify or alias an immutable original photo",
+        .TooLarge { len, limit } => "file exceeds limit ($len > $limit bytes)",
+        .Unsupported { detail } => "unsupported catalog host operation: $detail",
+        .Catalog { detail } => detail.clone(),
+        .Io { detail } => "catalog I/O error: $detail",
+    }
+}
+
+priv fn hc_map_fsg(e: fs_guard.FsGuardError) -> HostCatalogError {
+    match e {
+        .InvalidPath { detail } => .InvalidPath { detail: detail.clone() },
+        .Symlink => .Symlink,
+        .HardLinked { nlink } => .HardLinked { nlink },
+        .NotFound => .NotFound,
+        .NotRegularFile => .NotRegularFile,
+        .Unsupported => .Unsupported { detail: e.message() },
+        _ => .Io { detail: e.message() },
+    }
+}
+
+priv fn hc_map_cat(e: catalog.CatError) -> HostCatalogError {
+    match e.kind {
+        .SidecarDisabled => .SidecarDisabled,
+        .OriginalImmutable => .OriginalImmutable,
+        .PathRefused => .InvalidPath { detail: e.message.clone() },
+        .NotFound => .NotFound,
+        _ => .Catalog { detail: e.message.clone() },
+    }
+}
+
+/// Canonical per-profile desktop catalog directory layout under `<host_data_dir>`.
+@derive(Eq, Show)
+pub struct HostCatalogPaths {
+    pub root_dir: str
+    pub db_path: str
+    pub scratch_dir: str
+    pub thumbs_dir: str
+    pub proxies_dir: str
+    pub masks_dir: str
+    pub presets_dir: str
+    pub export_queue_path: str
+}
+
+/// Computes canonical desktop catalog paths under `data_dir` (one live catalog
+/// per profile: `<data_dir>/catalog/catalog.db`).
+pub fn HostCatalogPaths.from_data_dir(data_dir: str) -> HostCatalogPaths {
+    let root = std.path.join(data_dir, "catalog")
+    HostCatalogPaths {
+        db_path: std.path.join(root, "catalog.db"),
+        scratch_dir: std.path.join(root, "tmp"),
+        thumbs_dir: std.path.join(root, "thumbs"),
+        proxies_dir: std.path.join(root, "proxies"),
+        masks_dir: std.path.join(root, "masks"),
+        presets_dir: std.path.join(root, "presets"),
+        export_queue_path: std.path.join(root, "export_queue.beq"),
+        root_dir: move root,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `bleed://open#catalog=<32hex>` handoff validation & lookup
+// ---------------------------------------------------------------------------
+
+/// Returns `true` iff `token` is strictly 32 lowercase ASCII hex digits.
+pub fn validate_catalog_handoff_token(token: str) -> bool {
+    catalog.is_valid_handoff_token(token)
+}
+
+/// Strictly validates a `bleed://open#catalog=<32 lowercase hex>` deep link,
+/// returning the 32-hex token. Rejects `file://`, `bleed://open#file=...`,
+/// uppercase hex, wrong lengths, queries, paths, and extra parameters.
+pub fn parse_catalog_handoff_url(url: str) -> Option<str> {
+    let .Some(link) = parse_desktop_link(url) else { return .None }
+    match move link {
+        .CatalogHandoff { token } => {
+            if validate_catalog_handoff_token(token) { .Some(move token) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Parses a `handoff:catalog=<32hex>` host-action entry produced by `desktop_link_entry`.
+pub fn parse_catalog_handoff_entry(entry: str) -> Option<str> {
+    if !entry.starts_with(HANDOFF_CATALOG_PREFIX) { return .None }
+    let tok = entry[HANDOFF_CATALOG_PREFIX.len()..entry.len()].clone()
+    if validate_catalog_handoff_token(tok) { .Some(move tok) } else { .None }
+}
+
+/// Strictly parses a `.bleedcat` `manifest.json` and compares its `handoff`
+/// field against `token` in constant time via the strict manifest parser.
+pub fn match_catalog_handoff_manifest(raw_manifest: [u8], token: str) -> bool {
+    if !validate_catalog_handoff_token(token) { return false }
+    let .Ok(mf) = catalog.parse_bundle_manifest(raw_manifest) else { return false }
+    if mf.format != catalog.BUNDLE_FORMAT_TAG { return false }
+    if !validate_catalog_handoff_token(mf.handoff) { return false }
+    std.crypto.ct_eq_fixed(mf.handoff, token)
+}
+
+@derive(Eq, Show)
+priv struct HcHandoffCand {
+    leaf: str
+    mtime_ns: i64
+}
+
+/// Scans ONLY the top level of `dir_path` (e.g. `Downloads`) with `DirFd` +
+/// `O_NOFOLLOW` for the newest `<= 64` `.bleedcat` regular files (`nlink <= 1`,
+/// modified within 24 h of `now_ns`) whose `manifest.json` matches `token` in
+/// constant time. Returns the matching filename leaf (caller MUST still prompt
+/// the user to confirm before calling `catalog.import_bundle`!).
+pub fn find_catalog_handoff_in_dir(dir_path: str, token: str, now_ns: i64) -> Option<str>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if dir_path.is_empty() || !validate_catalog_handoff_token(token) { return .None }
+    let .Ok(dir_fd) = fs_guard.open_root_strict(dir_path, false) else { return .None }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let .Ok(entries) = (try dir_fd.list_dir()) else { return .None }
+
+    let cands: Vec<HcHandoffCand> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with(".") || !path_safe.is_valid_leaf(name) { continue }
+        if catalog.is_rules_json_name(name) { continue }
+        let lc = std.text.ascii_lower_str(name)
+        if !lc.ends_with(".bleedcat") || lc.len() <= 9u64 { continue }
+        if entries[i].kind is .Symlink { continue }
+        let .Ok(.Some(st)) = fs_guard.stat_nofollow_at(dir_fd, name) else { continue }
+        if !(st.kind is .File) || st.nlink > 1u64 { continue }
+        if now_ns > 0i64 && st.modified.ns < now_ns - HOST_CAT_HANDOFF_MAX_AGE_NS { continue }
+        cands.push(HcHandoffCand { leaf: move name, mtime_ns: st.modified.ns })
+    }
+    // Sort newest-first (iterative shell sort, deterministic tie-break on leaf).
+    let n = cands.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let cur = cands[i].clone()
+            let j = i
+            while j >= gap {
+                let prev = cands[j - gap]
+                let newer = cur.mtime_ns > prev.mtime_ns
+                    || (cur.mtime_ns == prev.mtime_ns && (catalog.cmp_str_bytes(cur.leaf, prev.leaf) is .Less))
+                if !newer { break }
+                cands[j] = prev.clone()
+                j -= gap
+            }
+            cands[j] = move cur
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+    let check_n = if n < HOST_CAT_HANDOFF_MAX_FILES { n } else { HOST_CAT_HANDOFF_MAX_FILES }
+    for i in 0u64..check_n {
+        let leaf = cands[i].leaf
+        let full = std.path.join(dir_path, leaf)
+        if catalog.peek_bundle_manifest(full) is .Ok(mf) {
+            if validate_catalog_handoff_token(mf.handoff) && std.crypto.ct_eq_fixed(mf.handoff, token) {
+                return .Some(leaf.clone())
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `DirFd`-pinned read-only scanning & photo reads
+// ---------------------------------------------------------------------------
+
+/// Options for `scan_catalog_root` (`<= 32 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct HostCatalogScanOptions {
+    pub max_files: u64 = 500_000u64
+    pub max_entries: u64 = 1_000_000u64
+    pub max_depth: u64 = 64u64
+    pub include_sidecars: bool = true
+    pub include_hidden: bool = false
+}
+
+/// One discovered photo or `.xmp` sidecar under a pinned root.
+@derive(Eq, Show)
+pub struct HostCatalogScanEntry {
+    pub rel_path: str = ""
+    pub folder_rel: str = ""
+    pub filename: str = ""
+    pub ext: str = ""
+    pub size_bytes: u64 = 0u64
+    pub mtime_ms: i64 = 0i64
+    pub is_raw: bool = false
+    pub is_sidecar: bool = false
+    pub mode: u32 = 0u32
+    pub nlink: u64 = 1u64
+}
+
+/// Result of one `scan_catalog_root` traversal.
+@derive(Eq, Show)
+pub struct HostCatalogScanResult {
+    pub files: Vec<HostCatalogScanEntry> = []
+    pub sidecars: Vec<HostCatalogScanEntry> = []
+    pub dirs_visited: u64 = 0u64
+    pub entries_visited: u64 = 0u64
+    pub symlinks_skipped: u64 = 0u64
+    pub skipped_unsupported: u64 = 0u64
+    pub truncated: bool = false
+    pub hit_depth_limit: bool = false
+}
+
+/// Converts discovered photo entries into `catalog.ScannedFile` records for relinking.
+pub fn HostCatalogScanResult.to_scanned_files(r: HostCatalogScanResult) -> Vec<catalog.ScannedFile> {
+    let out: Vec<catalog.ScannedFile> = Vec.with_capacity(r.files.len())
+    for i in 0u64..r.files.len() {
+        let e = r.files[i]
+        out.push(catalog.ScannedFile {
+            rel_path: e.rel_path.clone(),
+            size_bytes: .Some(e.size_bytes),
+            mtime_ms: e.mtime_ms,
+        })
+    }
+    out
+}
+
+priv struct HcPendingDir {
+    rel: str
+    depth: u64
+}
+
+priv fn hc_is_supported_photo_ext(ext_lc: str) -> (bool, bool) {
+    let ff = catalog.FileFormat.from_ext(ext_lc)
+    if !(ff is .Unknown) {
+        return (true, ff.is_raw())
+    }
+    match ext_lc {
+        "jxl" | "exr" | "hdr" | "bmp" | "tga" => (true, false),
+        _ => (false, false),
+    }
+}
+
+priv fn hc_sort_entry_indices(entries: [std.sys.DirEntry]) -> Vec<u64> {
+    let n = entries.len()
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { idxs.push(i) }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let cur = idxs[i]
+            let j = i
+            while j >= gap && (catalog.cmp_str_bytes(entries[idxs[j - gap]].name, entries[cur].name) is .Greater) {
+                idxs[j] = idxs[j - gap]
+                j -= gap
+            }
+            idxs[j] = cur
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+    idxs
+}
+
+priv fn hc_seen_dir(seen: [std.sys.FileId], id: std.sys.FileId) -> bool {
+    for i in 0u64..seen.len() {
+        if seen[i] == id { return true }
+    }
+    false
+}
+
+/// Iteratively scans `root_path` strictly read-only via `fs_guard` (`DirFd` +
+/// `O_NOFOLLOW`). Allows `nlink > 1` on read-only user photos, skips symlinks,
+/// `.git`, `rules.json`, and hidden files (by default), and returns entries in
+/// deterministic lexicographical order.
+pub fn scan_catalog_root(
+    root_path: str,
+    options: HostCatalogScanOptions = HostCatalogScanOptions {},
+) -> Result<HostCatalogScanResult, HostCatalogError> needs { std.os.Libc, std.sys.Fs } {
+    let max_files = if options.max_files == 0u64 || options.max_files > HOST_CAT_MAX_SCAN_FILES {
+        HOST_CAT_MAX_SCAN_FILES
+    } else {
+        options.max_files
+    }
+    let max_entries = if options.max_entries == 0u64 || options.max_entries > HOST_CAT_MAX_SCAN_ENTRIES {
+        HOST_CAT_MAX_SCAN_ENTRIES
+    } else {
+        options.max_entries
+    }
+    let max_depth = if options.max_depth > HOST_CAT_MAX_SCAN_DEPTH {
+        HOST_CAT_MAX_SCAN_DEPTH
+    } else {
+        options.max_depth
+    }
+
+    let root_fd = match fs_guard.open_root_strict(root_path, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+
+    let res = HostCatalogScanResult {}
+    let seen_dirs: Vec<std.sys.FileId> = []
+    let stack: Vec<HcPendingDir> = [HcPendingDir { rel: "", depth: 0u64 }]
+
+    while !stack.is_empty() {
+        if res.truncated { break }
+        let .Ok(frame) = (try stack.pop()) else { break }
+        let dir_fd = match fs_guard.open_rel_dir_at(root_fd, frame.rel, false) {
+            .Ok(fd) => move fd,
+            .Err(e) => {
+                if e is .Symlink { res.symlinks_skipped += 1u64 }
+                continue
+            },
+        }
+        defer std.os.DirFd.close_quiet(move dir_fd)
+
+        if fs_guard.dir_identity(dir_fd) is .Ok(did) {
+            if hc_seen_dir(seen_dirs.view_of(), did) { continue }
+            seen_dirs.push(did)
+        }
+        res.dirs_visited += 1u64
+
+        let .Ok(entries) = (try dir_fd.list_dir()) else { continue }
+        let order = hc_sort_entry_indices(entries.view_of())
+        let child_dirs: Vec<str> = []
+
+        for oi in 0u64..order.len() {
+            if res.entries_visited >= max_entries {
+                res.truncated = true
+                break
+            }
+            let idx = order[oi]
+            let name = entries[idx].name.clone()
+            if name == "." || name == ".." { continue }
+            res.entries_visited += 1u64
+
+            if entries[idx].kind is .Symlink {
+                res.symlinks_skipped += 1u64
+                continue
+            }
+            if !options.include_hidden && name.starts_with(".") { continue }
+            if path_safe.is_git_segment(name) || catalog.is_rules_json_name(name) { continue }
+            if !path_safe.is_valid_leaf(name) || catalog.has_control_or_bidi(name) { continue }
+
+            let st_opt = match fs_guard.stat_nofollow_at(dir_fd, name) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    if e is .Symlink { res.symlinks_skipped += 1u64 }
+                    continue
+                },
+            }
+            let .Some(st) = st_opt else { continue }
+            if st.kind is .Symlink {
+                res.symlinks_skipped += 1u64
+                continue
+            }
+            let rel = if frame.rel.is_empty() { name.clone() } else { "${frame.rel}/$name" }
+            if st.kind is .Dir {
+                if frame.depth >= max_depth {
+                    res.hit_depth_limit = true
+                } else if path_safe.is_valid_rel_path(rel) {
+                    child_dirs.push(move rel)
+                }
+                continue
+            }
+            if !(st.kind is .File) { continue }
+
+            let (_, ext_raw) = catalog.split_stem_ext(name)
+            let ext_lc = std.text.ascii_lower_str(ext_raw)
+            if ext_lc == "xmp" {
+                if options.include_sidecars {
+                    res.sidecars.push(HostCatalogScanEntry {
+                        rel_path: move rel,
+                        folder_rel: frame.rel.clone(),
+                        filename: move name,
+                        ext: move ext_lc,
+                        size_bytes: st.len,
+                        mtime_ms: st.modified.ns / 1_000_000i64,
+                        is_raw: false,
+                        is_sidecar: true,
+                        mode: (st.mode & 0o777u16).to_u32(),
+                        nlink: st.nlink,
+                    })
+                }
+                continue
+            }
+            let (ok_photo, is_raw) = hc_is_supported_photo_ext(ext_lc)
+            if !ok_photo {
+                res.skipped_unsupported += 1u64
+                continue
+            }
+            if res.files.len() >= max_files {
+                res.truncated = true
+                break
+            }
+            // Note: `nlink > 1` is intentionally allowed on read-only user photos.
+            res.files.push(HostCatalogScanEntry {
+                rel_path: move rel,
+                folder_rel: frame.rel.clone(),
+                filename: move name,
+                ext: move ext_lc,
+                size_bytes: st.len,
+                mtime_ms: st.modified.ns / 1_000_000i64,
+                is_raw,
+                is_sidecar: false,
+                mode: (st.mode & 0o777u16).to_u32(),
+                nlink: st.nlink,
+            })
+        }
+
+        // Push child dirs in reverse so stack pops in ascending alphabetical order.
+        let k = child_dirs.len()
+        while k > 0u64 {
+            k -= 1u64
+            stack.push(HcPendingDir { rel: child_dirs[k].clone(), depth: frame.depth + 1u64 })
+        }
+    }
+    .Ok(move res)
+}
+
+/// Reads a bounded byte range `[offset, offset + len)` from a user photo under
+/// `root_path` strictly read-only (`DirFd` + `O_NOFOLLOW`, `allow_hardlinks: true`).
+pub fn read_catalog_photo_range(
+    root_path: str,
+    rel_path: str,
+    offset: u64,
+    len: u64,
+    max_file_bytes: u64 = 68_719_476_736u64,
+) -> Result<(Vec<u8>, u64), HostCatalogError> needs { std.os.Libc, std.sys.Fs } {
+    if len > HOST_CAT_MAX_RANGE_READ_BYTES {
+        return .Err(.TooLarge { len, limit: HOST_CAT_MAX_RANGE_READ_BYTES })
+    }
+    let (parent_rel, leaf) = match path_safe.split_rel_parent_leaf(rel_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.InvalidPath { detail: e.message() }),
+    }
+    if catalog.is_rules_json_name(leaf) {
+        return .Err(.InvalidPath { detail: "rules.json is refused" })
+    }
+    let root_fd = match fs_guard.open_root_strict(root_path, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let parent_fd = match fs_guard.open_rel_dir_at(root_fd, parent_rel, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move parent_fd)
+
+    let ropts = fs_guard.ReadOpts { max_bytes: max_file_bytes, allow_hardlinks: true }
+    let (fd, st) = match fs_guard.open_read_at(parent_fd, leaf, ropts) {
+        .Ok((f, s)) => (move f, s),
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.close_quiet(move fd)
+
+    if offset >= st.len || len == 0u64 { return .Ok(([], st.len)) }
+    let avail = st.len - offset
+    let want = if len < avail { len } else { avail }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let done: u64 = 0u64
+    while done < want {
+        let rem = want - done
+        let take = if rem > HC_IO_CHUNK_BYTES { HC_IO_CHUNK_BYTES } else { rem }
+        match (try std.sys.Fs.read_at(fd, offset + done, take, mut buf)) {
+            .Ok(got) => {
+                if got == 0u64 { break }
+                done += got
+            },
+            .Err(e) => return .Err(.Io { detail: "read photo range: ${e.path}" }),
+        }
+    }
+    .Ok((std.bytes.Bytes.into_vec(move buf), st.len))
+}
+
+/// Computes `(fast_hash, optional_full_sha256, size_bytes)` for a photo under
+/// `root_path` strictly read-only (`DirFd` + `O_NOFOLLOW`, `allow_hardlinks: true`).
+pub fn hash_catalog_photo(
+    root_path: str,
+    rel_path: str,
+    full_sha256: bool = false,
+    max_file_bytes: u64 = 68_719_476_736u64,
+) -> Result<(Vec<u8>, Option<Vec<u8>>, u64), HostCatalogError> needs { std.os.Libc, std.sys.Fs } {
+    let (parent_rel, leaf) = match path_safe.split_rel_parent_leaf(rel_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.InvalidPath { detail: e.message() }),
+    }
+    if catalog.is_rules_json_name(leaf) {
+        return .Err(.InvalidPath { detail: "rules.json is refused" })
+    }
+    let root_fd = match fs_guard.open_root_strict(root_path, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let parent_fd = match fs_guard.open_rel_dir_at(root_fd, parent_rel, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move parent_fd)
+
+    let (fd, st) = match fs_guard.open_read_at(parent_fd, leaf, fs_guard.ReadOpts { max_bytes: max_file_bytes, allow_hardlinks: true }) {
+        .Ok((f, s)) => (move f, s),
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.close_quiet(move fd)
+
+    let n = st.len
+    let win = catalog.FAST_HASH_WINDOW_BYTES
+    let head_len = if n < win { n } else { win }
+    let tail_off = if n < win { 0u64 } else { n - win }
+    let hb = std.bytes.Bytes.with_capacity(head_len)
+    let got_h: u64 = 0u64
+    while got_h < head_len {
+        let .Ok(g) = (try std.sys.Fs.read_at(fd, got_h, head_len - got_h, mut hb)) else {
+            return .Err(.Io { detail: "read photo fast_hash head" })
+        }
+        if g == 0u64 { break }
+        got_h += g
+    }
+    let tb = std.bytes.Bytes.with_capacity(n - tail_off)
+    if tail_off == 0u64 {
+        tb.push_bytes(hb.view_of())
+    } else {
+        let got_t: u64 = 0u64
+        let tlen = n - tail_off
+        while got_t < tlen {
+            let .Ok(g) = (try std.sys.Fs.read_at(fd, tail_off + got_t, tlen - got_t, mut tb)) else {
+                return .Err(.Io { detail: "read photo fast_hash tail" })
+            }
+            if g == 0u64 { break }
+            got_t += g
+        }
+    }
+    let fh = std.crypto.Sha256.new()
+    fh.update(hb.view_of())
+    fh.update(tb.view_of())
+    let sz_b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut sz_b, 0u64, n)
+    fh.update(sz_b[0u64..8u64])
+    let fast = catalog.copy_bytes(fh.finish()[0u64..32u64])
+
+    let full: Option<Vec<u8>> = if full_sha256 {
+        let sh = std.crypto.Sha256.new()
+        let buf = std.bytes.Bytes.with_capacity(if n < HC_IO_CHUNK_BYTES { n } else { HC_IO_CHUNK_BYTES })
+        let off: u64 = 0u64
+        while off < n {
+            let rem = n - off
+            let take = if rem > HC_IO_CHUNK_BYTES { HC_IO_CHUNK_BYTES } else { rem }
+            buf.clear()
+            let .Ok(g) = (try std.sys.Fs.read_at(fd, off, take, mut buf)) else {
+                return .Err(.Io { detail: "read photo sha256" })
+            }
+            if g == 0u64 { break }
+            sh.update(buf.view_of())
+            off += g
+        }
+        .Some(catalog.copy_bytes(sh.finish()[0u64..32u64]))
+    } else {
+        .None
+    }
+    .Ok((move fast, move full, n))
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in `.xmp` sidecar read & atomic mode-preserving write (`C-m14`)
+// ---------------------------------------------------------------------------
+
+/// Target location for `write_catalog_sidecar` (named to prevent transposing strings).
+@derive(Eq, Show)
+pub struct HostSidecarTarget {
+    pub root_path: str
+    pub folder_rel: str = ""
+    pub original_filename: str
+    pub sidecar_leaf: str
+}
+
+/// Options for `write_catalog_sidecar` (`<= 24 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct HostSidecarWriteOptions {
+    /// Strictly `false` by default — explicit user opt-in required.
+    pub enabled: bool = false
+    /// Fallback POSIX mode when creating a brand-new `.xmp` sidecar and the
+    /// original photo has no readable mode bits (default `0o644`, not `0o600`!).
+    pub default_mode: u32 = 0o644u32
+    pub max_bytes: u64 = 16_777_216u64
+    pub sync_dir: bool = true
+}
+
+/// Reads an `.xmp` sidecar beneath a pinned `root_path` (`DirFd` + `O_NOFOLLOW`,
+/// `nlink <= 1`, `.xmp` only, `rules.json` refused).
+pub fn read_catalog_sidecar(
+    root_path: str,
+    folder_rel: str,
+    sidecar_leaf: str,
+    max_bytes: u64 = 16_777_216u64,
+) -> Result<(Vec<u8>, catalog.SidecarDiskInfo), HostCatalogError> needs { std.os.Libc, std.sys.Fs } {
+    if path_safe.validate_leaf(sidecar_leaf) is .Err(e) {
+        return .Err(.InvalidPath { detail: e.message() })
+    }
+    if catalog.is_rules_json_name(sidecar_leaf) {
+        return .Err(.InvalidPath { detail: "rules.json is refused" })
+    }
+    let (_, ext) = catalog.split_stem_ext(sidecar_leaf)
+    if !std.text.eq_ignore_ascii_case(ext, "xmp") {
+        return .Err(.InvalidPath { detail: "sidecar read only accepts .xmp files" })
+    }
+    let cap = if max_bytes == 0u64 || max_bytes > HOST_CAT_MAX_SIDECAR_BYTES {
+        HOST_CAT_MAX_SIDECAR_BYTES
+    } else {
+        max_bytes
+    }
+    let root_fd = match fs_guard.open_root_strict(root_path, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let parent_fd = match fs_guard.open_rel_dir_at(root_fd, folder_rel, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move parent_fd)
+
+    let (fd, st) = match fs_guard.open_read_at(parent_fd, sidecar_leaf, fs_guard.ReadOpts.bounded(cap)) {
+        .Ok((f, s)) => (move f, s),
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.close_quiet(move fd)
+    let data = match (try std.sys.Fs.read_regular_bounded_fd(fd, cap)) {
+        .Ok(buf) => std.bytes.Bytes.into_vec(move buf),
+        .Err(_) => return .Err(.Io { detail: "bounded sidecar read failed" }),
+    }
+    let info = catalog.SidecarDiskInfo {
+        exists: true,
+        name: sidecar_leaf.clone(),
+        mtime_ms: st.modified.ns / 1_000_000i64,
+        size_bytes: data.len(),
+        mode: (st.mode & 0o777u16).to_u32(),
+        sha256: .Some(catalog.sha256_vec(data.view_of())),
+    }
+    .Ok((move data, move info))
+}
+
+/// Atomically writes an `.xmp` sidecar beneath a pinned `root_path` via
+/// `fs_guard.write_atomic_at` (`DirFd` + `O_NOFOLLOW` + sibling temp +
+/// `sync_ordered` + `rename_at_bytes`), preserving the existing `.xmp` file's
+/// `0o777` POSIX permission mode bits (`C-m14`) and never creating parent dirs.
+pub fn write_catalog_sidecar(
+    target: HostSidecarTarget,
+    bytes: [u8],
+    options: HostSidecarWriteOptions = HostSidecarWriteOptions {},
+) -> Result<catalog.SidecarDiskInfo, HostCatalogError> needs { std.os.Libc, std.sys.Fs } {
+    let root_path = target.root_path
+    let folder_rel = target.folder_rel
+    let original_filename = target.original_filename
+    let sidecar_leaf = target.sidecar_leaf
+    if !options.enabled {
+        return .Err(.SidecarDisabled)
+    }
+    if catalog.validate_sidecar_target(original_filename, sidecar_leaf) is .Err(e) {
+        return .Err(hc_map_cat(e))
+    }
+    let cap = if options.max_bytes == 0u64 || options.max_bytes > HOST_CAT_MAX_SIDECAR_BYTES {
+        HOST_CAT_MAX_SIDECAR_BYTES
+    } else {
+        options.max_bytes
+    }
+    if bytes.len() > cap {
+        return .Err(.TooLarge { len: bytes.len(), limit: cap })
+    }
+
+    let root_fd = match fs_guard.open_root_strict(root_path, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    // Never create missing parent directories inside a user's photo root (C-m14).
+    let parent_fd = match fs_guard.open_rel_dir_at(root_fd, folder_rel, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    defer std.os.DirFd.close_quiet(move parent_fd)
+
+    let orig_stat: Option<std.sys.Stat> = match fs_guard.stat_nofollow_at(parent_fd, original_filename) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    let existing = match fs_guard.stat_nofollow_at(parent_fd, sidecar_leaf) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+
+    let target_mode: u32 = if options.default_mode != 0u32 {
+        options.default_mode & 0o777u32
+    } else {
+        fs_guard.MODE_FILE_DEFAULT
+    }
+    if existing is .Some(es) {
+        if es.kind is .Symlink { return .Err(.Symlink) }
+        if !(es.kind is .File) { return .Err(.NotRegularFile) }
+        if es.nlink > 1u64 { return .Err(.HardLinked { nlink: es.nlink }) }
+        if orig_stat is .Some(os) {
+            if os.file_id() is .Some(oid) && es.file_id() is .Some(eid) && oid == eid {
+                return .Err(.OriginalImmutable)
+            }
+        }
+        let em = (es.mode & 0o777u16).to_u32()
+        if em != 0u32 { target_mode = em }
+    } else if orig_stat is .Some(os) {
+        // Inherit the original photo's non-exec rw bits for a brand-new sidecar.
+        let om = (os.mode & 0o666u16).to_u32()
+        if om != 0u32 { target_mode = om | 0o600u32 }
+    }
+
+    let wopts = fs_guard.WriteOpts {
+        mode: target_mode,
+        preserve_mode: true,
+        sync_dir: options.sync_dir,
+        create_parents: false,
+        allow_overwrite: true,
+    }
+    if fs_guard.write_atomic_at(parent_fd, sidecar_leaf, bytes, wopts) is .Err(e) {
+        return .Err(hc_map_fsg(e))
+    }
+    let after = match fs_guard.stat_nofollow_at(parent_fd, sidecar_leaf) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return .Err(.NotFound),
+        .Err(e) => return .Err(hc_map_fsg(e)),
+    }
+    let actual_mode = (after.mode & 0o777u16).to_u32()
+    .Ok(catalog.SidecarDiskInfo {
+        exists: true,
+        name: sidecar_leaf.clone(),
+        mtime_ms: after.modified.ns / 1_000_000i64,
+        size_bytes: bytes.len(),
+        mode: if actual_mode != 0u32 { actual_mode } else { target_mode },
+        sha256: .Some(catalog.sha256_vec(bytes)),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `CatalogWatchEvent` sink + focus/explicit rescan (NO 3-second polling loop!)
+// ---------------------------------------------------------------------------
+
+/// Filesystem change kind delivered by a host watcher (e.g. `pkg/watch` in `W6.11`).
+@derive(Copy, Eq, Show)
+pub enum CatalogWatchKind {
+    Created
+    Modified
+    Removed
+    Renamed
+    Overflow
+}
+
+/// One normalized filesystem event scoped to a registered catalog root.
+@derive(Eq, Show)
+pub struct CatalogWatchEvent {
+    pub root_id: i64
+    pub rel_path: str = ""
+    pub old_rel_path: str = ""
+    pub kind: CatalogWatchKind = .Modified
+    pub is_dir: bool = false
+    pub at_ms: i64 = 0i64
+}
+
+/// Reason a rescan batch was emitted by `HostCatalogWatcher`.
+@derive(Copy, Eq, Show)
+pub enum CatalogRescanReason {
+    Explicit
+    WindowFocus
+    WatchOverflow
+    WatchBatch
+}
+
+/// Coalesced work batch returned by `HostCatalogWatcher`.
+@derive(Eq, Show)
+pub struct CatalogWatchFlush {
+    pub reason: CatalogRescanReason = .WatchBatch
+    pub full_rescan_roots: Vec<i64> = []
+    pub dirty_paths: Vec<(i64, str)> = []
+    pub dropped_events: u64 = 0u64
+}
+
+/// Registered linked root tracked by `HostCatalogWatcher`.
+@derive(Eq, Show)
+pub struct HostCatalogRoot {
+    pub root_id: i64
+    pub root_path: str
+    pub write_sidecars: bool = false
+    pub last_rescan_ms: i64 = 0i64
+    pub has_scanned: bool = false
+}
+
+/// Pure, sans-I/O debounced watch-event sink and focus/explicit-rescan gate.
+/// Returns `next_deadline_ms() == .None` when idle (zero periodic polling!).
+@derive(Eq, Show)
+pub struct HostCatalogWatcher {
+    priv debounce_ms: i64
+    priv focus_cooldown_ms: i64
+    priv max_pending: u64
+    priv roots: Vec<HostCatalogRoot>
+    priv full_roots: Vec<i64>
+    priv dirty: Vec<(i64, str)>
+    priv deadline_ms: Option<i64>
+    priv last_focus_ms: i64
+    priv has_focus_rescan: bool
+    priv dropped: u64
+}
+
+/// Creates a `HostCatalogWatcher` with `debounce_ms` (default 500 ms) and
+/// `focus_cooldown_ms` (clamped to `>= 60_000 ms` to forbid rapid polling).
+pub fn HostCatalogWatcher.new(
+    debounce_ms: i64 = 500i64,
+    focus_cooldown_ms: i64 = 60_000i64,
+    max_pending: u64 = 8_192u64,
+) -> HostCatalogWatcher {
+    let db = if debounce_ms < 50i64 { 50i64 } else { debounce_ms }
+    let fc = if focus_cooldown_ms < HOST_CAT_FOCUS_COOLDOWN_MS { HOST_CAT_FOCUS_COOLDOWN_MS } else { focus_cooldown_ms }
+    let mp = if max_pending == 0u64 || max_pending > HOST_CAT_MAX_PENDING_EVENTS {
+        HOST_CAT_MAX_PENDING_EVENTS
+    } else {
+        max_pending
+    }
+    HostCatalogWatcher {
+        debounce_ms: db,
+        focus_cooldown_ms: fc,
+        max_pending: mp,
+        roots: [],
+        full_roots: [],
+        dirty: [],
+        deadline_ms: .None,
+        last_focus_ms: 0i64,
+        has_focus_rescan: false,
+        dropped: 0u64,
+    }
+}
+
+pub fn HostCatalogWatcher.roots(w: HostCatalogWatcher) -> Vec<HostCatalogRoot> {
+    w.roots.clone()
+}
+
+pub fn HostCatalogWatcher.pending_count(w: HostCatalogWatcher) -> u64 {
+    w.dirty.len() + w.full_roots.len()
+}
+
+/// Returns the next one-shot debounce deadline, or `.None` when idle.
+pub fn HostCatalogWatcher.next_deadline_ms(w: HostCatalogWatcher) -> Option<i64> {
+    w.deadline_ms
+}
+
+priv fn hc_find_root(roots: [HostCatalogRoot], root_id: i64) -> Option<u64> {
+    for i in 0u64..roots.len() {
+        if roots[i].root_id == root_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Registers or updates a linked photo root.
+pub fn HostCatalogWatcher.register_root(
+    mut w: HostCatalogWatcher,
+    root_id: i64,
+    root_path: str,
+    write_sidecars: bool = false,
+) {
+    if root_id <= 0i64 || root_path.is_empty() { return }
+    if hc_find_root(w.roots.view_of(), root_id) is .Some(i) {
+        w.roots[i].root_path = root_path.clone()
+        w.roots[i].write_sidecars = write_sidecars
+    } else {
+        w.roots.push(HostCatalogRoot { root_id, root_path: root_path.clone(), write_sidecars })
+    }
+}
+
+/// Unregisters a linked root and drops any queued events for it.
+pub fn HostCatalogWatcher.unregister_root(mut w: HostCatalogWatcher, root_id: i64) -> bool {
+    let .Some(i) = hc_find_root(w.roots.view_of(), root_id) else { return false }
+    let _ = w.roots.try_remove(i)
+    let nf: Vec<i64> = []
+    for k in 0u64..w.full_roots.len() {
+        if w.full_roots[k] != root_id { nf.push(w.full_roots[k]) }
+    }
+    w.full_roots = move nf
+    let nd: Vec<(i64, str)> = []
+    for k in 0u64..w.dirty.len() {
+        if w.dirty[k].0 != root_id { nd.push(w.dirty[k].clone()) }
+    }
+    w.dirty = move nd
+    if w.full_roots.is_empty() && w.dirty.is_empty() { w.deadline_ms = .None }
+    true
+}
+
+/// Updates the explicit sidecar-write opt-in flag for a registered root.
+pub fn HostCatalogWatcher.set_root_write_sidecars(mut w: HostCatalogWatcher, root_id: i64, enabled: bool) -> bool {
+    let .Some(i) = hc_find_root(w.roots.view_of(), root_id) else { return false }
+    w.roots[i].write_sidecars = enabled
+    true
+}
+
+priv fn hc_is_ignored_watch_rel(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if path_safe.validate_rel_path(rel) is .Err(_) || catalog.has_control_or_bidi(rel) {
+        return true
+    }
+    let (_, leaf) = match path_safe.split_rel_parent_leaf(rel) {
+        .Ok(p) => p,
+        .Err(_) => return true,
+    }
+    if catalog.is_rules_json_name(leaf) || path_safe.is_git_segment(leaf) { return true }
+    // Ignore our own atomic sibling temp files.
+    if leaf.starts_with(".") && leaf.ends_with(".tmp") { return true }
+    if leaf.starts_with(".bleed-") { return true }
+    false
+}
+
+priv fn hc_promote_full(mut w: HostCatalogWatcher, root_id: i64) {
+    if !w.full_roots.contains(root_id) {
+        w.full_roots.push(root_id)
+    }
+    let kept: Vec<(i64, str)> = []
+    for i in 0u64..w.dirty.len() {
+        if w.dirty[i].0 != root_id { kept.push(w.dirty[i].clone()) }
+    }
+    w.dirty = move kept
+}
+
+priv fn hc_push_dirty(mut w: HostCatalogWatcher, root_id: i64, rel: str) {
+    if w.full_roots.contains(root_id) { return }
+    if rel.is_empty() {
+        hc_promote_full(mut w, root_id)
+        return
+    }
+    if hc_is_ignored_watch_rel(rel) { return }
+    for i in 0u64..w.dirty.len() {
+        if w.dirty[i].0 == root_id && w.dirty[i].1 == rel { return }
+    }
+    if w.dirty.len() >= w.max_pending {
+        w.dropped += 1u64
+        hc_promote_full(mut w, root_id)
+        return
+    }
+    w.dirty.push((root_id, rel.clone()))
+}
+
+/// Ingests a batch of filesystem watch events (hook for `pkg/watch` in `W6.11`),
+/// coalescing duplicates, ignoring temp files and `rules.json`, and advancing
+/// the 500 ms debounce deadline.
+pub fn HostCatalogWatcher.on_watch_events(
+    mut w: HostCatalogWatcher,
+    events: [CatalogWatchEvent],
+    now_ms: i64,
+) {
+    let before = w.pending_count()
+    let touched = false
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if hc_find_root(w.roots.view_of(), ev.root_id) is .None { continue }
+        match ev.kind {
+            .Overflow => {
+                hc_promote_full(mut w, ev.root_id)
+                touched = true
+            },
+            .Renamed => {
+                if !ev.old_rel_path.is_empty() {
+                    hc_push_dirty(mut w, ev.root_id, ev.old_rel_path)
+                }
+                hc_push_dirty(mut w, ev.root_id, ev.rel_path)
+                touched = true
+            },
+            _ => {
+                if ev.is_dir && ev.rel_path.is_empty() {
+                    hc_promote_full(mut w, ev.root_id)
+                } else {
+                    hc_push_dirty(mut w, ev.root_id, ev.rel_path)
+                }
+                touched = true
+            },
+        }
+    }
+    if (touched || w.pending_count() != before) && w.pending_count() > 0u64 {
+        w.deadline_ms = .Some(now_ms + w.debounce_ms)
+    }
+}
+
+/// Drains coalesced watch events once `now_ms >= deadline` (or immediately when `force`).
+pub fn HostCatalogWatcher.drain_ready(
+    mut w: HostCatalogWatcher,
+    now_ms: i64,
+    force: bool = false,
+) -> Option<CatalogWatchFlush> {
+    if w.full_roots.is_empty() && w.dirty.is_empty() {
+        w.deadline_ms = .None
+        return .None
+    }
+    if !force {
+        let .Some(dl) = w.deadline_ms else { return .None }
+        if now_ms < dl { return .None }
+    }
+    let reason: CatalogRescanReason = if !w.full_roots.is_empty() && w.dropped > 0u64 {
+        .WatchOverflow
+    } else {
+        .WatchBatch
+    }
+    let flush = CatalogWatchFlush {
+        reason,
+        full_rescan_roots: std.mem.replace(mut w.full_roots, []),
+        dirty_paths: std.mem.replace(mut w.dirty, []),
+        dropped_events: w.dropped,
+    }
+    w.dropped = 0u64
+    w.deadline_ms = .None
+    .Some(move flush)
+}
+
+/// Requests a throttled rescan on window focus (at most once per `>= 60 s`).
+pub fn HostCatalogWatcher.request_focus_rescan(mut w: HostCatalogWatcher, now_ms: i64) -> Option<CatalogWatchFlush> {
+    if w.roots.is_empty() { return .None }
+    if w.has_focus_rescan && now_ms - w.last_focus_ms < w.focus_cooldown_ms {
+        return .None
+    }
+    let due: Vec<i64> = []
+    for i in 0u64..w.roots.len() {
+        let r = w.roots[i]
+        if !r.has_scanned || now_ms - r.last_rescan_ms >= w.focus_cooldown_ms {
+            due.push(r.root_id)
+        }
+    }
+    if due.is_empty() { return .None }
+    w.last_focus_ms = now_ms
+    w.has_focus_rescan = true
+    .Some(CatalogWatchFlush {
+        reason: .WindowFocus,
+        full_rescan_roots: move due,
+    })
+}
+
+/// Requests an immediate explicit user-initiated rescan (bypasses cooldown).
+pub fn HostCatalogWatcher.request_explicit_rescan(
+    mut w: HostCatalogWatcher,
+    root_id: Option<i64>,
+    now_ms: i64,
+) -> CatalogWatchFlush {
+    let targets: Vec<i64> = []
+    match root_id {
+        .Some(rid) => {
+            if hc_find_root(w.roots.view_of(), rid) is .Some(_) {
+                targets.push(rid)
+            }
+        },
+        .None => {
+            for i in 0u64..w.roots.len() { targets.push(w.roots[i].root_id) }
+        },
+    }
+    if !targets.is_empty() {
+        w.last_focus_ms = now_ms
+        w.has_focus_rescan = true
+    }
+    CatalogWatchFlush { reason: .Explicit, full_rescan_roots: move targets }
+}
+
+/// Records completion of a root rescan at `now_ms`.
+pub fn HostCatalogWatcher.mark_rescan_complete(mut w: HostCatalogWatcher, root_id: i64, now_ms: i64) {
+    if hc_find_root(w.roots.view_of(), root_id) is .Some(i) {
+        w.roots[i].last_rescan_ms = now_ms
+        w.roots[i].has_scanned = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "host_catalog: handoff URL validator, watcher debounce/focus cooldown, DirFd scan & C-m14 xmp mode" {
+    // 1. bleed://open#catalog=<32hex> validator.
+    let tok = "0123456789abcdef0123456789abcdef"
+    assert parse_catalog_handoff_url("bleed://open#catalog=$tok") is .Some(_)
+    assert parse_catalog_handoff_url("bleed://open#catalog=0123456789ABCDEF0123456789abcdef") is .None
+    assert parse_catalog_handoff_url("bleed://open#catalog=short") is .None
+    assert parse_catalog_handoff_url("bleed://open#file=$tok") is .None
+    assert parse_catalog_handoff_url("file:///etc/passwd") is .None
+    assert parse_catalog_handoff_url("bleed://open#catalog=$tok&extra=1") is .None
+    assert parse_catalog_handoff_entry("handoff:catalog=$tok") is .Some(_)
+
+    // 2. Watcher: idle has no deadline (no 3s poll), 500ms debounce, ignores rules.json/temps, 60s focus throttle.
+    let w = HostCatalogWatcher.new(500i64, 3_000i64, 4u64) // 3s clamped up to 60s!
+    assert w.next_deadline_ms() is .None
+    w.register_root(1i64, "/photos", false)
+    w.on_watch_events([
+        CatalogWatchEvent { root_id: 1i64, rel_path: "rules.json", kind: .Modified },
+        CatalogWatchEvent { root_id: 1i64, rel_path: ".bleed-123.tmp", kind: .Created },
+        CatalogWatchEvent { root_id: 1i64, rel_path: "2026/a.dng", kind: .Created },
+        CatalogWatchEvent { root_id: 1i64, rel_path: "2026/a.dng", kind: .Modified },
+    ], 1_000i64)
+    assert w.pending_count() == 1u64
+    assert w.drain_ready(1_499i64) is .None
+    let .Some(fl) = w.drain_ready(1_500i64) else { assert false; return }
+    assert fl.dirty_paths.len() == 1u64 && fl.dirty_paths[0u64].1 == "2026/a.dng"
+    assert w.next_deadline_ms() is .None
+
+    assert w.request_focus_rescan(10_000i64) is .Some(_)
+    assert w.request_focus_rescan(13_000i64) is .None // 3s blocked!
+    assert w.request_focus_rescan(69_999i64) is .None
+    assert w.request_focus_rescan(70_000i64) is .Some(_)
+    let ex = w.request_explicit_rescan(.Some(1i64), 70_001i64)
+    assert ex.full_rescan_roots.len() == 1u64
+
+    // 3. DirFd scan + symlink skip + opt-in .xmp write preserving POSIX mode (C-m14).
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let .Ok(tmp) = (try std.os.temp_dir("/tmp", "bleed_hcat_test")) else { assert false; return }
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let sub = std.path.join(tmp, "2026")
+        assert (try std.sys.Fs.make_dir_all(sub)) is .Ok(_)
+        let dng = std.path.join(sub, "IMG_01.dng")
+        let xmp = std.path.join(sub, "IMG_01.xmp")
+        let rules = std.path.join(sub, "rules.json")
+        let sym = std.path.join(sub, "link.dng")
+        assert (try std.sys.Fs.write(dng, catalog.copy_bytes(b"raw-photo-bytes"))) is .Ok(_)
+        assert (try std.sys.Fs.write(xmp, catalog.copy_bytes(b"<x:xmpmeta/>"))) is .Ok(_)
+        assert (try std.sys.Fs.write(rules, catalog.copy_bytes(b"{}"))) is .Ok(_)
+        let _ = try std.sys.Fs.symlink(dng, sym)
+
+        // Set existing .xmp mode to 0o640 via fchmod and verify write_catalog_sidecar preserves it!
+        if !(std.os.target() is .Windows) {
+            if (try std.sys.Fs.open(xmp, .ReadNonBlockNoFollow)) is .Ok(xfd) {
+                let _ = try std.os.fchmod(xfd.borrow().raw_fd(), 0o640u32)
+                std.sys.close_quiet(move xfd)
+            }
+        }
+
+        let .Ok(sr) = scan_catalog_root(tmp) else { assert false; return }
+        assert sr.files.len() == 1u64
+        assert sr.files[0u64].rel_path == "2026/IMG_01.dng"
+        assert sr.files[0u64].is_raw
+        assert sr.sidecars.len() == 1u64
+        assert sr.symlinks_skipped >= 1u64
+
+        // Sidecars disabled by default!
+        let t_ok = HostSidecarTarget { root_path: tmp.clone(), folder_rel: "2026", original_filename: "IMG_01.dng", sidecar_leaf: "IMG_01.xmp" }
+        assert write_catalog_sidecar(t_ok, b"<x/>") is .Err(.SidecarDisabled)
+        // Refuses writing original or rules.json even when enabled.
+        let en = HostSidecarWriteOptions { enabled: true }
+        let t_orig = HostSidecarTarget { root_path: tmp.clone(), folder_rel: "2026", original_filename: "IMG_01.dng", sidecar_leaf: "IMG_01.dng" }
+        let t_rules = HostSidecarTarget { root_path: tmp.clone(), folder_rel: "2026", original_filename: "IMG_01.dng", sidecar_leaf: "rules.json" }
+        assert write_catalog_sidecar(t_orig, b"x", en) is .Err(_)
+        assert write_catalog_sidecar(t_rules, b"x", en) is .Err(_)
+        // Refuses symlink sidecar.
+        let sym_xmp = std.path.join(sub, "IMG_02.xmp")
+        let _ = try std.sys.Fs.symlink(xmp, sym_xmp)
+        let t_sym = HostSidecarTarget { root_path: tmp.clone(), folder_rel: "2026", original_filename: "IMG_02.dng", sidecar_leaf: "IMG_02.xmp" }
+        assert write_catalog_sidecar(t_sym, b"<x/>", en) is .Err(.Symlink)
+
+        // Opt-in write preserves 0o640 (C-m14) and leaves original untouched!
+        let .Ok(info) = write_catalog_sidecar(t_ok, b"<x:xmpmeta updated='1'/>", en) else {
+            assert false; return
+        }
+        if !(std.os.target() is .Windows) {
+            assert info.mode == 0o640u32
+        }
+        let .Ok((orig_b, orig_len)) = read_catalog_photo_range(tmp, "2026/IMG_01.dng", 0u64, 64u64) else {
+            assert false; return
+        }
+        assert orig_len == 15u64 && catalog.bytes_eq(orig_b.view_of(), b"raw-photo-bytes")
+    }
+}

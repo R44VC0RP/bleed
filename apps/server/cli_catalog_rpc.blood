@@ -1,0 +1,2310 @@
+/// Wave 6 catalog RPC join for `apps/server` (CLI `bleed --catalog <db> exec`,
+/// stdio-MCP `bleed --catalog <db> mcp`, and `cw6_drain_job`).
+///
+/// - Replaces the `cw6_run_catalog_job_stub` with the real `catalog.CatalogService`
+///   backed by `worker_catalog_host.NativeCatalogHost`.
+/// - Runs every forwarded `develop.*` command on a catalog item through the
+///   normal `agent.w6_dispatch_rpc` handler against a scratch `doc.Doc` node
+///   seeded with the item's `DevelopSettings`, drains pixel-analysis sub-jobs
+///   (`develop_auto`, `develop_histogram`, `develop_sample`,
+///   `develop_point_color_pick`, `develop_perspective_solve`) through
+///   `worker_catalog_host`, and saves the updated settings back to the catalog.
+/// - Handles catalog-targeted `raw.info`, `raw.preview`, `develop.xmp.*`,
+///   `develop.preset.{export,save}`, `develop.copy_paste`, `develop.snapshot`,
+///   `develop.history`, and `meta.{get,set,strip,sidecar.*}`.
+///
+/// Strictly iterative; parses JSON via `std.json.Doc` only.
+namespace server
+
+/// Returns `true` for internal `CatalogService` commands that are intentionally
+/// outside `pkg/agent`'s 623-command canonical catalog (Library UI & thumbs).
+priv fn cc_is_service_only_cmd(cmd: str) -> bool {
+    cmd.starts_with("catalog.ui.")
+        || cmd.starts_with("catalog.thumb_")
+        || cmd == "catalog.develop_get"
+        || cmd == "catalog.develop_set"
+        || cmd == "catalog.develop_snapshot"
+        || cmd == "catalog.develop_history"
+        || cmd == "catalog.meta_get"
+        || cmd == "catalog.meta_set"
+        || cmd == "catalog.mask_get"
+        || cmd == "catalog.mask_put"
+}
+
+/// Returns `true` when an MCP `tools/call` may run in `.Idle` mode (no `.bleed`
+/// document open) because a local `--catalog <db>` is bound.
+priv fn cc_is_catalog_mcp_idle_allowed(tool_name: str, args_raw: str) -> bool {
+    if tool_name == "job_wait" || tool_name == "batch_run" { return true }
+    let (eff, _, _) = cm_inspect_tool_call(tool_name, args_raw)
+    if eff.is_empty() { return false }
+    eff.starts_with("catalog.")
+        || eff.starts_with("develop.")
+        || eff.starts_with("raw.")
+        || eff.starts_with("meta.")
+        || eff.starts_with("job.")
+        || eff.starts_with("help.")
+        || eff.starts_with("commands.")
+        || eff.starts_with("rpc.")
+        || eff == "batch.run"
+        || eff == "io.caps"
+        || eff == "agent.capabilities"
+}
+
+/// Validates and binds `--catalog <db>` onto an MCP session's companions and `AgentCtx`.
+priv fn cc_bind_mcp_catalog(
+    raw_path: str,
+    mut companions: CliBleedCompanions,
+    mut ctx: agent.AgentCtx,
+) -> Result<(), str> needs { std.os.Libc, std.sys.Fs } {
+    let norm = worker_catalog_host.norm_abs_path(raw_path, "--catalog")?
+    let (parent, leaf) = match fs_guard.open_file_parent(norm, false, fs_guard.MODE_DIR_PRIVATE) {
+        .Ok((pd, lf)) => (move pd, move lf),
+        .Err(.NotFound) => return .Err("--catalog parent directory does not exist: $norm"),
+        .Err(e) => return .Err("--catalog: ${e.message()}"),
+    }
+    if worker_catalog_host.is_rules_json_name(leaf) {
+        std.os.DirFd.close_quiet(move parent)
+        return .Err("refusing rules.json for --catalog")
+    }
+    let exists = match fs_guard.stat_nofollow_at(parent, leaf) {
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                std.os.DirFd.close_quiet(move parent)
+                return .Err("--catalog is a symlink (refused)")
+            }
+            if !(st.kind is .File) {
+                std.os.DirFd.close_quiet(move parent)
+                return .Err("--catalog is not a regular file")
+            }
+            true
+        },
+        .Ok(.None) => false,
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move parent)
+            return .Err("--catalog: ${e.message()}")
+        },
+    }
+    std.os.DirFd.close_quiet(move parent)
+    companions.catalog_db_path = norm.clone()
+    companions.catalog_explicit_db = true
+    if exists {
+        let def_cfg = CliCatalogConfig {}
+        let sip = std.crypto.SipKey.from_bytes(def_cfg.sip_key_bytes)
+        if catalog.open_catalog_readonly_snapshot(norm, sip, true) is .Ok(c) {
+            ctx.active_catalog_id = c.uuid()
+            catalog.Catalog.close(move c)
+        }
+    }
+    .Ok(())
+}
+
+priv fn cc_map_cat_err(e: catalog.CatError) -> (str, str) {
+    let se = catalog.svc_err_cat(e)
+    (se.code, se.message)
+}
+
+priv fn cc_map_svc_err(e: catalog.ServiceError) -> (str, str) {
+    (e.code.clone(), e.message.clone())
+}
+
+priv fn cc_now_i64(now_u: u64) -> i64 {
+    if now_u <= std.i64.MAX.to_u64() { now_u.to_i64() } else { 0i64 }
+}
+
+priv fn cc_target_item_tok(p: std.json.DocNode) -> Option<str> {
+    if p.get("target") is .Some(tv) && tv.is_object() {
+        if tv.get("item_id") is .Some(iv) && !iv.is_null() {
+            if iv.as_str() is .Some(s) && !s.trim().is_empty() { return .Some(s.trim().clone()) }
+            if iv.as_i64() is .Some(n) && n > 0i64 { return .Some("$n") }
+        }
+    }
+    if p.get("item_id") is .Some(iv) && !iv.is_null() {
+        if iv.as_str() is .Some(s) && !s.trim().is_empty() { return .Some(s.trim().clone()) }
+        if iv.as_i64() is .Some(n) && n > 0i64 { return .Some("$n") }
+    }
+    .None
+}
+
+priv fn cc_build_rpc_gate(
+    pj: agent.PendingJob,
+    ctx: agent.AgentCtx,
+    sessions: agent.SessionStore,
+    companions: CliBleedCompanions,
+    now_i: i64,
+    mem_budget_mb: u64,
+) -> (worker_catalog_host.HostConfig, catalog.ServicePolicy, agent.HostTrust, Option<agent.CatalogGrant>) {
+    let def_cfg = CliCatalogConfig {}
+    let _ = def_cfg.sip_key_bytes
+    let trust = ctx.trust
+    let read_roots = ctx.allow_read_roots.clone()
+    let write_roots = ctx.allow_write_roots.clone()
+    let enforce = ctx.restrict_cli_roots || !(trust is .LocalCli)
+    let grant: Option<agent.CatalogGrant> = .None
+    let created_files: Vec<str> = []
+    let eff_scope = pj.owner_scope
+    let owner_sid = if !pj.owner_sid.is_empty() { pj.owner_sid.clone() } else { ctx.agent_sid.clone() }
+    if !owner_sid.is_empty() && sessions.find_by_sid(owner_sid) is .Some(si) {
+        let ss = sessions.sessions[si]
+        trust = ss.trust
+        grant = ss.catalog_grant.clone()
+        created_files = ss.created_files.clone()
+        if !ss.allow_read_roots.is_empty() || !ss.allow_write_roots.is_empty() || !(ss.trust is .LocalCli) {
+            read_roots = ss.allow_read_roots.clone()
+            write_roots = ss.allow_write_roots.clone()
+        }
+        if !(ss.trust is .LocalCli) { enforce = true }
+        if !ss.scope.allows(eff_scope) { eff_scope = ss.scope }
+    }
+    if companions.catalog_grant_cap is .Some(gc) {
+        grant = .Some(gc.clone())
+    }
+    let ext_opt = sessions.w6.grant_ext_of(owner_sid)
+    let w6_red = agent.w6_redact_policy_for(trust, grant.clone(), sessions.w6, owner_sid)
+    let max_red = catalog.RedactionPolicy {
+        allow_gps: w6_red.allow_gps,
+        allow_serial: w6_red.allow_serial,
+        allow_paths: w6_red.allow_paths,
+    }
+    if companions.catalog_redact_cap is .Some(rc) {
+        max_red.allow_gps = max_red.allow_gps && rc.allow_gps
+        max_red.allow_serial = max_red.allow_serial && rc.allow_serial
+        max_red.allow_paths = max_red.allow_paths && rc.allow_paths
+    }
+    if grant is .Some(g) && (!(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_)) {
+        max_red.allow_gps = max_red.allow_gps && g.allow_gps
+    }
+    let albums: Vec<i64> = if grant is .Some(g) && (!(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_)) {
+        g.collections.clone()
+    } else { [] }
+    let folders: Vec<i64> = if !companions.catalog_grant_folders.is_empty() {
+        companions.catalog_grant_folders.clone()
+    } else if !(trust is .LocalCli) && ext_opt is .Some(ext) {
+        ext.folder_ids.clone()
+    } else { [] }
+    let allow_px = if grant is .Some(g) && (!(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_)) {
+        g.allow_pixels
+    } else {
+        trust is .LocalCli
+    }
+    let grant_ro = if grant is .Some(g) && (!(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_)) {
+        !(g.scope.allows(.Edit))
+    } else { false }
+    let is_ro = grant_ro || !eff_scope.allows(.Edit)
+    let bounded = enforce || !(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_) || companions.catalog_require_grant
+    let hcfg = worker_catalog_host.HostConfig {
+        read_roots,
+        write_roots,
+        enforce_roots: enforce,
+        now_ms: now_i,
+        mem_budget_mb,
+        masks_dir: cc_default_masks_dir(companions.catalog_masks_dir, companions.catalog_db_path),
+        enforce_overwrite_ownership: bounded,
+        created_files: move created_files,
+    }
+    let pol = catalog.ServicePolicy {
+        max_redact: max_red,
+        default_redact: if trust is .LocalCli && companions.catalog_grant_cap is .None { max_red } else { catalog.RedactionPolicy.strict() },
+        allowed_albums: move albums,
+        allowed_folder_ids: move folders,
+        read_only: is_ro,
+        allow_pixels: allow_px,
+        local_host: trust.is_local_host(),
+        allow_unowned_overwrite: !bounded && (trust is .LocalCli),
+        check_catalog_id: grant is .Some(_) && (!(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_)),
+        require_catalog_id: grant is .Some(_) && (!(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_)),
+    }
+    (move hcfg, move pol, trust, grant)
+}
+
+priv fn cc_rpc_service_config_checked(
+    db_norm: str,
+    companions: CliBleedCompanions,
+    hcfg: worker_catalog_host.HostConfig,
+    db_cfg: worker_catalog_host.HostConfig,
+    ro_snapshot: bool,
+    stores_need_write: bool,
+    aux_need_write: bool,
+    now_i: i64,
+) -> Result<catalog.ServiceConfig, (str, str)> needs { std.os.Libc, std.sys.Fs } {
+    let def_cfg = CliCatalogConfig {}
+    match cc_build_validated_service_config(
+        db_norm, hcfg, db_cfg,
+        companions.catalog_scratch_dir, companions.catalog_temp_dir,
+        companions.catalog_thumbs_dir, companions.catalog_proxies_dir,
+        companions.catalog_masks_dir, companions.catalog_presets_dir,
+        ro_snapshot, stores_need_write, aux_need_write, def_cfg.sip_key_bytes, now_i,
+    ) {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(("path_refused", m)),
+    }
+}
+
+/// Resolves the optional local `cameras.bin` path for `HostConfig.camdb_path`
+/// using the same precedence as `cw6_load_local_camdb` (`BLEED_CAMDB_PATH`,
+/// `data_dir` profiles/root, then `BLEED_DIST/data/cameras.bin`). An explicit
+/// `BLEED_CAMDB_PATH` is returned even when missing so RAW opens fail loudly.
+priv fn cc_resolve_local_camdb_path(data_dir: str) -> str
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let env_p = (std.sys.Env.var_non_empty("BLEED_CAMDB_PATH") ?? "").trim()
+    if !env_p.is_empty() { return env_p.clone() }
+    if !data_dir.is_empty() {
+        let rels: [str; 2] = ["$CW6_PROFILES_REL_DIR/cameras.bin", "cameras.bin"]
+        for i in 0u64..2u64 {
+            let cand = std.path.join(data_dir, rels[i])
+            if (try std.sys.Fs.stat(cand)) is .Ok(_) { return cand }
+        }
+    }
+    let dist = (std.sys.Env.var_non_empty("BLEED_DIST") ?? "").trim()
+    if !dist.is_empty() {
+        let cand = std.path.join(dist, "data/cameras.bin")
+        if (try std.sys.Fs.stat(cand)) is .Ok(_) { return cand }
+    }
+    ""
+}
+
+priv fn cc_db_host_cfg(hcfg: worker_catalog_host.HostConfig, explicit_db: bool) -> worker_catalog_host.HostConfig {
+    let c = hcfg.clone()
+    if explicit_db { c.enforce_roots = false }
+    c
+}
+
+priv fn cc_precheck_rpc_paths(
+    hcfg: worker_catalog_host.HostConfig,
+    cmd: str,
+    r: std.json.DocNode,
+) -> Result<(), (str, str)> needs { std.os.Libc, std.sys.Fs } {
+    if cmd == "catalog.import_lrcat" {
+        if jdoc_str(r, "path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, false, true, "path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+        if jdoc_str(r, "lrcat_path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, false, true, "lrcat_path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+    } else if cmd == "catalog.export_bundle_save" {
+        if jdoc_str(r, "out_path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, true, false, "out_path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+        if jdoc_str(r, "bundle_path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, true, false, "bundle_path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+    } else if cmd == "catalog.import_bundle" {
+        if jdoc_str(r, "path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, false, true, "path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+        if jdoc_str(r, "bundle_path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, false, true, "bundle_path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+        if jdoc_str(r, "dest_path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, true, false, "dest_path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+        if jdoc_str(r, "out_path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, true, false, "out_path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+        if jdoc_str(r, "assets_dir") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_dir_path(hcfg, p, true, true, "assets_dir") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+    } else if cmd == "catalog.open" {
+        if jdoc_str(r, "path") is .Some(p) && !p.trim().is_empty() {
+            if worker_catalog_host.check_file_path(hcfg, p, true, false, "path") is .Err(m) { return .Err(("path_refused", m)) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cc_open_rpc_service(
+    db_path: str,
+    companions: CliBleedCompanions,
+    hcfg: worker_catalog_host.HostConfig,
+    need_write: bool,
+    now_i: i64,
+    grant: Option<agent.CatalogGrant>,
+    check_grant: bool,
+    stores_need_write: bool,
+    aux_need_write: bool = false,
+) -> Result<(catalog.CatalogService, bool), (str, str)> needs { std.os.Libc, std.sys.Fs } {
+    if db_path.trim().is_empty() {
+        return .Err(("unsupported", "No Library catalog is open. Pass --catalog <db> or call catalog.open first."))
+    }
+    let db_cfg = cc_db_host_cfg(hcfg, companions.catalog_explicit_db)
+    let db_norm = match worker_catalog_host.check_file_path(db_cfg, db_path, need_write, true, "--catalog") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(("path_refused", m)),
+    }
+    let can_write_db = !db_cfg.enforce_roots || worker_catalog_host.path_in_roots(db_norm, db_cfg.write_roots.view_of())
+    let ro_snap = !need_write && !can_write_db
+    let scfg = cc_rpc_service_config_checked(db_norm, companions, hcfg, db_cfg, ro_snap, stores_need_write, aux_need_write, now_i)?
+    let sip = scfg.sip_key()
+    let (c, opened_ro) = if ro_snap {
+        match catalog.open_catalog_readonly_snapshot(db_norm, sip, true) {
+            .Ok(v) => (move v, true),
+            .Err(e) => return .Err(cc_map_cat_err(e)),
+        }
+    } else {
+        let scr_cfg = if !companions.catalog_scratch_dir.is_empty() { hcfg } else { db_cfg }
+        if worker_catalog_host.check_dir_path(scr_cfg, scfg.scratch_dir, true, true, "scratch") is .Err(m) {
+            return .Err(("path_refused", m))
+        }
+        match catalog.Catalog.open(db_norm, scfg.scratch_dir, sip, catalog.OpenOptions { now_ms: now_i }) {
+            .Ok(v) => (move v, false),
+            .Err(e) => return .Err(cc_map_cat_err(e)),
+        }
+    }
+    if check_grant {
+        let .Some(g) = grant else {
+            catalog.Catalog.close(move c)
+            return .Err(("catalog_grant_required", "A catalog_grant is required to access this Library."))
+        }
+        let need_sc: agent.Scope = if need_write { .Edit } else { .Read }
+        if !g.allows(c.uuid(), need_sc) {
+            catalog.Catalog.close(move c)
+            return .Err(("forbidden_scope", "catalog_grant does not authorize this Library or scope."))
+        }
+    }
+    .Ok((catalog.CatalogService.from_catalog(move c, scfg), opened_ro))
+}
+
+/// Rewrites `params`'s `target` field to `{"node_id":"<node_key>"}` while
+/// copying every other top-level field verbatim.
+priv fn cc_rewrite_target_to_node(params: std.json.DocNode, node_key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"target\":{\"node_id\":")
+    doc.push_json_str(mut out, node_key)
+    out.push_byte('}')
+    let it = params.fields()
+    while it.next(params) is .Some(f) {
+        let k = f.key_str()
+        if k == "target" { continue }
+        if params.get(k) is .Some(v) {
+            out.push_byte(',')
+            doc.push_json_str(mut out, k)
+            out.push_byte(':')
+            out.push_str(v.encode())
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Picks a `peer_id` strictly greater than any existing entity ID inside `s` so
+/// repeated scratch-doc `develop.mask.add` / `spot` / `red_eye` calls never collide.
+priv fn cc_fresh_develop_peer(s: doc.DevelopSettings) -> u64 {
+    let max_p: u64 = 1u64
+    for i in 0u64..s.masks.len() {
+        if s.masks[i].id.peer > max_p { max_p = s.masks[i].id.peer }
+        for j in 0u64..s.masks[i].components.len() {
+            if s.masks[i].components[j].id.peer > max_p { max_p = s.masks[i].components[j].id.peer }
+        }
+    }
+    for i in 0u64..s.retouch_spots.len() {
+        if s.retouch_spots[i].id.peer > max_p { max_p = s.retouch_spots[i].id.peer }
+    }
+    for i in 0u64..s.red_eye.len() {
+        if s.red_eye[i].id.peer > max_p { max_p = s.red_eye[i].id.peer }
+    }
+    std.u64.saturating_add(max_p, 1u64)
+}
+
+/// Prepends `item_id` (and optional `digest`) to a JSON object string returned
+/// by a scratch-doc `develop.*` handler, rewriting scratch `target.node_id` to
+/// `{"item_id": photo_id}` and dropping top-level scratch `node_id` fields.
+priv fn cc_enrich_item_result(
+    res_json: str,
+    photo_id: i64,
+    digest: str,
+    history_len_override: Option<u64> = .None,
+    has_develop_override: Option<bool> = .None,
+) -> str {
+    let t = res_json.trim()
+    if !t.starts_with("{") || !t.ends_with("}") { return res_json.clone() }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(t, opts)) else { return res_json.clone() }
+    let root = jd.root()
+    if !root.is_object() { return res_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(t.len() + 128u64)
+    out.push_str("{\"item_id\":"); out.push_i64(photo_id)
+    if !digest.is_empty() {
+        out.push_str(",\"digest\":"); doc.push_json_str(mut out, digest)
+    }
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if k == "item_id" || (k == "digest" && !digest.is_empty()) || k == "node_id" || k == "src_node_id" {
+            continue
+        }
+        if k == "target" {
+            out.push_str(",\"target\":{\"item_id\":"); out.push_i64(photo_id); out.push_byte('}')
+            continue
+        }
+        if k == "history_len" && history_len_override is .Some(hl) {
+            out.push_str(",\"history_len\":"); out.push_u64(hl)
+            continue
+        }
+        if k == "has_develop" && has_develop_override is .Some(hd) {
+            out.push_str(",\"has_develop\":"); out.push_str(if hd { "true" } else { "false" })
+            continue
+        }
+        if root.get(k) is .Some(v) {
+            out.push_byte(',')
+            doc.push_json_str(mut out, k)
+            out.push_byte(':')
+            out.push_str(v.encode())
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Returns `true` only when `body` parses as a JSON object with `"ok": false`.
+priv fn cc_json_is_explicit_false_ok(body: str) -> bool {
+    let t = body.trim()
+    if !t.starts_with("{") { return false }
+    let .Ok(jd) = (try std.json.Doc.parse_with(t, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else { return false }
+    let root = jd.root()
+    if !root.is_object() { return false }
+    if root.get("ok") is .Some(v) { v.as_bool() == .Some(false) } else { false }
+}
+
+priv fn cc_j_u64_or0(n: std.json.DocNode, k: str) -> u64 {
+    if n.get(k) is .Some(v) && v.as_i64() is .Some(x) && x > 0i64 { x.to_u64() } else { 0u64 }
+}
+
+/// Merges sidecar-write outcome into a `meta.set` JSON result without hiding
+/// either the persisted DB edit or a sidecar write failure.
+priv fn cc_merge_meta_sidecar_result(base_json: str, sc_res: Result<catalog.ServiceOutput, catalog.ServiceError>) -> str {
+    let .Ok(jd) = (try std.json.Doc.parse_with(base_json, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return base_json.clone()
+    }
+    let root = jd.root()
+    if !root.is_object() { return base_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(base_json.len() + 192u64)
+    let sc_ok = sc_res is .Ok(_)
+    out.push_str("{\"ok\":"); out.push_str(if sc_ok { "true" } else { "false" })
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if k == "ok" { continue }
+        if root.get(k) is .Some(v) {
+            out.push_byte(','); doc.push_json_str(mut out, k); out.push_byte(':'); out.push_str(v.encode())
+        }
+    }
+    match sc_res {
+        .Ok(so) => {
+            let wrote = if (try std.json.Doc.parse_with(so.json, std.json.ParseOptions { max_depth: 16u64 })) is .Ok(sjd) {
+                cc_j_u64_or0(sjd.root(), "written") > 0u64
+            } else { true }
+            out.push_str(",\"sidecar_written\":"); out.push_str(if wrote { "true" } else { "false" })
+            out.push_str(",\"sidecar\":"); out.push_str(so.json)
+        },
+        .Err(se) => {
+            out.push_str(",\"db_updated\":true,\"sidecar_written\":false,\"sidecar_error\":{\"code\":")
+            doc.push_json_str(mut out, se.code)
+            out.push_str(",\"message\":"); doc.push_json_str(mut out, se.message)
+            out.push_byte('}')
+        },
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Propagates inner `"ok": false` catalog results (partial batch failures,
+/// failed sidecar writes, failed offline-preview builds) to a failed `JobRecord`
+/// while retaining the redacted partial result JSON for CLI callers.
+priv fn cc_finalize_catalog_result(
+    cmd: str,
+    rj: str,
+    pj: agent.PendingJob,
+    pol: catalog.ServicePolicy,
+    now_u: u64,
+    mut sessions: agent.SessionStore,
+) -> Result<str, (str, str)> {
+    if !cc_json_is_explicit_false_ok(rj) { return .Ok(rj.clone()) }
+    let .Ok(jd) = (try std.json.Doc.parse_with(rj, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return .Err(("batch_failed", "$cmd reported failure"))
+    }
+    let root = jd.root()
+    let (code, summary) = if root.get("sidecar_error") is .Some(se) && se.is_object() {
+        let sm = jdoc_str(se, "message") ?? "sidecar write failed"
+        ("sidecar_failed", "$cmd saved catalog metadata, but sidecar write failed: $sm")
+    } else {
+        let ok_n = cc_j_u64_or0(root, "done") + cc_j_u64_or0(root, "built")
+            + cc_j_u64_or0(root, "updated") + cc_j_u64_or0(root, "imported")
+            + cc_j_u64_or0(root, "rendered")
+        let f_ids = if root.get("failed_ids") is .Some(fv) && fv.is_array() { fv.len() } else { 0u64 }
+        let f_cnt = cc_j_u64_or0(root, "failed")
+        let sc_f = cc_j_u64_or0(root, "sidecars_failed")
+        let px_f = cc_j_u64_or0(root, "proxies_failed")
+        let base_f = if f_cnt > f_ids { f_cnt } else { f_ids }
+        let fail_n = base_f + sc_f + px_f
+        let total = cc_j_u64_or0(root, "total")
+        let first_err = ""
+        if root.get("items") is .Some(iv) && iv.is_array() {
+            for i in 0u64..iv.len() {
+                if iv.at(i) is .Some(el) && el.is_object() {
+                    if jdoc_str(el, "error") is .Some(em) && !em.is_empty() { first_err = em; break }
+                }
+            }
+        }
+        if first_err.is_empty() && root.get("sidecar_errors") is .Some(sv) && sv.is_array() && sv.len() > 0u64 {
+            if sv.at(0u64) is .Some(el) && el.is_object() {
+                first_err = jdoc_str(el, "message") ?? ""
+            }
+        }
+        let ec = if base_f == 0u64 && px_f == 0u64 && sc_f > 0u64 {
+            "sidecar_failed"
+        } else if ok_n > 0u64 {
+            "partial_failure"
+        } else {
+            "batch_failed"
+        }
+        let head = if total > 0u64 {
+            "$cmd failed for $fail_n of $total item(s) ($ok_n succeeded)"
+        } else if sc_f > 0u64 && base_f == 0u64 {
+            "$cmd saved $ok_n item(s), but $sc_f sidecar write(s) failed"
+        } else {
+            "$cmd failed for $fail_n item(s) ($ok_n succeeded)"
+        }
+        let msg = if first_err.is_empty() { head } else { "$head: $first_err" }
+        (ec, msg)
+    }
+    let rpol = agent.W6RedactPolicy {
+        allow_gps: pol.max_redact.allow_gps,
+        allow_serial: pol.max_redact.allow_serial,
+        allow_paths: pol.max_redact.allow_paths,
+    }
+    let red_rj = if rpol.is_open() { rj.clone() } else { agent.w6_strip_sensitive_fields(rj, rpol) }
+    if sessions.jobs.mark_failed(pj.worker_id, code, summary, now_u) && red_rj.len() <= agent.JOB_MAX_RESULT_BYTES {
+        for i in 0u64..sessions.jobs.records.len() {
+            if sessions.jobs.records[i].worker_id == pj.worker_id && sessions.jobs.records[i].job_id == pj.job_id {
+                sessions.jobs.records[i].result_json = red_rj
+                break
+            }
+        }
+    }
+    .Err((code, summary))
+}
+
+/// Upgrades a one-shot `--catalog exec` job reply, preserving the structured
+/// partial-result payload and `state: "failed"` on failed batch/sidecar jobs.
+priv fn cc_upgrade_catalog_exec_reply(reply: str, dr: CliJobDrainResult, sessions: agent.SessionStore) -> str {
+    if !dr.single_job_id.is_empty() && rpc_reply_is_ok(reply) {
+        if sessions.jobs.get(dr.single_job_id) is .Some(rec) && rec.state is .Failed && !rec.result_json.is_empty() {
+            let ec = if rec.error_code.is_empty() { "job_failed" } else { rec.error_code.clone() }
+            let em = if rec.error_msg.is_empty() { "job failed" } else { rec.error_msg.clone() }
+            let jr = agent.encode_job_record_json(rec, false)
+            let jr_with_res = if jr.ends_with("}") && jr.len() > 1u64 {
+                "${jr[0u64..(jr.len() - 1u64)]},\"result\":${rec.result_json}}"
+            } else {
+                jr
+            }
+            let out = std.bytes.Bytes.with_capacity(jr_with_res.len() + rec.result_json.len() + em.len() + 128u64)
+            out.push_str("{\"v\":1,\"id\":\"cli-1\",\"ok\":false,\"error\":{\"code\":")
+            doc.push_json_str(mut out, ec)
+            out.push_str(",\"message\":"); doc.push_json_str(mut out, em)
+            out.push_str(",\"details\":"); out.push_str(rec.result_json)
+            out.push_str("},\"result\":"); out.push_str(jr_with_res)
+            out.push_byte('}')
+            return std.bytes.Bytes.into_str_lossy(move out)
+        }
+    }
+    cli_upgrade_exec_job_reply(reply, dr, sessions)
+}
+
+/// Selects and reads a catalog item's sibling `.xmp` sidecar read-only using
+/// `name.xmp` > `name.EXT.xmp` precedence (never mutates the catalog).
+priv fn cc_read_item_sibling_sidecar(
+    hcfg: worker_catalog_host.HostConfig,
+    item: catalog.ResolvedCatalogItem,
+) -> Result<(str, Vec<u8>), (str, str)> needs { std.os.Libc, std.sys.Fs } {
+    if item.source.path.is_empty() {
+        return .Err(("not_found", "catalog item ${item.photo_id} has no local source path"))
+    }
+    let .Ok(dir) = (try std.path.parent_in(std.path.host_flavor(), item.source.path)) else {
+        return .Err(("path_refused", "invalid source path for item ${item.photo_id}"))
+    }
+    if dir.is_empty() {
+        return .Err(("not_found", "catalog item ${item.photo_id} has no parent directory"))
+    }
+    let sibs: Vec<str> = match worker_catalog_host.list_folder_guarded(hcfg, dir, false, catalog.MAX_RELINK_SCAN) {
+        .Ok(ents) => {
+            let v: Vec<str> = []
+            for i in 0u64..ents.len() {
+                if ents[i].is_dir { continue }
+                let nm = if !ents[i].name.is_empty() { ents[i].name.clone() } else { cli_basename(ents[i].rel_path) }
+                if !nm.is_empty() { v.push(move nm) }
+            }
+            v
+        },
+        .Err(_) => {
+            let v: Vec<str> = []
+            if catalog.default_sidecar_name(item.filename) is .Ok(def) {
+                let p1 = std.path.join(dir, def)
+                if worker_catalog_host.stat_source_guarded(hcfg, catalog.HostSourceRef { path: p1 }) is .Ok(.Some(st)) && !st.is_dir {
+                    v.push(def)
+                }
+            }
+            let ext_nm = "${item.filename}.xmp"
+            let p2 = std.path.join(dir, ext_nm)
+            if worker_catalog_host.stat_source_guarded(hcfg, catalog.HostSourceRef { path: p2 }) is .Ok(.Some(st)) && !st.is_dir {
+                v.push(ext_nm)
+            }
+            v
+        },
+    }
+    let sel = catalog.select_sidecar_for_file(item.filename, sibs.view_of())
+    let .Some(winner) = sel.winner else {
+        return .Err(("not_found", "no .xmp sidecar found for '${item.filename}'"))
+    }
+    let sc_path = std.path.join(dir, winner)
+    let raw = match worker_catalog_host.read_source_all(hcfg, catalog.HostSourceRef { path: sc_path }, CW6_MAX_XMP_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(cc_map_cat_err(e)),
+    }
+    .Ok((winner, move raw))
+}
+
+priv fn cc_analysis_needs_pixels(phase: str) -> bool {
+    phase == "develop_histogram" || phase == "develop_sample"
+        || phase == "develop_point_color_pick" || phase == "develop_auto"
+}
+
+priv fn cc_trim_analysis_json(phase: str, raw: str, allow_pixels: bool) -> str {
+    if allow_pixels || phase != "develop_perspective_solve" { return raw.clone() }
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: 16u64 })) else {
+        return "{}"
+    }
+    let root = jd.root()
+    if !root.is_object() { return "{}" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_byte('{')
+    let first = true
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if k == "vertical_count" || k == "horizontal_count" { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        doc.push_json_str(mut out, k)
+        out.push_byte(':')
+        out.push_str(f.value.encode())
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Runs a `photo_core` analysis phase (`develop_histogram`, `develop_sample`,
+/// `develop_point_color_pick`, `develop_auto`, `develop_perspective_solve`)
+/// directly on a resolved catalog item's decoded source bytes.
+@inline(never)
+priv fn cc_run_item_photo_analysis(
+    item: catalog.ResolvedCatalogItem,
+    phase: str,
+    p: std.json.DocNode,
+    hcfg: worker_catalog_host.HostConfig,
+    mut settings: doc.DevelopSettings,
+    user_dcp: Option<Vec<u8>>,
+) -> Result<(str, bool), (str, str)> needs { std.os.Libc, std.sys.Fs } {
+    let src_bytes = match worker_catalog_host.read_source_all(hcfg, item.source, hcfg.max_decode_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(cc_map_cat_err(e)),
+    }
+    let cdb: Option<Vec<u8>> = if item.is_raw {
+        match worker_catalog_host.load_camdb_guarded(hcfg) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(cc_map_cat_err(e)),
+        }
+    } else { .None }
+    let (ldcp, ulens) = match worker_catalog_host.load_render_profiles_guarded(hcfg, settings, item.is_raw, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(cc_map_cat_err(e)),
+    }
+    let udcp = if ldcp.is_some() { ldcp } else { user_dcp }
+    let (req, plane, _, _, _) = match worker_catalog_host.decode_to_develop_req(
+        src_bytes.view_of(), item.filename, item.is_raw, item.orientation, settings,
+        worker_proto.W6_DEV_OUT_RGBA_U8, hcfg.mem_budget_mb, hcfg.max_render_pixels, udcp, cdb, ulens,
+    ) {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(cc_map_cat_err(e)),
+    }
+    let bs = worker_proto.MemByteStore.new()
+    if bs.put_vec(1u32, move plane, false) is .Err(_) {
+        let _ = bs.close()
+        return .Err(("io_error", "failed to stage decoded catalog photo"))
+    }
+    let req_assets = phase != "develop_auto" && phase != "develop_perspective_solve" && !cw6_jbool(p, "before", false)
+    let mattes = worker_catalog_host.load_mask_assets(hcfg, hcfg.masks_dir, item.mask_assets.view_of())
+    if req_assets {
+        if worker_catalog_host.stage_develop_mattes(settings, mattes.view_of(), bs, mut req) is .Err(e) {
+            let _ = bs.close()
+            return .Err(cc_map_cat_err(e))
+        }
+    } else {
+        let _ = worker_catalog_host.stage_develop_mattes(settings, mattes.view_of(), bs, mut req)
+    }
+    let op = if phase == "develop_histogram" {
+        req.bins = (jdoc_u64(p, "bins") ?? 256u64).to_u32()
+        req.out_cs = (jdoc_str(p, "space") ?? "srgb").clone()
+        if cw6_jbool(p, "before", false) { req.flags = req.flags | worker_proto.W6_DEV_FLAG_BEFORE }
+        if cw6_jbool(p, "include_clipping", true) { req.flags = req.flags | worker_proto.W6_DEV_FLAG_INCLUDE_CLIPPING }
+        worker_proto.OP_PHOTO_DEVELOP_HISTOGRAM
+    } else if phase == "develop_sample" {
+        req.out_cs = (jdoc_str(p, "space") ?? "srgb").clone()
+        req.sample_radius = (jdoc_u64(p, "radius") ?? 0u64).to_u32()
+        if cw6_jbool(p, "before", false) { req.flags = req.flags | worker_proto.W6_DEV_FLAG_BEFORE }
+        if p.get("points") is .Some(pa) && pa.is_array() {
+            let pn = if pa.len() > worker_proto.W6_MAX_POINTS { worker_proto.W6_MAX_POINTS } else { pa.len() }
+            for i in 0u64..pn {
+                if pa.at(i) is .Some(el) && el.is_array() && el.len() >= 2u64 {
+                    let x = if el.at(0u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                    let y = if el.at(1u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                    req.points.push([x.to_f32(), y.to_f32()])
+                }
+            }
+        }
+        worker_proto.OP_PHOTO_DEVELOP_SAMPLE
+    } else if phase == "develop_point_color_pick" {
+        req.out_cs = "srgb"
+        req.sample_radius = 1u32
+        if p.get("sample") is .Some(sa) && sa.is_array() && sa.len() >= 2u64 {
+            let x = if sa.at(0u64) is .Some(v) { v.as_f64() ?? 0.5 } else { 0.5 }
+            let y = if sa.at(1u64) is .Some(v) { v.as_f64() ?? 0.5 } else { 0.5 }
+            req.points.push([x.to_f32(), y.to_f32()])
+        }
+        worker_proto.OP_PHOTO_DEVELOP_SAMPLE
+    } else if phase == "develop_auto" {
+        let kind = jdoc_str(p, "kind") ?? "both"
+        req.auto_mask = if kind == "tone" { worker_proto.W6_AUTO_TONE }
+            else if kind == "wb" { worker_proto.W6_AUTO_WB }
+            else { worker_proto.W6_AUTO_TONE | worker_proto.W6_AUTO_WB }
+        if p.get("wb_sample") is .Some(wa) && wa.is_array() && wa.len() >= 2u64 {
+            let x = if wa.at(0u64) is .Some(v) { v.as_f64() ?? 0.5 } else { 0.5 }
+            let y = if wa.at(1u64) is .Some(v) { v.as_f64() ?? 0.5 } else { 0.5 }
+            req.points.push([x.to_f32(), y.to_f32()])
+        }
+        worker_proto.OP_PHOTO_DEVELOP_AUTO
+    } else {
+        let ms = jdoc_str(p, "mode") ?? "auto"
+        req.persp_mode = match ms { "auto" => 1u8, "level" => 2u8, "vertical" => 3u8, "full" => 4u8, "guided" => 5u8, _ => 0u8 }
+        if cw6_jbool(p, "constrain_crop", false) { req.flags = req.flags | worker_proto.W6_DEV_FLAG_CONSTRAIN_CROP }
+        if p.get("guides") is .Some(ga) && ga.is_array() {
+            let gn = if ga.len() > 4u64 { 4u64 } else { ga.len() }
+            for i in 0u64..gn {
+                if ga.at(i) is .Some(el) && el.is_array() && el.len() >= 4u64 {
+                    let g0 = (if el.at(0u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                    let g1 = (if el.at(1u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                    let g2 = (if el.at(2u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                    let g3 = (if el.at(3u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                    req.guides.push([g0, g1, g2, g3])
+                }
+            }
+        }
+        worker_proto.OP_PHOTO_DEVELOP_PERSPECTIVE
+    }
+    let .Ok(rb) = worker_proto.encode_w6_develop_req(req) else {
+        let _ = bs.close()
+        return .Err(("bad_args", "failed to encode develop analysis request"))
+    }
+    let pr = worker_catalog_host.exec_photo_op_mem(op, rb.view_of(), bs, hcfg.mem_budget_mb)
+    let _ = bs.close()
+    let (dp, _) = match pr { .Ok(t) => move t, .Err(e) => return .Err(cc_map_cat_err(e)) }
+    let .Ok(jr) = worker_proto.decode_w6_json_res(dp.view_of()) else {
+        return .Err(("internal", "malformed W6JsonRes from photo worker"))
+    }
+    if phase == "develop_histogram" || phase == "develop_sample" {
+        return .Ok((jr.json, false))
+    }
+    let .Ok(jd) = (try std.json.Doc.parse_with(jr.json, std.json.ParseOptions { max_depth: 16u64 })) else {
+        return .Err(("internal", "malformed analysis JSON"))
+    }
+    if phase == "develop_auto" {
+        if jd.root().get("applied") is .Some(ap) && ap.is_object() {
+            if cw6_jf64(ap, "exposure") is .Some(v) { settings.exposure = v.to_f32() }
+            if cw6_jf64(ap, "contrast") is .Some(v) { settings.contrast = v.to_f32() }
+            if cw6_jf64(ap, "highlights") is .Some(v) { settings.highlights = v.to_f32() }
+            if cw6_jf64(ap, "shadows") is .Some(v) { settings.shadows = v.to_f32() }
+            if cw6_jf64(ap, "whites") is .Some(v) { settings.whites = v.to_f32() }
+            if cw6_jf64(ap, "blacks") is .Some(v) { settings.blacks = v.to_f32() }
+            if cw6_jf64(ap, "temp") is .Some(v) { settings.temp = v.to_f32(); settings.wb_preset = .Custom }
+            if cw6_jf64(ap, "tint") is .Some(v) { settings.tint = v.to_f32(); settings.wb_preset = .Custom }
+            if cw6_jf64(ap, "vibrance") is .Some(v) { settings.vibrance = v.to_f32() }
+        }
+    } else if phase == "develop_point_color_pick" {
+        let (sh, ss, sl) = if jd.root().get("samples") is .Some(sa) && sa.at(0u64) is .Some(s0) && s0.get("hsl") is .Some(ha) && ha.len() >= 3u64 {
+            ((if ha.at(0u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+             (if ha.at(1u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+             (if ha.at(2u64) is .Some(v) { v.as_f64() ?? 0.5 } else { 0.5 }).to_f32())
+        } else { (0.0f32, 0.0f32, 0.5f32) }
+        if settings.point_colors.len() < doc.MAX_POINT_COLORS {
+            settings.point_colors.push(doc.PointColorSwatch {
+                src_hue: sh, src_sat: ss, src_lum: sl, range_amount: 0.5f32,
+                hue_range: [geom.clamp_f32(sh - 0.12f32, 0.0f32, 1.0f32), geom.clamp_f32(sh - 0.05f32, 0.0f32, 1.0f32), geom.clamp_f32(sh + 0.05f32, 0.0f32, 1.0f32), geom.clamp_f32(sh + 0.12f32, 0.0f32, 1.0f32)],
+                sat_range: [geom.clamp_f32(ss - 0.30f32, 0.0f32, 1.0f32), geom.clamp_f32(ss - 0.12f32, 0.0f32, 1.0f32), geom.clamp_f32(ss + 0.12f32, 0.0f32, 1.0f32), geom.clamp_f32(ss + 0.30f32, 0.0f32, 1.0f32)],
+                lum_range: [geom.clamp_f32(sl - 0.30f32, 0.0f32, 1.0f32), geom.clamp_f32(sl - 0.12f32, 0.0f32, 1.0f32), geom.clamp_f32(sl + 0.12f32, 0.0f32, 1.0f32), geom.clamp_f32(sl + 0.30f32, 0.0f32, 1.0f32)],
+            })
+        }
+    } else {
+        if doc.PerspectiveMode.parse_tag(jdoc_str(p, "mode") ?? "off") is .Some(pm) { settings.perspective = pm }
+        settings.constrain_crop = cw6_jbool(p, "constrain_crop", settings.constrain_crop)
+        if p.get("guides") is .Some(ga) && ga.is_array() {
+            let gs: Vec<doc.GuideSeg> = []
+            let gn = if ga.len() > 4u64 { 4u64 } else { ga.len() }
+            for i in 0u64..gn {
+                if ga.at(i) is .Some(el) && el.is_array() && el.len() >= 4u64 {
+                    gs.push(doc.GuideSeg {
+                        x0: (if el.at(0u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+                        y0: (if el.at(1u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+                        x1: (if el.at(2u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+                        y1: (if el.at(3u64) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32(),
+                    })
+                }
+            }
+            settings.guides = move gs
+        }
+        let valid = cw6_jbool(jd.root(), "valid", false) && !cw6_jbool(jd.root(), "degenerate", true)
+        if valid && jd.root().get("homography") is .Some(ha) && ha.is_array() && ha.len() == 9u64 {
+            let m: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            for i in 0u64..9u64 { if ha.at(i) is .Some(v) && v.as_f64() is .Some(x) { m[i] = x } }
+            settings.stored_homography = .Some(doc.Homography3 { m })
+        }
+        if jd.root().get("crop") is .Some(ca) && ca.is_array() && ca.len() == 4u64 {
+            for i in 0u64..4u64 { if ca.at(i) is .Some(v) && v.as_f64() is .Some(x) { settings.crop[i] = x.to_f32() } }
+        }
+    }
+    .Ok((jr.json, true))
+}
+
+/// Best-effort refresh of an already-cached stale `Thumb256` after a `develop.*`
+/// edit on items `<= 4 MP` (larger items stay flagged `stale: true` via
+/// `develop_digest` until `catalog.thumb_render` runs).
+priv fn cc_maybe_refresh_thumb(
+    mut svc: catalog.CatalogService,
+    item: catalog.ResolvedCatalogItem,
+    new_digest: str,
+    hh: u64,
+    pol: catalog.ServicePolicy,
+) needs { std.os.Libc, std.sys.Fs } {
+    if !pol.allow_pixels || pol.read_only || svc.config().stores_read_only { return }
+    let px = std.u64.saturating_mul(item.width.to_u64(), item.height.to_u64())
+    if px > 4_000_000u64 { return }
+    let sc_ro = catalog.ServiceScope { allow_pixels: true, read_only: true }
+    let had_stale = match svc.thumb_get(item.photo_id, .Thumb256, new_digest, 0i64, sc_ro) {
+        .Ok(.Some(th)) => th.stale,
+        _ => false,
+    }
+    if !had_stale { return }
+    let tcid = match svc.status() { .Ok(sst) => sst.catalog_uuid, .Err(_) => "" }
+    let tj = if tcid.is_empty() {
+        "{\"item_id\":${item.photo_id},\"tier\":\"thumb256\",\"include_data\":false}"
+    } else {
+        "{\"catalog_id\":${doc.json_escape(tcid)},\"item_id\":${item.photo_id},\"tier\":\"thumb256\",\"include_data\":false}"
+    }
+    let _ = provide { worker_catalog_host.NativeCatalogHost(hh) } {
+        svc.exec("catalog.thumb_render", tj, pol)
+    }
+}
+
+/// Runs any forwarded `develop.*` command through `agent.w6_dispatch_rpc`
+/// against a scratch `doc.Doc` seeded with `item.settings`, draining any
+/// pixel-analysis sub-job and saving mutated settings back to `svc`.
+@inline(never)
+priv fn cc_run_forwarded_develop(
+    mut svc: catalog.CatalogService,
+    pj: agent.PendingJob,
+    p: std.json.DocNode,
+    sc: catalog.ServiceScope,
+    pol: catalog.ServicePolicy,
+    hcfg: worker_catalog_host.HostConfig,
+    hh: u64,
+    data_dir: str,
+    now_u: u64,
+    mut ctx: agent.AgentCtx,
+    mut sessions: agent.SessionStore,
+    companions: CliBleedCompanions,
+) -> Result<str, (str, str)> needs { std.os.Libc, std.sys.Fs } {
+    let .Some(tok) = cc_target_item_tok(p) else {
+        return .Err(("bad_args", "${pj.cmd} requires target.item_id"))
+    }
+    let item = match svc.resolve_item(tok, sc) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(cc_map_svc_err(e)),
+    }
+    let cmd = jdoc_str(p, "cmd") ?? pj.cmd.clone()
+    let .Some(inner_p) = p.get("params") else {
+        return .Err(("bad_args", "missing forwarded 'params' for $cmd"))
+    }
+    if !inner_p.is_object() { return .Err(("bad_args", "forwarded 'params' must be an object")) }
+
+    // Serve persistent history and snapshot sections straight from the catalog
+    // instead of querying an empty scratch document.
+    if cmd == "develop.get" {
+        let sec = std.text.ascii_lower_str((jdoc_str(inner_p, "section") ?? "all").trim())
+        if sec == "history" {
+            let steps = match svc.list_item_history(item.photo_id, 256u32, sc) {
+                .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)),
+            }
+            let cur: u64 = if steps.is_empty() { 0u64 } else { steps.len() - 1u64 }
+            if !item.digest.is_empty() {
+                for i in 0u64..steps.len() {
+                    if steps[i].digest == item.digest { cur = i }
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(256u64 + steps.len() * 96u64)
+            out.push_str("{\"item_id\":"); out.push_i64(item.photo_id)
+            if !item.digest.is_empty() { out.push_str(",\"digest\":"); doc.push_json_str(mut out, item.digest) }
+            out.push_str(",\"target\":{\"item_id\":"); out.push_i64(item.photo_id)
+            out.push_str("},\"has_develop\":"); out.push_str(if item.has_develop { "true" } else { "false" })
+            out.push_str(",\"section\":\"history\",\"steps\":[")
+            for i in 0u64..steps.len() {
+                let h = steps[i]
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str("{\"idx\":"); out.push_u64(i)
+                out.push_str(",\"id\":"); out.push_i64(h.id)
+                out.push_str(",\"seq\":"); out.push_i64(h.seq)
+                out.push_str(",\"label\":"); doc.push_json_str(mut out, h.label)
+                out.push_str(",\"digest\":"); doc.push_json_str(mut out, h.digest)
+                out.push_str(",\"ts\":"); out.push_i64(h.created_ms)
+                out.push_str(",\"created_ms\":"); out.push_i64(h.created_ms)
+                out.push_byte('}')
+            }
+            out.push_str("],\"current\":"); out.push_u64(cur)
+            out.push_byte('}')
+            return .Ok(std.bytes.Bytes.into_str_lossy(move out))
+        }
+        if sec == "snapshots" {
+            let snaps = match svc.list_item_snapshots(item.photo_id, sc) {
+                .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)),
+            }
+            let out = std.bytes.Bytes.with_capacity(256u64 + snaps.len() * 96u64)
+            out.push_str("{\"item_id\":"); out.push_i64(item.photo_id)
+            if !item.digest.is_empty() { out.push_str(",\"digest\":"); doc.push_json_str(mut out, item.digest) }
+            out.push_str(",\"target\":{\"item_id\":"); out.push_i64(item.photo_id)
+            out.push_str("},\"has_develop\":"); out.push_str(if item.has_develop { "true" } else { "false" })
+            out.push_str(",\"section\":\"snapshots\",\"snapshots\":[")
+            for i in 0u64..snaps.len() {
+                let sn = snaps[i]
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str("{\"id\":\""); out.push_i64(sn.id); out.push_byte('"')
+                out.push_str(",\"snapshot_id\":"); out.push_i64(sn.id)
+                out.push_str(",\"name\":"); doc.push_json_str(mut out, sn.name)
+                out.push_str(",\"digest\":"); doc.push_json_str(mut out, sn.digest)
+                out.push_str(",\"created_ms\":"); out.push_i64(sn.created_ms)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            return .Ok(std.bytes.Bytes.into_str_lossy(move out))
+        }
+    }
+
+    let peer = cc_fresh_develop_peer(item.settings)
+    let sd = doc.Doc.new("cat_item", item.filename, peer)
+    let page = sd.pages[0u64]
+    let pn = doc.Node.new(geom.NodeId.none(), .Pixel, item.filename)
+    pn.w = if item.width > 0u32 { item.width.to_f64() } else { 64.0 }
+    pn.h = if item.height > 0u32 { item.height.to_f64() } else { 64.0 }
+    let nid = sd.add_node(page, move pn)
+    let seed_s = item.settings.clone()
+    seed_s.is_raw = item.is_raw
+    if item.is_raw && (seed_s.wb_preset is .AsShot) && cc_needs_as_shot_wb_seed(cmd, inner_p) {
+        cc_seed_as_shot_wb(item, hcfg, mut seed_s)
+    }
+    sd.set_develop(nid, move seed_s)
+
+    let sstore = photo.PhotoStore.new()
+    defer sstore.release_all()
+    let shist = crdt.History.new()
+    let ssnaps = crdt.SnapshotStore.new()
+    let ssess = agent.SessionStore.new()
+    ssess.seed_jobs(0x6361_7436u64, now_u ^ peer)
+    let sw6 = sessions.w6.clone()
+    let user_profs_only = cmd == "develop.profile" || cmd == "develop.set" || cmd == "develop.optics"
+    if user_profs_only {
+        sw6.profiles.retain({ pe => pe.user_scoped })
+    }
+    let sctx = agent.AgentCtx {
+        page_id: page,
+        scope: if pj.is_mutating { .Edit } else { .Read },
+        is_headless: true,
+        now_ms: now_u,
+        agent_peer: peer,
+        agent_name: "Catalog",
+        trust: .LocalCli,
+        allow_read_roots: hcfg.read_roots.clone(),
+        allow_write_roots: hcfg.write_roots.clone(),
+        restrict_cli_roots: hcfg.enforce_roots,
+    }
+    cli_apply_io_caps(mut sctx)
+    let rewritten = cc_rewrite_target_to_node(inner_p, nid.to_key())
+    let req_json = "{\"v\":1,\"id\":1,\"cmd\":${doc.json_escape(cmd)},\"params\":$rewritten}"
+    let rep = agent.w6_dispatch_rpc(req_json, mut sctx, mut sd, mut sstore, mut shist, mut ssnaps, mut ssess, mut sw6)
+    let .Ok(rjd) = (try std.json.Doc.parse_with(rep, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return .Err(("internal", "malformed develop dispatch reply"))
+    }
+    let rr = rjd.root()
+    let ok = if rr.get("ok") is .Some(ov) { ov.as_bool() ?? false } else { false }
+    if !ok {
+        let (ec, em) = if rr.get("error") is .Some(ev) && ev.is_object() {
+            (jdoc_str(ev, "code") ?? "bad_args", jdoc_str(ev, "message") ?? "develop command failed")
+        } else { ("bad_args", "develop command failed") }
+        return .Err((ec, em))
+    }
+    let res_json = if rr.get("result") is .Some(rv) { rv.encode() } else { "{}" }
+    let next_s = match sd.get_develop_cloned(nid) {
+        .Some(v) => v,
+        .None => item.settings.clone(),
+    }
+    let sub_mutated = false
+    // Drain any deferred pixel-analysis sub-job queued by the normal develop handler.
+    if !sctx.pending_jobs.is_empty() {
+        let spj = sctx.pending_jobs[0u64]
+        let .Ok(sjd) = (try std.json.Doc.parse_with(spj.params_json, std.json.ParseOptions { max_depth: 32u64 })) else {
+            return .Err(("internal", "malformed develop sub-job params"))
+        }
+        let sph = jdoc_str(sjd.root(), "phase") ?? ""
+        if sph == "develop_point_color_pick" || sph == "develop_perspective_solve"
+            || sph == "develop_auto" || sph == "develop_histogram" || sph == "develop_sample" {
+            if cc_analysis_needs_pixels(sph) && !sc.allow_pixels {
+                return .Err(("forbidden_scope", "$sph on a catalog item requires allow_pixels"))
+            }
+            let udcp = cw6_lookup_settings_dcp_bytes(next_s, sessions, companions, data_dir)
+            let (aj, did_m) = cc_run_item_photo_analysis(item, sph, sjd.root(), hcfg, mut next_s, udcp)?
+            res_json = cc_trim_analysis_json(sph, aj, sc.allow_pixels)
+            sub_mutated = did_m
+        } else {
+            return .Err(("unsupported", "Sub-job '$sph' for '$cmd' is not supported on catalog items in this build."))
+        }
+    }
+    // Propagate user-level preset/profile mutations and pending prefs (never scratch histories/snapshots).
+    sessions.w6.user_presets = sw6.user_presets
+    if !user_profs_only {
+        sessions.w6.profiles = sw6.profiles
+    }
+    sessions.w6.next_seq = sw6.next_seq
+    for i in 0u64..sctx.pending_prefs.len() {
+        ctx.pending_prefs.push(sctx.pending_prefs[i].clone())
+    }
+    let changed = pj.is_mutating && cmd != "develop.preset.create" && (sub_mutated || next_s != item.settings || cmd == "develop.reset")
+    let digest = item.digest.clone()
+    let auto_rep = catalog.AutoSidecarReport {}
+    if changed {
+        digest = match svc.save_item_develop(item.photo_id, next_s, cmd, sc, true) {
+            .Ok(dg) => dg,
+            .Err(e) => return .Err(cc_map_svc_err(e)),
+        }
+        auto_rep = provide { worker_catalog_host.NativeCatalogHost(hh) } { svc.flush_auto_sidecars(sc) }
+        cc_maybe_refresh_thumb(mut svc, item, digest, hh, pol)
+    }
+    let hl_ov: Option<u64> = if cmd == "develop.get" { .Some(item.history_len) } else { .None }
+    let hd_ov: Option<bool> = if cmd == "develop.get" { .Some(item.has_develop) } else { .None }
+    .Ok(catalog.svc_append_auto_sidecar_json(cc_enrich_item_result(res_json, item.photo_id, digest, hl_ov, hd_ov), auto_rep))
+}
+
+priv fn cc_needs_as_shot_wb_seed(cmd: str, inner_p: std.json.DocNode) -> bool {
+    if cmd != "develop.set" { return false }
+    if inner_p.get("basic") is .Some(bv) && bv.is_object() {
+        let has_temp = bv.get("temp") is .Some(tv) && !tv.is_null()
+        let has_tint = bv.get("tint") is .Some(iv) && !iv.is_null()
+        let wb_s = std.text.ascii_lower_str((jdoc_str(bv, "wb") ?? (jdoc_str(bv, "wb_preset") ?? "")).trim())
+        if wb_s == "custom" && !(has_temp && has_tint) { return true }
+        if wb_s.is_empty() && has_temp != has_tint { return true }
+    }
+    if inner_p.get("params") is .Some(pv) && pv.is_object() {
+        let has_temp = pv.get("basic.temp") is .Some(tv) && !tv.is_null()
+        let has_tint = pv.get("basic.tint") is .Some(iv) && !iv.is_null()
+        if has_temp != has_tint { return true }
+    }
+    false
+}
+
+/// Seeds `s.temp` and `s.tint` from the RAW file's as-shot white balance so a
+/// partial edit (such as tint-only) on an as-shot catalog RAW does not start
+/// from the 5500 K placeholder.
+@inline(never)
+priv fn cc_seed_as_shot_wb(
+    item: catalog.ResolvedCatalogItem,
+    hcfg: worker_catalog_host.HostConfig,
+    mut s: doc.DevelopSettings,
+) needs { std.os.Libc, std.sys.Fs } {
+    let .Ok(rbytes) = worker_catalog_host.read_source_all(hcfg, item.source, hcfg.max_decode_bytes) else { return }
+    let cdb: Option<Vec<u8>> = match worker_catalog_host.load_camdb_guarded(hcfg) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    let udcp: Option<Vec<u8>> = match worker_catalog_host.load_render_profiles_guarded(hcfg, s, true, false) {
+        .Ok((d, _)) => d,
+        .Err(_) => .None,
+    }
+    let ext = path_ext_lower(item.filename)
+    let .Ok((ro, _, _)) = worker_catalog_host.open_raw_bytes(
+        rbytes.view_of(), ext, udcp, worker_proto.RAW6_OPEN_META_ONLY, hcfg.mem_budget_mb, cdb,
+    ) else { return }
+    if ro.wb is .Some(wb) {
+        if std.f64.is_finite(wb.cct) && wb.cct >= 2000.0 && wb.cct <= 50000.0 {
+            s.temp = wb.cct.to_f32()
+        }
+        if std.f64.is_finite(wb.tint) {
+            s.tint = geom.clamp_f64(wb.tint, -150.0, 150.0).to_f32()
+        }
+    }
+}
+
+/// Handles `develop.copy_paste` (`copy`, `paste`, `sync`) on catalog items.
+priv fn cc_run_develop_copy_paste(
+    mut svc: catalog.CatalogService,
+    pj: agent.PendingJob,
+    p: std.json.DocNode,
+    sc: catalog.ServiceScope,
+    pol: catalog.ServicePolicy,
+    hh: u64,
+    mut sessions: agent.SessionStore,
+) -> Result<str, (str, str)> needs { std.os.Libc, std.sys.Fs } {
+    let op = std.text.ascii_lower_str((jdoc_str(p, "op") ?? "sync").trim())
+    if op == "copy" {
+        let src_tok: Option<str> = if p.get("src_target") is .Some(st) && st.is_object() {
+            cc_target_item_tok(st)
+        } else { .None }
+        let .Some(tok) = src_tok else { return .Err(("bad_args", "develop.copy_paste copy requires src_target.item_id")) }
+        let item = match svc.resolve_item(tok, sc) { .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)) }
+        let secs: Vec<str> = []
+        if p.get("sections") is .Some(sv) && sv.is_array() {
+            for i in 0u64..sv.len() { if sv.at(i) is .Some(el) && el.as_str() is .Some(s) { secs.push(s.clone()) } }
+        }
+        let so = agent.W6SyncOptions {}
+        if p.get("sync_options") is .Some(ov) && ov.is_object() {
+            so.include_crop = cw6_jbool(ov, "include_crop", false)
+            so.include_perspective = cw6_jbool(ov, "include_perspective", false)
+            so.include_retouch_spots = cw6_jbool(ov, "include_retouch_spots", false)
+            so.include_red_eye = cw6_jbool(ov, "include_red_eye", false)
+            so.include_masks = cw6_jbool(ov, "include_masks", false)
+            so.relative = cw6_jbool(ov, "relative", false)
+        }
+        sessions.w6.clipboard = .Some(agent.W6DevClipboard { settings: item.settings, sections: move secs, options: so })
+        return .Ok("{\"ok\":true,\"copied\":true,\"src_item_id\":${item.photo_id}}")
+    }
+    if op == "paste" {
+        let has_src = p.get("src_target") is .Some(st) && st.is_object() && cc_target_item_tok(st) is .Some(_)
+        if !has_src {
+            let .Some(cb) = sessions.w6.clipboard.clone() else {
+                return .Err(("bad_args", "Develop clipboard is empty; call develop.copy_paste with op='copy' first"))
+            }
+            let ids: Vec<str> = []
+            if p.get("dst_targets") is .Some(dv) && dv.is_array() {
+                for i in 0u64..dv.len() {
+                    if dv.at(i) is .Some(el) && el.is_object() && cc_target_item_tok(el) is .Some(t) { ids.push(t) }
+                }
+            }
+            if ids.is_empty() { return .Err(("bad_args", "develop.copy_paste paste requires dst_targets")) }
+            let jb = std.bytes.Bytes.with_capacity(512u64)
+            jb.push_str("{\"item_ids\":[")
+            for i in 0u64..ids.len() { if i > 0u64 { jb.push_byte(',') }; doc.push_json_str(mut jb, ids[i]) }
+            jb.push_str("],\"settings\":"); jb.push_str(doc.encode_develop_settings(cb.settings))
+            if p.get("sections") is .Some(sv) && sv.is_array() && sv.len() > 0u64 {
+                jb.push_str(",\"sections\":"); jb.push_str(sv.encode())
+            } else if !cb.sections.is_empty() {
+                jb.push_str(",\"sections\":[")
+                for i in 0u64..cb.sections.len() { if i > 0u64 { jb.push_byte(',') }; doc.push_json_str(mut jb, cb.sections[i]) }
+                jb.push_byte(']')
+            }
+            let mo = cb.options
+            if p.get("sync_options") is .Some(ov) && ov.is_object() {
+                mo.include_crop = cw6_jbool(ov, "include_crop", mo.include_crop)
+                mo.include_perspective = cw6_jbool(ov, "include_perspective", mo.include_perspective)
+                mo.include_retouch_spots = cw6_jbool(ov, "include_retouch_spots", mo.include_retouch_spots)
+                mo.include_red_eye = cw6_jbool(ov, "include_red_eye", mo.include_red_eye)
+                mo.include_masks = cw6_jbool(ov, "include_masks", mo.include_masks)
+                mo.relative = cw6_jbool(ov, "relative", mo.relative)
+            }
+            jb.push_str(",\"sync_options\":{\"include_crop\":"); jb.push_str(if mo.include_crop { "true" } else { "false" })
+            jb.push_str(",\"include_perspective\":"); jb.push_str(if mo.include_perspective { "true" } else { "false" })
+            jb.push_str(",\"include_retouch_spots\":"); jb.push_str(if mo.include_retouch_spots { "true" } else { "false" })
+            jb.push_str(",\"include_red_eye\":"); jb.push_str(if mo.include_red_eye { "true" } else { "false" })
+            jb.push_str(",\"include_masks\":"); jb.push_str(if mo.include_masks { "true" } else { "false" })
+            jb.push_str(",\"relative\":"); jb.push_str(if mo.relative { "true" } else { "false" })
+            jb.push_byte('}')
+            let pcid = jdoc_str(p, "catalog_id") ?? pj.catalog_id.clone()
+            if !pcid.is_empty() { jb.push_str(",\"catalog_id\":"); doc.push_json_str(mut jb, pcid) }
+            if p.get("allowed_albums") is .Some(av) { jb.push_str(",\"allowed_albums\":"); jb.push_str(av.encode()) }
+            if p.get("allowed_folder_ids") is .Some(fv) { jb.push_str(",\"allowed_folder_ids\":"); jb.push_str(fv.encode()) }
+            if p.get("redact") is .Some(rv) { jb.push_str(",\"redact\":"); jb.push_str(rv.encode()) }
+            jb.push_byte('}')
+            let res = provide { worker_catalog_host.NativeCatalogHost(hh) } {
+                svc.exec("catalog.batch_develop", std.bytes.Bytes.into_str_lossy(move jb), pol)
+            }
+            return match res { .Ok(o) => .Ok(o.json), .Err(e) => .Err(cc_map_svc_err(e)) }
+        }
+    }
+    let res = provide { worker_catalog_host.NativeCatalogHost(hh) } {
+        svc.exec("develop.copy_paste", pj.params_json, pol)
+    }
+    match res { .Ok(o) => .Ok(o.json), .Err(e) => .Err(cc_map_svc_err(e)) }
+}
+
+/// Resolves a user-scoped Develop preset referenced by `preset_id` into an
+/// inline `preset_delta` for `catalog.batch_develop` and import commands.
+/// Built-in and catalog-DB presets are left for `CatalogService` to resolve.
+@inline(never)
+priv fn cc_resolve_user_preset_params(
+    cmd: str,
+    p: std.json.DocNode,
+    raw_json: str,
+    w6: agent.W6State,
+) -> str {
+    if cmd != "catalog.batch_develop" && cmd != "catalog.import_files" && cmd != "catalog.import_folder" {
+        return raw_json.clone()
+    }
+    let tok = (jdoc_str(p, "preset_id") ?? "").trim().clone()
+    if tok.is_empty() || tok.starts_with("builtin:") { return raw_json.clone() }
+    let hit: Option<doc.DevelopPreset> = .None
+    for i in 0u64..w6.user_presets.len() {
+        let pr = w6.user_presets[i]
+        if !pr.deleted && (pr.uuid == tok || pr.id.to_key() == tok) {
+            hit = .Some(pr.clone())
+            break
+        }
+    }
+    let .Some(pr) = hit else { return raw_json.clone() }
+    let dl = pr.delta.clone()
+    if !pr.dcp_asset.is_empty() && dl.get_cloned(doc.DP_PROFILE_ID) is .Some(_) && dl.get_cloned(doc.DP_DCP_ASSET) is .None {
+        dl.set(doc.DP_DCP_ASSET, .Str(pr.dcp_asset.clone()))
+        dl.set(doc.DP_DCP_EMBED_POLICY, .Int(pr.embed_policy.to_u8().to_i64()))
+    }
+    if !pr.lcp_asset.is_empty() && dl.get_cloned(doc.DP_LENS_PROFILE_ID) is .Some(_) && dl.get_cloned(doc.DP_LCP_ASSET) is .None {
+        dl.set(doc.DP_LCP_ASSET, .Str(pr.lcp_asset.clone()))
+    }
+    if !pr.lut_asset.is_empty() && dl.get_cloned(doc.DP_LUT_ASSET) is .None {
+        dl.set(doc.DP_LUT_ASSET, .Str(pr.lut_asset.clone()))
+    }
+    let out = std.bytes.Bytes.with_capacity(raw_json.len() + 128u64)
+    out.push_byte('{')
+    let first = true
+    let it = p.fields()
+    while it.next(p) is .Some(f) {
+        let k = f.key_str()
+        if k == "preset_id" || k == "preset_delta" || k == "preset_label" { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        doc.push_json_str(mut out, k)
+        out.push_byte(':')
+        out.push_str(f.value.encode())
+    }
+    if !first { out.push_byte(',') }
+    out.push_str("\"preset_delta\":")
+    out.push_str(doc.encode_dev_delta(dl))
+    out.push_str(",\"preset_label\":")
+    doc.push_json_str(mut out, pr.name)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Attaches a newly parsed user-scoped lens profile to a catalog item target,
+/// enforcing the same catalog grant and scope checks as `cc_run_catalog_job`.
+@inline(never)
+priv fn cc_attach_catalog_lcp(
+    pj: agent.PendingJob,
+    p: std.json.DocNode,
+    lcp_id: str,
+    sha_lo: str,
+    lext: str,
+    lbytes: [u8],
+    data_dir: str,
+    ctx: agent.AgentCtx,
+    sessions: agent.SessionStore,
+    companions: CliBleedCompanions,
+    mem_budget_mb: u64,
+) -> Result<(i64, str), (str, str)>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, WinApi }
+{
+    let db_path = companions.catalog_db_path.clone()
+    if db_path.trim().is_empty() {
+        return .Err(("unsupported", "No Library catalog is open for 'develop_import_lcp' (develop.optics). Pass --catalog <db> or call catalog.open first."))
+    }
+    let now_u = wall_now_ms()
+    let now_i = cc_now_i64(now_u)
+    let (hcfg, pol, trust, grant) = cc_build_rpc_gate(pj, ctx, sessions, companions, now_i, mem_budget_mb)
+    hcfg.camdb_path = cc_resolve_local_camdb_path(data_dir)
+    hcfg.profiles_dir = worker_catalog_host.resolve_local_profiles_dir(data_dir)
+    let check_grant = companions.catalog_require_grant || !(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_)
+    let hh = std.hot.box_new<worker_catalog_host.HostConfig>(hcfg.clone())
+    defer { let _ = std.hot.try_box_drop<worker_catalog_host.HostConfig>(hh) }
+    // Prefer a write-validated store so stale thumbnails can refresh; fall back
+    // to a read-only store when the cache is only in --allow-read so the LCP
+    // attach itself still succeeds without mutating the cache (SEC6R2-5).
+    let (svc, opened_ro) = match cc_open_rpc_service(db_path, companions, hcfg, true, now_i, grant.clone(), check_grant, true, false) {
+        .Ok((sv, ro)) => (move sv, ro),
+        .Err((code, msg)) => {
+            if code != "path_refused" { return .Err((code, msg)) }
+            cc_open_rpc_service(db_path, companions, hcfg, true, now_i, grant, check_grant, false, false)?
+        },
+    }
+    let eff_pol = pol.clone()
+    if opened_ro { eff_pol.read_only = true }
+    let sc = match catalog.svc_resolve_scope(p, eff_pol) {
+        .Ok(v) => v,
+        .Err(e) => { catalog.CatalogService.close(move svc); return .Err(cc_map_svc_err(e)) },
+    }
+    let .Some(tok) = cc_target_item_tok(p) else {
+        catalog.CatalogService.close(move svc)
+        return .Err(("bad_args", "develop.optics requires target.item_id"))
+    }
+    let item = match svc.resolve_item(tok, sc) {
+        .Ok(v) => v,
+        .Err(e) => { catalog.CatalogService.close(move svc); return .Err(cc_map_svc_err(e)) },
+    }
+    let s = item.settings.clone()
+    s.is_raw = item.is_raw
+    s.lens_profile_id = lcp_id.clone()
+    s.lcp_asset = sha_lo.clone()
+    let dg = match svc.save_item_develop(item.photo_id, s, "develop.optics", sc, true) {
+        .Ok(v) => v,
+        .Err(e) => { catalog.CatalogService.close(move svc); return .Err(cc_map_svc_err(e)) },
+    }
+    cw6_store_user_profile_blob(data_dir, sha_lo, lext, lbytes)
+    cc_maybe_refresh_thumb(mut svc, item, dg, hh, eff_pol)
+    let pid = item.photo_id
+    catalog.CatalogService.close(move svc)
+    .Ok((pid, move dg))
+}
+
+/// Real catalog job runner called by `cw6_run_catalog_job`.
+@inline(never)
+priv fn cc_run_catalog_job(
+    pj: agent.PendingJob,
+    phase: str,
+    p: std.json.DocNode,
+    sid: str,
+    data_dir: str,
+    mut ctx: agent.AgentCtx,
+    mut sessions: agent.SessionStore,
+    mut companions: CliBleedCompanions,
+    uploads: CliUploadScratch,
+    mem_budget_mb: u64,
+) -> Result<str, (str, str)>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, WinApi }
+{
+    let now_u = wall_now_ms()
+    let now_i = cc_now_i64(now_u)
+    let (hcfg, pol, trust, grant) = cc_build_rpc_gate(pj, ctx, sessions, companions, now_i, mem_budget_mb)
+    hcfg.camdb_path = cc_resolve_local_camdb_path(data_dir)
+    hcfg.profiles_dir = worker_catalog_host.resolve_local_profiles_dir(data_dir)
+    let check_grant = companions.catalog_require_grant || !(trust is .LocalCli) || companions.catalog_grant_cap is .Some(_)
+    let cmd = pj.cmd.trim()
+
+    // `catalog.sidecar` `set_policy` without an open catalog still updates user prefs cleanly.
+    if cmd == "catalog.sidecar" && (jdoc_str(p, "op") ?? "") == "set_policy" && companions.catalog_db_path.trim().is_empty() {
+        let aw = cw6_jbool(p, "auto_write", false)
+        return .Ok("{\"ok\":true,\"op\":\"set_policy\",\"auto_write\":${if aw { "true" } else { "false" }},\"db_updated\":false}")
+    }
+
+    let hh = std.hot.box_new<worker_catalog_host.HostConfig>(hcfg.clone())
+    defer { let _ = std.hot.try_box_drop<worker_catalog_host.HostConfig>(hh) }
+
+    // Commands that may run without an already-open catalog DB.
+    if cmd == "catalog.open" || cmd == "catalog.import_bundle" {
+        if !pol.local_host {
+            return .Err(("local_only", "$cmd is only allowed from a local session."))
+        }
+        if check_grant && (grant is .None || !(match grant { .Some(g) => g.scope.allows(.Edit), .None => false })) {
+            return .Err(("forbidden_scope", "$cmd requires an edit-scoped catalog_grant."))
+        }
+        cc_precheck_rpc_paths(hcfg, cmd, p)?
+        if cmd == "catalog.import_bundle" && check_grant && grant is .Some(g) {
+            let bsrc = jdoc_str(p, "bundle_path") ?? (jdoc_str(p, "path") ?? "")
+            if !bsrc.trim().is_empty() {
+                let pm = match catalog.peek_bundle_manifest(bsrc.trim()) {
+                    .Ok(v) => v, .Err(e) => return .Err(cc_map_cat_err(e)),
+                }
+                if pm.catalog_uuid.trim().is_empty() || !g.allows(pm.catalog_uuid.trim(), .Edit) {
+                    return .Err(("forbidden_scope", "catalog_grant does not authorize importing this bundle's catalog_id."))
+                }
+            }
+        }
+        let req_path = if cmd == "catalog.open" {
+            jdoc_str(p, "path") ?? ""
+        } else {
+            jdoc_str(p, "dest_path") ?? ""
+        }
+        let eff_db = if !req_path.trim().is_empty() {
+            req_path.trim().clone()
+        } else if !companions.catalog_db_path.trim().is_empty() {
+            companions.catalog_db_path.clone()
+        } else {
+            return .Err(("bad_args", "$cmd requires 'path' (or --catalog <db>)"))
+        }
+        let is_explicit = req_path.trim().is_empty() && companions.catalog_explicit_db
+        let db_cfg = cc_db_host_cfg(hcfg, is_explicit)
+        let db_norm = match worker_catalog_host.check_file_path(db_cfg, eff_db, true, false, "catalog") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(("path_refused", m)),
+        }
+        let aux_w = cmd == "catalog.import_bundle"
+        let scfg = cc_rpc_service_config_checked(db_norm, companions, hcfg, db_cfg, false, true, aux_w, now_i)?
+        let scr_cfg = if !companions.catalog_scratch_dir.is_empty() { hcfg } else { db_cfg }
+        if worker_catalog_host.check_dir_path(scr_cfg, scfg.scratch_dir, true, true, "scratch") is .Err(m) {
+            return .Err(("path_refused", m))
+        }
+        // For import_bundle without dest_path when an existing catalog is open,
+        // keep the open catalog untouched by opening it in the service so
+        // CatalogService allocates a fresh sibling `<name>.db`.
+        let svc = if cmd == "catalog.import_bundle" && req_path.trim().is_empty()
+            && (match (try std.sys.Fs.exists(db_norm)) { .Ok(v) => v, .Err(_) => false }) {
+            let (sv, _) = cc_open_rpc_service(db_norm, companions, hcfg, true, now_i, grant.clone(), check_grant, true, true)?
+            sv
+        } else {
+            catalog.CatalogService.new(scfg)
+        }
+        let res = provide { worker_catalog_host.NativeCatalogHost(hh) } {
+            svc.exec(cmd, pj.params_json, pol)
+        }
+        if cmd == "catalog.open" && res is .Ok(_) {
+            if svc.status() is .Ok(st) && st.is_open {
+                companions.catalog_db_path = db_norm
+                ctx.active_catalog_id = st.catalog_uuid
+            }
+        }
+        catalog.CatalogService.close(move svc)
+        return match res { .Ok(o) => .Ok(o.json), .Err(e) => .Err(cc_map_svc_err(e)) }
+    }
+
+    let db_path = companions.catalog_db_path.clone()
+    if db_path.trim().is_empty() {
+        return .Err(("unsupported", "No Library catalog is open for '$phase' ($cmd). Pass --catalog <db> or call catalog.open first."))
+    }
+
+    // All canonical `catalog.*` commands (+ `meta.set`, `develop.snapshot`, `develop.history`).
+    if cmd.starts_with("catalog.") || cmd == "meta.set" || cmd == "develop.snapshot" || cmd == "develop.history" {
+        cc_precheck_rpc_paths(hcfg, cmd, p)?
+        let is_ro_call = catalog.svc_is_read_only_call(cmd, p)
+        let stores_w = !is_ro_call && cmd != "catalog.export_bundle_save"
+        let (svc, opened_ro) = cc_open_rpc_service(db_path, companions, hcfg, !is_ro_call, now_i, grant, check_grant, stores_w, false)?
+        if cmd == "catalog.export_bundle" {
+            // CLI exec and stdio MCP close `CatalogService` after each call and
+            // have no `blob_read`/`blob_free` consumer, so returning a `catblob:`
+            // reference would immediately hand back a deleted file (R1A-M11).
+            catalog.CatalogService.close(move svc)
+            return .Err(("unsupported", "catalog.export_bundle returns a transient blob_ref that requires a persistent blob-streaming host; use catalog.export_bundle_save with out_path instead."))
+        }
+        let eff_pol = pol.clone()
+        if opened_ro || is_ro_call { eff_pol.read_only = true }
+        let eff_params = cc_resolve_user_preset_params(cmd, p, pj.params_json, sessions.w6)
+        let res = provide { worker_catalog_host.NativeCatalogHost(hh) } {
+            svc.exec(cmd, eff_params, eff_pol)
+        }
+        // `meta.set` with `write_sidecar: true` explicitly opts in to writing the
+        // .xmp sidecar (even when automatic sidecar writing is off) and reports
+        // the sidecar outcome alongside the persisted DB edit (R1A-M4).
+        let final_json_opt: Option<str> = .None
+        if cmd == "meta.set" && res is .Ok(mo) && cw6_jbool(p, "write_sidecar", false) {
+            let sc_res: Result<catalog.ServiceOutput, catalog.ServiceError> = if cc_target_item_tok(p) is .Some(tok) {
+                let def_conf = if eff_pol.allow_unowned_overwrite { "overwrite" } else { "fail" }
+                let conf = jdoc_str(p, "conflict") ?? def_conf
+                let scid = jdoc_str(p, "catalog_id") ?? pj.catalog_id.clone()
+                let sb = std.bytes.Bytes.with_capacity(256u64)
+                sb.push_str("{\"op\":\"write\",\"write_sidecars\":true,\"item_ids\":[")
+                doc.push_json_str(mut sb, tok)
+                sb.push_str("],\"conflict\":"); doc.push_json_str(mut sb, conf)
+                if !scid.is_empty() { sb.push_str(",\"catalog_id\":"); doc.push_json_str(mut sb, scid) }
+                if p.get("allowed_albums") is .Some(av) { sb.push_str(",\"allowed_albums\":"); sb.push_str(av.encode()) }
+                if p.get("allowed_folder_ids") is .Some(fv) { sb.push_str(",\"allowed_folder_ids\":"); sb.push_str(fv.encode()) }
+                if p.get("redact") is .Some(rv) { sb.push_str(",\"redact\":"); sb.push_str(rv.encode()) }
+                if p.get("allow_pixels") is .Some(pxv) { sb.push_str(",\"allow_pixels\":"); sb.push_str(pxv.encode()) }
+                sb.push_byte('}')
+                let sj = std.bytes.Bytes.into_str_lossy(move sb)
+                provide { worker_catalog_host.NativeCatalogHost(hh) } {
+                    svc.exec("catalog.sidecar", sj, eff_pol)
+                }
+            } else {
+                .Err(catalog.ServiceError { code: "bad_args", message: "write_sidecar requires target.item_id", kind: .InvalidInput })
+            }
+            final_json_opt = .Some(cc_merge_meta_sidecar_result(mo.json, sc_res))
+        }
+        catalog.CatalogService.close(move svc)
+        return match res {
+            .Ok(o) => {
+                let rj = match final_json_opt { .Some(fj) => fj, .None => o.json }
+                cc_finalize_catalog_result(cmd, rj, pj, eff_pol, now_u, mut sessions)
+            },
+            .Err(e) => .Err(cc_map_svc_err(e)),
+        }
+    }
+
+    let need_write = pj.is_mutating && phase != "develop_xmp_save" && phase != "develop_preset_save"
+        && phase != "meta_strip" && phase != "meta_sidecar_save"
+    let (svc, opened_ro) = cc_open_rpc_service(db_path, companions, hcfg, need_write, now_i, grant, check_grant, need_write, false)?
+    let eff_pol = pol.clone()
+    if opened_ro || !need_write { eff_pol.read_only = true }
+    let sc = match catalog.svc_resolve_scope(p, eff_pol) {
+        .Ok(v) => v,
+        .Err(e) => { catalog.CatalogService.close(move svc); return .Err(cc_map_svc_err(e)) },
+    }
+    let out_res: Result<str, (str, str)> = if phase == "catalog_develop_sync" || cmd == "develop.copy_paste" {
+        cc_run_develop_copy_paste(mut svc, pj, p, sc, eff_pol, hh, mut sessions)
+    } else if phase.starts_with("catalog_develop_") {
+        cc_run_forwarded_develop(mut svc, pj, p, sc, eff_pol, hcfg, hh, data_dir, now_u, mut ctx, mut sessions, companions)
+    } else if phase == "develop_histogram" || phase == "develop_sample" || phase == "develop_auto"
+        || phase == "develop_point_color_pick" || phase == "develop_perspective_solve" {
+        cc_run_direct_analysis(mut svc, phase, p, sc, eff_pol, hcfg, hh, data_dir, sessions, companions)
+    } else if phase == "develop_xmp_read" || phase == "develop_xmp_export" || phase == "develop_xmp_save"
+        || phase == "develop_preset_export" || phase == "develop_preset_save" {
+        cc_run_item_xmp_or_preset(mut svc, pj, phase, p, sid, sc, eff_pol, hcfg, hh, mut sessions, companions, uploads)
+    } else if phase == "raw_info" || phase == "raw_preview" {
+        cc_run_item_raw(mut svc, pj, phase, p, sc, hcfg, data_dir)
+    } else if phase == "meta_get" || phase == "meta_strip" || phase == "meta_sidecar_read"
+        || phase == "meta_sidecar_export" || phase == "meta_sidecar_save" {
+        cc_run_item_meta(mut svc, pj, phase, p, sid, sc, eff_pol, hcfg, hh, mut sessions, companions, uploads)
+    } else {
+        .Err(("unsupported", "Catalog-targeted job '$phase' ($cmd) is not supported in this build."))
+    }
+    catalog.CatalogService.close(move svc)
+    match out_res {
+        .Ok(rj) => cc_finalize_catalog_result(cmd, rj, pj, eff_pol, now_u, mut sessions),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn cc_run_direct_analysis(
+    mut svc: catalog.CatalogService,
+    phase: str,
+    p: std.json.DocNode,
+    sc: catalog.ServiceScope,
+    pol: catalog.ServicePolicy,
+    hcfg: worker_catalog_host.HostConfig,
+    hh: u64,
+    data_dir: str,
+    sessions: agent.SessionStore,
+    companions: CliBleedCompanions,
+) -> Result<str, (str, str)> needs { std.os.Libc, std.sys.Fs } {
+    if cc_analysis_needs_pixels(phase) && !sc.allow_pixels {
+        return .Err(("forbidden_scope", "$phase on a catalog item requires allow_pixels"))
+    }
+    let .Some(tok) = cc_target_item_tok(p) else { return .Err(("bad_args", "$phase requires target.item_id")) }
+    let item = match svc.resolve_item(tok, sc) { .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)) }
+    let s = item.settings.clone()
+    let udcp = cw6_lookup_settings_dcp_bytes(s, sessions, companions, data_dir)
+    let (rj, did_m) = cc_run_item_photo_analysis(item, phase, p, hcfg, mut s, udcp)?
+    let dg = item.digest.clone()
+    let auto_rep = catalog.AutoSidecarReport {}
+    if did_m {
+        dg = match svc.save_item_develop(item.photo_id, s, phase, sc, true) {
+            .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)),
+        }
+        auto_rep = provide { worker_catalog_host.NativeCatalogHost(hh) } { svc.flush_auto_sidecars(sc) }
+        cc_maybe_refresh_thumb(mut svc, item, dg, hh, pol)
+    }
+    .Ok(catalog.svc_append_auto_sidecar_json(cc_enrich_item_result(cc_trim_analysis_json(phase, rj, sc.allow_pixels), item.photo_id, dg), auto_rep))
+}
+
+priv fn cc_run_item_xmp_or_preset(
+    mut svc: catalog.CatalogService,
+    pj: agent.PendingJob,
+    phase: str,
+    p: std.json.DocNode,
+    sid: str,
+    sc: catalog.ServiceScope,
+    pol: catalog.ServicePolicy,
+    hcfg: worker_catalog_host.HostConfig,
+    hh: u64,
+    mut sessions: agent.SessionStore,
+    companions: CliBleedCompanions,
+    uploads: CliUploadScratch,
+) -> Result<str, (str, str)> needs { std.os.Libc, std.sys.Fs, std.sys.Random, WinApi } {
+    let .Some(tok) = cc_target_item_tok(p) else { return .Err(("bad_args", "$phase requires target.item_id")) }
+    let item = match svc.resolve_item(tok, sc) { .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)) }
+    if phase == "develop_xmp_read" {
+        let xt = jdoc_str(p, "xmp_text") ?? ""
+        let empty_d = doc.Doc.new("x", "x", 1u64)
+        let empty_a: Vec<codec.BleedAssetBlob> = []
+        let (nm, xbytes) = if !xt.is_empty() {
+            ("inline.xmp", std.bytes.of_str(xt))
+        } else {
+            cw6_read_source(p, pj.checked_paths.view_of(), empty_d, empty_a.view_of(), companions, uploads, CW6_MAX_XMP_BYTES)?
+        }
+        let rpol0 = agent.w6_parse_redact_policy_json(pj.params_json)
+        let rpol = agent.W6RedactPolicy {
+            allow_gps: rpol0.allow_gps && sc.redact.allow_gps,
+            allow_serial: rpol0.allow_serial && sc.redact.allow_serial,
+            allow_paths: rpol0.allow_paths && sc.redact.allow_paths,
+        }
+        let xfl = (if item.is_raw { worker_proto.W6_XMP_RD_IS_RAW } else { 0u32 })
+            | worker_proto.W6_XMP_RD_DECODE_TABLES
+            | worker_proto.W6_XMP_RD_INCLUDE_SETTINGS | worker_proto.W6_XMP_RD_INCLUDE_DELTA
+            | cw6_redact_flags(rpol)
+        let xj = cw6_run_xmp_read_op(xbytes.view_of(), nm, xfl, hcfg.mem_budget_mb)?
+        let .Ok(jd) = (try std.json.Doc.parse_with(xj, std.json.ParseOptions { max_depth: 32u64 })) else {
+            return .Err(("internal", "bad XMP JSON"))
+        }
+        let jr = jd.root()
+        let has_flag = cw6_jbool(jr, "has_settings", false)
+        let has_delta = if jr.get("delta") is .Some(dv) && !dv.is_null() {
+            match doc.decode_dev_delta(cw6_raw_node_str(dv)) {
+                .Ok(dl) => !dl.is_empty(),
+                .Err(_) => false,
+            }
+        } else { false }
+        let excl_gen = jdoc_u64(jr, "excluded_generative_count") ?? 0u64
+        let unrend_tbl = jdoc_u64(jr, "unrendered_table_count") ?? 0u64
+        let issues_raw = if jr.get("issues") is .Some(iv) && iv.is_array() { cw6_raw_node_str(iv) } else { "[]" }
+        let .Some(sv) = jr.get("settings") else { return .Err(("internal", "missing settings in XMP")) }
+        let .Ok(ns) = doc.decode_develop_settings(cw6_raw_node_str(sv)) else {
+            return .Err(("bad_args", "failed to decode XMP develop settings"))
+        }
+        let has_lists = !ns.masks.is_empty() || !ns.retouch_spots.is_empty() || !ns.red_eye.is_empty()
+        if !has_flag && !has_delta && !has_lists {
+            return .Ok("{\"item_id\":${item.photo_id},\"digest\":${doc.json_escape(item.digest)},\"has_settings\":false,\"applied\":false,\"exposure\":${item.settings.exposure},\"excluded_generative_count\":$excl_gen,\"unrendered_table_count\":$unrend_tbl,\"issues\":$issues_raw}")
+        }
+        ns.raw_asset = item.settings.raw_asset.clone()
+        if ns.dcp_asset.is_empty() { ns.dcp_asset = item.settings.dcp_asset.clone() }
+        if ns.lcp_asset.is_empty() { ns.lcp_asset = item.settings.lcp_asset.clone() }
+        if ns.depth_asset.is_empty() { ns.depth_asset = item.settings.depth_asset.clone() }
+        ns.rev = item.settings.rev
+        let dg = match svc.save_item_develop(item.photo_id, ns.clone(), "develop.xmp.read", sc, true) {
+            .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)),
+        }
+        let auto_rep = provide { worker_catalog_host.NativeCatalogHost(hh) } { svc.flush_auto_sidecars(sc) }
+        cc_maybe_refresh_thumb(mut svc, item, dg, hh, pol)
+        let base_j = "{\"item_id\":${item.photo_id},\"digest\":${doc.json_escape(dg)},\"has_settings\":${if has_flag { "true" } else { "false" }},\"applied\":true,\"exposure\":${ns.exposure},\"excluded_generative_count\":$excl_gen,\"unrendered_table_count\":$unrend_tbl,\"issues\":$issues_raw}"
+        return .Ok(catalog.svc_append_auto_sidecar_json(base_j, auto_rep))
+    }
+    let .Ok(jp) = agent.w6_parse_develop_job_json(pj.params_json) else {
+        return .Err(("bad_args", "invalid $phase params"))
+    }
+    let is_preset = phase == "develop_preset_export" || phase == "develop_preset_save"
+    let is_save = phase == "develop_xmp_save" || phase == "develop_preset_save"
+    let (br, data) = if is_preset {
+        let base = if item.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() }
+        let dl = doc.DevDelta.diff(base, item.settings, false)
+        let wpol = worker_proto.W6MetaPolicyWire {
+            preset: .AllExceptLocation,
+            flags: worker_proto.W6_MPOL_STRIP_GPS | worker_proto.W6_MPOL_STRIP_IPTC_LOC | worker_proto.W6_MPOL_STRIP_XMP_HIST
+                | (if !(jp.redact.allow_paths && sc.redact.allow_paths) { worker_proto.W6_MPOL_STRIP_PATHS } else { 0u32 }),
+        }
+        cw6_run_xmp_write_op(worker_proto.RawXmpWriteReq {
+            flags: worker_proto.W6_XMP_WR_HAS_DEVELOP | worker_proto.W6_XMP_WR_IS_PRESET,
+            policy: wpol,
+            preset_name: if !jp.name.is_empty() { jp.name } else { item.filename.clone() },
+            preset_group: jp.group,
+            preset_uuid: jp.preset_id,
+            delta_json: doc.encode_dev_delta(dl),
+        }, hcfg.mem_budget_mb)?
+    } else {
+        let allow_gps = jp.redact.allow_gps && sc.redact.allow_gps
+        let allow_ser = jp.redact.allow_serial && sc.redact.allow_serial
+        let allow_paths = jp.redact.allow_paths && sc.redact.allow_paths
+        let mfl = (if jp.strip_xmp_history || !allow_paths { worker_proto.W6_MPOL_STRIP_XMP_HIST } else { 0u32 })
+            | (if !allow_paths { worker_proto.W6_MPOL_STRIP_PATHS } else { 0u32 })
+            | (if !allow_gps { worker_proto.W6_MPOL_STRIP_GPS | worker_proto.W6_MPOL_STRIP_IPTC_LOC } else { 0u32 })
+            | (if !allow_ser { worker_proto.W6_MPOL_STRIP_SERIALS } else { 0u32 })
+            | (if !sc.allow_pixels { worker_proto.W6_MPOL_STRIP_THUMB } else { 0u32 })
+        cw6_run_xmp_write_op(worker_proto.RawXmpWriteReq {
+            flags: worker_proto.W6_XMP_WR_HAS_DEVELOP | worker_proto.W6_XMP_WR_INCLUDE_CROP,
+            policy: worker_proto.W6MetaPolicyWire { preset: if allow_gps { .All } else { .AllExceptLocation }, flags: mfl },
+            settings_json: doc.encode_develop_settings(item.settings),
+        }, hcfg.mem_budget_mb)?
+    }
+    if is_save {
+        let (wp, sk) = cw6_write_out_checked(pj, data.view_of(), jp.conflict, mut sessions, sid)?
+        .Ok("{\"item_id\":${item.photo_id},\"path\":${doc.json_escape(wp)},\"bytes\":${data.len()},\"sha256\":${doc.json_escape(br.sha256_hex)},\"skipped\":${if sk { "true" } else { "false" }}}")
+    } else {
+        let txt = match try std.bytes.to_str(data.view_of()) { .Ok(s) => s, .Err(_) => "" }
+        .Ok("{\"item_id\":${item.photo_id},\"mime\":\"application/rdf+xml\",\"bytes\":${data.len()},\"sha256\":${doc.json_escape(br.sha256_hex)},\"xmp_text\":${doc.json_escape(txt)}}")
+    }
+}
+
+priv fn cc_run_item_raw(
+    mut svc: catalog.CatalogService,
+    pj: agent.PendingJob,
+    phase: str,
+    p: std.json.DocNode,
+    sc: catalog.ServiceScope,
+    hcfg: worker_catalog_host.HostConfig,
+    data_dir: str,
+) -> Result<str, (str, str)> needs { std.sys.Env, std.os.Libc, std.sys.Fs } {
+    if phase == "raw_preview" && !sc.allow_pixels {
+        return .Err(("forbidden_scope", "raw.preview on a catalog item requires allow_pixels"))
+    }
+    let .Some(tok) = cc_target_item_tok(p) else { return .Err(("bad_args", "$phase requires target.item_id")) }
+    let item = match svc.resolve_item(tok, sc) { .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)) }
+    let .Ok(jp) = agent.w6_parse_raw_job_json(pj.params_json) else { return .Err(("bad_args", "invalid $phase params")) }
+    let rbytes = match worker_catalog_host.read_source_all(hcfg, item.source, hcfg.max_decode_bytes) {
+        .Ok(b) => b, .Err(e) => return .Err(cc_map_cat_err(e)),
+    }
+    let ext = path_ext_lower(item.filename)
+    if phase == "raw_info" {
+        let fl = worker_proto.RAW6_OPEN_META_ONLY | (if jp.header_only { 0u32 } else { worker_proto.RAW6_OPEN_EXTRACT_MN_LENS })
+        let cdb = cw6_load_local_camdb(data_dir)?
+        let (ro, _, _) = cw6_open_raw_bytes(rbytes.view_of(), ext, .None, fl, hcfg.mem_budget_mb, cdb)?
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"item_id\":${item.photo_id},\"format\":"); doc.push_json_str(mut out, ro.format_ext)
+        out.push_str(",\"width\":${ro.full_w},\"height\":${ro.full_h},\"bits\":${ro.bits},\"planes\":${ro.planes},\"orientation\":${ro.orientation},\"compression\":${ro.compression}")
+        out.push_str(",\"decode_supported\":"); out.push_str(if (ro.flags & worker_proto.RAW6_RES_DECODE_SUPPORTED) != 0u32 { "true" } else { "false" })
+        out.push_str(",\"preview_only\":"); out.push_str(if (ro.flags & worker_proto.RAW6_RES_PREVIEW_ONLY) != 0u32 { "true" } else { "false" })
+        out.push_str(",\"preview_reason\":"); doc.push_json_str(mut out, ro.preview_reason_code)
+        out.push_str(",\"preview_note\":"); doc.push_json_str(mut out, ro.preview_note)
+        out.push_str(",\"make\":"); doc.push_json_str(mut out, ro.make)
+        out.push_str(",\"model\":"); doc.push_json_str(mut out, ro.model)
+        out.push_str(",\"lens_model\":"); doc.push_json_str(mut out, ro.lens_model)
+        out.push_str(",\"software\":"); doc.push_json_str(mut out, ro.software)
+        out.push_str(",\"color_tier\":"); doc.push_json_str(mut out, ro.color_tier)
+        out.push_str(",\"badge\":"); doc.push_json_str(mut out, ro.badge)
+        out.push_str(",\"cfa\":{\"kind\":${ro.cfa.kind},\"w\":${ro.cfa.w},\"h\":${ro.cfa.h}}")
+        if ro.wb is .Some(wb) {
+            out.push_str(",\"wb\":{\"cct\":"); doc.push_json_f64(mut out, wb.cct)
+            out.push_str(",\"tint\":"); doc.push_json_f64(mut out, wb.tint)
+            out.push_str(",\"gains\":["); doc.push_json_f64(mut out, wb.wb_gains[0u64]); out.push_byte(','); doc.push_json_f64(mut out, wb.wb_gains[1u64]); out.push_byte(','); doc.push_json_f64(mut out, wb.wb_gains[2u64]); out.push_str("]}")
+        }
+        if ro.best_preview is .Some(bp) {
+            out.push_str(",\"best_preview\":{\"width\":${bp.width},\"height\":${bp.height},\"bytes\":${bp.len}}")
+        } else {
+            out.push_str(",\"best_preview\":null")
+        }
+        out.push_str(",\"has_makernote_lens\":"); out.push_str(if ro.lens_corr is .Some(_) { "true" } else { "false" })
+        out.push_str(",\"issues\":"); cw6_push_issues_json(mut out, ro.issues.view_of())
+        out.push_byte('}')
+        return .Ok(std.bytes.Bytes.into_str_lossy(move out))
+    }
+    let q = (if jp.quality == 0u32 { 85u32 } else if jp.quality > 100u32 { 100u32 } else { jp.quality }).to_u8()
+    if jp.preview_kind == "embedded" {
+        let bs = worker_proto.MemByteStore.new()
+        if bs.put_ro(1u32, rbytes.view_of()) is .Err(_) { let _ = bs.close(); return .Err(("io_error", "stage failed")) }
+        let eff_red = agent.W6RedactPolicy {
+            allow_gps: jp.redact.allow_gps && sc.redact.allow_gps,
+            allow_serial: jp.redact.allow_serial && sc.redact.allow_serial,
+            allow_paths: jp.redact.allow_paths && sc.redact.allow_paths,
+        }
+        let pfl = cw6_redact_flags(eff_red) | worker_proto.W6_PREV_TRANSFORM
+            | (if jp.format == "png" { worker_proto.W6_PREV_FMT_PNG } else { 0u32 })
+        let .Ok(rq) = worker_proto.encode_raw_preview_req(worker_proto.RawPreviewReq {
+            in_file_id: 1u32, max_edge: jp.max_edge, flags: pfl, ext_hint: ext,
+            quality: q, max_bytes: worker_proto.W6_PREV_INLINE_MAX_BYTES,
+        }) else {
+            let _ = bs.close(); return .Err(("bad_args", "encode failed"))
+        }
+        let r = cw6_exec_raw_op_mem(worker_proto.OP_RAW_EXTRACT_PREVIEW, rq.view_of(), bs, hcfg.mem_budget_mb)
+        let _ = bs.close()
+        let (dp, hbufs) = r?
+        let .Ok(br) = worker_proto.decode_w6_bytes_res(dp.view_of()) else { return .Err(("internal", "bad preview res")) }
+        let data = cw6_extract_bytes_res(br, hbufs.view_of(), worker_proto.W6_HBUF_PREVIEW_BYTES)
+        return .Ok(cw6_format_embedded_preview_json(.Some(item.photo_id), br, data.view_of()))
+    }
+    let ds = item.settings.clone()
+    if jp.preview_kind == "draft" { ds.demosaic = .Half }
+    let fmt: catalog.ExportFormat = if jp.format == "png" { .Png8 } else { .Jpeg }
+    let cdb = cw6_load_local_camdb(data_dir)?
+    let mattes = worker_catalog_host.load_mask_assets(hcfg, hcfg.masks_dir, item.mask_assets.view_of())
+    let (udcp, ulens) = match worker_catalog_host.load_render_profiles_guarded(hcfg, ds, item.is_raw, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(cc_map_cat_err(e)),
+    }
+    let rr = match worker_catalog_host.render_export_bytes(rbytes.view_of(), catalog.HostRenderRequest {
+        photo_id: item.photo_id, source: item.source, filename: item.filename,
+        is_raw: item.is_raw, orientation: item.orientation, has_edits: item.has_edits,
+        settings: ds,
+        spec: catalog.ExportSpec {
+            format: fmt, quality: q, color_space: .Srgb,
+            resize: catalog.ExportResize { mode: .LongEdge, width: jp.max_edge, dont_enlarge: true },
+            meta_preset: .None, embed_profile: false,
+        },
+        bit_depth: 8u8, keep_icc: false, strip_gps: true, strip_serials: true,
+        strip_xmp_history: true, target_leaf: "preview", purpose: "thumb",
+    }, mattes.view_of(), hcfg.mem_budget_mb, hcfg.max_render_pixels, udcp, cdb, ulens) {
+        .Ok(v) => v, .Err(e) => return .Err(cc_map_cat_err(e)),
+    }
+    let max_b = worker_proto.W6_PREV_INLINE_MAX_BYTES.to_u64()
+    if rr.bytes.len() > max_b {
+        let .Ok(im) = raster.decode_image_bytes(rr.bytes.view_of()) else {
+            return .Err(("internal", "cannot re-decode rendered preview to fit inline limit"))
+        }
+        let pfmt: raw.PreviewOutFormat = if jp.format == "png" { .Png } else { .Jpeg }
+        let ep = match raw.encode_preview_rgba8_fit(im.rgba.view_of(), im.w, im.h, pfmt, q, max_b) {
+            .Ok(v) => v,
+            .Err(e) => return .Err((if e.kind is .LimitExceeded { "payload_too_large" } else { "internal" }, e.message)),
+        }
+        return .Ok(cw6_format_preview_json(.Some(item.photo_id), jp.preview_kind, ep.mime, ep.width, ep.height, ep.bytes.view_of(), ep.quality, ep.quality_reduced, ep.downscaled_to_fit, ep.fit_note()))
+    }
+    let mime = if jp.format == "png" { "image/png" } else { "image/jpeg" }
+    let eff_q: u8 = if jp.format == "png" { 0u8 } else { q }
+    .Ok(cw6_format_preview_json(.Some(item.photo_id), jp.preview_kind, mime, rr.width, rr.height, rr.bytes.view_of(), eff_q, false, false, ""))
+}
+
+priv fn cc_run_item_meta(
+    mut svc: catalog.CatalogService,
+    pj: agent.PendingJob,
+    phase: str,
+    p: std.json.DocNode,
+    sid: str,
+    sc: catalog.ServiceScope,
+    pol: catalog.ServicePolicy,
+    hcfg: worker_catalog_host.HostConfig,
+    hh: u64,
+    mut sessions: agent.SessionStore,
+    companions: CliBleedCompanions,
+    uploads: CliUploadScratch,
+) -> Result<str, (str, str)> needs { std.os.Libc, std.sys.Fs, std.sys.Random, WinApi } {
+    if phase == "meta_get" {
+        let res = provide { worker_catalog_host.NativeCatalogHost(hh) } {
+            svc.exec("catalog.meta_get", pj.params_json, pol)
+        }
+        return match res { .Ok(o) => .Ok(o.json), .Err(e) => .Err(cc_map_svc_err(e)) }
+    }
+    let .Some(tok) = cc_target_item_tok(p) else { return .Err(("bad_args", "$phase requires target.item_id")) }
+    let item = match svc.resolve_item(tok, sc) { .Ok(v) => v, .Err(e) => return .Err(cc_map_svc_err(e)) }
+    let .Ok(mj) = agent.w6_parse_meta_job_json(pj.params_json) else { return .Err(("bad_args", "invalid $phase params")) }
+    if phase == "meta_sidecar_read" {
+        // Strictly read-only inspection: never dispatch `catalog.sidecar {op:"read"}`
+        // (which mutates the Library).
+        let (nm, xbytes) = if !mj.xmp_text.is_empty() {
+            ("inline.xmp", std.bytes.of_str(mj.xmp_text))
+        } else if cw6_has_explicit_source(p) {
+            let empty_d = doc.Doc.new("x", "x", 1u64)
+            let empty_a: Vec<codec.BleedAssetBlob> = []
+            cw6_read_source(p, pj.checked_paths.view_of(), empty_d, empty_a.view_of(), companions, uploads, CW6_MAX_XMP_BYTES)?
+        } else {
+            cc_read_item_sibling_sidecar(hcfg, item)?
+        }
+        let eff_red = agent.W6RedactPolicy {
+            allow_gps: mj.redact.allow_gps && sc.redact.allow_gps,
+            allow_serial: mj.redact.allow_serial && sc.redact.allow_serial,
+            allow_paths: mj.redact.allow_paths && sc.redact.allow_paths,
+        }
+        let xfl = (if item.is_raw { worker_proto.W6_XMP_RD_IS_RAW } else { 0u32 })
+            | worker_proto.W6_XMP_RD_DECODE_TABLES
+            | cw6_redact_flags(eff_red)
+        return cw6_run_xmp_read_op(xbytes.view_of(), nm, xfl, hcfg.mem_budget_mb)
+    }
+    if phase == "meta_strip" {
+        if !sc.allow_pixels { return .Err(("forbidden_scope", "meta.strip on a catalog item requires allow_pixels")) }
+        if !mj.out_path.is_empty() && !item.source.path.is_empty() {
+            if worker_catalog_host.norm_abs_path(mj.out_path, "out_path") is .Ok(on)
+                && worker_catalog_host.norm_abs_path(item.source.path, "source") is .Ok(sn) && on == sn {
+                return .Err(("refused", "meta.strip is export-only and cannot overwrite the original catalog file"))
+            }
+        }
+        let mbytes = match worker_catalog_host.read_source_all(hcfg, item.source, hcfg.max_decode_bytes) {
+            .Ok(b) => b, .Err(e) => return .Err(cc_map_cat_err(e)),
+        }
+        let bs = worker_proto.MemByteStore.new()
+        if bs.put_ro(1u32, mbytes.view_of()) is .Err(_) { let _ = bs.close(); return .Err(("io_error", "stage failed")) }
+        let epol = mj.policy.clone()
+        if !sc.redact.allow_gps || !mj.redact.allow_gps {
+            epol.strip_gps = true; epol.strip_iptc_location = true; epol.strip_makernote = true; epol.strip_thumbnail = true; epol.keep_c2pa = false
+        }
+        if !sc.redact.allow_serial || !mj.redact.allow_serial {
+            epol.strip_serials = true; epol.strip_makernote = true; epol.keep_c2pa = false
+        }
+        if !sc.redact.allow_paths || !mj.redact.allow_paths {
+            epol.strip_xmp_history = true; epol.strip_paths = true; epol.strip_makernote = true; epol.keep_c2pa = false
+        }
+        let .Ok(rq) = worker_proto.encode_raw_meta_strip_req(worker_proto.RawMetaStripReq {
+            in_file_id: 1u32, policy: cw6_mpol_to_wire(epol), name: item.filename,
+        }) else { let _ = bs.close(); return .Err(("bad_args", "encode failed")) }
+        let r = cw6_exec_raw_op_mem(worker_proto.OP_RAW_META_STRIP, rq.view_of(), bs, hcfg.mem_budget_mb)
+        let _ = bs.close()
+        let (dp, hbufs) = r?
+        let .Ok(br) = worker_proto.decode_w6_bytes_res(dp.view_of()) else { return .Err(("internal", "bad strip res")) }
+        let data = cw6_extract_bytes_res(br, hbufs.view_of(), worker_proto.W6_HBUF_META_BYTES)
+        if !mj.out_path.is_empty() {
+            let (wp, sk) = cw6_write_out_checked(pj, data.view_of(), mj.conflict, mut sessions, sid)?
+            return .Ok("{\"item_id\":${item.photo_id},\"path\":${doc.json_escape(wp)},\"mime\":${doc.json_escape(br.mime)},\"bytes\":${data.len()},\"sha256\":${doc.json_escape(br.sha256_hex)},\"skipped\":${if sk { "true" } else { "false" }},\"summary\":${br.json_meta}}")
+        }
+        let b64 = std.enc.base64_str(data.view_of(), .Standard)
+        return .Ok("{\"item_id\":${item.photo_id},\"mime\":${doc.json_escape(br.mime)},\"bytes\":${data.len()},\"sha256\":${doc.json_escape(br.sha256_hex)},\"summary\":${br.json_meta},\"data_base64\":${doc.json_escape(b64)}}")
+    }
+    // meta_sidecar_export | meta_sidecar_save
+    let is_save = phase == "meta_sidecar_save"
+    let set_json = if mj.include_develop { doc.encode_develop_settings(item.settings) } else { "" }
+    let sc_json = if !item.sidecar_json.is_empty() { item.sidecar_json } else if !item.meta_json.is_empty() { item.meta_json } else { "{}" }
+    let eff_mpol = mj.policy
+    if !sc.redact.allow_gps || !mj.redact.allow_gps { eff_mpol.strip_gps = true; eff_mpol.strip_iptc_location = true; eff_mpol.strip_makernote = true; eff_mpol.strip_thumbnail = true; eff_mpol.keep_c2pa = false }
+    if !sc.redact.allow_serial || !mj.redact.allow_serial { eff_mpol.strip_serials = true; eff_mpol.strip_makernote = true; eff_mpol.keep_c2pa = false }
+    if !sc.redact.allow_paths || !mj.redact.allow_paths { eff_mpol.strip_xmp_history = true; eff_mpol.strip_paths = true; eff_mpol.strip_makernote = true; eff_mpol.keep_c2pa = false }
+    if !sc.allow_pixels { eff_mpol.strip_thumbnail = true }
+    let fl = worker_proto.W6_XMP_WR_HAS_SIDECAR
+        | (if !set_json.is_empty() { worker_proto.W6_XMP_WR_HAS_DEVELOP | worker_proto.W6_XMP_WR_INCLUDE_CROP } else { 0u32 })
+    let (br, data) = cw6_run_xmp_write_op(worker_proto.RawXmpWriteReq {
+        flags: fl, policy: cw6_mpol_to_wire(eff_mpol), settings_json: set_json, sidecar_json: sc_json,
+    }, hcfg.mem_budget_mb)?
+    if is_save {
+        let (wp, sk) = cw6_write_out_checked(pj, data.view_of(), mj.conflict, mut sessions, sid)?
+        .Ok("{\"item_id\":${item.photo_id},\"path\":${doc.json_escape(wp)},\"bytes\":${data.len()},\"sha256\":${doc.json_escape(br.sha256_hex)},\"skipped\":${if sk { "true" } else { "false" }}}")
+    } else {
+        let txt = match try std.bytes.to_str(data.view_of()) { .Ok(s) => s, .Err(_) => "" }
+        .Ok("{\"item_id\":${item.photo_id},\"mime\":\"application/rdf+xml\",\"bytes\":${data.len()},\"sha256\":${doc.json_escape(br.sha256_hex)},\"xmp_text\":${doc.json_escape(txt)}}")
+    }
+}
+
+/// Runs `bleed --catalog <db> exec <cmd> [params_json]` through canonical
+/// `agent.dispatch_rpc` + `cli_drain_pending_jobs` + `cli_upgrade_exec_job_reply`.
+/// Internal service-only commands (`catalog.ui.*`, `catalog.thumb_*`, etc.) are
+/// routed directly to `cc_run_service_cmd`.
+@inline(never)
+priv fn cc_run_catalog_agent_exec(
+    a: CliCatalogArgs,
+    gate: CcGate,
+    now_u: u64,
+) -> CliCatalogOutput
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, WinApi }
+{
+    let cmd = a.exec_cmd.trim()
+    if cmd.is_empty() {
+        return cc_fail(2i32, "invalid_args", "exec requires <cmd>", true)
+    }
+    if a.catalog_path.is_empty() {
+        return cc_fail(2i32, "invalid_args", "--catalog <path> is required", true)
+    }
+    if cc_is_service_only_cmd(cmd) {
+        if (cmd == "catalog.mask_put" || cmd == "catalog.mask_get") && (gate.grant is .Some(_) || gate.require_grant || !gate.local_ok) {
+            return cc_fail(2i32, "local_only", "$cmd is only allowed from an unrestricted local host session", true)
+        }
+        if a.dry_run {
+            return cc_fail(2i32, "invalid_args", "--dry-run is not supported for '$cmd'", true)
+        }
+        return cc_run_service_cmd(a, gate, cmd, a.exec_json)
+    }
+    let req_json = match build_cli_rpc_request(cmd, a.exec_json, a.dry_run) {
+        .Ok(s) => move s,
+        .Err(m) => return cc_fail(2i32, "bad_args", m, true),
+    }
+    let db_norm = match cc_norm_abs(a.catalog_path, "--catalog") {
+        .Ok(p) => p,
+        .Err(m) => return cc_fail(2i32, "path_refused", m, true),
+    }
+    let d = doc.Doc.new("cat_cli", "Library", 1u64)
+    let page_id = if !d.pages.is_empty() { d.pages[0u64] } else { geom.NodeId.none() }
+    let store = cli_new_photo_store(0u64)
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let fcat = fonts.FontCatalog.new()
+    let sessions = agent.SessionStore.new()
+    defer {
+        sessions.w4.release(mut store.arena)
+        store.release_all()
+    }
+    cli_seed_sessions(mut sessions)
+    cli_load_prefs(mut sessions)
+    sessions.set_doc_scope(1u64, d.id)
+
+    let has_grant_gate = gate.grant is .Some(_) || gate.require_grant
+    let cli_sid = cli_register_local_session(
+        mut sessions, "cat", "CLI", 0x6361_7401u64, now_u,
+        gate.read_roots.view_of(), gate.write_roots.view_of(),
+    )
+    let trust: agent.HostTrust = if has_grant_gate { .DesktopLoopback } else { .LocalCli }
+    if has_grant_gate {
+        if sessions.find_by_sid(cli_sid) is .Some(si) {
+            sessions.sessions[si].trust = .DesktopLoopback
+        }
+        if gate.grant is .Some(g) {
+            let _ = sessions.set_catalog_grant(cli_sid, .Some(g.clone()))
+        }
+    }
+    let _ = sessions.w6.set_grant_ext(cli_sid, .Some(agent.W6GrantExt {
+        sid: cli_sid.clone(),
+        allow_serial: gate.redaction.allow_serial,
+        allow_paths: gate.redaction.allow_paths,
+        folder_ids: gate.grant_folders.clone(),
+    }))
+    let ctx = agent.AgentCtx {
+        page_id,
+        scope: .Edit,
+        is_headless: true,
+        now_ms: now_u,
+        agent_peer: 0x6361_7401u64,
+        agent_name: "CLI",
+        agent_sid: cli_sid,
+        trust,
+        allow_read_roots: gate.read_roots.clone(),
+        allow_write_roots: gate.write_roots.clone(),
+        restrict_cli_roots: gate.enforce,
+    }
+    cli_apply_io_caps(mut ctx)
+
+    // Peek existing catalog UUID so `active_catalog_id` is populated for grants/dispatch
+    // (only when `--catalog` satisfies the enforced roots and is not a symlink).
+    if cc_check_file_path(gate, db_norm, false, true, "--catalog") is .Ok(peek_p) {
+        if catalog.open_catalog_readonly_snapshot(peek_p, gate.sip, true) is .Ok(c0) {
+            ctx.active_catalog_id = c0.uuid()
+            catalog.Catalog.close(move c0)
+        }
+    }
+
+    let companions = CliBleedCompanions {
+        catalog_db_path: db_norm,
+        catalog_scratch_dir: a.scratch_dir.clone(),
+        catalog_thumbs_dir: a.thumbs_dir.clone(),
+        catalog_proxies_dir: a.proxies_dir.clone(),
+        catalog_masks_dir: a.masks_dir.clone(),
+        catalog_presets_dir: a.presets_dir.clone(),
+        catalog_temp_dir: a.temp_dir.clone(),
+        catalog_explicit_db: !gate.enforce,
+        catalog_redact_cap: .Some(gate.redaction),
+        catalog_grant_cap: gate.grant.clone(),
+        catalog_grant_folders: gate.grant_folders.clone(),
+        catalog_require_grant: gate.require_grant,
+    }
+    let reply = agent.dispatch_rpc(req_json, mut ctx, mut d, mut store, mut hist, mut snaps, mut fcat, mut sessions)
+    let assets: Vec<codec.BleedAssetBlob> = []
+    let fonts_v: Vec<codec.VirtualFile> = []
+    let luts: Vec<codec.VirtualFile> = []
+    let history: Vec<codec.VirtualFile> = []
+    let thumb_png: Vec<u8> = []
+    let rules_json = ""
+    let uploads = CliUploadScratch {}
+    if !a.dry_run && (!ctx.pending_jobs.is_empty() || !ctx.pending_uploads.is_empty() || !ctx.pending_prefs.is_empty() || !sessions.pending_job_cancels.is_empty()) {
+        let dr = cli_drain_pending_jobs(
+            mut ctx, mut d, mut store, mut hist, snaps, fcat, mut sessions,
+            mut assets, mut fonts_v, mut luts, mut history,
+            mut thumb_png, mut rules_json, mut companions, mut uploads, 0u64,
+        )
+        if cmd != "batch.run" {
+            reply = cc_upgrade_catalog_exec_reply(reply, dr, sessions)
+        }
+    }
+    let ok = rpc_reply_is_ok(reply)
+    CliCatalogOutput { exit_code: if ok { 0i32 } else { 1i32 }, stdout: "${reply}\n", stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Inline test: all 28 `catalog.*` normalized payloads + `develop.*` + scope
+// ---------------------------------------------------------------------------
+
+test "server.cli_catalog_rpc: all 28 catalog.* normalized JSON payloads, develop.* forwarding, sidecar policy, dedup cap, scope" {
+    provide { WinApi, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live } {
+        let .Ok(base) = (try std.os.temp_dir("/tmp", "bleed_cat_rpc_28")) else { assert false; return }
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let photos = std.path.join(base, "photos")
+        let extra_dir = std.path.join(base, "extra")
+        let out_dir = std.path.join(base, "out")
+        assert (try std.sys.Fs.make_dir_all(photos)) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all(extra_dir)) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all(out_dir)) is .Ok(_)
+
+        // Write two small valid PNGs.
+        let px1 = Vec.zeroed_u8(8u64 * 8u64 * 4u64)
+        let px2 = Vec.zeroed_u8(8u64 * 8u64 * 4u64)
+        for i in 0u64..64u64 {
+            px1[i * 4u64] = 70u8; px1[i * 4u64 + 1u64] = 90u8; px1[i * 4u64 + 2u64] = 110u8; px1[i * 4u64 + 3u64] = 255u8
+            px2[i * 4u64] = 140u8; px2[i * 4u64 + 1u64] = 100u8; px2[i * 4u64 + 2u64] = 60u8; px2[i * 4u64 + 3u64] = 255u8
+        }
+        let .Ok(png1) = raster.encode_png(raster.RasterOut { w: 8u32, h: 8u32, rgba: move px1 }) else { assert false; return }
+        let .Ok(png2) = raster.encode_png(raster.RasterOut { w: 8u32, h: 8u32, rgba: move px2 }) else { assert false; return }
+        let p1 = std.path.join(photos, "a.png")
+        let p2 = std.path.join(extra_dir, "b.png")
+        assert (try std.sys.Fs.write(p1, png1)) is .Ok(_)
+        assert (try std.sys.Fs.write(p2, png2)) is .Ok(_)
+        let db = std.path.join(base, "lib.db")
+        let bpath = std.path.join(out_dir, "lib.bleedcat")
+        let imp_db = std.path.join(out_dir, "reimp.db")
+        let fake_lr = std.path.join(base, "missing.lrcat")
+
+        let d = doc.Doc.new("t", "T", 1u64)
+        let store = photo.PhotoStore.new()
+        defer store.release_all()
+        let hist = crdt.History.new()
+        let snaps = crdt.SnapshotStore.new()
+        let fcat = fonts.FontCatalog.new()
+        let sessions = agent.SessionStore.new()
+        sessions.seed_jobs(11u64, 22u64)
+        let now = wall_now_ms()
+        let empty_r: Vec<str> = []
+        let sid = cli_register_local_session(mut sessions, "t", "T", 7u64, now, empty_r.view_of(), empty_r.view_of())
+        let ctx = agent.AgentCtx { page_id: d.pages[0u64], scope: .Edit, is_headless: true, now_ms: now, agent_peer: 7u64, agent_sid: sid, trust: .LocalCli }
+        cli_apply_io_caps(mut ctx)
+        let comp = CliBleedCompanions {}
+
+        // 1..28: Exercise every single catalog.* RPC + forwarded develop.*/meta.*
+        // via agent.dispatch_rpc -> cc_run_catalog_job (inline, no outer helper).
+        // Tuple: (cmd, params_json, expect_mode, expect_substr)
+        let cases: Vec<(str, str, str, str)> = [
+            ("catalog.open", "{\"path\":${doc.json_escape(db)},\"create\":true}", "ok", ""),
+            ("catalog.import_folder", "{\"dir\":${doc.json_escape(photos)}}", "ok", ""),
+            ("catalog.import_files", "{\"paths\":[${doc.json_escape(p2)}]}", "ok", ""),
+            ("catalog.import_lrcat", "{\"path\":${doc.json_escape(fake_lr)}}", "err_not_bad", ""),
+            ("catalog.info", "{\"include_albums\":true,\"include_keywords\":true}", "ok", ""),
+            ("catalog.get", "{\"item_id\":1,\"include_develop\":true,\"include_meta\":true}", "ok", ""),
+            ("catalog.query", "{\"limit\":10}", "ok", ""),
+            ("catalog.search", "{\"q\":\"a.png\"}", "ok", ""),
+            ("catalog.rate", "{\"item_ids\":[1],\"rating\":5}", "ok", ""),
+            ("catalog.flag", "{\"item_ids\":[1],\"flag\":\"keep\"}", "ok", ""),
+            ("catalog.label", "{\"item_ids\":[1],\"label\":\"green\"}", "ok", ""),
+            ("catalog.keyword", "{\"op\":\"add\",\"item_ids\":[1],\"keywords\":[\"alpine\"]}", "ok", ""),
+            ("catalog.album", "{\"op\":\"create\",\"name\":\"Picks\",\"item_ids\":[1]}", "ok", ""),
+            ("catalog.smart_album", "{\"op\":\"create\",\"name\":\"Five\",\"rules\":[{\"field\":\"rating\",\"op\":\"eq\",\"value\":5}]}", "ok", ""),
+            ("catalog.stack", "{\"op\":\"group\",\"item_ids\":[1,2]}", "ok", ""),
+            ("catalog.edit_copy", "{\"item_ids\":[1],\"copy_name\":\"Copy 1\"}", "ok", ""),
+            ("catalog.offline_preview", "{\"op\":\"build\",\"item_ids\":[1],\"max_edge\":256}", "ok", "\"built\":1"),
+            ("catalog.batch_develop", "{\"item_ids\":[1],\"auto_tone\":true}", "ok", "\"auto_tone\":true"),
+            ("catalog.batch_undo", "{}", "ok", ""),
+            ("catalog.batch_export", "{\"item_ids\":[1],\"out_dir\":${doc.json_escape(out_dir)},\"format\":\"jpeg\"}", "ok", ""),
+            ("catalog.relink", "{\"op\":\"preview\",\"item_id\":1,\"folder\":${doc.json_escape(photos)}}", "ok", ""),
+            ("catalog.dedup", "{\"mode\":\"both\",\"max_distance\":16}", "ok", ""),
+            ("catalog.dedup", "{\"mode\":\"both\",\"max_distance\":17}", "err_code", "bad_args"),
+            ("catalog.sidecar", "{\"op\":\"set_policy\",\"auto_write\":true}", "ok_aw_true", "\"auto_write\":true"),
+            ("catalog.sidecar", "{\"op\":\"status\"}", "ok", "\"auto_write\":true"),
+            ("catalog.sidecar", "{\"op\":\"set_policy\",\"auto_write\":false}", "ok", ""),
+            ("catalog.verify", "{}", "ok", ""),
+            ("catalog.export_bundle", "{\"include_previews\":true,\"include_offline_previews\":true}", "err_unsup_save", "catalog.export_bundle_save"),
+            ("catalog.export_bundle_save", "{\"out_path\":${doc.json_escape(bpath)},\"include_previews\":true}", "ok", ""),
+            ("catalog.import_bundle", "{\"path\":${doc.json_escape(bpath)},\"dest_path\":${doc.json_escape(imp_db)}}", "ok", ""),
+            ("catalog.remove", "{\"item_ids\":[3]}", "ok", ""),
+            ("develop.curve", "{\"target\":{\"item_id\":1},\"channel\":\"rgb\",\"points\":[[0,0],[0.5,0.7],[1,1]]}", "ok_no_node", "\"target\":{\"item_id\":1}"),
+            ("develop.mask.add", "{\"target\":{\"item_id\":1},\"name\":\"M1\",\"kind\":\"linear\",\"settings\":{\"exposure\":1.0}}", "ok", ""),
+            ("develop.mask.add", "{\"target\":{\"item_id\":1},\"name\":\"M2\",\"kind\":\"radial\",\"settings\":{\"exposure\":-0.5}}", "ok", ""),
+            ("develop.snapshot", "{\"target\":{\"item_id\":1},\"op\":\"create\",\"name\":\"S1\"}", "ok", ""),
+            ("develop.get", "{\"target\":{\"item_id\":1},\"section\":\"snapshots\"}", "ok", "\"S1\""),
+            ("develop.get", "{\"target\":{\"item_id\":1},\"section\":\"history\"}", "ok", "\"develop.curve\""),
+            ("develop.history", "{\"target\":{\"item_id\":1},\"op\":\"goto\",\"step_idx\":0}", "ok", ""),
+            ("develop.set", "{\"target\":{\"item_id\":1},\"basic\":{\"temp\":40}}", "ok", ""),
+            ("develop.get", "{\"target\":{\"item_id\":1},\"section\":\"param_specs\"}", "ok", "\"is_raw\":false"),
+            ("meta.set", "{\"target\":{\"item_id\":1},\"iptc\":{\"title\":\"Dawn\"}}", "ok", ""),
+            ("meta.get", "{\"target\":{\"item_id\":1}}", "ok", "Dawn"),
+        ]
+        for ci in 0u64..cases.len() {
+            let (tcmd, tparams, tmode, tsub) = cases[ci]
+            ctx.pending_jobs.clear()
+            let req = "{\"v\":1,\"id\":1,\"cmd\":${doc.json_escape(tcmd)},\"params\":$tparams}"
+            let rep = agent.dispatch_rpc(req, mut ctx, mut d, mut store, mut hist, mut snaps, mut fcat, mut sessions)
+            let .Ok(rjd) = (try std.json.Doc.parse_with(rep, std.json.ParseOptions { max_depth: 32u64 })) else { assert false; return }
+            let rok = if rjd.root().get("ok") is .Some(v) { v.as_bool() ?? false } else { false }
+            let r: Result<str, (str, str)> = if !rok {
+                let (ec, em) = if rjd.root().get("error") is .Some(ev) {
+                    (jdoc_str(ev, "code") ?? "err", jdoc_str(ev, "message") ?? rep)
+                } else { ("err", rep) }
+                .Err((ec, em))
+            } else if ctx.pending_jobs.is_empty() {
+                .Ok(if rjd.root().get("result") is .Some(rv) { rv.encode() } else { "{}" })
+            } else {
+                let pj = ctx.pending_jobs[0u64].clone()
+                ctx.pending_jobs.clear()
+                let .Ok(pjd) = (try std.json.Doc.parse_with(pj.params_json, std.json.ParseOptions { max_depth: 32u64 })) else { assert false; return }
+                let phase = jdoc_str(pjd.root(), "phase") ?? ""
+                let wid = pj.worker_id
+                let jid = pj.job_id.clone()
+                let upl = CliUploadScratch {}
+                let jr = cc_run_catalog_job(pj, phase, pjd.root(), ctx.agent_sid, base, mut ctx, mut sessions, mut comp, upl, 0u64)
+                match jr {
+                    .Ok(rj) => { let _ = agent.finish_job_read(mut sessions, jid, d, store, rj, wall_now_ms()) },
+                    .Err((ec, em)) => { let _ = sessions.jobs.mark_failed(wid, ec, em, wall_now_ms()) },
+                }
+                jr
+            }
+            if tmode == "ok" || tmode == "ok_aw_true" || tmode == "ok_no_node" {
+                let .Ok(rj) = r else { assert false; return }
+                if !tsub.is_empty() { assert rj.contains(tsub) }
+                if tmode == "ok_aw_true" { assert sessions.w6.sidecar_auto_write }
+                if tmode == "ok_no_node" { assert !rj.contains("\"node_id\"") }
+            } else if tmode == "err_not_bad" {
+                assert r is .Err((lc, _)) && lc != "bad_args" && lc != "unknown_command"
+            } else if tmode == "err_code" {
+                assert r is .Err((ec, _)) && ec == tsub
+            } else if tmode == "err_unsup_save" {
+                assert r is .Err((ec, em)) && ec == "unsupported" && em.contains(tsub)
+            }
+        }
+        let cat_uuid = ctx.active_catalog_id.clone()
+        assert !cat_uuid.is_empty()
+        assert (try std.sys.Fs.exists(imp_db)) is .Ok(true)
+
+        // Scoped grant (album 1 contains item 1 only): forwarded develop.set & meta.set on item 2 MUST be refused!
+        assert sessions.register_with_trust("sid_sc", "SC", .Edit, agent.hash_token_hex("tok_sc"), 99u64, now, now + 60_000u64, .DesktopLoopback)
+        assert sessions.set_catalog_grant("sid_sc", .Some(agent.CatalogGrant { catalog_id: cat_uuid.clone(), scope: .Edit, collections: [1i64], allow_gps: false, allow_pixels: false }))
+        let sctx = agent.AgentCtx { page_id: d.pages[0u64], scope: .Edit, is_headless: true, now_ms: now, agent_peer: 99u64, agent_sid: "sid_sc", trust: .DesktopLoopback }
+        let scomp = comp.clone()
+        scomp.catalog_explicit_db = true
+        let sc_cases: Vec<(str, str, bool)> = [
+            ("develop.set", "{\"target\":{\"item_id\":2},\"basic\":{\"exposure\":1.0}}", false),
+            ("meta.set", "{\"target\":{\"item_id\":2},\"iptc\":{\"title\":\"Nope\"}}", false),
+            ("develop.set", "{\"target\":{\"item_id\":1},\"basic\":{\"exposure\":0.25}}", true),
+            ("develop.point_color", "{\"target\":{\"item_id\":1},\"op\":\"add\",\"sample\":[0.5,0.5]}", false),
+            ("develop.point_color", "{\"target\":{\"item_id\":1},\"op\":\"add\",\"src\":{\"h\":1,\"s\":0.5,\"l\":0.5}}", true),
+            ("develop.auto", "{\"target\":{\"item_id\":1},\"kind\":\"tone\"}", false),
+            ("develop.auto", "{\"target\":{\"item_id\":1},\"kind\":\"wb\",\"wb_sample\":[0.5,0.5]}", false),
+        ]
+        for si in 0u64..sc_cases.len() {
+            let (tcmd, tparams, want_ok) = sc_cases[si]
+            sctx.pending_jobs.clear()
+            let req = "{\"v\":1,\"id\":1,\"cmd\":${doc.json_escape(tcmd)},\"params\":$tparams}"
+            let rep = agent.dispatch_rpc(req, mut sctx, mut d, mut store, mut hist, mut snaps, mut fcat, mut sessions)
+            let .Ok(rjd) = (try std.json.Doc.parse_with(rep, std.json.ParseOptions { max_depth: 32u64 })) else { assert false; return }
+            let rok = if rjd.root().get("ok") is .Some(v) { v.as_bool() ?? false } else { false }
+            let got_ok = if !rok {
+                false
+            } else if sctx.pending_jobs.is_empty() {
+                true
+            } else {
+                let pj = sctx.pending_jobs[0u64].clone()
+                sctx.pending_jobs.clear()
+                let .Ok(pjd) = (try std.json.Doc.parse_with(pj.params_json, std.json.ParseOptions { max_depth: 32u64 })) else { assert false; return }
+                let phase = jdoc_str(pjd.root(), "phase") ?? ""
+                let upl = CliUploadScratch {}
+                cc_run_catalog_job(pj, phase, pjd.root(), sctx.agent_sid, base, mut sctx, mut sessions, mut scomp, upl, 0u64) is .Ok(_)
+            }
+            assert got_ok == want_ok
+        }
+        // SEC6R2-5: cc_attach_catalog_lcp succeeds with a read-only --thumbs-dir without mutating it,
+        // and refuses an out-of-root --thumbs-dir.
+        {
+            let .Ok(ro_th) = (try std.os.temp_dir("/tmp", "bleed_cat_rpc_roth")) else { assert false; return }
+            defer { let _ = try std.sys.Fs.remove_tree(ro_th) }
+            let lcomp = comp.clone()
+            lcomp.catalog_thumbs_dir = ro_th.clone()
+            lcomp.catalog_explicit_db = false
+            let seed_hcfg = worker_catalog_host.HostConfig { now_ms: cc_now_i64(now) }
+            let .Ok((ssvc, _)) = cc_open_rpc_service(db, lcomp, seed_hcfg, true, cc_now_i64(now), .None, false, true, false) else { assert false; return }
+            assert !ssvc.config().stores_read_only
+            let sc_ui = catalog.ServiceScope { allow_pixels: true, local_host: true, redact: catalog.RedactionPolicy.allow_all() }
+            assert ssvc.thumb_put(2i64, .Thumb256, .Jpeg, "stale-lcp-dig", b"\xff\xd8\xff\xd9", cc_now_i64(now), sc_ui) is .Ok(_)
+            catalog.CatalogService.close(move ssvc)
+            let idx_p = std.path.join(ro_th, "index.bcti")
+            let sh_p = std.path.join(ro_th, "p02.bdtp")
+            let .Ok(idx_b) = (try std.sys.Fs.read(idx_p)) else { assert false; return }
+            let .Ok(sh_b) = (try std.sys.Fs.read(sh_p)) else { assert false; return }
+            let rr_lcp: Vec<str> = [base.clone(), ro_th.clone()]
+            let wr_lcp: Vec<str> = [base.clone()]
+            let lsid = cli_register_local_session(mut sessions, "lcp", "LCP", 101u64, now, rr_lcp.view_of(), wr_lcp.view_of())
+            if sessions.find_by_sid(lsid) is .Some(li) { sessions.sessions[li].trust = .DesktopLoopback }
+            assert sessions.set_catalog_grant(lsid, .Some(agent.CatalogGrant { catalog_id: cat_uuid.clone(), scope: .Edit, allow_pixels: true }))
+            let lctx = agent.AgentCtx {
+                page_id: d.pages[0u64], scope: .Edit, is_headless: true, now_ms: now,
+                agent_peer: 101u64, agent_sid: lsid.clone(), trust: .DesktopLoopback,
+                allow_read_roots: rr_lcp, allow_write_roots: wr_lcp, restrict_cli_roots: true,
+            }
+            let lpj_s = "{\"catalog_id\":\"${cat_uuid}\",\"target\":{\"item_id\":\"2\"}}"
+            let .Ok(lpjd) = (try std.json.Doc.parse_with(lpj_s, std.json.ParseOptions { max_depth: 16u64 })) else { assert false; return }
+            let lpj = agent.PendingJob {
+                worker_id: 950u32, job_id: "job_sec5_lcp", cmd: "develop.optics", lane: .Raw,
+                owner_sid: lsid.clone(), owner_scope: .Edit, required_scope: .Edit, doc_gen: 1u64,
+                catalog_id: cat_uuid.clone(), base_rev: d.rev, turn_id: 0u64,
+                params_json: lpj_s.clone(), sync_budget_ms: 1000u32, is_mutating: true,
+            }
+            let lbytes: [u8] = b"<lensdatabase version=\"1\"/>"
+            let lsha = std.enc.hex_32(std.crypto.sha256(lbytes))
+            assert cc_attach_catalog_lcp(lpj, lpjd.root(), "lcp-test", lsha, "xml", lbytes, base, lctx, sessions, lcomp, 0u64) is .Ok((2i64, _))
+            let .Ok(idx_a) = (try std.sys.Fs.read(idx_p)) else { assert false; return }
+            let .Ok(sh_a) = (try std.sys.Fs.read(sh_p)) else { assert false; return }
+            assert idx_a.view_of().eq(idx_b.view_of()) && sh_a.view_of().eq(sh_b.view_of())
+            // Out-of-root --thumbs-dir is still refused.
+            let .Ok(out_th) = (try std.os.temp_dir("/tmp", "bleed_cat_rpc_outth")) else { assert false; return }
+            defer { let _ = try std.sys.Fs.remove_tree(out_th) }
+            let ocomp = lcomp.clone()
+            ocomp.catalog_thumbs_dir = out_th.clone()
+            assert cc_attach_catalog_lcp(lpj, lpjd.root(), "lcp-test", lsha, "xml", lbytes, base, lctx, sessions, ocomp, 0u64) is .Err((ec, _)) && ec == "path_refused"
+        }
+
+        // SEC6R2-4: execution-time gate refuses queued sampling/auto jobs even if dispatch is bypassed.
+        let exec_blocked: Vec<(str, str, str)> = [
+            ("develop.point_color", "catalog_develop_point_color", "{\"phase\":\"catalog_develop_point_color\",\"catalog_id\":\"${cat_uuid}\",\"cmd\":\"develop.point_color\",\"target\":{\"item_id\":\"1\"},\"params\":{\"target\":{\"item_id\":\"1\"},\"op\":\"add\",\"sample\":[0.5,0.5]}}"),
+            ("develop.point_color", "develop_point_color_pick", "{\"phase\":\"develop_point_color_pick\",\"catalog_id\":\"${cat_uuid}\",\"target\":{\"item_id\":\"1\"},\"sample\":[0.5,0.5]}"),
+            ("develop.auto", "develop_auto", "{\"phase\":\"develop_auto\",\"catalog_id\":\"${cat_uuid}\",\"target\":{\"item_id\":\"1\"},\"kind\":\"tone\"}"),
+        ]
+        for ei in 0u64..exec_blocked.len() {
+            let (ecmd, eph, epj) = exec_blocked[ei]
+            let .Ok(ejd) = (try std.json.Doc.parse_with(epj, std.json.ParseOptions { max_depth: 16u64 })) else { assert false; return }
+            let fpj = agent.PendingJob {
+                worker_id: 900u32 + ei.to_u32(), job_id: "job_sec4_$ei", cmd: ecmd.clone(), lane: .Catalog,
+                owner_sid: "sid_sc", owner_scope: .Edit, required_scope: .Edit, doc_gen: 1u64,
+                catalog_id: cat_uuid.clone(), base_rev: d.rev, turn_id: 0u64,
+                params_json: epj.clone(), sync_budget_ms: 1000u32, is_mutating: true,
+            }
+            let er = cc_run_catalog_job(fpj, eph, ejd.root(), "sid_sc", base, mut sctx, mut sessions, mut scomp, CliUploadScratch {}, 0u64)
+            assert er is .Err((ec, _)) && ec == "forbidden_scope"
+        }
+    }
+}

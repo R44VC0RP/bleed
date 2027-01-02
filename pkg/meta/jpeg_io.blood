@@ -1,0 +1,1433 @@
+/// Lossless, export-only JPEG metadata reader and splicer (ITU-T T.81,
+/// EXIF 3.0, XMP Part 3 §1.1.3 including ExtendedXMP, `APP13` `8BIM`/IPTC,
+/// and `APP11` C2PA / JUMBF per `C-m17`).
+///
+/// - `scan_jpeg_segments` reads marker segments up to the first `SOS` (`0xFFDA`)
+///   or `EOI` (`0xFFD9`). `splice_jpeg_raw` / `strip_jpeg_meta` walk every scan
+///   and inter-scan marker up to `EOI`, copy entropy-coded scan data
+///   bit-identically, filter inter-scan segments by policy, and drop trailing
+///   bytes after `EOI`.
+/// - Handles `APP1` StandardXMP (`<= 65,502` B) and **ExtendedXMP** (`> 65,502` B,
+///   chunked at `<= 65,458` B with 32-char uppercase hex MD5 GUID and
+///   `xmpNote:HasExtendedXMP`), verifying size-bomb caps (before allocation!),
+///   duplicate/overlap rejection, gap rejection, and MD5 == GUID on read.
+/// - Labels `APP11` (`0xFFEB`) strictly as **C2PA** / JUMBF (`C-m17`).
+/// - Leaves `APP2` ICC and `APP14` color-transform segments untouched unless
+///   requested. Guarantees zero orphan GPS bytes across EXIF, IFD1 thumbnail,
+///   MakerNote, StandardXMP, ExtendedXMP, and `APP13` `8BIM`.
+///
+/// Strictly iterative (zero call-stack recursion) and pure (`caps: []`).
+namespace meta
+
+// ============================================================================
+// JPEG markers & mandatory §1.9 wire-format identifiers
+// ============================================================================
+
+pub const JPEG_SOI: u8 = 0xD8u8
+pub const JPEG_EOI: u8 = 0xD9u8
+pub const JPEG_SOS: u8 = 0xDAu8
+pub const JPEG_TEM: u8 = 0x01u8
+pub const JPEG_APP0: u8 = 0xE0u8
+pub const JPEG_APP1: u8 = 0xE1u8
+pub const JPEG_APP2: u8 = 0xE2u8
+/// JPEG `APP11` (`0xFFEB`): C2PA / JUMBF provenance carrier (`C-m17`).
+pub const JPEG_APP11_C2PA: u8 = 0xEBu8
+pub const JPEG_APP13: u8 = 0xEDu8
+pub const JPEG_APP14: u8 = 0xEEu8
+pub const JPEG_COM: u8 = 0xFEu8
+
+/// Maximum StandardXMP payload in a single JPEG `APP1` segment (XMP Part 3 §1.1.3).
+pub const JPEG_XMP_STD_MAX: u64 = 65_502u64
+/// Mandatory XMP Part 3 wire URI for JPEG ExtendedXMP (followed by NUL).
+pub const JPEG_EXT_XMP_NS: str = "http://ns.adobe.com/xmp/extension/"
+/// `35` (URI + NUL) + `32` (MD5 hex GUID) + `4` (`full_len`) + `4` (`offset`).
+pub const JPEG_EXT_XMP_HDR_LEN: u64 = 75u64
+/// Maximum ExtendedXMP data bytes per `APP1` segment (`65535 - 2 - 75`).
+pub const JPEG_EXT_XMP_CHUNK_MAX: u64 = 65_458u64
+/// Maximum raw TIFF EXIF bytes in a single JPEG `APP1` (`65535 - 2 - 6`).
+pub const JPEG_EXIF_MAX: u64 = 65_527u64
+/// Mandatory §1.9 wire-format header for JPEG `APP13` `8BIM` IRB (followed by NUL).
+pub const JPEG_APP13_SIG: str = "Photoshop 3.0"
+/// Maximum `8BIM` IRB payload bytes in a single JPEG `APP13` (`65535 - 2 - 14`).
+pub const JPEG_APP13_MAX: u64 = 65_519u64
+/// Standard `APP0` JFIF header (followed by NUL and 9-byte fixed header).
+pub const JPEG_JFIF_SIG: str = "JFIF"
+/// Standard `APP2` ICC profile header (followed by NUL, seq, count).
+pub const JPEG_ICC_SIG: str = "ICC_PROFILE"
+/// Mandatory §1.9 wire-format header for 12-byte JPEG `APP14` color-transform marker.
+pub const JPEG_APP14_SIG: str = "Adobe"
+
+pub const ISSUE_EXT_XMP_MISSING: str = "meta.extended_xmp_missing"
+pub const ISSUE_EXT_XMP_IGNORED: str = "meta.extended_xmp_ignored"
+
+// ============================================================================
+// Segment scanner
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum JpegSegmentKind {
+    App0Jfif
+    App1Exif
+    App1Xmp
+    App1ExtendedXmp
+    App2Icc
+    /// `APP11` (`0xFFEB`) C2PA / JUMBF provenance segment (`C-m17`).
+    App11C2pa
+    App13Irb
+    App14ColorTransform
+    Comment
+    OtherApp
+    Other
+}
+
+pub fn JpegSegmentKind.tag(k: JpegSegmentKind) -> str {
+    match k {
+        .App0Jfif => "APP0:JFIF",
+        .App1Exif => "APP1:EXIF",
+        .App1Xmp => "APP1:XMP",
+        .App1ExtendedXmp => "APP1:ExtendedXMP",
+        .App2Icc => "APP2:ICC",
+        .App11C2pa => "APP11:C2PA",
+        .App13Irb => "APP13:IRB",
+        .App14ColorTransform => "APP14:ColorTransform",
+        .Comment => "COM",
+        .OtherApp => "APPn",
+        .Other => "OTHER",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct JpegSegment {
+    pub marker: u8
+    pub kind: JpegSegmentKind
+    pub start: u64
+    pub payload_start: u64
+    pub payload_len: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct JpegScan {
+    pub segments: Vec<JpegSegment> = []
+    /// Byte offset of `SOS` (or `EOI` if scanless); copied bit-identically on splice.
+    pub tail_offset: u64 = 0u64
+    pub has_sos: bool = false
+    pub has_eoi: bool = false
+}
+
+priv fn jp_has_nul_sig(payload: [u8], sig: str) -> bool {
+    let sb: [u8] = sig
+    let m = sb.len()
+    payload.len() >= m + 1u64 && payload[m] == 0u8 && std.bytes.eq(payload[0u64..m], sb)
+}
+
+/// Returns the `APP1` StandardXMP header length (including NUL), or `0` if
+/// `payload` is not StandardXMP. Accepts the legacy single-space variant
+/// (`NS_XMP + " \0"`) so it is both parsed and filtered/stripped rather than
+/// copied verbatim as `OtherApp`.
+priv fn jp_xmp_header_len(payload: [u8]) -> u64 {
+    let sb: [u8] = NS_XMP
+    let m = sb.len()
+    if payload.len() >= m + 1u64 && std.bytes.eq(payload[0u64..m], sb) {
+        if payload[m] == 0u8 { return m + 1u64 }
+        if payload[m] == ' ' && payload.len() >= m + 2u64 && payload[m + 1u64] == 0u8 {
+            return m + 2u64
+        }
+    }
+    0u64
+}
+
+/// Validates a JFIF `APP0` payload (`JFIF\0` + 9 fixed bytes + exact `3*X*Y` RGB thumbnail).
+/// Rejects `JFXX` extension segments and malformed/padded `JFIF` payloads.
+priv fn jp_is_jfif_payload(payload: [u8]) -> bool {
+    if payload.len() < 14u64 || !jp_has_nul_sig(payload, JPEG_JFIF_SIG) { return false }
+    let xt = payload[12u64].to_u64()
+    let yt = payload[13u64].to_u64()
+    14u64 + 3u64 * xt * yt == payload.len()
+}
+
+/// Validates an `APP2` `ICC_PROFILE` chunk header (`ICC_PROFILE\0`, `1 <= seq <= count`).
+priv fn jp_is_icc_payload(payload: [u8]) -> bool {
+    if payload.len() < 14u64 || !jp_has_nul_sig(payload, JPEG_ICC_SIG) { return false }
+    let seq = payload[12u64]
+    let cnt = payload[13u64]
+    seq >= 1u8 && cnt >= 1u8 && seq <= cnt
+}
+
+/// Validates the exact 12-byte `APP14` DCT color-transform marker (transform 0..=2).
+priv fn jp_is_app14_color_transform(payload: [u8]) -> bool {
+    let sb: [u8] = JPEG_APP14_SIG
+    payload.len() == 12u64 && std.bytes.eq(payload[0u64..5u64], sb) && payload[11u64] <= 2u8
+}
+
+/// Returns `true` for known ITU-T T.81 framed structural markers (SOF, DHT, DAC,
+/// DQT, DNL, DRI, DHP, EXP). Excludes reserved `0x02..0xBF`, `JPG` (`0xC8`),
+/// and `JPG0..JPG13` (`0xF0..0xFD`, including JPEG-LS `0xF7` which uses
+/// different byte-stuffing rules).
+priv fn jp_is_structural_marker(marker: u8) -> bool {
+    (marker >= 0xC0u8 && marker <= 0xC7u8)
+        || (marker >= 0xC9u8 && marker <= 0xCFu8)
+        || (marker >= 0xDBu8 && marker <= 0xDFu8)
+}
+
+priv fn jp_check_structural_other(marker: u8, payload_len: u64, at: u64) -> Result<(), Error> {
+    if marker == JPEG_TEM { return .Ok(()) }
+    if marker >= 0xD0u8 && marker <= 0xD7u8 {
+        return .Err(meta_err(.Malformed, at, "unexpected JPEG restart marker outside scan"))
+    }
+    if !jp_is_structural_marker(marker) {
+        return .Err(meta_err(.Unsupported, at, "unsupported or reserved JPEG marker"))
+    }
+    if (marker == 0xDCu8 || marker == 0xDDu8) && payload_len != 2u64 {
+        return .Err(meta_err(.Malformed, at, "invalid JPEG DNL/DRI segment length"))
+    }
+    if marker == 0xDFu8 && payload_len != 1u64 {
+        return .Err(meta_err(.Malformed, at, "invalid JPEG EXP segment length"))
+    }
+    .Ok(())
+}
+
+/// Returns `true` when `p` strips any metadata, thumbnail, history, or provenance,
+/// so opaque/unknown container metadata segments must not be copied through.
+priv fn jp_is_stripping_policy(p: MetaExportPolicy) -> bool {
+    !(p.preset is .All) || p.strip_gps || p.strip_iptc_location
+        || p.strip_serials || p.strip_makernote || p.strip_thumbnail
+        || p.strip_xmp_history || p.strip_paths || p.strip_develop || !p.keep_c2pa
+}
+
+priv fn jp_emit_jfif(mut out: Vec<u8>, payload: [u8], strip_thumb: bool) {
+    out.push_byte(0xFFu8)
+    out.push_byte(JPEG_APP0)
+    if !strip_thumb || (payload.len() == 14u64 && payload[12u64] == 0u8 && payload[13u64] == 0u8) {
+        out.push_u16_be((2u64 + payload.len()).to_u16())
+        out.push_bytes(payload)
+    } else {
+        // Keep the 12-byte JFIF version/density header and zero out the inline RGB thumbnail.
+        out.push_u16_be(16u16)
+        out.push_bytes(payload[0u64..12u64])
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+    }
+}
+
+priv fn jp_classify(marker: u8, payload: [u8]) -> JpegSegmentKind {
+    match marker {
+        0xE0u8 => if jp_is_jfif_payload(payload) { .App0Jfif } else { .OtherApp },
+        0xE1u8 => {
+            if has_exif_prefix(payload) { return .App1Exif }
+            if jp_xmp_header_len(payload) > 0u64 { return .App1Xmp }
+            if jp_has_nul_sig(payload, JPEG_EXT_XMP_NS) { return .App1ExtendedXmp }
+            .OtherApp
+        },
+        0xE2u8 => if jp_is_icc_payload(payload) { .App2Icc } else { .OtherApp },
+        0xEBu8 => .App11C2pa,
+        0xEDu8 => if jp_has_nul_sig(payload, JPEG_APP13_SIG) { .App13Irb } else { .OtherApp },
+        0xEEu8 => if jp_is_app14_color_transform(payload) { .App14ColorTransform } else { .OtherApp },
+        0xFEu8 => .Comment,
+        _ => if marker >= 0xE0u8 && marker <= 0xEFu8 { .OtherApp } else { .Other },
+    }
+}
+
+/// Scans JPEG marker segments from `SOI` up to `SOS` or `EOI`.
+pub fn scan_jpeg_segments(
+    data: [u8],
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<JpegScan, Error> {
+    let n = data.len()
+    if n > limits.max_container_bytes {
+        return .Err(meta_err_limit(.TooLarge, 0u64, limits.max_container_bytes, "JPEG exceeds container limit"))
+    }
+    if n < 4u64 {
+        return .Err(meta_err(.Truncated, 0u64, "JPEG shorter than 4 bytes"))
+    }
+    if data[0u64] != 0xFFu8 || data[1u64] != JPEG_SOI {
+        return .Err(meta_err(.Malformed, 0u64, "missing JPEG SOI marker"))
+    }
+    let scan = JpegScan {}
+    let pos = 2u64
+    while pos < n {
+        let seg_start = pos
+        if data[pos] != 0xFFu8 {
+            return .Err(meta_err(.Malformed, pos, "expected JPEG 0xFF marker prefix"))
+        }
+        while pos < n && data[pos] == 0xFFu8 { pos += 1u64 }
+        if pos >= n {
+            return .Err(meta_err(.Truncated, seg_start, "truncated JPEG marker"))
+        }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 0x00u8 {
+            return .Err(meta_err(.Malformed, seg_start, "unexpected stuffed 0xFF00 before SOS"))
+        }
+        if marker == JPEG_EOI {
+            scan.tail_offset = seg_start
+            scan.has_eoi = true
+            return .Ok(move scan)
+        }
+        if marker == JPEG_SOS {
+            if n - pos < 2u64 {
+                return .Err(meta_err(.Truncated, seg_start, "truncated JPEG SOS length"))
+            }
+            let sos_len = std.bytes.load_u16_be(data, pos).to_u64()
+            if sos_len < 2u64 || pos + sos_len > n {
+                return .Err(meta_err(.Truncated, seg_start, "truncated JPEG SOS header"))
+            }
+            scan.tail_offset = seg_start
+            scan.has_sos = true
+            scan.has_eoi = n >= 2u64 && data[n - 2u64] == 0xFFu8 && data[n - 1u64] == JPEG_EOI
+            return .Ok(move scan)
+        }
+        if scan.segments.len() >= limits.max_container_chunks {
+            return .Err(meta_err_limit(.NodeLimit, seg_start, limits.max_container_chunks, "too many JPEG segments"))
+        }
+        // Standalone markers (TEM, RST0..RST7).
+        if marker == JPEG_TEM || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            scan.segments.push(JpegSegment {
+                marker, kind: .Other, start: seg_start, payload_start: pos, payload_len: 0u64, end: pos,
+            })
+            continue
+        }
+        if marker == JPEG_SOI {
+            return .Err(meta_err(.Malformed, seg_start, "unexpected nested JPEG SOI"))
+        }
+        if n - pos < 2u64 {
+            return .Err(meta_err(.Truncated, seg_start, "truncated JPEG segment length"))
+        }
+        let seg_len = std.bytes.load_u16_be(data, pos).to_u64()
+        if seg_len < 2u64 {
+            return .Err(meta_err(.Malformed, pos, "JPEG segment length < 2"))
+        }
+        let .Some(seg_end) = codec_io.checked_add_u64(pos, seg_len) else {
+            return .Err(meta_err(.TooLarge, pos, "JPEG segment length overflow"))
+        }
+        if seg_end > n {
+            return .Err(meta_err(.Truncated, pos, "truncated JPEG segment payload"))
+        }
+        let pstart = pos + 2u64
+        let plen = seg_len - 2u64
+        let kind = jp_classify(marker, data[pstart..seg_end])
+        scan.segments.push(JpegSegment {
+            marker, kind, start: seg_start, payload_start: pstart, payload_len: plen, end: seg_end,
+        })
+        pos = seg_end
+    }
+    .Err(meta_err(.Truncated, n, "JPEG missing SOS or EOI marker"))
+}
+
+/// Walks every `SOS` entropy-coded scan and inter-scan marker segment from
+/// `start` up to `EOI`, copying scan data and permitted structural segments
+/// bit-identically, filtering metadata segments by policy, and dropping any
+/// trailing bytes after `EOI`. Refuses truncated, malformed, or unsupported
+/// streams (including reserved/`JPGn` markers and nested `SOI`).
+priv fn jp_copy_filtered_tail(
+    mut out: Vec<u8>,
+    data: [u8],
+    start: u64,
+    prior_segs: u64,
+    keep_icc: bool,
+    keep_c2pa: bool,
+    keep_comments: bool,
+    strip_opaque: bool,
+    strip_thumb: bool,
+    limits: MetaLimits,
+) -> Result<(), Error> {
+    let n = data.len()
+    let pos = start
+    let seg_count = prior_segs
+    while pos < n {
+        let seg_start = pos
+        if data[pos] != 0xFFu8 {
+            return .Err(meta_err(.Malformed, pos, "expected JPEG 0xFF marker prefix"))
+        }
+        while pos < n && data[pos] == 0xFFu8 { pos += 1u64 }
+        if pos >= n {
+            return .Err(meta_err(.Truncated, seg_start, "truncated JPEG marker"))
+        }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 0x00u8 {
+            return .Err(meta_err(.Malformed, seg_start, "unexpected stuffed 0xFF00 outside scan"))
+        }
+        if marker == JPEG_EOI {
+            out.push_byte(0xFFu8)
+            out.push_byte(JPEG_EOI)
+            return .Ok(())
+        }
+        if seg_count >= limits.max_container_chunks {
+            return .Err(meta_err_limit(.NodeLimit, seg_start, limits.max_container_chunks, "too many JPEG segments"))
+        }
+        seg_count += 1u64
+        if marker == JPEG_SOS {
+            if n - pos < 2u64 {
+                return .Err(meta_err(.Truncated, seg_start, "truncated JPEG SOS length"))
+            }
+            let sos_len = std.bytes.load_u16_be(data, pos).to_u64()
+            let .Some(ecs_start) = codec_io.checked_add_u64(pos, sos_len) else {
+                return .Err(meta_err(.TooLarge, seg_start, "JPEG SOS length overflow"))
+            }
+            if sos_len < 2u64 || ecs_start > n {
+                return .Err(meta_err(.Truncated, seg_start, "truncated JPEG SOS header"))
+            }
+            let cur = ecs_start
+            let found_end = false
+            while cur < n {
+                if data[cur] != 0xFFu8 { cur += 1u64; continue }
+                let ff_start = cur
+                while cur < n && data[cur] == 0xFFu8 { cur += 1u64 }
+                if cur >= n {
+                    return .Err(meta_err(.Truncated, ff_start, "truncated JPEG marker in scan"))
+                }
+                let m = data[cur]
+                if m == 0x00u8 {
+                    if cur - ff_start != 1u64 {
+                        return .Err(meta_err(.Malformed, ff_start, "invalid 0xFF fill before stuffed 0x00 in JPEG scan"))
+                    }
+                    cur += 1u64
+                    continue
+                }
+                if m >= 0xD0u8 && m <= 0xD7u8 {
+                    cur += 1u64
+                    continue
+                }
+                out.push_byte(0xFFu8)
+                out.push_byte(JPEG_SOS)
+                out.push_bytes(data[pos..ff_start])
+                pos = ff_start
+                found_end = true
+                break
+            }
+            if !found_end {
+                return .Err(meta_err(.Truncated, n, "JPEG scan missing EOI marker"))
+            }
+            continue
+        }
+        if marker == JPEG_SOI {
+            return .Err(meta_err(.Malformed, seg_start, "unexpected nested JPEG SOI"))
+        }
+        if marker == JPEG_TEM {
+            out.push_byte(0xFFu8)
+            out.push_byte(JPEG_TEM)
+            continue
+        }
+        if marker >= 0xD0u8 && marker <= 0xD7u8 {
+            return .Err(meta_err(.Malformed, seg_start, "unexpected JPEG restart marker outside scan"))
+        }
+        let is_app = marker >= 0xE0u8 && marker <= 0xEFu8
+        if !is_app && marker != JPEG_COM && !jp_is_structural_marker(marker) {
+            return .Err(meta_err(.Unsupported, seg_start, "unsupported or reserved JPEG marker"))
+        }
+        if n - pos < 2u64 {
+            return .Err(meta_err(.Truncated, seg_start, "truncated JPEG segment length"))
+        }
+        let seg_len = std.bytes.load_u16_be(data, pos).to_u64()
+        if seg_len < 2u64 {
+            return .Err(meta_err(.Malformed, pos, "JPEG segment length < 2"))
+        }
+        let .Some(seg_end) = codec_io.checked_add_u64(pos, seg_len) else {
+            return .Err(meta_err(.TooLarge, pos, "JPEG segment length overflow"))
+        }
+        if seg_end > n {
+            return .Err(meta_err(.Truncated, pos, "truncated JPEG segment payload"))
+        }
+        let pstart = pos + 2u64
+        let plen = seg_len - 2u64
+        let kind = jp_classify(marker, data[pstart..seg_end])
+        let keep = match kind {
+            .App1Exif | .App1Xmp | .App1ExtendedXmp | .App13Irb => false,
+            .App0Jfif => !strip_opaque && !strip_thumb,
+            .App2Icc => keep_icc,
+            .App11C2pa => keep_c2pa,
+            .Comment => keep_comments,
+            .App14ColorTransform => true,
+            .OtherApp => !strip_opaque,
+            .Other => {
+                jp_check_structural_other(marker, plen, seg_start)?
+                true
+            },
+        }
+        if keep {
+            out.push_byte(0xFFu8)
+            out.push_byte(marker)
+            out.push_bytes(data[pos..seg_end])
+        }
+        pos = seg_end
+    }
+    .Err(meta_err(.Truncated, n, "JPEG missing EOI marker"))
+}
+
+/// Strips all metadata, non-structural `APPn`, embedded thumbnails, `COM`, and
+/// post-`EOI` bytes from an embedded IFD1/TIFF JPEG thumbnail without invoking
+/// `parse_exif` (keeps the call graph strictly acyclic). Returns `.None` if the
+/// stream cannot be walked safely.
+pub fn strip_jpeg_thumbnail_gps(thumb: [u8], limits: MetaLimits) -> Option<Vec<u8>> {
+    let .Ok(scan) = scan_jpeg_segments(thumb, limits) else { return .None }
+    let out = std.Vec.with_capacity_u8(thumb.len())
+    out.push_byte(0xFFu8); out.push_byte(JPEG_SOI)
+    let emitted_jfif = false
+    for i in 0u64..scan.segments.len() {
+        let s = scan.segments[i]
+        match s.kind {
+            .App0Jfif => if !emitted_jfif {
+                jp_emit_jfif(mut out, thumb[s.payload_start..s.end], true)
+                emitted_jfif = true
+            },
+            .App14ColorTransform => out.push_bytes(thumb[s.start..s.end]),
+            .Other => {
+                if jp_check_structural_other(s.marker, s.payload_len, s.start) is .Err(_) { return .None }
+                out.push_bytes(thumb[s.start..s.end])
+            },
+            _ => continue,
+        }
+    }
+    if jp_copy_filtered_tail(mut out, thumb, scan.tail_offset, scan.segments.len(), false, false, false, true, true, limits) is .Err(_) {
+        return .None
+    }
+    .Some(move out)
+}
+
+// ============================================================================
+// ExtendedXMP reassembly & splitting (XMP Part 3 §1.1.3.1)
+// ============================================================================
+
+/// One raw `APP1` ExtendedXMP chunk descriptor pointing into a JPEG buffer.
+@derive(Eq, Show)
+pub struct ExtXmpChunk {
+    pub guid: str
+    pub full_len: u64
+    pub offset: u64
+    pub data_start: u64
+    pub data_len: u64
+}
+
+priv fn jp_parse_ext_chunk(data: [u8], seg: JpegSegment) -> Result<ExtXmpChunk, Error> {
+    if seg.payload_len < JPEG_EXT_XMP_HDR_LEN {
+        return .Err(meta_err(.Truncated, seg.payload_start, "truncated ExtendedXMP header"))
+    }
+    let p = seg.payload_start + 35u64 // JPEG_EXT_XMP_NS + NUL
+    let guid_raw = std.text.from_utf8_slice(data[p..p + 32u64]) catch {
+        std.Malformed { .. } => return .Err(meta_err(.Malformed, p, "non-ASCII ExtendedXMP GUID"))
+    }
+    let .Some(guid) = normalize_uuid_hex32(guid_raw) else {
+        return .Err(meta_err(.Malformed, p, "invalid 32-hex ExtendedXMP GUID"))
+    }
+    let full_len = std.bytes.load_u32_be(data, p + 32u64).to_u64()
+    let offset = std.bytes.load_u32_be(data, p + 36u64).to_u64()
+    let dstart = seg.payload_start + JPEG_EXT_XMP_HDR_LEN
+    let dlen = seg.payload_len - JPEG_EXT_XMP_HDR_LEN
+    .Ok(ExtXmpChunk { guid: move guid, full_len, offset, data_start: dstart, data_len: dlen })
+}
+
+/// Strictly reassembles ExtendedXMP chunks from `data`, checking:
+/// 1. GUID consistency and 32-hex syntax,
+/// 2. `0 < full_len <= limits.max_extended_xmp_bytes` (size-bomb guard),
+/// 3. exact sum of chunk lengths == `full_len` **before** allocating,
+/// 4. zero duplicates, overlaps, or gaps across `[0, full_len)`,
+/// 5. `MD5(reassembled) == GUID` (uppercase ASCII hex).
+pub fn reassemble_extended_xmp(
+    data: [u8],
+    chunks: [ExtXmpChunk],
+    expected_guid: str,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<(Vec<u8>, str), Error> {
+    if chunks.is_empty() {
+        return .Err(meta_err(.Truncated, 0u64, "no ExtendedXMP chunks"))
+    }
+    let want_guid = if expected_guid.is_empty() {
+        chunks[0u64].guid.clone()
+    } else {
+        let .Some(g) = normalize_uuid_hex32(expected_guid) else {
+            return .Err(meta_err(.Malformed, 0u64, "invalid xmpNote:HasExtendedXMP GUID"))
+        }
+        g
+    }
+    let sel: Vec<ExtXmpChunk> = []
+    for i in 0u64..chunks.len() {
+        if chunks[i].guid == want_guid {
+            sel.push(chunks[i].clone())
+        } else if expected_guid.is_empty() {
+            return .Err(meta_err(.Malformed, chunks[i].data_start, "conflicting ExtendedXMP GUIDs"))
+        }
+    }
+    if sel.is_empty() {
+        return .Err(meta_err(.Truncated, 0u64, "no ExtendedXMP chunks match GUID"))
+    }
+    let full_len = sel[0u64].full_len
+    if full_len == 0u64 {
+        return .Err(meta_err(.Malformed, sel[0u64].data_start, "ExtendedXMP full_len is zero"))
+    }
+    if full_len > limits.max_extended_xmp_bytes {
+        return .Err(meta_err_limit(.TooLarge, sel[0u64].data_start, limits.max_extended_xmp_bytes, "ExtendedXMP exceeds size limit"))
+    }
+
+    // Validate chunk bounds and exact total byte sum BEFORE allocating `full_len`.
+    let sum = 0u64
+    for i in 0u64..sel.len() {
+        let c = sel[i]
+        if c.full_len != full_len {
+            return .Err(meta_err(.Malformed, c.data_start, "inconsistent ExtendedXMP full_len"))
+        }
+        if c.data_len == 0u64 {
+            return .Err(meta_err(.Malformed, c.data_start, "empty ExtendedXMP chunk"))
+        }
+        let .Some(cend) = codec_io.checked_add_u64(c.offset, c.data_len) else {
+            return .Err(meta_err(.TooLarge, c.data_start, "ExtendedXMP chunk offset overflow"))
+        }
+        if cend > full_len {
+            return .Err(meta_err(.Malformed, c.data_start, "ExtendedXMP chunk exceeds full_len"))
+        }
+        let .Some(send) = codec_io.checked_add_u64(c.data_start, c.data_len) else {
+            return .Err(meta_err(.Truncated, c.data_start, "ExtendedXMP slice overflow"))
+        }
+        if send > data.len() {
+            return .Err(meta_err(.Truncated, c.data_start, "ExtendedXMP chunk out of bounds"))
+        }
+        let .Some(ns) = codec_io.checked_add_u64(sum, c.data_len) else {
+            return .Err(meta_err(.TooLarge, c.data_start, "ExtendedXMP chunk sum overflow"))
+        }
+        sum = ns
+    }
+
+    sel.sort_by(|a: ExtXmpChunk, b: ExtXmpChunk| -> std.Ordering {
+        if a.offset < b.offset { .Less }
+        else if a.offset > b.offset { .Greater }
+        else if a.data_len < b.data_len { .Less }
+        else if a.data_len > b.data_len { .Greater }
+        else { .Equal }
+    })
+
+    let cursor = 0u64
+    for i in 0u64..sel.len() {
+        let c = sel[i]
+        if c.offset < cursor {
+            return .Err(meta_err(.Malformed, c.data_start, "duplicate or overlapping ExtendedXMP chunk"))
+        }
+        if c.offset > cursor {
+            return .Err(meta_err(.Truncated, c.data_start, "gap in ExtendedXMP chunks"))
+        }
+        cursor += c.data_len
+    }
+    if cursor != full_len || sum != full_len {
+        return .Err(meta_err(.Truncated, 0u64, "incomplete ExtendedXMP chunks"))
+    }
+
+    let out = std.Vec.with_capacity_u8(full_len)
+    for i in 0u64..sel.len() {
+        let c = sel[i]
+        out.push_bytes(data[c.data_start..c.data_start + c.data_len])
+    }
+    let dig = std.crypto.md5(out.view_of())
+    let got_guid = hex_upper_bytes(dig[0u64..16u64])
+    if got_guid != want_guid {
+        return .Err(meta_err(.ChecksumMismatch, 0u64, "ExtendedXMP MD5 does not match GUID"))
+    }
+    .Ok((move out, move want_guid))
+}
+
+priv fn jp_estimate_prop_bytes(d: XmpDoc, root: u32) -> u64 {
+    if !d.has_node(root) { return 32u64 }
+    let stack: Vec<u32> = [root]
+    let total = 32u64
+    let steps = 0u64
+    let max_steps = d.nodes.len() + 1u64
+    while !stack.is_empty() && steps < max_steps {
+        steps += 1u64
+        let idx = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if !d.has_node(idx) { continue }
+        let nd = d.nodes[idx.to_u64()]
+        match nd.value {
+            .Simple(s) => { total += s.len() + 16u64 },
+            .Uri(u) => { total += u.len() + 24u64 },
+            .Array { items, .. } => {
+                total += 32u64
+                for i in 0u64..items.len() { stack.push(items[i]) }
+            },
+            .Struct { fields } => {
+                total += 32u64
+                for i in 0u64..fields.len() {
+                    total += fields[i].local.len() + 16u64
+                    stack.push(fields[i].node)
+                }
+            },
+        }
+        for i in 0u64..nd.qualifiers.len() {
+            total += nd.qualifiers[i].local.len() + 12u64
+            stack.push(nd.qualifiers[i].node)
+        }
+    }
+    total
+}
+
+priv fn jp_prop_evict_tier(f: XmpField) -> u8 {
+    if f.ns == NS_CRS && f.local.starts_with("Table_") { return 0u8 }
+    if f.ns == NS_XMP && f.local == "Thumbnails" { return 0u8 }
+    if f.ns == NS_XMP_MM { return 1u8 }
+    if f.ns == NS_CRS { return 2u8 }
+    if f.ns == NS_DC || f.ns == NS_XMP_RIGHTS || (f.ns == NS_XMP && f.local == "Rating") { return 4u8 }
+    3u8
+}
+
+@derive(Copy)
+priv struct JpPropRank {
+    idx: u64
+    tier: u8
+    est: u64
+}
+
+/// Splits an XMP packet (plus optional pre-existing ExtendedXMP bytes) into a
+/// StandardXMP payload (`<= 65,502` B) and an optional `(guid_hex32, ext_bytes)`
+/// pair linked via `xmpNote:HasExtendedXMP`.
+pub fn split_xmp_for_jpeg(
+    xmp_bytes: [u8],
+    ext_bytes_in: Option<Vec<u8>>,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<(Vec<u8>, Option<(str, Vec<u8>)>), Error> {
+    let has_ext_in = match ext_bytes_in { .Some(b) => !b.is_empty(), .None => false }
+    if !has_ext_in && xmp_bytes.len() <= JPEG_XMP_STD_MAX {
+        return .Ok((copy_slice_vec(xmp_bytes), .None))
+    }
+
+    let parse_lim = limits.clone()
+    if parse_lim.max_xmp_bytes < limits.max_extended_xmp_bytes {
+        parse_lim.max_xmp_bytes = limits.max_extended_xmp_bytes
+        parse_lim.max_xml_token_bytes = limits.max_extended_xmp_bytes
+    }
+    let std_doc = if xmp_bytes.is_empty() { XmpDoc.new() } else { parse_xmp(xmp_bytes, parse_lim)? }
+    let _ = std_doc.remove(NS_XMP_NOTE, "HasExtendedXMP")
+
+    let std_opts = XmpWriteOptions { include_packet: true, pad_bytes: 0u32, writable: true, compact_attrs: true }
+    let ext_opts = XmpWriteOptions { include_packet: false, pad_bytes: 0u32, writable: false, compact_attrs: true }
+
+    // Fast path: caller provided explicit ExtendedXMP and StandardXMP fits.
+    if has_ext_in {
+        if ext_bytes_in is .Some(eb) {
+            if eb.len() > limits.max_extended_xmp_bytes {
+                return .Err(meta_err_limit(.TooLarge, 0u64, limits.max_extended_xmp_bytes, "ExtendedXMP exceeds limit"))
+            }
+            let dig = std.crypto.md5(eb.view_of())
+            let guid = hex_upper_bytes(dig[0u64..16u64])
+            let try_doc = std_doc.clone()
+            try_doc.set_text(NS_XMP_NOTE, "xmpNote", "HasExtendedXMP", guid)
+            let sb = write_xmp_with(try_doc, std_opts, parse_lim)?
+            if sb.len() <= JPEG_XMP_STD_MAX {
+                return .Ok((move sb, .Some((move guid, eb.clone()))))
+            }
+            // Otherwise merge and re-split below.
+            let ed = parse_xmp(eb.view_of(), parse_lim)?
+            merge_xmp_docs(mut std_doc, ed)?
+        }
+    }
+
+    // Check if compact re-serialization (without padding) already fits.
+    let compact = write_xmp_with(std_doc, std_opts, parse_lim)?
+    if compact.len() <= JPEG_XMP_STD_MAX {
+        return .Ok((move compact, .None))
+    }
+
+    // Rank properties for eviction into ExtendedXMP (lowest tier, largest first).
+    let nprops = std_doc.props.len()
+    let ranks: Vec<JpPropRank> = Vec.with_capacity(nprops)
+    let total_est = 512u64
+    for i in 0u64..nprops {
+        let f = std_doc.props[i]
+        let est = jp_estimate_prop_bytes(std_doc, f.node) + f.local.len() + f.prefix.len() + 16u64
+        total_est += est
+        ranks.push(JpPropRank { idx: i, tier: jp_prop_evict_tier(f), est })
+    }
+    ranks.sort_by(|a: JpPropRank, b: JpPropRank| -> std.Ordering {
+        if a.tier < b.tier { .Less }
+        else if a.tier > b.tier { .Greater }
+        else if a.est > b.est { .Less }
+        else if a.est < b.est { .Greater }
+        else if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    })
+
+    let moved: Vec<bool> = Vec.with_capacity(nprops)
+    for _ in 0u64..nprops { moved.push(false) }
+
+    let orig_props = std_doc.props.clone()
+    let placeholder = "00000000000000000000000000000000"
+    let ri = 0u64
+    let rem_est = total_est
+    // Batch-evict until estimated StandardXMP is safely under 60 KiB.
+    while ri < nprops && rem_est > 60_000u64 {
+        let rk = ranks[ri]
+        moved[rk.idx] = true
+        rem_est = if rem_est > rk.est { rem_est - rk.est } else { 0u64 }
+        ri += 1u64
+    }
+    if ri == 0u64 && nprops > 0u64 {
+        moved[ranks[0u64].idx] = true
+        ri = 1u64
+    }
+
+    // Refine until actual serialized StandardXMP (with 32-hex GUID) <= 65,502 B.
+    let fits = false
+    while true {
+        let sp: Vec<XmpField> = []
+        for i in 0u64..nprops {
+            if !moved[i] { sp.push(orig_props[i].clone()) }
+        }
+        std_doc.props = move sp
+        std_doc.set_text(NS_XMP_NOTE, "xmpNote", "HasExtendedXMP", placeholder)
+        let probe = write_xmp_with(std_doc, std_opts, parse_lim)?
+        if probe.len() <= JPEG_XMP_STD_MAX {
+            fits = true
+            break
+        }
+        if ri >= nprops { break }
+        moved[ranks[ri].idx] = true
+        ri += 1u64
+    }
+    if !fits {
+        return .Err(meta_err(.TooLarge, 0u64, "StandardXMP exceeds 65502 bytes even after eviction"))
+    }
+
+    let ext_doc = XmpDoc {
+        about: std_doc.about.clone(),
+        has_packet: false,
+        writable: false,
+        namespaces: std_doc.namespaces.clone(),
+        nodes: std_doc.nodes.clone(),
+        props: [],
+    }
+    for i in 0u64..nprops {
+        if moved[i] { ext_doc.props.push(orig_props[i].clone()) }
+    }
+    let ext_out = write_xmp_with(ext_doc, ext_opts, parse_lim)?
+    if ext_out.len() > limits.max_extended_xmp_bytes {
+        return .Err(meta_err_limit(.TooLarge, 0u64, limits.max_extended_xmp_bytes, "ExtendedXMP exceeds limit"))
+    }
+    let dig = std.crypto.md5(ext_out.view_of())
+    let guid = hex_upper_bytes(dig[0u64..16u64])
+    std_doc.set_text(NS_XMP_NOTE, "xmpNote", "HasExtendedXMP", guid)
+    let std_out = write_xmp_with(std_doc, std_opts, parse_lim)?
+    if std_out.len() > JPEG_XMP_STD_MAX {
+        return .Err(meta_err(.TooLarge, std_out.len(), "StandardXMP exceeds 65502 bytes"))
+    }
+    .Ok((move std_out, .Some((move guid, move ext_out))))
+}
+
+// ============================================================================
+// Read & lossless splice
+// ============================================================================
+
+/// Reads raw metadata blocks from a JPEG container.
+pub fn read_jpeg_meta(
+    data: [u8],
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<RawContainerMeta, Error> {
+    let scan = scan_jpeg_segments(data, limits)?
+    let out = RawContainerMeta { container: .Jpeg }
+    let ext_chunks: Vec<ExtXmpChunk> = []
+
+    for i in 0u64..scan.segments.len() {
+        let s = scan.segments[i]
+        let p = data[s.payload_start..s.end]
+        match s.kind {
+            .App1Exif => {
+                if out.exif is .None && p.len() >= 6u64 {
+                    out.exif = .Some(copy_slice_vec(p[6u64..p.len()]))
+                }
+            },
+            .App1Xmp => {
+                let hdr = jp_xmp_header_len(p)
+                if out.xmp is .None && hdr > 0u64 && p.len() >= hdr {
+                    out.xmp = .Some(copy_slice_vec(p[hdr..p.len()]))
+                }
+            },
+            .App1ExtendedXmp => {
+                let ch = jp_parse_ext_chunk(data, s)?
+                ext_chunks.push(move ch)
+            },
+            .App2Icc => {
+                out.icc_present = true
+                let hdr = JPEG_ICC_SIG.len() + 3u64 // sig + NUL + seq + count
+                if p.len() > hdr { out.icc_bytes_len += p.len() - hdr }
+            },
+            .App11C2pa => {
+                out.c2pa.present = true
+                out.c2pa.segment_count += 1u32
+                out.c2pa.total_bytes += p.len()
+                out.c2pa.carrier = "jpeg:APP11"
+            },
+            .App13Irb => {
+                let hdr = JPEG_APP13_SIG.len() + 1u64
+                if p.len() >= hdr {
+                    let irb = parse_irb_blocks(p[hdr..p.len()], limits)?
+                    if out.iptc_iim is .None && (irb.iptc_raw is .Some(_)) {
+                        out.iptc_iim = irb.iptc_raw.clone()
+                    }
+                    if out.iptc_digest is .None && (irb.iptc_digest is .Some(_)) {
+                        out.iptc_digest = irb.iptc_digest
+                    }
+                    for bi in 0u64..irb.blocks.len() {
+                        out.irb_blocks.push(irb.blocks[bi].clone())
+                    }
+                }
+            },
+            .Comment => {
+                let txt = std.text.from_utf8_slice(p) catch { std.Malformed { .. } => decode_latin1(p) }
+                out.comments.push(move txt)
+            },
+            _ => {},
+        }
+    }
+
+    if out.c2pa.present {
+        push_issue(mut out.issues, limits.max_issues, .Info, ISSUE_C2PA_PRESENT, "APP11:C2PA", "C2PA/JUMBF segment present")
+    }
+
+    // Check StandardXMP for xmpNote:HasExtendedXMP.
+    let expected_guid = ""
+    if out.xmp is .Some(xb) {
+        if parse_xmp(xb.view_of(), limits) is .Ok(xd) {
+            if xd.get_text(NS_XMP_NOTE, "HasExtendedXMP") is .Some(g) {
+                expected_guid = ascii_trim(g)
+            }
+        }
+    }
+    if !ext_chunks.is_empty() {
+        let (ext_bytes, guid) = reassemble_extended_xmp(data, ext_chunks.view_of(), expected_guid, limits)?
+        out.extended_xmp = .Some(move ext_bytes)
+        out.extended_xmp_guid = move guid
+    } else if !expected_guid.is_empty() {
+        push_issue(mut out.issues, limits.max_issues, .Warning, ISSUE_EXT_XMP_MISSING, "xmpNote:HasExtendedXMP", "referenced chunks absent")
+    }
+    .Ok(move out)
+}
+
+/// Raw splice specification for `splice_jpeg_raw`.
+@derive(Eq, Show)
+pub struct JpegSpliceInput {
+    /// Raw TIFF EXIF bytes (optional `Exif\0\0` prefix is normalized).
+    pub exif: Option<Vec<u8>> = .None
+    /// Standard (or oversized, auto-split) XMP UTF-8 bytes.
+    pub xmp: Option<Vec<u8>> = .None
+    /// Optional explicit ExtendedXMP UTF-8 bytes.
+    pub extended_xmp: Option<Vec<u8>> = .None
+    /// Raw IPTC-IIM (`0x1C`) bytes; wrapped in `8BIM` `0x0404` + `0x0425` MD5.
+    pub iptc_iim: Option<Vec<u8>> = .None
+    pub keep_icc: bool = true
+    pub keep_c2pa: bool = false
+    pub keep_comments: bool = true
+    pub policy: MetaExportPolicy = MetaExportPolicy {}
+}
+
+priv fn jp_push_seg_2(mut out: Vec<u8>, marker: u8, hdr: [u8], body: [u8]) -> Result<(), Error> {
+    let total = 2u64 + hdr.len() + body.len()
+    if total > 65_535u64 {
+        return .Err(meta_err(.TooLarge, total, "JPEG segment exceeds 65535 bytes"))
+    }
+    out.push_byte(0xFFu8)
+    out.push_byte(marker)
+    out.push_u16_be(total.to_u16())
+    out.push_bytes(hdr)
+    out.push_bytes(body)
+    .Ok(())
+}
+
+priv fn jp_write_ext_xmp(mut out: Vec<u8>, guid: str, ext: [u8]) -> Result<(), Error> {
+    if guid.len() != 32u64 || ext.len() > codec_io.U32_MAX_U64 {
+        return .Err(meta_err(.InvalidInput, 0u64, "invalid ExtendedXMP GUID or length"))
+    }
+    let full = ext.len()
+    let off = 0u64
+    while off < full {
+        let rem = full - off
+        let take = if rem > JPEG_EXT_XMP_CHUNK_MAX { JPEG_EXT_XMP_CHUNK_MAX } else { rem }
+        let seg_len = 2u64 + JPEG_EXT_XMP_HDR_LEN + take
+        out.push_byte(0xFFu8)
+        out.push_byte(JPEG_APP1)
+        out.push_u16_be(seg_len.to_u16())
+        out.push_str(JPEG_EXT_XMP_NS)
+        out.push_byte(0u8)
+        out.push_str(guid)
+        out.push_u32_be(full.to_u32())
+        out.push_u32_be(off.to_u32())
+        out.push_bytes(ext[off..off + take])
+        off += take
+    }
+    .Ok(())
+}
+
+/// Losslessly splices metadata segments into a JPEG, keeping `APP0` first,
+/// preserving image/table segments and the entire `SOS..EOF` entropy-coded
+/// scan bit-identically.
+pub fn splice_jpeg_raw(
+    data: [u8],
+    input: JpegSpliceInput,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let scan = scan_jpeg_segments(data, limits)?
+
+    // Collect existing 8BIM blocks (if parseable) so non-IPTC resources allowed
+    // by `input.policy` are preserved.
+    let old_irb: Vec<IrbBlock> = []
+    for i in 0u64..scan.segments.len() {
+        let s = scan.segments[i]
+        if s.kind is .App13Irb {
+            let hdr = JPEG_APP13_SIG.len() + 1u64
+            if s.payload_len >= hdr {
+                if parse_irb_blocks(data[s.payload_start + hdr..s.end], limits) is .Ok(ir) {
+                    for bi in 0u64..ir.blocks.len() { old_irb.push(ir.blocks[bi].clone()) }
+                }
+            }
+        }
+    }
+    let new_irb_blocks = update_irb_iptc(old_irb.view_of(), input.iptc_iim, input.policy)
+    let new_irb = encode_irb_blocks(new_irb_blocks.view_of())?
+    if new_irb.len() > JPEG_APP13_MAX {
+        return .Err(meta_err_limit(.TooLarge, 0u64, JPEG_APP13_MAX, "JPEG APP13 IRB exceeds 65519 bytes"))
+    }
+
+    let out = std.Vec.with_capacity_u8(data.len() + 256u64)
+    out.push_byte(0xFFu8)
+    out.push_byte(JPEG_SOI)
+
+    let strip_opaque = jp_is_stripping_policy(input.policy)
+    let strip_thumb = strip_opaque || input.policy.strip_thumbnail
+
+    // 1. Emit leading plain JFIF APP0 (without inline thumbnail when stripping).
+    let emitted_jfif = false
+    for i in 0u64..scan.segments.len() {
+        let s = scan.segments[i]
+        if s.kind is .App0Jfif {
+            if strip_opaque && emitted_jfif { continue }
+            jp_emit_jfif(mut out, data[s.payload_start..s.end], strip_thumb)
+            emitted_jfif = true
+        }
+    }
+
+    // 2. Emit new APP1 EXIF.
+    if input.exif is .Some(eb) && !eb.is_empty() {
+        let pfx = exif_prefix_len(eb.view_of())
+        let raw_tiff = eb.view_of()[pfx..eb.len()]
+        if !raw_tiff.is_empty() {
+            if raw_tiff.len() > JPEG_EXIF_MAX {
+                return .Err(meta_err_limit(.TooLarge, 0u64, JPEG_EXIF_MAX, "JPEG APP1 EXIF exceeds 65527 bytes"))
+            }
+            let ehdr: [u8; 6] = ['E', 'x', 'i', 'f', 0u8, 0u8]
+            jp_push_seg_2(mut out, JPEG_APP1, ehdr[0u64..6u64], raw_tiff)?
+        }
+    }
+
+    // 3. Emit new APP1 StandardXMP (+ ExtendedXMP chunks if > 65,502 B).
+    let has_xmp = match input.xmp { .Some(b) => !b.is_empty(), .None => false }
+    let has_ext = match input.extended_xmp { .Some(b) => !b.is_empty(), .None => false }
+    if has_xmp || has_ext {
+        let empty: [u8] = ""
+        let x_in = match input.xmp { .Some(b) => b.clone(), .None => [] }
+        let xv = if has_xmp { x_in.view_of() } else { empty }
+        let (std_xmp, ext_opt) = split_xmp_for_jpeg(xv, input.extended_xmp, limits)?
+        let xhdr = std.Vec.with_capacity_u8(NS_XMP.len() + 1u64)
+        xhdr.push_str(NS_XMP)
+        xhdr.push_byte(0u8)
+        jp_push_seg_2(mut out, JPEG_APP1, xhdr.view_of(), std_xmp.view_of())?
+        if ext_opt is .Some((guid, ext_b)) {
+            jp_write_ext_xmp(mut out, guid, ext_b.view_of())?
+        }
+    }
+
+    // 4. Emit new APP13 (8BIM / IPTC + 0x0425 digest).
+    if !new_irb.is_empty() {
+        let ihdr = std.Vec.with_capacity_u8(JPEG_APP13_SIG.len() + 1u64)
+        ihdr.push_str(JPEG_APP13_SIG)
+        ihdr.push_byte(0u8)
+        jp_push_seg_2(mut out, JPEG_APP13, ihdr.view_of(), new_irb.view_of())?
+    }
+
+    // 5. Copy surviving original segments in exact original order.
+    for i in 0u64..scan.segments.len() {
+        let s = scan.segments[i]
+        match s.kind {
+            .App0Jfif | .App1Exif | .App1Xmp | .App1ExtendedXmp | .App13Irb => continue,
+            .App2Icc => if input.keep_icc { out.push_bytes(data[s.start..s.end]) },
+            .App11C2pa => if input.keep_c2pa { out.push_bytes(data[s.start..s.end]) },
+            .Comment => if input.keep_comments { out.push_bytes(data[s.start..s.end]) },
+            .App14ColorTransform => out.push_bytes(data[s.start..s.end]),
+            .Other => {
+                jp_check_structural_other(s.marker, s.payload_len, s.start)?
+                out.push_bytes(data[s.start..s.end])
+            },
+            .OtherApp => if !strip_opaque { out.push_bytes(data[s.start..s.end]) },
+        }
+    }
+
+    // 6. Walk every scan up to EOI, filtering inter-scan segments and dropping post-EOI bytes.
+    jp_copy_filtered_tail(
+        mut out, data, scan.tail_offset, scan.segments.len(),
+        input.keep_icc, input.keep_c2pa, input.keep_comments,
+        strip_opaque, strip_thumb, limits,
+    )?
+    .Ok(move out)
+}
+
+/// Filters `meta` per `policy` and splices it into an exported copy of `data`.
+pub fn splice_jpeg_meta(
+    data: [u8],
+    meta: PhotoMeta,
+    policy: MetaExportPolicy,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let prep = prepare_export_payloads(meta, policy, limits)?
+    splice_jpeg_raw(data, JpegSpliceInput {
+        exif: prep.exif,
+        xmp: prep.xmp,
+        extended_xmp: prep.extended_xmp,
+        iptc_iim: prep.iptc_iim,
+        keep_icc: policy.keep_icc,
+        keep_c2pa: !policy.strips_c2pa(),
+        keep_comments: !policy.strips_comments(),
+        policy,
+    }, limits)
+}
+
+/// Strips/filters existing metadata in a JPEG according to `policy` (export-only).
+pub fn strip_jpeg_meta(
+    data: [u8],
+    policy: MetaExportPolicy,
+    limits: MetaLimits = MetaLimits.default(),
+) -> Result<Vec<u8>, Error> {
+    let raw = read_jpeg_meta(data, limits)?
+    let prep = filter_raw_meta_for_export(raw, policy, limits)?
+    splice_jpeg_raw(data, JpegSpliceInput {
+        exif: prep.exif,
+        xmp: prep.xmp,
+        extended_xmp: prep.extended_xmp,
+        iptc_iim: prep.iptc_iim,
+        keep_icc: policy.keep_icc,
+        keep_c2pa: !policy.strips_c2pa(),
+        keep_comments: !policy.strips_comments(),
+        policy,
+    }, limits)
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+priv fn jp_make_test_jpeg() -> Vec<u8> {
+    let j: Vec<u8> = []
+    j.push_byte(0xFFu8); j.push_byte(0xD8u8) // SOI
+    // APP0 JFIF (14-byte header, no thumbnail)
+    j.push_byte(0xFFu8); j.push_byte(0xE0u8); j.push_u16_be(16u16)
+    j.push_str("JFIF"); j.push_byte(0u8)
+    j.push_byte(1u8); j.push_byte(1u8); j.push_byte(0u8)
+    j.push_u16_be(1u16); j.push_u16_be(1u16)
+    j.push_byte(0u8); j.push_byte(0u8)
+    // APP2 ICC_PROFILE
+    j.push_byte(0xFFu8); j.push_byte(0xE2u8); j.push_u16_be(20u16)
+    j.push_str("ICC_PROFILE"); j.push_byte(0u8); j.push_byte(1u8); j.push_byte(1u8)
+    j.push_str("ICCD")
+    // APP11 C2PA (JUMBF)
+    j.push_byte(0xFFu8); j.push_byte(0xEBu8); j.push_u16_be(12u16)
+    j.push_str("JP"); j.push_str("C2PA_BOX")
+    // COM
+    j.push_byte(0xFFu8); j.push_byte(0xFEu8); j.push_u16_be(7u16)
+    j.push_str("hello")
+    // DQT (dummy)
+    j.push_byte(0xFFu8); j.push_byte(0xDBu8); j.push_u16_be(4u16); j.push_u16_be(0x1234u16)
+    // SOS + entropy scan containing stuffed 0xFF00 & fake 0xFFE1 + EOI
+    j.push_byte(0xFFu8); j.push_byte(0xDAu8); j.push_u16_be(4u16); j.push_u16_be(0x0102u16)
+    j.push_byte(0xDEu8); j.push_byte(0xADu8); j.push_byte(0xFFu8); j.push_byte(0x00u8)
+    j.push_byte(0xBEu8); j.push_byte(0xEFu8)
+    j.push_byte(0xFFu8); j.push_byte(0xD9u8)
+    j
+}
+
+test "meta.jpeg_io: ExtendedXMP chunking/MD5/bombs, APP11 C2PA, ICC, scan passthrough & 0-orphan GPS" {
+    let base = jp_make_test_jpeg()
+    let .Ok(base_scan) = scan_jpeg_segments(base.view_of()) else { assert false; return }
+    let orig_tail = copy_slice_vec(base.view_of()[base_scan.tail_offset..base.len()])
+
+    // Verify APP11 is strictly labeled C2PA (C-m17).
+    assert JpegSegmentKind.App11C2pa.tag() == "APP11:C2PA"
+    let .Ok(bm) = read_jpeg_meta(base.view_of()) else { assert false; return }
+    assert bm.c2pa.present && bm.c2pa.carrier == "jpeg:APP11" && bm.c2pa.segment_count == 1u32
+    assert bm.icc_present && bm.icc_bytes_len == 4u64
+    assert bm.comments.len() == 1u64 && bm.comments[0u64] == "hello"
+
+    // Build oversized XMP (> 140 KiB -> forces 3 ExtendedXMP chunks!) + GPS in XMP.
+    let xd = XmpDoc.new()
+    xd.set_lang_default(NS_DC, "dc", "title", "Big XMP")
+    xd.set_text(NS_EXIF, "exif", "GPSLatitude", "37,46.4958N")
+    xd.set_text(NS_EXIF, "exif", "GPSLongitude", "122,25.1649W")
+    let huge = std.text.repeat("Z", 140_000u64)
+    xd.set_text(NS_CRS, "crs", "Table_0123456789ABCDEF0123456789ABCDEF", huge)
+    let .Ok(xb) = write_xmp(xd) else { assert false; return }
+    assert xb.len() > JPEG_XMP_STD_MAX
+
+    // Build IFD1 thumbnail JPEG that itself contains a secret GPS APP1 segment!
+    let th_jpg: Vec<u8> = []
+    th_jpg.push_byte(0xFFu8); th_jpg.push_byte(0xD8u8)
+    th_jpg.push_byte(0xFFu8); th_jpg.push_byte(0xE1u8); th_jpg.push_u16_be(24u16)
+    th_jpg.push_str("Exif"); th_jpg.push_byte(0u8); th_jpg.push_byte(0u8)
+    th_jpg.push_str("THUMB_GPS_SECRET")
+    th_jpg.push_byte(0xFFu8); th_jpg.push_byte(0xD9u8)
+
+    let ex = ExifData {
+        make: "BleedCam",
+        gps: .Some(GpsData {
+            latitude: .Some(37.7749),
+            longitude: .Some(-122.4194),
+            area_information: "JPEG_GPS_SECRET_42",
+        }),
+        thumbnail: .Some(ExifThumbnail { jpeg_bytes: move th_jpg }),
+    }
+    let .Ok(eb) = encode_exif(ex) else { assert false; return }
+    let ip = IptcData { city: "SECRET_CITY_SF", copyright_notice: "2026 Bleed" }
+    let .Ok(ib) = encode_iptc_iim(ip) else { assert false; return }
+
+    let .Ok(with_all) = splice_jpeg_raw(base.view_of(), JpegSpliceInput {
+        exif: .Some(eb),
+        xmp: .Some(xb),
+        iptc_iim: .Some(ib),
+        keep_icc: true,
+        keep_c2pa: true,
+        keep_comments: true,
+        policy: MetaExportPolicy.from_preset(.All),
+    }) else { assert false; return }
+
+    // Re-read & verify ExtendedXMP reassembly across >= 3 chunks + MD5 GUID + C2PA + scan tail.
+    let .Ok(ws) = scan_jpeg_segments(with_all.view_of()) else { assert false; return }
+    let ext_cnt = 0u64
+    for i in 0u64..ws.segments.len() {
+        if ws.segments[i].kind is .App1ExtendedXmp { ext_cnt += 1u64 }
+    }
+    assert ext_cnt >= 3u64
+    assert std.bytes.eq(with_all.view_of()[ws.tail_offset..with_all.len()], orig_tail.view_of())
+    let .Ok(rm) = read_jpeg_meta(with_all.view_of()) else { assert false; return }
+    assert rm.c2pa.present && rm.icc_present
+    assert is_hex32(rm.extended_xmp_guid)
+    let .Some(ext_b) = rm.extended_xmp else { assert false; return }
+    assert ext_b.len() > 140_000u64
+    let .Some(rm_ip) = rm.iptc_iim else { assert false; return }
+    assert verify_iptc_digest(rm_ip.view_of(), rm.iptc_digest) is .Match
+
+    // ExtendedXMP negative checks: size bomb, gap, duplicate/overlap, MD5 mismatch.
+    let fake_data: [u8] = "0123456789"
+    let g0 = "0123456789ABCDEF0123456789ABCDEF"
+    let bomb: [ExtXmpChunk; 1] = [ExtXmpChunk { guid: g0.clone(), full_len: 100_000_000u64, offset: 0u64, data_start: 0u64, data_len: 10u64 }]
+    assert reassemble_extended_xmp(fake_data, bomb[0u64..1u64], g0) is .Err(_)
+    let gap: [ExtXmpChunk; 2] = [
+        ExtXmpChunk { guid: g0.clone(), full_len: 10u64, offset: 0u64, data_start: 0u64, data_len: 4u64 },
+        ExtXmpChunk { guid: g0.clone(), full_len: 10u64, offset: 6u64, data_start: 6u64, data_len: 4u64 },
+    ]
+    assert reassemble_extended_xmp(fake_data, gap[0u64..2u64], g0) is .Err(_)
+    let dup: [ExtXmpChunk; 2] = [
+        ExtXmpChunk { guid: g0.clone(), full_len: 10u64, offset: 0u64, data_start: 0u64, data_len: 6u64 },
+        ExtXmpChunk { guid: g0.clone(), full_len: 10u64, offset: 4u64, data_start: 4u64, data_len: 6u64 },
+    ]
+    assert reassemble_extended_xmp(fake_data, dup[0u64..2u64], g0) is .Err(_)
+    let bad_md5: [ExtXmpChunk; 1] = [ExtXmpChunk { guid: g0.clone(), full_len: 10u64, offset: 0u64, data_start: 0u64, data_len: 10u64 }]
+    assert reassemble_extended_xmp(fake_data, bad_md5[0u64..1u64], g0) is .Err(_)
+    // Under-cap sparse size bomb (10 B claiming 30 MiB) rejected before allocation.
+    let sparse_bomb: [ExtXmpChunk; 1] = [ExtXmpChunk { guid: g0.clone(), full_len: 30_000_000u64, offset: 0u64, data_start: 0u64, data_len: 10u64 }]
+    assert reassemble_extended_xmp(fake_data, sparse_bomb[0u64..1u64], g0) is .Err(_)
+
+    // Strip with AllExceptLocation (even keeping thumbnail!) -> 0 orphan GPS bytes anywhere, C2PA stripped, ICC kept!
+    let pol = MetaExportPolicy { preset: .AllExceptLocation, strip_thumbnail: false }
+    let .Ok(clean) = strip_jpeg_meta(with_all.view_of(), pol) else { assert false; return }
+    let n1: [u8] = "JPEG_GPS_SECRET_42"
+    let n2: [u8] = "THUMB_GPS_SECRET"
+    let n3: [u8] = "37,46.4958N"
+    let n4: [u8] = "SECRET_CITY_SF"
+    let n5: [u8] = "C2PA_BOX"
+    let n_icc: [u8] = "ICCD"
+    assert !bytes_contains_subslice(clean.view_of(), n1)
+    assert !bytes_contains_subslice(clean.view_of(), n2)
+    assert !bytes_contains_subslice(clean.view_of(), n3)
+    assert !bytes_contains_subslice(clean.view_of(), n4)
+    assert !bytes_contains_subslice(clean.view_of(), n5)
+    assert bytes_contains_subslice(clean.view_of(), n_icc)
+    let .Ok(cs) = scan_jpeg_segments(clean.view_of()) else { assert false; return }
+    assert std.bytes.eq(clean.view_of()[cs.tail_offset..clean.len()], orig_tail.view_of())
+
+    // GPS placed directly inside ExtendedXMP + self-contained MakerNote + keep_icc=false.
+    let ext_gps_doc = XmpDoc.new()
+    ext_gps_doc.set_text(NS_EXIF, "exif", "GPSAreaInformation", "EXTXMP_GPS_SECRET")
+    ext_gps_doc.set_lang_default(NS_DC, "dc", "description", "Kept ext desc")
+    let .Ok(ext_gps_b) = write_xmp_with(ext_gps_doc, XmpWriteOptions { include_packet: false }) else { assert false; return }
+    let mn_fuji: Vec<u8> = []
+    mn_fuji.push_str("FUJIFILM"); mn_fuji.push_u32_le(12u32); mn_fuji.push_u16_le(1u16)
+    mn_fuji.push_u16_le(0x0010u16); mn_fuji.push_u16_le(2u16); mn_fuji.push_u32_le(14u32); mn_fuji.push_u32_le(30u32)
+    mn_fuji.push_u32_le(0u32); mn_fuji.push_str("MN_GPS_SECRET"); mn_fuji.push_byte(0u8)
+    let ex_mn = ExifData { make: "FUJIFILM", makernote_raw: move mn_fuji, makernote_self_contained: true }
+    let .Ok(eb_mn) = encode_exif(ex_mn, ExifEncodeOptions { preserve_self_contained_makernote: true }) else { assert false; return }
+    let .Ok(j_ext) = splice_jpeg_raw(base.view_of(), JpegSpliceInput {
+        exif: .Some(eb_mn), extended_xmp: .Some(ext_gps_b), keep_icc: true, keep_c2pa: false,
+        policy: MetaExportPolicy.from_preset(.All),
+    }) else { assert false; return }
+    let n_ext: [u8] = "EXTXMP_GPS_SECRET"
+    let n_mn: [u8] = "MN_GPS_SECRET"
+    assert bytes_contains_subslice(j_ext.view_of(), n_ext)
+    assert bytes_contains_subslice(j_ext.view_of(), n_mn)
+    let .Ok(j_ext_clean) = strip_jpeg_meta(j_ext.view_of(), MetaExportPolicy { preset: .AllExceptLocation, keep_icc: false }) else {
+        assert false; return
+    }
+    assert !bytes_contains_subslice(j_ext_clean.view_of(), n_ext)
+    assert !bytes_contains_subslice(j_ext_clean.view_of(), n_mn)
+    assert !bytes_contains_subslice(j_ext_clean.view_of(), n_icc)
+    let .Ok(j_pm) = read_container_meta(j_ext_clean.view_of(), .Jpeg) else { assert false; return }
+    assert j_pm.reconciled.description == "Kept ext desc"
+
+    // Legacy trailing-space APP1 XMP header ("<NS_XMP> \0") is parsed and stripped of GPS.
+    let leg_doc = XmpDoc.new()
+    leg_doc.set_text(NS_EXIF, "exif", "GPSLatitude", "37,46.49574N")
+    leg_doc.set_lang_default(NS_DC, "dc", "description", "Legacy XMP kept")
+    let .Ok(leg_xb) = write_xmp_with(leg_doc, XmpWriteOptions { include_packet: true }) else { assert false; return }
+    let leg_hdr: Vec<u8> = []
+    leg_hdr.push_str(NS_XMP); leg_hdr.push_byte(' '); leg_hdr.push_byte(0u8)
+    let j_leg: Vec<u8> = []
+    j_leg.push_byte(0xFFu8); j_leg.push_byte(JPEG_SOI)
+    assert jp_push_seg_2(mut j_leg, JPEG_APP1, leg_hdr.view_of(), leg_xb.view_of()) is .Ok(_)
+    j_leg.push_bytes(base.view_of()[2u64..base.len()])
+    let .Ok(leg_pm) = read_container_meta(j_leg.view_of(), .Jpeg) else { assert false; return }
+    assert leg_pm.reconciled.description == "Legacy XMP kept"
+    assert leg_pm.reconciled.gps is .Some(_)
+    let .Ok(leg_clean) = strip_jpeg_meta(j_leg.view_of(), MetaExportPolicy.from_preset(.AllExceptLocation)) else {
+        assert false; return
+    }
+    let n_leg_gps: [u8] = "37,46.49574N"
+    assert !bytes_contains_subslice(leg_clean.view_of(), n_leg_gps)
+    assert !bytes_contains_subslice(leg_clean.view_of(), leg_hdr.view_of())
+    let .Ok(leg_pm2) = read_container_meta(leg_clean.view_of(), .Jpeg) else { assert false; return }
+    assert leg_pm2.reconciled.gps is .None
+    assert leg_pm2.reconciled.description == "Legacy XMP kept"
+}
+
+test "meta.jpeg_io: SEC6-M9 multi-scan walk, APP allowlist, JFIF thumb, post-EOI & malformed refusals" {
+    let empty: [u8] = ""
+    let j: Vec<u8> = []
+    j.push_byte(0xFFu8); j.push_byte(JPEG_SOI)
+    // JFIF APP0 with 2x2 inline RGB thumbnail (12 bytes) -> stripped to 14-byte plain JFIF.
+    let jfif_th: Vec<u8> = []
+    jfif_th.push_str("JFIF"); jfif_th.push_byte(0u8)
+    jfif_th.push_byte(1u8); jfif_th.push_byte(2u8); jfif_th.push_byte(1u8)
+    jfif_th.push_u16_be(72u16); jfif_th.push_u16_be(72u16)
+    jfif_th.push_byte(2u8); jfif_th.push_byte(2u8)
+    jfif_th.push_str("SECRETTHUMB!")
+    assert jp_push_seg_2(mut j, JPEG_APP0, empty, jfif_th.view_of()) is .Ok(_)
+    // Duplicate JFIF + padded JFIF + JFXX APP0 -> all dropped.
+    let jfif_pad: Vec<u8> = []
+    jfif_pad.push_bytes(jfif_th.view_of()[0u64..12u64]); jfif_pad.push_byte(0u8); jfif_pad.push_byte(0u8)
+    assert jp_push_seg_2(mut j, JPEG_APP0, empty, jfif_pad.view_of()) is .Ok(_)
+    jfif_pad.push_str("JFIF_PAD_SECRET")
+    assert jp_push_seg_2(mut j, JPEG_APP0, empty, jfif_pad.view_of()) is .Ok(_)
+    let jfxx: [u8] = "JFXX\0\x10JFXX_GPS_SECRET"
+    assert jp_push_seg_2(mut j, JPEG_APP0, empty, jfxx) is .Ok(_)
+    // Valid APP2 ICC + malformed APP2 ICC (seq=0) + APP2 MPF + APP3.
+    let icc_ok: [u8] = "ICC_PROFILE\0\x01\x01OKIC"
+    let icc_bad: [u8] = "ICC_PROFILE\0\x00\x01BAD_ICC_SECRET"
+    let mpf: [u8] = "MPF\0MPF_SECRET"
+    let app3: [u8] = "APP3_SECRET"
+    assert jp_push_seg_2(mut j, JPEG_APP2, empty, icc_ok) is .Ok(_)
+    assert jp_push_seg_2(mut j, JPEG_APP2, empty, icc_bad) is .Ok(_)
+    assert jp_push_seg_2(mut j, JPEG_APP2, empty, mpf) is .Ok(_)
+    assert jp_push_seg_2(mut j, 0xE3u8, empty, app3) is .Ok(_)
+    // Valid 12-byte APP14 color transform + oversized APP14.
+    let a14_ok: [u8; 12] = ['A', 'd', 'o', 'b', 'e', 0u8, 100u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+    let a14_bad: [u8] = "AdobeAPP14_SECRET"
+    assert jp_push_seg_2(mut j, JPEG_APP14, empty, a14_ok[0u64..12u64]) is .Ok(_)
+    assert jp_push_seg_2(mut j, JPEG_APP14, empty, a14_bad) is .Ok(_)
+    // DQT + Scan 1 (with stuffed 0xFF00 and fill-prefixed RST0).
+    let dqt: [u8; 2] = [0x12u8, 0x34u8]
+    assert jp_push_seg_2(mut j, 0xDBu8, empty, dqt[0u64..2u64]) is .Ok(_)
+    let sos1: [u8; 12] = [0xFFu8, 0xDAu8, 0x00u8, 0x04u8, 0x01u8, 0x00u8, 0xAAu8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0xD0u8]
+    j.push_bytes(sos1[0u64..12u64])
+    j.push_byte(0xBBu8)
+    // Inter-scan: DHT (kept), DRI (kept), APP1 XMP (dropped), APP3 (dropped), COM (policy).
+    let dht: [u8; 3] = [0x00u8, 0x01u8, 0x02u8]
+    let dri: [u8; 2] = [0x00u8, 0x08u8]
+    assert jp_push_seg_2(mut j, 0xC4u8, empty, dht[0u64..3u64]) is .Ok(_)
+    assert jp_push_seg_2(mut j, 0xDDu8, empty, dri[0u64..2u64]) is .Ok(_)
+    let xhdr: Vec<u8> = []
+    xhdr.push_str(NS_XMP); xhdr.push_byte(0u8)
+    let xmid: [u8] = "POST_SOS_XMP_SECRET"
+    assert jp_push_seg_2(mut j, JPEG_APP1, xhdr.view_of(), xmid) is .Ok(_)
+    let mid_app3: [u8] = "MID_APP3_SECRET"
+    assert jp_push_seg_2(mut j, 0xE3u8, empty, mid_app3) is .Ok(_)
+    let mid_com: [u8] = "MID_COM_TEXT"
+    assert jp_push_seg_2(mut j, JPEG_COM, empty, mid_com) is .Ok(_)
+    // Scan 2 + EOI + trailing payload.
+    let sos2: [u8; 8] = [0xFFu8, 0xDAu8, 0x00u8, 0x04u8, 0x01u8, 0x01u8, 0xCCu8, 0xDDu8]
+    j.push_bytes(sos2[0u64..8u64])
+    j.push_byte(0xFFu8); j.push_byte(JPEG_EOI)
+    j.push_str("AFTER_EOI_SECRET")
+
+    let .Ok(c_none) = strip_jpeg_meta(j.view_of(), MetaExportPolicy.from_preset(.None)) else { assert false; return }
+    let bad_s: [str; 10] = [
+        "SECRETTHUMB!", "JFIF_PAD_SECRET", "JFXX_GPS_SECRET", "BAD_ICC_SECRET",
+        "MPF_SECRET", "APP3_SECRET", "APP14_SECRET", "POST_SOS_XMP_SECRET",
+        "MID_APP3_SECRET", "AFTER_EOI_SECRET",
+    ]
+    for i in 0u64..10u64 {
+        let nb: [u8] = bad_s[i]
+        assert !bytes_contains_subslice(c_none.view_of(), nb)
+    }
+    assert !bytes_contains_subslice(c_none.view_of(), mid_com)
+    assert bytes_contains_subslice(c_none.view_of(), icc_ok)
+    assert bytes_contains_subslice(c_none.view_of(), a14_ok[0u64..12u64])
+    assert bytes_contains_subslice(c_none.view_of(), sos1[0u64..12u64])
+    assert bytes_contains_subslice(c_none.view_of(), sos2[0u64..8u64])
+    assert c_none[c_none.len() - 2u64] == 0xFFu8 && c_none[c_none.len() - 1u64] == JPEG_EOI
+    // Exactly one 14-byte plain JFIF APP0 remains with density 72x72 and 0x0 thumbnail.
+    let .Ok(sc_n) = scan_jpeg_segments(c_none.view_of()) else { assert false; return }
+    let jfif_cnt = 0u64
+    for i in 0u64..sc_n.segments.len() {
+        let s = sc_n.segments[i]
+        if s.marker == JPEG_APP0 {
+            jfif_cnt += 1u64
+            assert s.payload_len == 14u64
+            assert c_none[s.payload_start + 12u64] == 0u8 && c_none[s.payload_start + 13u64] == 0u8
+        }
+    }
+    assert jfif_cnt == 1u64
+
+    // AllExceptLocation also drops opaque APPn/JFXX/post-SOS APP1/tail, keeps COM, drops ICC when keep_icc=false.
+    let .Ok(c_ael) = strip_jpeg_meta(j.view_of(), MetaExportPolicy { preset: .AllExceptLocation, keep_icc: false }) else { assert false; return }
+    for i in 0u64..10u64 {
+        let nb: [u8] = bad_s[i]
+        assert !bytes_contains_subslice(c_ael.view_of(), nb)
+    }
+    assert !bytes_contains_subslice(c_ael.view_of(), icc_ok)
+    assert bytes_contains_subslice(c_ael.view_of(), mid_com)
+
+    // Embedded thumbnail scrubber shares the same walker.
+    let .Some(th_c) = strip_jpeg_thumbnail_gps(j.view_of(), MetaLimits.default()) else { assert false; return }
+    for i in 0u64..10u64 {
+        let nb: [u8] = bad_s[i]
+        assert !bytes_contains_subslice(th_c.view_of(), nb)
+    }
+    assert !bytes_contains_subslice(th_c.view_of(), mid_com)
+    assert !bytes_contains_subslice(th_c.view_of(), icc_ok)
+
+    // Unsafe/malformed streams must be refused.
+    let p_none = MetaExportPolicy.from_preset(.None)
+    let no_eoi: [u8; 8] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8, 0x11u8, 0x22u8]
+    let trunc_ff: [u8; 7] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8, 0xFFu8]
+    let bad_stuff: [u8; 11] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8, 0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0xD9u8]
+    let nest_soi: [u8; 10] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8, 0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]
+    let res_post: [u8; 12] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8, 0xFFu8, 0x02u8, 0x00u8, 0x02u8, 0xFFu8, 0xD9u8]
+    let jls_pre: [u8; 8] = [0xFFu8, 0xD8u8, 0xFFu8, 0xF7u8, 0x00u8, 0x02u8, 0xFFu8, 0xD9u8]
+    let jls_post: [u8; 12] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8, 0xFFu8, 0xF7u8, 0x00u8, 0x02u8, 0xFFu8, 0xD9u8]
+    let trunc_mid: [u8; 12] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8, 0xFFu8, 0xE1u8, 0x00u8, 0x10u8, 0xFFu8, 0xD9u8]
+    let stray_rst: [u8; 6] = [0xFFu8, 0xD8u8, 0xFFu8, 0xD0u8, 0xFFu8, 0xD9u8]
+    let bad_dri: [u8; 10] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDDu8, 0x00u8, 0x06u8, 0u8, 0u8, 0u8, 0u8]
+    let bad_dri2: [u8; 12] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDDu8, 0x00u8, 0x06u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xD9u8]
+    assert strip_jpeg_meta(no_eoi[0u64..8u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(trunc_ff[0u64..7u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(bad_stuff[0u64..11u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(nest_soi[0u64..10u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(res_post[0u64..12u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(jls_pre[0u64..8u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(jls_post[0u64..12u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(trunc_mid[0u64..12u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(stray_rst[0u64..6u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(bad_dri[0u64..10u64], p_none) is .Err(_)
+    assert strip_jpeg_meta(bad_dri2[0u64..12u64], p_none) is .Err(_)
+    assert strip_jpeg_thumbnail_gps(no_eoi[0u64..8u64], MetaLimits.default()) is .None
+}

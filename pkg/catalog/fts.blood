@@ -1,0 +1,578 @@
+/// FTS5 full-text search and explicit index maintenance over `photo_fts`
+/// (filename, title, caption, keywords, creator, camera, lens) and
+/// `photo_fts_loc` (location).
+///
+/// Why two contentless-delete FTS5 tables:
+/// - `bsqlite` v0.0.25 compiles FTS5 (`content=''`, `contentless_delete=1`,
+///   `tokenize='porter unicode61 remove_diacritics 2'`), supports quoted
+///   terms/phrases, trailing `*` prefix, implicit `AND`, and single-column
+///   `col MATCH ?`, and rejects `OR`, `NOT`, `NEAR`, and `f MATCH a OR f MATCH b`.
+/// - Splitting `location` into `photo_fts_loc` adds zero duplicate index bytes
+///   and makes location-redacted queries (`allow_location = false`, the default)
+///   physically unable to match or leak city/state/country/sublocation tokens.
+/// - Every user token is sanitized and wrapped in double quotes `"..."` so
+///   arbitrary input (`"`, `*`, `OR`, `NOT`, `NEAR(...)`, `:`, `^`, `(`, `)`,
+///   NUL, empty strings) can never trigger an FTS5 syntax error or operator
+///   injection.
+namespace catalog
+
+@derive(Copy, Eq, Show)
+pub enum FtsField {
+    All
+    Filename
+    Title
+    Caption
+    Keywords
+    Creator
+    Camera
+    Lens
+    Location
+}
+
+@derive(Copy, Eq, Show)
+pub struct FtsOptions {
+    pub field: FtsField = .All
+    /// Fail-closed: location tokens are only searched when explicitly `true`.
+    pub allow_location: bool = false
+    /// Append `*` prefix wildcard to the final unquoted token.
+    pub prefix_last: bool = true
+    pub max_results: u64 = 100_000u64
+}
+
+@derive(Eq, Show)
+pub struct FtsDoc {
+    pub photo_id: i64 = 0i64
+    pub filename: str = ""
+    pub title: str = ""
+    pub caption: str = ""
+    pub keywords: str = ""
+    pub creator: str = ""
+    pub camera: str = ""
+    pub lens: str = ""
+    pub location: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FtsToken {
+    pub text: str
+    pub is_phrase: bool
+    pub is_prefix: bool
+}
+
+priv fn fts_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b >= 0x80u8
+}
+
+priv fn fts_is_inner_sep(b: u8) -> bool {
+    b == '_' || b == '-' || b == '.'
+}
+
+priv fn fts_has_word_byte(b: [u8]) -> bool {
+    for i in 0u64..b.len() {
+        if fts_is_word_byte(b[i]) { return true }
+    }
+    false
+}
+
+/// Tokenizes arbitrary untrusted user search text into safe FTS5 literal
+/// tokens/phrases (never fails, handles unterminated quotes, strips all FTS5
+/// metacharacters and control bytes, enforces byte and token caps).
+pub fn tokenize_fts_query(raw: str, prefix_last: bool = true) -> Vec<FtsToken> {
+    let src: [u8] = raw
+    let n = if src.len() > MAX_FTS_QUERY_BYTES { MAX_FTS_QUERY_BYTES } else { src.len() }
+    // Avoid splitting a trailing multi-byte UTF-8 sequence when truncated.
+    while n > 0u64 && n < src.len() && (src[n] & 0xC0u8) == 0x80u8 {
+        n -= 1u64
+    }
+    let out: Vec<FtsToken> = []
+    let i: u64 = 0u64
+    while i < n && out.len() < MAX_FTS_TOKENS {
+        let c = src[i]
+        if c == '"' {
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            let need_space = false
+            while i < n && src[i] != '"' {
+                let ch = src[i]
+                if fts_is_word_byte(ch) || fts_is_inner_sep(ch) {
+                    if need_space && buf.len() > 0u64 {
+                        buf.push_bytes(b" ")
+                    }
+                    need_space = false
+                    let one: [u8; 1] = [ch]
+                    buf.push_bytes(one[0u64..1u64])
+                } else {
+                    need_space = true
+                }
+                i += 1u64
+            }
+            if i < n && src[i] == '"' { i += 1u64 }
+            if fts_has_word_byte(buf.view_of()) {
+                out.push(FtsToken {
+                    text: std.text.from_utf8_lossy(buf.view_of()),
+                    is_phrase: true,
+                    is_prefix: false,
+                })
+            }
+            continue
+        }
+        if fts_is_word_byte(c) {
+            let buf = std.bytes.Bytes.new()
+            while i < n && (fts_is_word_byte(src[i]) || fts_is_inner_sep(src[i])) {
+                let one: [u8; 1] = [src[i]]
+                buf.push_bytes(one[0u64..1u64])
+                i += 1u64
+            }
+            if fts_has_word_byte(buf.view_of()) {
+                out.push(FtsToken {
+                    text: std.text.from_utf8_lossy(buf.view_of()),
+                    is_phrase: false,
+                    is_prefix: false,
+                })
+            }
+            continue
+        }
+        i += 1u64
+    }
+    if prefix_last && !out.is_empty() {
+        let last = out.len() - 1u64
+        if !out[last].is_phrase {
+            out[last].is_prefix = true
+        }
+    }
+    out
+}
+
+/// Formats one `FtsToken` as a strictly double-quoted FTS5 literal expression.
+pub fn format_fts_token(tok: FtsToken) -> str {
+    let b: [u8] = tok.text
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    out.push_bytes(b"\"")
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '"' || c == 0u8 || c < 0x20u8 { continue }
+        let one: [u8; 1] = [c]
+        out.push_bytes(one[0u64..1u64])
+    }
+    out.push_bytes(b"\"")
+    if tok.is_prefix {
+        out.push_bytes(b"*")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns one safe FTS5 `MATCH` expression per token (empty if no searchable tokens).
+pub fn build_fts_token_exprs(raw: str, prefix_last: bool = true) -> Vec<str> {
+    let toks = tokenize_fts_query(raw, prefix_last)
+    let out: Vec<str> = Vec.with_capacity(toks.len())
+    for i in 0u64..toks.len() {
+        out.push(format_fts_token(toks[i]))
+    }
+    out
+}
+
+/// Builds a single safe implicit-`AND` FTS5 `MATCH` expression, or `None` when
+/// the input contains no searchable tokens (so callers never pass `MATCH ''`).
+pub fn build_fts_match_expr(raw: str, prefix_last: bool = true) -> Option<str> {
+    let exprs = build_fts_token_exprs(raw, prefix_last)
+    if exprs.is_empty() { return .None }
+    .Some(join_strs(exprs.view_of(), " "))
+}
+
+/// Inserts or replaces the FTS5 rows for `doc.photo_id`.
+pub fn fts_upsert(mut db: bsqlite.Database, d: FtsDoc) -> Result<(), CatError> needs { std.sys.Fs } {
+    let id_p: Vec<bsqlite.OwnedVal> = [.Int(d.photo_id)]
+    let _ = db_exec_params(mut db, "DELETE FROM photo_fts WHERE rowid = ?", id_p.view_of(), "fts delete")?
+    let _ = db_exec_params(mut db, "DELETE FROM photo_fts_loc WHERE rowid = ?", id_p.view_of(), "fts_loc delete")?
+    let ins: Vec<bsqlite.OwnedVal> = [
+        .Int(d.photo_id),
+        bsqlite.OwnedVal.text(d.filename),
+        bsqlite.OwnedVal.text(d.title),
+        bsqlite.OwnedVal.text(d.caption),
+        bsqlite.OwnedVal.text(d.keywords),
+        bsqlite.OwnedVal.text(d.creator),
+        bsqlite.OwnedVal.text(d.camera),
+        bsqlite.OwnedVal.text(d.lens),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO photo_fts(rowid, filename, title, caption, keywords, creator, camera, lens) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ins.view_of(),
+        "fts insert",
+    )?
+    let loc_trim = meta.ascii_trim(d.location)
+    if !loc_trim.is_empty() {
+        let lp: Vec<bsqlite.OwnedVal> = [
+            .Int(d.photo_id),
+            bsqlite.OwnedVal.text(loc_trim),
+        ]
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO photo_fts_loc(rowid, location) VALUES (?, ?)",
+            lp.view_of(),
+            "fts_loc insert",
+        )?
+    }
+    .Ok(())
+}
+
+/// Deletes `photo_id` from both FTS5 tables.
+pub fn fts_delete(mut db: bsqlite.Database, photo_id: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let id_p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let _ = db_exec_params(mut db, "DELETE FROM photo_fts WHERE rowid = ?", id_p.view_of(), "fts delete")?
+    let _ = db_exec_params(mut db, "DELETE FROM photo_fts_loc WHERE rowid = ?", id_p.view_of(), "fts_loc delete")?
+    .Ok(())
+}
+
+priv fn fts_query_rowids(
+    mut db: bsqlite.Database,
+    sql: str,
+    expr: str,
+    limit: u64,
+) -> Result<Vec<i64>, CatError> needs { std.sys.Fs } {
+    let cap = if limit > MAX_FTS_RESULTS { MAX_FTS_RESULTS } else { limit }
+    if cap == 0u64 { return .Ok([]) }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(expr),
+        .Int(cap.to_i64()),
+    ]
+    let rs = db_query_params(mut db, sql, params.view_of(), "fts match")?
+    let out: Vec<i64> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        if cell_opt_i64(rs, i, 0u64) is .Some(id) {
+            out.push(id)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn sorted_union_i64(a: [i64], b: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            out.push(a[i]); i += 1u64
+        } else if b[j] < a[i] {
+            out.push(b[j]); j += 1u64
+        } else {
+            out.push(a[i]); i += 1u64; j += 1u64
+        }
+    }
+    while i < a.len() { out.push(a[i]); i += 1u64 }
+    while j < b.len() { out.push(b[j]); j += 1u64 }
+    out
+}
+
+priv fn sorted_intersect_i64(a: [i64], b: [i64]) -> Vec<i64> {
+    let cap = if a.len() < b.len() { a.len() } else { b.len() }
+    let out: Vec<i64> = Vec.with_capacity(cap)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            i += 1u64
+        } else if b[j] < a[i] {
+            j += 1u64
+        } else {
+            out.push(a[i]); i += 1u64; j += 1u64
+        }
+    }
+    out
+}
+
+/// Executes a sanitized FTS5 query and returns sorted, deduplicated `photo_id`s.
+pub fn fts_search(
+    mut db: bsqlite.Database,
+    raw_query: str,
+    options: FtsOptions = FtsOptions {},
+) -> Result<Vec<i64>, CatError> needs { std.sys.Fs } {
+    if options.max_results == 0u64 { return .Ok([]) }
+    let cap = if options.max_results > MAX_FTS_RESULTS { MAX_FTS_RESULTS } else { options.max_results }
+    if options.field is .Location && !options.allow_location {
+        return .Ok([])
+    }
+    if options.field is .All && options.allow_location {
+        let toks = build_fts_token_exprs(raw_query, options.prefix_last)
+        if toks.is_empty() { return .Ok([]) }
+        // Intersect per-token (photo_fts U photo_fts_loc) so multi-word queries
+        // spanning e.g. title + city match cleanly without unsupported FTS OR.
+        let acc: Vec<i64> = []
+        let fetch_cap = MAX_FTS_RESULTS
+        for i in 0u64..toks.len() {
+            let main_hits = fts_query_rowids(
+                mut db,
+                "SELECT rowid FROM photo_fts WHERE photo_fts MATCH ? ORDER BY rowid LIMIT ?",
+                toks[i],
+                fetch_cap,
+            )?
+            let loc_hits = fts_query_rowids(
+                mut db,
+                "SELECT rowid FROM photo_fts_loc WHERE photo_fts_loc MATCH ? ORDER BY rowid LIMIT ?",
+                toks[i],
+                fetch_cap,
+            )?
+            let combined = sorted_union_i64(main_hits.view_of(), loc_hits.view_of())
+            if i == 0u64 {
+                acc = move combined
+            } else {
+                acc = sorted_intersect_i64(acc.view_of(), combined.view_of())
+            }
+            if acc.is_empty() { return .Ok([]) }
+        }
+        if acc.len() > cap {
+            acc.truncate(cap)
+        }
+        return .Ok(move acc)
+    }
+
+    let .Some(expr) = build_fts_match_expr(raw_query, options.prefix_last) else {
+        return .Ok([])
+    }
+    let sql = match options.field {
+        .All => "SELECT rowid FROM photo_fts WHERE photo_fts MATCH ? ORDER BY rowid LIMIT ?",
+        .Filename => "SELECT rowid FROM photo_fts WHERE filename MATCH ? ORDER BY rowid LIMIT ?",
+        .Title => "SELECT rowid FROM photo_fts WHERE title MATCH ? ORDER BY rowid LIMIT ?",
+        .Caption => "SELECT rowid FROM photo_fts WHERE caption MATCH ? ORDER BY rowid LIMIT ?",
+        .Keywords => "SELECT rowid FROM photo_fts WHERE keywords MATCH ? ORDER BY rowid LIMIT ?",
+        .Creator => "SELECT rowid FROM photo_fts WHERE creator MATCH ? ORDER BY rowid LIMIT ?",
+        .Camera => "SELECT rowid FROM photo_fts WHERE camera MATCH ? ORDER BY rowid LIMIT ?",
+        .Lens => "SELECT rowid FROM photo_fts WHERE lens MATCH ? ORDER BY rowid LIMIT ?",
+        .Location => "SELECT rowid FROM photo_fts_loc WHERE location MATCH ? ORDER BY rowid LIMIT ?",
+    }
+    fts_query_rowids(mut db, sql, expr, cap)
+}
+
+priv fn push_space_part(mut out: std.bytes.Bytes, part: str) {
+    let t = meta.ascii_trim(part)
+    if t.is_empty() { return }
+    if out.len() > 0u64 { out.push_bytes(b" ") }
+    out.push_str(t)
+}
+
+/// Rebuilds the FTS5 document for one photo from its durable relational rows.
+pub fn fts_rebuild_photo(mut db: bsqlite.Database, photo_id: i64) -> Result<(), CatError> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(photo_id)]
+    let rs = db_query_params(
+        mut db,
+        "SELECT f.filename, p.copy_name, p.camera_id, p.lens_id
+         FROM photos p JOIN files f ON f.id = p.file_id
+         WHERE p.id = ?",
+        p.view_of(),
+        "fts load photo",
+    )?
+    if rs.is_empty() {
+        return fts_delete(mut db, photo_id)
+    }
+    let fn_buf = std.bytes.Bytes.new()
+    push_space_part(mut fn_buf, cell_str(rs, 0u64, 0u64))
+    push_space_part(mut fn_buf, cell_str(rs, 0u64, 1u64))
+    let cam_id = cell_i64(rs, 0u64, 2u64, 0i64)
+    let lens_id = cell_i64(rs, 0u64, 3u64, 0i64)
+
+    let d = FtsDoc {
+        photo_id,
+        filename: std.text.from_utf8_lossy(fn_buf.view_of()),
+    }
+
+    if cam_id > 0i64 {
+        let cp: Vec<bsqlite.OwnedVal> = [.Int(cam_id)]
+        let crs = db_query_params(mut db, "SELECT make, model FROM cameras WHERE id = ?", cp.view_of(), "fts load camera")?
+        if !crs.is_empty() {
+            let cb = std.bytes.Bytes.new()
+            push_space_part(mut cb, cell_str(crs, 0u64, 0u64))
+            push_space_part(mut cb, cell_str(crs, 0u64, 1u64))
+            d.camera = std.text.from_utf8_lossy(cb.view_of())
+        }
+    }
+    if lens_id > 0i64 {
+        let lp: Vec<bsqlite.OwnedVal> = [.Int(lens_id)]
+        let lrs = db_query_params(mut db, "SELECT name FROM lenses WHERE id = ?", lp.view_of(), "fts load lens")?
+        if !lrs.is_empty() {
+            d.lens = cell_str(lrs, 0u64, 0u64)
+        }
+    }
+
+    let irs = db_query_params(
+        mut db,
+        "SELECT title, caption, headline, creator, city, sublocation, state, country, country_code, alt_text
+         FROM photo_iptc WHERE photo_id = ?",
+        p.view_of(),
+        "fts load iptc",
+    )?
+    if !irs.is_empty() {
+        let tb = std.bytes.Bytes.new()
+        push_space_part(mut tb, cell_str(irs, 0u64, 0u64))
+        push_space_part(mut tb, cell_str(irs, 0u64, 2u64))
+        d.title = std.text.from_utf8_lossy(tb.view_of())
+
+        let capb = std.bytes.Bytes.new()
+        push_space_part(mut capb, cell_str(irs, 0u64, 1u64))
+        push_space_part(mut capb, cell_str(irs, 0u64, 9u64))
+        d.caption = std.text.from_utf8_lossy(capb.view_of())
+
+        d.creator = cell_str(irs, 0u64, 3u64)
+
+        let locb = std.bytes.Bytes.new()
+        push_space_part(mut locb, cell_str(irs, 0u64, 4u64))
+        push_space_part(mut locb, cell_str(irs, 0u64, 5u64))
+        push_space_part(mut locb, cell_str(irs, 0u64, 6u64))
+        push_space_part(mut locb, cell_str(irs, 0u64, 7u64))
+        push_space_part(mut locb, cell_str(irs, 0u64, 8u64))
+        d.location = std.text.from_utf8_lossy(locb.view_of())
+    }
+
+    let krs = db_query_params(
+        mut db,
+        "SELECT DISTINCT k.name
+         FROM photo_keywords pk
+         JOIN keyword_closure kc ON kc.descendant_id = pk.keyword_id
+         JOIN keywords k ON k.id = kc.ancestor_id
+         WHERE pk.photo_id = ?
+         ORDER BY k.name",
+        p.view_of(),
+        "fts load keywords",
+    )?
+    let kb = std.bytes.Bytes.new()
+    for i in 0u64..krs.len() {
+        push_space_part(mut kb, cell_str(krs, i, 0u64))
+    }
+    let srs = db_query_params(
+        mut db,
+        "SELECT DISTINCT ks.name
+         FROM photo_keywords pk
+         JOIN keyword_synonyms ks ON ks.keyword_id = pk.keyword_id
+         WHERE pk.photo_id = ?
+         ORDER BY ks.name",
+        p.view_of(),
+        "fts load keyword synonyms",
+    )?
+    for i in 0u64..srs.len() {
+        push_space_part(mut kb, cell_str(srs, i, 0u64))
+    }
+    d.keywords = std.text.from_utf8_lossy(kb.view_of())
+
+    fts_upsert(mut db, d)
+}
+
+/// Rebuilds FTS5 for every photo in the database using keyset paging
+/// (`id > ? ORDER BY id LIMIT 500`). Returns the number of indexed photos.
+pub fn fts_rebuild_all(mut db: bsqlite.Database) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let last_id: i64 = 0i64
+    let count: u64 = 0u64
+    loop {
+        let p: Vec<bsqlite.OwnedVal> = [.Int(last_id)]
+        let rs = db_query_params(
+            mut db,
+            "SELECT id FROM photos WHERE id > ? ORDER BY id LIMIT 500",
+            p.view_of(),
+            "fts rebuild page",
+        )?
+        if rs.is_empty() { break }
+        for i in 0u64..rs.len() {
+            let pid = cell_i64(rs, i, 0u64, 0i64)
+            if pid > last_id { last_id = pid }
+            fts_rebuild_photo(mut db, pid)?
+            count += 1u64
+        }
+        if rs.len() < 500u64 { break }
+    }
+    .Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "catalog.fts: search, stemming, diacritics, column scope, location redaction, injection safety" {
+    provide { std.sys.MemFs } {
+        let .Ok(c) = Catalog.open_memory(cat_test_sip()) else { assert false; return }
+        defer Catalog.close(move c)
+
+        assert fts_upsert(mut c.db, FtsDoc {
+            photo_id: 1i64,
+            filename: "IMG_1001.ARW",
+            title: "Golden sunset running",
+            caption: "Warm café light",
+            keywords: "landscape twilight",
+            creator: "Ada Lovelace",
+            camera: "Sony ILCE-7RM5",
+            lens: "FE 35mm F1.4",
+            location: "Shibuya Tokyo Japan",
+        }) is .Ok(_)
+        assert fts_upsert(mut c.db, FtsDoc {
+            photo_id: 2i64,
+            filename: "IMG_1002.JPG",
+            title: "Morning harbor",
+            caption: "Quiet boats",
+            keywords: "ocean",
+            creator: "Grace Hopper",
+            camera: "Fujifilm X-T5",
+            lens: "XF 23mm",
+            location: "Kyoto Japan",
+        }) is .Ok(_)
+
+        // Stemming & diacritics.
+        let .Ok(r_run) = c.search_text("run", FtsOptions { prefix_last: false }) else { assert false; return }
+        assert r_run == [1i64]
+        let .Ok(r_cafe) = c.search_text("cafe") else { assert false; return }
+        assert r_cafe == [1i64]
+        let .Ok(r_pref) = c.search_text("harb") else { assert false; return }
+        assert r_pref == [2i64]
+
+        // Column-scoped search.
+        let .Ok(r_cam) = c.search_text("Fujifilm", FtsOptions { field: .Camera }) else { assert false; return }
+        assert r_cam == [2i64]
+        let .Ok(r_cam_miss) = c.search_text("Fujifilm", FtsOptions { field: .Title }) else { assert false; return }
+        assert r_cam_miss.is_empty()
+
+        // Location redaction (fail-closed by default!).
+        let .Ok(r_loc_off) = c.search_text("Tokyo") else { assert false; return }
+        assert r_loc_off.is_empty()
+        let .Ok(r_loc_field_off) = c.search_text("Tokyo", FtsOptions { field: .Location, allow_location: false }) else { assert false; return }
+        assert r_loc_field_off.is_empty()
+        let .Ok(r_loc_on) = c.search_text("Tokyo", FtsOptions { allow_location: true }) else { assert false; return }
+        assert r_loc_on == [1i64]
+        // Cross-column title + location query when allowed.
+        let .Ok(r_cross) = c.search_text("sunset tokyo", FtsOptions { allow_location: true }) else { assert false; return }
+        assert r_cross == [1i64]
+        let .Ok(r_cross_off) = c.search_text("sunset tokyo", FtsOptions { allow_location: false }) else { assert false; return }
+        assert r_cross_off.is_empty()
+
+        // Hostile / injection-style inputs must NEVER fail with SQL or FTS5 syntax errors.
+        let hostile = [
+            "", "   ", "*", "***", "\"", "\"\"\"", "\"unterminated phrase",
+            "a OR b", "a NOT b", "NEAR(sunset harbor)", "NEAR(a b, 5)",
+            "title:sunset", "{title caption}:sunset", "^sunset", "((()))",
+            "+ - : ; ' \" \\ / [ ] { } ~ ! @ # $ % ^ & *",
+            "'; DROP TABLE photos; --",
+            "\"sunset\" OR \"harbor\"",
+            "location:Tokyo",
+        ]
+        for i in 0u64..hostile.len() {
+            let res = c.search_text(hostile[i], FtsOptions { allow_location: false })
+            assert res is .Ok(_)
+            // Specifically verify `location:Tokyo` cannot leak Tokyo when redacted!
+            if hostile[i] == "location:Tokyo" {
+                assert res is .Ok(v) && v.is_empty()
+            }
+            let res2 = c.search_text(hostile[i], FtsOptions { allow_location: true })
+            assert res2 is .Ok(_)
+        }
+
+        // Update replaces old tokens; delete removes row.
+        assert fts_upsert(mut c.db, FtsDoc { photo_id: 2i64, title: "Alpine ridge" }) is .Ok(_)
+        let .Ok(r_old) = c.search_text("harbor") else { assert false; return }
+        assert r_old.is_empty()
+        let .Ok(r_old_loc) = c.search_text("Kyoto", FtsOptions { allow_location: true }) else { assert false; return }
+        assert r_old_loc.is_empty()
+        let .Ok(r_new) = c.search_text("alpine") else { assert false; return }
+        assert r_new == [2i64]
+        assert fts_delete(mut c.db, 2i64) is .Ok(_)
+        let .Ok(r_gone) = c.search_text("alpine") else { assert false; return }
+        assert r_gone.is_empty()
+    }
+}

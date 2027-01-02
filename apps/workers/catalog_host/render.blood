@@ -1,0 +1,2688 @@
+/// Shared native decode, CPU develop, resize, output-sharpen, encode, and
+/// `pkg/meta` splice pipeline for Bleed Library photos (CLI and desktop).
+///
+/// Reuses `worker_raw_core` (`OP_RAW_OPEN`, `OP_RAW_SOLVE_WB`,
+/// `OP_RAW_EXTRACT_PREVIEW`, `OP_RAW_META_SPLICE`) and `worker_photo_core`
+/// (`OP_PHOTO_DEVELOP`, `OP_PHOTO_DEVELOP_AUTO`, etc.).
+///
+/// Strictly iterative (zero direct recursion), zero `pkg/agent` dependency,
+/// never returns unedited pixels as if edits were applied, and never mutates
+/// original files.
+namespace worker_catalog_host
+
+pub const CH_DEFAULT_MAX_RENDER_PIXELS: u64 = 100_000_000u64
+priv const CH_PI: f64 = 3.14159265358979323846
+
+// ---------------------------------------------------------------------------
+// In-process sans-I/O worker runners (`RawWorker` & `PhotoWorker`)
+// ---------------------------------------------------------------------------
+
+priv struct ChSinkState {
+    now: f64 = 1.0
+    done: Option<Vec<u8>> = .None
+    err: Option<Vec<u8>> = .None
+    host_bufs: Vec<Vec<u8>> = []
+}
+
+priv fn ch_copy_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    if !src.is_empty() { b.push_bytes(src) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv layer ChSinkLayer(h: u64): worker_proto.JobSink {
+    fn now_ms() -> f64 {
+        let .Some(s) = std.hot.try_box_take<ChSinkState>(h) else { return 0.0 }
+        let t = s.now
+        s.now = t + 0.5
+        let _ = std.hot.try_box_put<ChSinkState>(h, move s)
+        t
+    }
+    fn rand_u64() -> u64 { 0x611B_2027_C0DE_5EEDu64 }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, _job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        let .Some(s) = std.hot.try_box_take<ChSinkState>(h) else { return .Err }
+        if kind == worker_proto.BDW_EMIT_DONE {
+            s.done = .Some(ch_copy_bytes(payload))
+        } else if kind == worker_proto.BDW_EMIT_ERR {
+            if s.err is .None { s.err = .Some(ch_copy_bytes(payload)) }
+        } else if kind == worker_proto.BDW_EMIT_HOST_BUF_PUT {
+            s.host_bufs.push(ch_copy_bytes(payload))
+        }
+        let _ = std.hot.try_box_put<ChSinkState>(h, move s)
+        .Ok
+    }
+}
+
+priv fn ch_heap_cap(mem_budget_mb: u64) -> u64 {
+    if mem_budget_mb == 0u64 { 0u64 } else { std.u64.saturating_mul(mem_budget_mb, 1_048_576u64) }
+}
+
+priv fn ch_map_worker_err(st: ChSinkState, fallback: str) -> catalog.CatError {
+    if st.err is .Some(eb) {
+        if worker_proto.decode_worker_err(eb.view_of()) is .Ok(we) {
+            let kind: catalog.CatErrorKind = if we.code == worker_proto.ERR_META_READ_ONLY_RAW {
+                .OriginalImmutable
+            } else if we.code == worker_proto.ERR_META_RULES_REFUSED || we.code == worker_proto.ERR_META_ALIAS_FILE_ID || we.code == worker_proto.ERR_PHOTO_ALIAS_FILE_ID {
+                .PathRefused
+            } else if we.code == worker_proto.ERR_RAW_JXL_UNSUPPORTED || we.code == worker_proto.ERR_RAW_UNSUPPORTED_FORMAT || we.code == worker_proto.ERR_RAW_UNSUPPORTED_COMPRESSION || we.code == worker_proto.ERR_RAW_PATENT_GATED || we.code == worker_proto.ERR_META_UNSUPPORTED || we.code == worker_proto.ERR_PHOTO_MISSING_DEPTH || we.code == worker_proto.ERR_PHOTO_UNSUPPORTED_LUT {
+                .Unsupported
+            } else if we.code == worker_proto.ERR_RAW_INVALID_INPUT {
+                .InvalidInput
+            } else if we.code == worker_proto.ERR_WORKER_TOO_LARGE || we.code == worker_proto.ERR_META_TOO_LARGE || we.code == worker_proto.ERR_RAW_LIMIT_EXCEEDED || we.code == worker_proto.ERR_PHOTO_BUDGET_EXCEEDED {
+                .LimitExceeded
+            } else if we.code == worker_proto.ERR_WORKER_IO || we.code == worker_proto.ERR_RAW_IO {
+                .Io
+            } else if we.status == worker_proto.WORKER_STATUS_NOT_FOUND {
+                .NotFound
+            } else {
+                .Codec
+            }
+            let msg = if we.detail.is_empty() { we.code } else { we.detail }
+            return catalog.cat_err(kind, msg)
+        }
+    }
+    catalog.cat_err(.Codec, fallback)
+}
+
+/// Runs one `worker_raw_core` operation synchronously against `bs`.
+pub fn exec_raw_op_mem(
+    op: u32,
+    payload: [u8],
+    bs: worker_proto.MemByteStore,
+    mem_budget_mb: u64 = 0u64,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), catalog.CatError> {
+    let sh = std.hot.box_new<ChSinkState>(ChSinkState {})
+    let wk = worker_raw_core.RawWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: ch_heap_cap(mem_budget_mb) })
+    let ok = provide { worker_proto.MemByteStoreLayer(bs), ChSinkLayer(sh) } {
+        if wk.submit(1u32, op, 0u32, payload) != worker_proto.WORKER_STATUS_OK {
+            false
+        } else {
+            let rc = worker_proto.BDW_STEP_MORE
+            let steps: u32 = 0u32
+            while rc == worker_proto.BDW_STEP_MORE && steps < 4096u32 {
+                rc = wk.step(1u32, 100u32)
+                steps += 1u32
+            }
+            rc == worker_proto.BDW_STEP_DONE
+        }
+    }
+    let st = match std.hot.try_box_into_inner<ChSinkState>(sh) {
+        .Some(s) => move s,
+        .None => return .Err(catalog.cat_err(.Io, "raw worker sink lost")),
+    }
+    if !ok { return .Err(ch_map_worker_err(st, "raw worker failed")) }
+    let ChSinkState { done, host_bufs, .. } = move st
+    let .Some(dp) = move done else { return .Err(catalog.cat_err(.Codec, "raw worker returned no result")) }
+    .Ok((move dp, move host_bufs))
+}
+
+/// Runs one `worker_photo_core` operation synchronously against `bs`.
+pub fn exec_photo_op_mem(
+    op: u32,
+    payload: [u8],
+    bs: worker_proto.MemByteStore,
+    mem_budget_mb: u64 = 0u64,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), catalog.CatError> {
+    let sh = std.hot.box_new<ChSinkState>(ChSinkState {})
+    let wk = worker_photo_core.PhotoWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: ch_heap_cap(mem_budget_mb) })
+    let ok = provide { worker_proto.MemByteStoreLayer(bs), ChSinkLayer(sh) } {
+        if wk.submit(1u32, op, 0u32, payload) != worker_proto.WORKER_STATUS_OK {
+            false
+        } else {
+            let rc = worker_proto.BDW_STEP_MORE
+            let steps: u32 = 0u32
+            while rc == worker_proto.BDW_STEP_MORE && steps < 4096u32 {
+                rc = wk.step(1u32, 100u32)
+                steps += 1u32
+            }
+            rc == worker_proto.BDW_STEP_DONE
+        }
+    }
+    let st = match std.hot.try_box_into_inner<ChSinkState>(sh) {
+        .Some(s) => move s,
+        .None => return .Err(catalog.cat_err(.Io, "photo worker sink lost")),
+    }
+    if !ok { return .Err(ch_map_worker_err(st, "photo worker failed")) }
+    let ChSinkState { done, host_bufs, .. } = move st
+    let .Some(dp) = move done else { return .Err(catalog.cat_err(.Codec, "photo worker returned no result")) }
+    .Ok((move dp, move host_bufs))
+}
+
+pub fn gather_hbuf_kind(slots: [worker_proto.W3HostBufSlot], hbufs: [Vec<u8>], kind: u8) -> Vec<u8> {
+    let total: u64 = 0u64
+    for i in 0u64..slots.len() {
+        if slots[i].kind == kind {
+            let si = slots[i].emit_seq.to_u64()
+            if si < hbufs.len() { total = std.u64.saturating_add(total, hbufs[si].len()) }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..slots.len() {
+        if slots[i].kind == kind {
+            let si = slots[i].emit_seq.to_u64()
+            if si < hbufs.len() { out.push_bytes(hbufs[si].view_of()) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn extract_bytes_res(r: worker_proto.W6BytesRes, hbufs: [Vec<u8>], kind: u8) -> Vec<u8> {
+    if (r.flags & worker_proto.W6_DELIV_INLINE) != 0u32 {
+        r.inline_data.clone()
+    } else {
+        gather_hbuf_kind(r.host_bufs.view_of(), hbufs, kind)
+    }
+}
+
+pub fn extract_dev_pixels(r: worker_proto.PhotoDevelopRes, hbufs: [Vec<u8>]) -> Vec<u8> {
+    if (r.flags & worker_proto.W6_DELIV_INLINE) != 0u32 {
+        r.inline_pixels.clone()
+    } else {
+        gather_hbuf_kind(r.host_bufs.view_of(), hbufs, worker_proto.W6_HBUF_DEVELOP_PIXELS)
+    }
+}
+
+/// Converts a `meta.MetaExportPolicy` into its `ops_w6` wire representation.
+pub fn policy_to_wire(p: meta.MetaExportPolicy) -> worker_proto.W6MetaPolicyWire {
+    let f: u32 = 0u32
+    if p.strip_gps { f = f | worker_proto.W6_MPOL_STRIP_GPS }
+    if p.strip_iptc_location { f = f | worker_proto.W6_MPOL_STRIP_IPTC_LOC }
+    if p.strip_serials { f = f | worker_proto.W6_MPOL_STRIP_SERIALS }
+    if p.strip_makernote { f = f | worker_proto.W6_MPOL_STRIP_MAKERNOTE }
+    if p.strip_thumbnail { f = f | worker_proto.W6_MPOL_STRIP_THUMB }
+    if p.strip_xmp_history { f = f | worker_proto.W6_MPOL_STRIP_XMP_HIST }
+    if p.strip_develop { f = f | worker_proto.W6_MPOL_STRIP_DEVELOP }
+    if p.keep_icc { f = f | worker_proto.W6_MPOL_KEEP_ICC }
+    if p.keep_c2pa { f = f | worker_proto.W6_MPOL_KEEP_C2PA }
+    if p.bake_orientation { f = f | worker_proto.W6_MPOL_BAKE_ORIENT }
+    if p.strip_paths { f = f | worker_proto.W6_MPOL_STRIP_PATHS }
+    worker_proto.W6MetaPolicyWire { preset: p.preset, flags: f }
+}
+
+// ---------------------------------------------------------------------------
+// Loaded auxiliary matte plane (for external brush / semantic / depth masks)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct LoadedMatte {
+    pub key: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub is_u8: bool = true
+    pub is_subject: bool = false
+    pub is_depth: bool = false
+    pub bytes: Vec<u8> = []
+}
+
+// ---------------------------------------------------------------------------
+// Format detection & RAW/raster decoding
+// ---------------------------------------------------------------------------
+
+pub fn ext_lower(name: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' { start = i + 1u64 }
+    }
+    let dot: Option<u64> = .None
+    for i in start..name.len() {
+        if name.byte(i) == '.' && i > start && i + 1u64 < name.len() { dot = .Some(i + 1u64) }
+    }
+    match dot {
+        .Some(di) => { let sfx = name[di..name.len()].clone(); std.text.ascii_lower_str(sfx) },
+        .None => "",
+    }
+}
+
+pub fn is_raw_ext(ext: str) -> bool {
+    match ext {
+        "dng" | "nef" | "nrw" | "cr2" | "cr3" | "crw" | "arw" | "srf" | "sr2"
+        | "raf" | "orf" | "ori" | "rw2" | "pef" | "srw" | "iiq" | "3fr" | "fff"
+        | "erf" | "mef" | "mos" | "mrw" | "kdc" | "dcr" | "x3f" | "gpr" | "rwl" => true,
+        _ => false,
+    }
+}
+
+priv fn ch_is_png(b: [u8]) -> bool {
+    b.len() >= 8u64 && b[0u64] == 0x89u8 && b[1u64] == 0x50u8 && b[2u64] == 0x4Eu8 && b[3u64] == 0x47u8
+        && b[4u64] == 0x0Du8 && b[5u64] == 0x0Au8 && b[6u64] == 0x1Au8 && b[7u64] == 0x0Au8
+}
+
+priv fn ch_is_tiff(b: [u8]) -> bool {
+    if b.len() < 4u64 { return false }
+    let le = b[0u64] == 'I' && b[1u64] == 'I' && (b[2u64] == 42u8 || b[2u64] == 43u8) && b[3u64] == 0u8
+    let be = b[0u64] == 'M' && b[1u64] == 'M' && b[2u64] == 0u8 && (b[3u64] == 42u8 || b[3u64] == 43u8)
+    le || be
+}
+
+priv fn ch_bayer_pattern(cfa: worker_proto.RawCfaWire) -> u32 {
+    if cfa.kind != worker_proto.RAW_CFA_BAYER || cfa.w < 2u8 || cfa.h < 2u8 { return 0u32 }
+    let c00 = cfa.cells[0u64]; let c01 = cfa.cells[1u64]; let c10 = cfa.cells[2u64]
+    if c00 == 0u8 { 0u32 }      // RGGB
+    else if c00 == 2u8 { 3u32 } // BGGR
+    else if c01 == 0u8 { 1u32 } // GRBG
+    else if c10 == 0u8 { 2u32 } // GBRG
+    else { 0u32 }
+}
+
+priv fn ch_resolve_wb(
+    ro: worker_proto.RawOpenW6Res,
+    s: doc.DevelopSettings,
+    mem_budget_mb: u64,
+) -> Result<([f32; 3], [f64; 9], [f64; 9]), catalog.CatError> {
+    let id_m: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let wb_opt = ro.wb.clone()
+    // Basic owns temperature/tint: disabling Basic reverts to as-shot without losing saved sliders.
+    let want_custom = s.is_section_enabled(.Basic) && !(s.wb_preset is .AsShot)
+    if want_custom {
+        if !std.f32.is_finite(s.temp) || s.temp < 2000.0f32 || s.temp > 50000.0f32 || !std.f32.is_finite(s.tint) {
+            return .Err(catalog.cat_err(.InvalidInput, "custom RAW white balance out of range (temp=${s.temp} K, tint=${s.tint})"))
+        }
+        if ro.profile.illum_count == 0u8 {
+            return .Err(catalog.cat_err(.Unsupported, "cannot solve custom RAW white balance without a camera color profile"))
+        }
+        let ab: [f64; 3] = [
+            if ro.analog_balance[0u64] > 0.0 { ro.analog_balance[0u64] } else { 1.0 },
+            if ro.analog_balance[1u64] > 0.0 { ro.analog_balance[1u64] } else { 1.0 },
+            if ro.analog_balance[2u64] > 0.0 { ro.analog_balance[2u64] } else { 1.0 },
+        ]
+        let .Ok(wreq) = worker_proto.encode_raw_solve_wb_req(worker_proto.RawSolveWbReq {
+            mode: worker_proto.RAW_WB_MODE_CCT_TINT,
+            flags: worker_proto.RAW_WB_FLAG_HAS_PROFILE | worker_proto.RAW_WB_FLAG_USE_REQ_AB,
+            analog_balance: ab,
+            cct: s.temp.to_f64(),
+            tint: s.tint.to_f64(),
+            profile: .Some(ro.profile.clone()),
+        }) else {
+            return .Err(catalog.cat_err(.InvalidInput, "failed to encode RAW white-balance request"))
+        }
+        let bs = worker_proto.MemByteStore.new()
+        let wr = exec_raw_op_mem(worker_proto.OP_RAW_SOLVE_WB, wreq.view_of(), bs, mem_budget_mb)
+        let _ = bs.close()
+        let (dp, _) = match wr {
+            .Ok(t) => t,
+            .Err(e) => return .Err(catalog.cat_err(.InvalidInput, "custom RAW white balance (${s.temp} K, tint ${s.tint}) cannot be solved for this camera profile: ${e.message}")),
+        }
+        let .Ok(nw) = worker_proto.decode_raw_wb_res(dp.view_of()) else {
+            return .Err(catalog.cat_err(.Codec, "malformed RawWbRes from OP_RAW_SOLVE_WB"))
+        }
+        wb_opt = .Some(nw)
+    }
+    .Ok(match wb_opt {
+        .Some(w) => (
+            [
+                std.f32.max(0.05f32, w.wb_gains[0u64].to_f32()),
+                std.f32.max(0.05f32, w.wb_gains[1u64].to_f32()),
+                std.f32.max(0.05f32, w.wb_gains[2u64].to_f32()),
+            ],
+            w.cam_to_romm,
+            w.cam_to_romm_pre_wb,
+        ),
+        .None => ([1.0f32, 1.0f32, 1.0f32], id_m, id_m),
+    })
+}
+
+pub fn open_raw_bytes(
+    raw_bytes: [u8],
+    ext_hint: str,
+    user_dcp: Option<Vec<u8>>,
+    flags: u32,
+    mem_budget_mb: u64 = 0u64,
+    camdb: Option<Vec<u8>> = .None,
+) -> Result<(worker_proto.RawOpenW6Res, Vec<u8>, Vec<u8>), catalog.CatError> {
+    let bs = worker_proto.MemByteStore.new()
+    if bs.put_ro(1u32, raw_bytes) is .Err(_) {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.Io, "failed to stage RAW bytes"))
+    }
+    let dcp_fid: u32 = if user_dcp is .Some(db) && !db.is_empty() {
+        if bs.put_ro(2u32, db.view_of()) is .Err(_) {
+            let _ = bs.close()
+            return .Err(catalog.cat_err(.Io, "failed to stage user DCP bytes"))
+        }
+        2u32
+    } else { 0u32 }
+    let cdb_fid: u32 = if camdb is .Some(cb) && !cb.is_empty() {
+        if bs.put_ro(3u32, cb.view_of()) is .Err(_) {
+            let _ = bs.close()
+            return .Err(catalog.cat_err(.Io, "failed to stage camera DB bytes"))
+        }
+        3u32
+    } else { 0u32 }
+    let .Ok(req_b) = worker_proto.encode_raw_open_w6_req(worker_proto.RawOpenW6Req {
+        in_file_id: 1u32,
+        user_dcp_file_id: dcp_fid,
+        camdb_file_id: cdb_fid,
+        flags,
+        ext_hint: ext_hint.clone(),
+    }) else {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.InvalidInput, "failed to encode RawOpenW6Req"))
+    }
+    let r = exec_raw_op_mem(worker_proto.OP_RAW_OPEN, req_b.view_of(), bs, mem_budget_mb)
+    let _ = bs.close()
+    let (dp, hbufs) = r?
+    let .Ok(ro) = worker_proto.decode_raw_open_w6_res(dp.view_of()) else {
+        return .Err(catalog.cat_err(.Codec, "malformed RawOpenW6Res"))
+    }
+    let plane = gather_hbuf_kind(ro.host_bufs.view_of(), hbufs.view_of(), worker_proto.W3_HBUF_RAW_PLANE_F32)
+    let prev = gather_hbuf_kind(ro.host_bufs.view_of(), hbufs.view_of(), worker_proto.W6_HBUF_PREVIEW_BYTES)
+    .Ok((move ro, move plane, move prev))
+}
+
+priv fn ch_make_raw_dev_req(
+    ro: worker_proto.RawOpenW6Res,
+    plane_file_id: u32,
+    s: doc.DevelopSettings,
+    out_fmt: u8,
+    ori_override: u8,
+    mem_budget_mb: u64,
+) -> Result<worker_proto.W6DevelopImageReq, catalog.CatError> {
+    let is_lin = (ro.flags & worker_proto.RAW6_RES_IS_LINEAR) != 0u32 || ro.out_planes >= 3u8
+    let is_mono = (ro.flags & worker_proto.RAW6_RES_IS_MONO) != 0u32
+    let is_xt = (ro.flags & worker_proto.RAW6_RES_IS_XTRANS) != 0u32
+    let (cfa_ox, cfa_oy) = if is_xt && !is_lin && !is_mono {
+        let .Some(xy) = worker_proto.w6_resolve_xtrans_origin(ro.cfa, ro.cfa_origin) else {
+            return .Err(catalog.cat_err(.Unsupported, "unsupported 6x6 CFA pattern: not a translation of the standard X-Trans layout"))
+        }
+        xy
+    } else {
+        (ro.cfa_origin[1u64].to_u32(), ro.cfa_origin[0u64].to_u32())
+    }
+    let (wb_g, cam_m, cam_pre) = ch_resolve_wb(ro, s, mem_budget_mb)?
+    let fl = worker_proto.W6_DEV_FLAG_SKIP_RAW_PREP
+        | (if is_mono { worker_proto.W6_DEV_FLAG_IS_MONO } else { 0u32 })
+        | (if is_xt { worker_proto.W6_DEV_FLAG_IS_XTRANS } else { 0u32 })
+    // W6 matrix convention: CFA receives cam_to_romm_pre_wb (hl_recon multiplies by wb_gains);
+    // linear RAW receives cam_to_romm.
+    let (entry, in_fmt, cam) = if is_lin {
+        let inf = if ro.out_planes == 4u8 { worker_proto.W6_DEV_IN_RGBA_F32 } else { worker_proto.W6_DEV_IN_RGB_F32 }
+        (worker_proto.W6_DEV_ENTRY_LINEAR_RAW, inf, cam_m)
+    } else {
+        (worker_proto.W6_DEV_ENTRY_RAW_CFA, worker_proto.W6_DEV_IN_CFA_F32, cam_pre)
+    }
+    let ns = if ro.noise_profile[0u64][0u64] > 0.0 { ro.noise_profile[0u64][0u64].to_f32() } else { 0.0002f32 }
+    let no = if ro.noise_profile[0u64][1u64] > 0.0 { ro.noise_profile[0u64][1u64].to_f32() } else { 0.00002f32 }
+    let ori = if ori_override >= 1u8 && ori_override <= 8u8 {
+        ori_override
+    } else if ro.orientation >= 1u8 && ro.orientation <= 8u8 {
+        ro.orientation
+    } else { 1u8 }
+    let prof_ev = if s.is_section_enabled(.Profile) && std.f64.is_finite(ro.profile.baseline_ev_offset) {
+        ro.profile.baseline_ev_offset
+    } else { 0.0 }
+    let eff_ev = if std.f64.is_finite(ro.baseline_ev + prof_ev) { (ro.baseline_ev + prof_ev).to_f32() } else { 0.0f32 }
+    .Ok(worker_proto.W6DevelopImageReq {
+        in_file_id: plane_file_id,
+        entry,
+        in_fmt,
+        out_fmt,
+        orientation: ori,
+        flags: fl,
+        w: ro.out_w,
+        h: ro.out_h,
+        cfa_pattern: ch_bayer_pattern(ro.cfa),
+        cfa_ox,
+        cfa_oy,
+        black: [0.0f32; 4],
+        white: [1.0f32; 4],
+        lin_resp_limit: if ro.clip_threshold > 0.0f32 { ro.clip_threshold } else { 1.0f32 },
+        noise_s: ns,
+        noise_o: no,
+        wb_gains: wb_g,
+        cam_to_romm: cam,
+        baseline_ev: eff_ev,
+        src_cs: "linear-romm-rgb",
+        out_cs: "srgb",
+        settings_json: doc.encode_develop_settings(s),
+        lens_corr: ro.lens_corr.clone(),
+        prof_tone_method: ro.profile.tone_method.to_u32(),
+        prof_curve: ro.prof_tone_curve.clone(),
+        lens_radial_knots: ro.lens_radial_knots.clone(),
+    })
+}
+
+priv struct ChDecodedRaster {
+    w: u32
+    h: u32
+    in_fmt: u8 // W6_DEV_IN_RGBA_U8 | RGBA_U16 | RGBA_F32
+    premul: bool = false
+    /// `0` = not read by the decoder; callers fall back to `ch_sniff_exif_orientation`.
+    orientation: u8 = 0u8
+    has_alpha: bool = false
+    is_gray: bool = false
+    icc: Vec<u8> = []
+    cicp: Option<cms.Cicp> = .None
+    bytes: Vec<u8>
+}
+
+priv fn ch_decode_png(data: [u8], max_pixels: u64) -> Result<ChDecodedRaster, catalog.CatError> {
+    let opts = codec_raster.PngReadOptions.desktop()
+    let img = match codec_raster.decode_png_slice(data, opts) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(catalog.cat_err(.Codec, "PNG decode failed: ${e.detail}")),
+    }
+    let px = std.u64.saturating_mul(img.width.to_u64(), img.height.to_u64())
+    if px == 0u64 || px > max_pixels {
+        return .Err(catalog.cat_err(.LimitExceeded, "PNG exceeds pixel limit"))
+    }
+    let dv = img.data.view_of()
+    if img.bit_depth == 16u8 {
+        let out = std.bytes.Bytes.with_capacity(px * 8u64)
+        let has_a = false
+        match img.color_type {
+            .Rgba => {
+                if dv.len() < px * 8u64 { return .Err(catalog.cat_err(.Codec, "truncated 16-bit RGBA PNG")) }
+                out.push_bytes(dv[0u64..(px * 8u64)])
+                has_a = true
+            },
+            .Rgb => {
+                if dv.len() < px * 6u64 { return .Err(catalog.cat_err(.Codec, "truncated 16-bit RGB PNG")) }
+                for i in 0u64..px {
+                    let o = i * 6u64
+                    out.push_bytes(dv[o..(o + 6u64)])
+                    out.push_u16_le(65535u16)
+                }
+            },
+            .Gray => {
+                if dv.len() < px * 2u64 { return .Err(catalog.cat_err(.Codec, "truncated 16-bit gray PNG")) }
+                for i in 0u64..px {
+                    let g = std.bytes.load_u16_le(dv, i * 2u64)
+                    out.push_u16_le(g); out.push_u16_le(g); out.push_u16_le(g); out.push_u16_le(65535u16)
+                }
+            },
+            .GrayAlpha => {
+                if dv.len() < px * 4u64 { return .Err(catalog.cat_err(.Codec, "truncated 16-bit gray+alpha PNG")) }
+                for i in 0u64..px {
+                    let g = std.bytes.load_u16_le(dv, i * 4u64)
+                    let a = std.bytes.load_u16_le(dv, i * 4u64 + 2u64)
+                    out.push_u16_le(g); out.push_u16_le(g); out.push_u16_le(g); out.push_u16_le(a)
+                }
+                has_a = true
+            },
+            .Indexed => return .Err(catalog.cat_err(.Unsupported, "16-bit indexed PNG is invalid")),
+        }
+        let is_g = img.color_type is .Gray | .GrayAlpha
+        return .Ok(ChDecodedRaster {
+            w: img.width, h: img.height, in_fmt: worker_proto.W6_DEV_IN_RGBA_U16,
+            has_alpha: has_a, is_gray: is_g, icc: img.meta.icc.clone(), cicp: img.meta.cicp,
+            bytes: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+    if img.bit_depth == 8u8 && !(img.color_type is .Indexed) {
+        let out = std.bytes.Bytes.with_capacity(px * 4u64)
+        let has_a = false
+        match img.color_type {
+            .Rgba => {
+                if dv.len() < px * 4u64 { return .Err(catalog.cat_err(.Codec, "truncated RGBA PNG")) }
+                out.push_bytes(dv[0u64..(px * 4u64)])
+                has_a = true
+            },
+            .Rgb => {
+                if dv.len() < px * 3u64 { return .Err(catalog.cat_err(.Codec, "truncated RGB PNG")) }
+                for i in 0u64..px {
+                    let o = i * 3u64
+                    out.push_byte(dv[o]); out.push_byte(dv[o + 1u64]); out.push_byte(dv[o + 2u64]); out.push_byte(255u8)
+                }
+            },
+            .Gray => {
+                if dv.len() < px { return .Err(catalog.cat_err(.Codec, "truncated gray PNG")) }
+                for i in 0u64..px {
+                    let g = dv[i]
+                    out.push_byte(g); out.push_byte(g); out.push_byte(g); out.push_byte(255u8)
+                }
+            },
+            .GrayAlpha => {
+                if dv.len() < px * 2u64 { return .Err(catalog.cat_err(.Codec, "truncated gray+alpha PNG")) }
+                for i in 0u64..px {
+                    let g = dv[i * 2u64]; let a = dv[i * 2u64 + 1u64]
+                    out.push_byte(g); out.push_byte(g); out.push_byte(g); out.push_byte(a)
+                }
+                has_a = true
+            },
+            .Indexed => {},
+        }
+        let is_g = img.color_type is .Gray | .GrayAlpha
+        return .Ok(ChDecodedRaster {
+            w: img.width, h: img.height, in_fmt: worker_proto.W6_DEV_IN_RGBA_U8,
+            has_alpha: has_a, is_gray: is_g, icc: img.meta.icc.clone(), cicp: img.meta.cicp,
+            bytes: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+    // Indexed or sub-8-bit PNG: delegate to `image.decode`, preserving PNG ICC/cICP.
+    let fb = ch_decode_image_pkg(data, max_pixels)?
+    fb.is_gray = img.color_type is .Gray | .GrayAlpha
+    if !img.meta.icc.is_empty() { fb.icc = img.meta.icc.clone() }
+    if img.meta.cicp is .Some(_) { fb.cicp = img.meta.cicp }
+    .Ok(move fb)
+}
+
+priv fn ch_decode_tiff(data: [u8], max_pixels: u64) -> Result<ChDecodedRaster, catalog.CatError> {
+    let bs = worker_proto.MemByteStore.new()
+    if bs.put_ro(1u32, data) is .Err(_) {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.Io, "failed to stage TIFF bytes"))
+    }
+    let opts = codec_raster.TiffReadOptions.desktop()
+    let tr: Result<codec_raster.TiffRawImage, codec_raster.Error> = provide { worker_proto.MemByteStoreLayer(bs) } {
+        match codec_raster.inspect_tiff(1u32, opts) {
+            .Err(e) => .Err(e),
+            .Ok(tdoc) => codec_raster.read_tiff_page_raw(1u32, tdoc, 0u64, opts),
+        }
+    }
+    let _ = bs.close()
+    let ti = match tr {
+        .Ok(v) => v,
+        .Err(e) => return .Err(catalog.cat_err(.Unsupported, "TIFF decode failed: ${e.detail}")),
+    }
+    let px = std.u64.saturating_mul(ti.width.to_u64(), ti.height.to_u64())
+    if px == 0u64 || px > max_pixels {
+        return .Err(catalog.cat_err(.LimitExceeded, "TIFF exceeds pixel limit"))
+    }
+    let ori: u8 = if ti.orientation >= 1u16 && ti.orientation <= 8u16 { ti.orientation.to_u8() } else { 1u8 }
+    let spp = ti.samples_per_pixel.to_u64()
+    let premul = !ti.extra_samples.is_empty() && (ti.extra_samples[0u64] is .AssociatedAlpha)
+    let is_rgb = ti.photometric is .Rgb
+    let is_gray = ti.photometric is .BlackIsZero | .WhiteIsZero
+    let inv_gray = ti.photometric is .WhiteIsZero
+    let is_pal = ti.photometric is .Palette
+    if !is_rgb && !is_gray && !is_pal {
+        let why = match ti.photometric {
+            .Separated => "CMYK/Separated TIFF requires an ICC separation transform and is not supported in library render",
+            .CieLab | .IccLab => "Lab TIFF is not supported in library render",
+            .YCbCr => "YCbCr TIFF is not supported in library render",
+            _ => "unsupported TIFF photometric interpretation",
+        }
+        return .Err(catalog.cat_err(.Unsupported, why))
+    }
+    let dv = ti.data.view_of()
+    if is_pal {
+        if ti.bits_per_sample != 8u16 || spp < 1u64 || ti.color_map.len() < 768u64 || dv.len() < px * spp {
+            return .Err(catalog.cat_err(.Unsupported, "unsupported palette TIFF layout"))
+        }
+        let out = std.bytes.Bytes.with_capacity(px * 8u64)
+        for i in 0u64..px {
+            let idx = dv[i * spp].to_u64()
+            out.push_u16_le(ti.color_map[idx])
+            out.push_u16_le(ti.color_map[256u64 + idx])
+            out.push_u16_le(ti.color_map[512u64 + idx])
+            out.push_u16_le(65535u16)
+        }
+        return .Ok(ChDecodedRaster {
+            w: ti.width, h: ti.height, in_fmt: worker_proto.W6_DEV_IN_RGBA_U16,
+            orientation: ori, icc: ti.icc.clone(), bytes: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+    if ti.sample_format is .Uint && ti.bits_per_sample == 8u16 {
+        if dv.len() < px * spp { return .Err(catalog.cat_err(.Codec, "truncated 8-bit TIFF")) }
+        let out = std.bytes.Bytes.with_capacity(px * 4u64)
+        let has_a = (is_rgb && spp >= 4u64) || (is_gray && spp >= 2u64)
+        for i in 0u64..px {
+            let o = i * spp
+            if is_rgb {
+                if spp < 3u64 { return .Err(catalog.cat_err(.Codec, "RGB TIFF has < 3 samples")) }
+                out.push_byte(dv[o]); out.push_byte(dv[o + 1u64]); out.push_byte(dv[o + 2u64])
+                out.push_byte(if spp >= 4u64 { dv[o + 3u64] } else { 255u8 })
+            } else {
+                let g0 = dv[o]
+                let g = if inv_gray { 255u8 - g0 } else { g0 }
+                out.push_byte(g); out.push_byte(g); out.push_byte(g)
+                out.push_byte(if spp >= 2u64 { dv[o + 1u64] } else { 255u8 })
+            }
+        }
+        return .Ok(ChDecodedRaster {
+            w: ti.width, h: ti.height, in_fmt: worker_proto.W6_DEV_IN_RGBA_U8,
+            premul: premul && has_a, orientation: ori, has_alpha: has_a,
+            is_gray, icc: ti.icc.clone(),
+            bytes: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+    if ti.sample_format is .Uint && ti.bits_per_sample == 16u16 {
+        if dv.len() < px * spp * 2u64 { return .Err(catalog.cat_err(.Codec, "truncated 16-bit TIFF")) }
+        let out = std.bytes.Bytes.with_capacity(px * 8u64)
+        let has_a = (is_rgb && spp >= 4u64) || (is_gray && spp >= 2u64)
+        for i in 0u64..px {
+            let o = i * spp * 2u64
+            if is_rgb {
+                if spp < 3u64 { return .Err(catalog.cat_err(.Codec, "RGB TIFF has < 3 samples")) }
+                out.push_u16_le(std.bytes.load_u16_le(dv, o))
+                out.push_u16_le(std.bytes.load_u16_le(dv, o + 2u64))
+                out.push_u16_le(std.bytes.load_u16_le(dv, o + 4u64))
+                out.push_u16_le(if spp >= 4u64 { std.bytes.load_u16_le(dv, o + 6u64) } else { 65535u16 })
+            } else {
+                let g0 = std.bytes.load_u16_le(dv, o)
+                let g = if inv_gray { 65535u16 - g0 } else { g0 }
+                out.push_u16_le(g); out.push_u16_le(g); out.push_u16_le(g)
+                out.push_u16_le(if spp >= 2u64 { std.bytes.load_u16_le(dv, o + 2u64) } else { 65535u16 })
+            }
+        }
+        return .Ok(ChDecodedRaster {
+            w: ti.width, h: ti.height, in_fmt: worker_proto.W6_DEV_IN_RGBA_U16,
+            premul: premul && has_a, orientation: ori, has_alpha: has_a,
+            is_gray, icc: ti.icc.clone(),
+            bytes: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+    if ti.sample_format is .Float && ti.bits_per_sample == 32u16 {
+        if dv.len() < px * spp * 4u64 { return .Err(catalog.cat_err(.Codec, "truncated 32-bit float TIFF")) }
+        let out = std.bytes.Bytes.with_capacity(px * 16u64)
+        let has_a = (is_rgb && spp >= 4u64) || (is_gray && spp >= 2u64)
+        let one_b = std.f32.to_bits(1.0f32)
+        for i in 0u64..px {
+            let o = i * spp * 4u64
+            if is_rgb {
+                if spp < 3u64 { return .Err(catalog.cat_err(.Codec, "RGB TIFF has < 3 samples")) }
+                out.push_u32_le(std.bytes.load_u32_le(dv, o))
+                out.push_u32_le(std.bytes.load_u32_le(dv, o + 4u64))
+                out.push_u32_le(std.bytes.load_u32_le(dv, o + 8u64))
+                out.push_u32_le(if spp >= 4u64 { std.bytes.load_u32_le(dv, o + 12u64) } else { one_b })
+            } else {
+                let g0 = std.f32.from_bits(std.bytes.load_u32_le(dv, o))
+                let g = if inv_gray { 1.0f32 - g0 } else { g0 }
+                let gb = std.f32.to_bits(if std.f32.is_finite(g) { g } else { 0.0f32 })
+                out.push_u32_le(gb); out.push_u32_le(gb); out.push_u32_le(gb)
+                out.push_u32_le(if spp >= 2u64 { std.bytes.load_u32_le(dv, o + 4u64) } else { one_b })
+            }
+        }
+        return .Ok(ChDecodedRaster {
+            w: ti.width, h: ti.height, in_fmt: worker_proto.W6_DEV_IN_RGBA_F32,
+            premul: premul && has_a, orientation: ori, has_alpha: has_a,
+            is_gray, icc: ti.icc.clone(),
+            bytes: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+    .Err(catalog.cat_err(.Unsupported, "unsupported TIFF sample depth/format (${ti.bits_per_sample}-bit)"))
+}
+
+priv fn ch_decode_image_pkg(data: [u8], max_pixels: u64) -> Result<ChDecodedRaster, catalog.CatError> {
+    if data.is_empty() { return .Err(catalog.cat_err(.InvalidInput, "empty image input")) }
+    let caps = image.Caps { max_pixels }
+    let .Ok(img) = (try image.decode(data, caps)) else {
+        return .Err(catalog.cat_err(.Unsupported, "unsupported or invalid raster image"))
+    }
+    let px = std.u64.saturating_mul(img.w.to_u64(), img.h.to_u64())
+    if px == 0u64 || px > max_pixels {
+        return .Err(catalog.cat_err(.LimitExceeded, "image exceeds pixel limit"))
+    }
+    let has_a = false
+    let pv = img.pixels.view_of()
+    for i in 0u64..px {
+        if pv[i * 4u64 + 3u64] < 255u8 { has_a = true; break }
+    }
+    let (icc, cicp): (Vec<u8>, Option<cms.Cicp>) = if ch_is_jpeg(data) {
+        match cms.extract_jpeg_icc(data) {
+            .Ok(.Some(b)) => (move b, .None),
+            .Ok(.None) => ([], .None),
+            .Err(e) => return .Err(catalog.cat_err(.Unsupported, "malformed embedded JPEG ICC profile: $e")),
+        }
+    } else if ch_is_webp(data) {
+        match cms.extract_webp_icc(data) {
+            .Ok(.Some(b)) => (move b, .None),
+            .Ok(.None) => ([], .None),
+            .Err(e) => return .Err(catalog.cat_err(.Unsupported, "malformed embedded WebP ICC profile: $e")),
+        }
+    } else if ch_is_png(data) {
+        match cms.extract_png_icc(data) {
+            .Ok((io, co)) => (match io { .Some(b) => move b, .None => [] }, co),
+            .Err(e) => return .Err(catalog.cat_err(.Unsupported, "malformed embedded PNG ICC profile: $e")),
+        }
+    } else { ([], .None) }
+    let is_gray = ch_is_jpeg(data) && ch_jpeg_is_gray(data)
+    .Ok(ChDecodedRaster {
+        w: img.w, h: img.h, in_fmt: worker_proto.W6_DEV_IN_RGBA_U8,
+        has_alpha: has_a, is_gray, icc: move icc, cicp, bytes: move img.pixels,
+    })
+}
+
+priv fn ch_decode_raster(data: [u8], max_pixels: u64) -> Result<ChDecodedRaster, catalog.CatError> {
+    if ch_is_png(data) { return ch_decode_png(data, max_pixels) }
+    if ch_is_tiff(data) { return ch_decode_tiff(data, max_pixels) }
+    ch_decode_image_pkg(data, max_pixels)
+}
+
+priv fn ch_is_jpeg(b: [u8]) -> bool {
+    b.len() >= 3u64 && b[0u64] == 0xFFu8 && b[1u64] == 0xD8u8 && b[2u64] == 0xFFu8
+}
+
+/// Returns `true` when `b` is a JPEG whose SOF frame header declares 1 component.
+priv fn ch_jpeg_is_gray(b: [u8]) -> bool {
+    if !ch_is_jpeg(b) { return false }
+    let off: u64 = 2u64
+    while off + 1u64 < b.len() {
+        if b[off] != 0xFFu8 { break }
+        while off < b.len() && b[off] == 0xFFu8 { off += 1u64 }
+        if off >= b.len() { break }
+        let mk = b[off]
+        off += 1u64
+        if mk == 0xDAu8 || mk == 0xD9u8 { break }
+        if mk == 0x01u8 || (mk >= 0xD0u8 && mk <= 0xD7u8) { continue }
+        if off + 2u64 > b.len() { break }
+        let seg_len = (b[off].to_u64() << 8u64) | b[off + 1u64].to_u64()
+        if seg_len < 2u64 || off + seg_len > b.len() { break }
+        let is_sof = (mk >= 0xC0u8 && mk <= 0xC3u8)
+            || (mk >= 0xC5u8 && mk <= 0xC7u8)
+            || (mk >= 0xC9u8 && mk <= 0xCBu8)
+            || (mk >= 0xCDu8 && mk <= 0xCFu8)
+        if is_sof && seg_len >= 8u64 {
+            return b[off + 7u64] == 1u8
+        }
+        off += seg_len
+    }
+    false
+}
+
+priv fn ch_is_webp(b: [u8]) -> bool {
+    b.len() >= 12u64 && b[0u64] == 'R' && b[1u64] == 'I' && b[2u64] == 'F' && b[3u64] == 'F'
+        && b[8u64] == 'W' && b[9u64] == 'E' && b[10u64] == 'B' && b[11u64] == 'P'
+}
+
+priv fn ch_cicp_to_cs_tag(cp: cms.Cicp) -> Option<str> {
+    if cp.matrix != 0u8 || !cp.full_range { return .None }
+    if cp.primaries == 1u8 && cp.transfer == 13u8 { return .Some("srgb") }
+    if cp.primaries == 1u8 && cp.transfer == 8u8 { return .Some("linear-srgb") }
+    if cp.primaries == 12u8 && cp.transfer == 13u8 { return .Some("display-p3") }
+    if cp.primaries == 12u8 && cp.transfer == 8u8 { return .Some("linear-display-p3") }
+    if cp.primaries == 9u8 && (cp.transfer == 14u8 || cp.transfer == 15u8) { return .Some("rec2020") }
+    if cp.primaries == 9u8 && cp.transfer == 8u8 { return .Some("linear-rec2020") }
+    if cp.primaries == 9u8 && cp.transfer == 16u8 { return .Some("rec2020-pq") }
+    if cp.primaries == 9u8 && cp.transfer == 18u8 { return .Some("rec2020-hlg") }
+    .None
+}
+
+priv fn ch_raster_to_rgba_f32(dec: ChDecodedRaster) -> Result<Vec<f32>, catalog.CatError> {
+    let px = std.u64.saturating_mul(dec.w.to_u64(), dec.h.to_u64())
+    let n4 = std.u64.saturating_mul(px, 4u64)
+    let bv = dec.bytes.view_of()
+    let out: Vec<f32> = Vec.with_capacity(n4)
+    if dec.in_fmt == worker_proto.W6_DEV_IN_RGBA_U8 {
+        if bv.len() < n4 { return .Err(catalog.cat_err(.Codec, "truncated RGBA8 raster buffer")) }
+        let inv = 1.0f32 / 255.0f32
+        for i in 0u64..n4 { out.push(bv[i].to_f32() * inv) }
+    } else if dec.in_fmt == worker_proto.W6_DEV_IN_RGBA_U16 {
+        if bv.len() < std.u64.saturating_mul(n4, 2u64) { return .Err(catalog.cat_err(.Codec, "truncated RGBA16 raster buffer")) }
+        let inv = 1.0f32 / 65535.0f32
+        for i in 0u64..n4 { out.push(std.bytes.load_u16_le(bv, i * 2u64).to_f32() * inv) }
+    } else {
+        if bv.len() < std.u64.saturating_mul(n4, 4u64) { return .Err(catalog.cat_err(.Codec, "truncated RGBAF32 raster buffer")) }
+        for i in 0u64..n4 {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(bv, i * 4u64))
+            out.push(if std.f32.is_finite(v) { v } else { 0.0f32 })
+        }
+    }
+    .Ok(move out)
+}
+
+/// Converts a raster tagged with an embedded ICC profile (or PNG `cICP`) into
+/// `dst_profile_id` (`"linear-romm-rgb"` for Develop, `"srgb"` for previews).
+/// Untagged rasters are returned unchanged as `"srgb"`. Unsupported or
+/// malformed embedded profiles are explicitly refused (`R1A-C8`).
+priv fn ch_apply_input_color(
+    move dec: ChDecodedRaster,
+    dst_profile_id: str,
+) -> Result<(ChDecodedRaster, str), catalog.CatError> {
+    if dec.cicp is .Some(cp) && dec.icc.is_empty() {
+        let .Some(tag) = ch_cicp_to_cs_tag(cp) else {
+            return .Err(catalog.cat_err(.Unsupported, "unsupported embedded cICP color tag (primaries=${cp.primaries}, transfer=${cp.transfer}, matrix=${cp.matrix})"))
+        }
+        return .Ok((move dec, tag))
+    }
+    if dec.icc.is_empty() {
+        return .Ok((move dec, "srgb"))
+    }
+    let src_prof = match cms.parse_icc(dec.icc.view_of(), cms.ParseOpts {}) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(catalog.cat_err(.Unsupported, "unsupported or malformed embedded ICC profile: $e")),
+    }
+    let is_rgb_icc = src_prof.header.data_space is .Rgb
+    let is_gray_icc = src_prof.header.data_space is .Gray
+    if !is_rgb_icc && !(is_gray_icc && dec.is_gray) {
+        return .Err(catalog.cat_err(.Unsupported, "unsupported embedded ICC color space (${src_prof.header.data_space}) for raster input"))
+    }
+    let .Some(dst_prof) = cms.builtin_profile(dst_profile_id) else {
+        return .Err(catalog.cat_err(.Codec, "missing built-in ICC profile '$dst_profile_id'"))
+    }
+    let is_f32 = dec.in_fmt == worker_proto.W6_DEV_IN_RGBA_F32
+    let topts = cms.TransformOpts { intent: 1u8, bpc: true, unclamped_hdr: is_f32 }
+    let tf = match cms.Transform.new(src_prof, dst_prof, topts) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(catalog.cat_err(.Unsupported, "cannot build input ICC transform: $e")),
+    }
+    let px = std.u64.saturating_mul(dec.w.to_u64(), dec.h.to_u64())
+    let src_f = ch_raster_to_rgba_f32(dec)?
+    let dst_f: Vec<f32> = Vec.filled(px * 4u64, 0.0f32)
+    if is_rgb_icc {
+        let layout = cms.StrideOpts {
+            src_stride: 4u64,
+            dst_stride: 4u64,
+            src_has_alpha: true,
+            dst_has_alpha: true,
+            alpha: if dec.premul { .Premultiplied } else { .Copy },
+        }
+        if tf.eval_f32_strided(src_f.view_of(), mut dst_f, px, layout) is .Err(e) {
+            return .Err(catalog.cat_err(.Unsupported, "input ICC transform failed: $e"))
+        }
+    } else {
+        let g_in: Vec<f32> = Vec.with_capacity(px)
+        let sf = src_f.view_of()
+        for i in 0u64..px {
+            let o = i * 4u64
+            let a = ch_clamp01(sf[o + 3u64])
+            let g = if dec.premul { if a > 1.0e-6f32 { sf[o] / a } else { 0.0f32 } } else { sf[o] }
+            g_in.push(g)
+        }
+        let rgb_out: Vec<f32> = Vec.filled(px * 3u64, 0.0f32)
+        tf.eval_f32(g_in.view_of(), mut rgb_out, px)
+        for i in 0u64..px {
+            let o = i * 4u64
+            let r0 = i * 3u64
+            let a = ch_clamp01(sf[o + 3u64])
+            let sc = if dec.premul { a } else { 1.0f32 }
+            dst_f[o] = rgb_out[r0] * sc
+            dst_f[o + 1u64] = rgb_out[r0 + 1u64] * sc
+            dst_f[o + 2u64] = rgb_out[r0 + 2u64] * sc
+            dst_f[o + 3u64] = a
+        }
+    }
+    let out_b = std.bytes.Bytes.with_capacity(px * 16u64)
+    let df = dst_f.view_of()
+    for i in 0u64..(px * 4u64) {
+        let v = if std.f32.is_finite(df[i]) { df[i] } else { 0.0f32 }
+        out_b.push_u32_le(std.f32.to_bits(v))
+    }
+    let out_dec = ChDecodedRaster {
+        w: dec.w, h: dec.h, in_fmt: worker_proto.W6_DEV_IN_RGBA_F32,
+        premul: dec.premul, orientation: dec.orientation, has_alpha: dec.has_alpha,
+        is_gray: false, bytes: std.bytes.Bytes.into_vec(move out_b),
+    }
+    .Ok((move out_dec, dst_profile_id.clone()))
+}
+priv fn ch_sniff_exif_orientation(data: [u8]) -> u8 {
+    let .Some(fmt) = meta.sniff_image_container(data) else { return 1u8 }
+    let .Ok(pm) = meta.read_container_meta(data, fmt) else { return 1u8 }
+    if pm.exif is .Some(ex) && ex.orientation is .Some(o) && o >= 1u16 && o <= 8u16 {
+        return o.to_u8()
+    }
+    1u8
+}
+
+priv fn ch_is_source_raw(data: [u8], filename: str, hint_raw: bool) -> bool {
+    if hint_raw { return true }
+    if is_raw_ext(ext_lower(filename)) { return true }
+    if meta.sniff_image_container(data) is .Some(fmt) && fmt is .Raw { return true }
+    false
+}
+
+@derive(Eq, Show)
+priv struct ChLensCapture {
+    focal_mm: f64 = 0.0
+    focus_distance_m: f64 = 0.0
+    aperture_f: f64 = 0.0
+    crop_factor: f64 = 0.0
+    maker: str = ""
+    lens_model: str = ""
+}
+
+priv fn ch_pos_finite(v: Option<f64>) -> f64 {
+    match v {
+        .Some(x) => if std.f64.is_finite(x) && x > 0.0 { x } else { 0.0 },
+        .None => 0.0,
+    }
+}
+
+priv fn ch_lens_capture_from_raw(ro: worker_proto.RawOpenW6Res) -> ChLensCapture {
+    let fm = if std.f64.is_finite(ro.exif.focal_mm) && ro.exif.focal_mm > 0.0 { ro.exif.focal_mm } else { 0.0 }
+    let fd = if std.f64.is_finite(ro.exif.focus_dist_m) && ro.exif.focus_dist_m > 0.0 { ro.exif.focus_dist_m } else { 0.0 }
+    let ap = if std.f64.is_finite(ro.exif.f_number) && ro.exif.f_number > 0.0 { ro.exif.f_number } else { 0.0 }
+    let cf = if fm > 0.0 && ro.exif.focal_35_mm > 0u32 {
+        let c = ro.exif.focal_35_mm.to_f64() / fm
+        if std.f64.is_finite(c) && c >= 0.05 && c <= 50.0 { c } else { 0.0 }
+    } else { 0.0 }
+    ChLensCapture {
+        focal_mm: fm,
+        focus_distance_m: fd,
+        aperture_f: ap,
+        crop_factor: cf,
+        maker: ro.make.clone(),
+        lens_model: ro.lens_model.clone(),
+    }
+}
+
+priv fn ch_lens_capture_from_raster(data: [u8]) -> ChLensCapture {
+    let .Some(fmt) = meta.sniff_image_container(data) else { return ChLensCapture {} }
+    let .Ok(pm) = meta.read_container_meta(data, fmt) else { return ChLensCapture {} }
+    let .Some(ex) = pm.exif else { return ChLensCapture {} }
+    let fm = if ex.focal_length is .Some(r) { ch_pos_finite(meta.rational_to_f64(r)) } else { 0.0 }
+    let fd = if ex.subject_distance is .Some(r) { ch_pos_finite(meta.rational_to_f64(r)) } else { 0.0 }
+    let ap = if ex.f_number is .Some(r) { ch_pos_finite(meta.rational_to_f64(r)) } else { 0.0 }
+    let cf = if fm > 0.0 && ex.focal_length_35mm is .Some(f35) && f35 > 0u16 {
+        let c = f35.to_f64() / fm
+        if std.f64.is_finite(c) && c >= 0.05 && c <= 50.0 { c } else { 0.0 }
+    } else { 0.0 }
+    let maker = if !ex.lens_make.is_empty() { ex.lens_make.clone() } else { ex.make.clone() }
+    ChLensCapture {
+        focal_mm: fm,
+        focus_distance_m: fd,
+        aperture_f: ap,
+        crop_factor: cf,
+        maker,
+        lens_model: ex.lens_model.clone(),
+    }
+}
+
+priv fn ch_eval_lens_blob(
+    ext: str,
+    bytes: [u8],
+    is_raw: bool,
+    cap: ChLensCapture,
+    mem_budget_mb: u64,
+) -> Result<(worker_proto.W6LensCorrWire, Vec<str>), catalog.CatError> {
+    let lbs = worker_proto.MemByteStore.new()
+    if lbs.put_ro(1u32, bytes) is .Err(_) {
+        let _ = lbs.close()
+        return .Err(catalog.cat_err(.Io, "failed to stage lens profile"))
+    }
+    let fl = worker_proto.W6_LENS_EVALUATE | worker_proto.W6_LENS_STRICT_QUERY
+        | (if is_raw { worker_proto.W6_LENS_IS_RAW } else { 0u32 })
+    let .Ok(rq) = worker_proto.encode_raw_parse_lens_req(worker_proto.RawParseLensReq {
+        in_file_id: 1u32,
+        flags: fl,
+        focal_mm: cap.focal_mm,
+        focus_distance_m: cap.focus_distance_m,
+        aperture_f: cap.aperture_f,
+        crop_factor: cap.crop_factor,
+        name: "profile.$ext",
+        maker: cap.maker.clone(),
+        model: cap.lens_model.clone(),
+    }) else {
+        let _ = lbs.close()
+        return .Err(catalog.cat_err(.InvalidInput, "failed to encode lens profile query"))
+    }
+    let r = exec_raw_op_mem(worker_proto.OP_RAW_PARSE_LENS, rq.view_of(), lbs, mem_budget_mb)
+    let _ = lbs.close()
+    let (dp, _) = r?
+    let .Ok(lr) = worker_proto.decode_raw_parse_lens_res(dp.view_of()) else {
+        return .Err(catalog.cat_err(.Codec, "malformed RawParseLensRes"))
+    }
+    let .Some(corr) = lr.corr else {
+        let why = if !lr.warnings.is_empty() { lr.warnings[0u64].clone() } else { "lens profile produced no correction for capture parameters" }
+        return .Err(catalog.cat_err(.Unsupported, why))
+    }
+    .Ok((move corr, move lr.warnings))
+}
+
+priv fn ch_apply_user_lens(
+    mut req: worker_proto.W6DevelopImageReq,
+    key: str,
+    user_lens: Option<(str, Vec<u8>)>,
+    is_raw: bool,
+    cap: ChLensCapture,
+    require_assets: bool,
+    mem_budget_mb: u64,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<(), catalog.CatError> {
+    if user_lens is .Some((lext, lbytes)) && !lbytes.is_empty() {
+        match ch_eval_lens_blob(lext, lbytes.view_of(), is_raw, cap, mem_budget_mb) {
+            .Ok((lc, warns)) => {
+                req.lens_corr = .Some(lc)
+                req.lens_radial_knots.clear()
+                for wi in 0u64..warns.len() {
+                    if issues.len() >= worker_proto.W6_MAX_ISSUES { break }
+                    let w = warns[wi]
+                    if w.starts_with(worker_raw_core.LENS_FOCUS_DIST_APPROX_PREFIX) {
+                        issues.push(doc.ImportIssue {
+                            severity: .Approx,
+                            code: "raw.lens_focus_distance_approx",
+                            args: [worker_proto.w3_trunc_utf8(w, 256u64)],
+                        })
+                    }
+                }
+                return .Ok(())
+            },
+            .Err(e) => return if require_assets { .Err(e) } else { .Ok(()) },
+        }
+    }
+    if require_assets {
+        return .Err(catalog.cat_err(.Unsupported, "missing lens profile asset '$key'"))
+    }
+    .Ok(())
+}
+
+/// Decodes a RAW or raster source into a ready-to-run `W6DevelopImageReq`
+/// (referencing `in_file_id = 1`) plus the staged pixel bytes and `(orig_w, orig_h)`.
+/// Preview-only RAWs (e.g. Nikon HE/HE*, CRX when off) are strictly refused
+/// with `CatErrorKind.Unsupported`. When `require_assets` is `true`, a missing
+/// enabled `dcp_asset` (RAW) or `lcp_asset` (RAW/raster) fails with `Unsupported`.
+pub fn decode_to_develop_req(
+    src_bytes: [u8],
+    filename: str,
+    is_raw: bool,
+    orientation: u8,
+    settings: doc.DevelopSettings,
+    out_fmt: u8,
+    mem_budget_mb: u64 = 0u64,
+    max_pixels: u64 = CH_DEFAULT_MAX_RENDER_PIXELS,
+    user_dcp: Option<Vec<u8>> = .None,
+    camdb: Option<Vec<u8>> = .None,
+    user_lens: Option<(str, Vec<u8>)> = .None,
+    require_assets: bool = false,
+) -> Result<(worker_proto.W6DevelopImageReq, Vec<u8>, u32, u32, bool), catalog.CatError> {
+    let (req, plane, ow, oh, has_a, _) = ch_decode_to_develop_req_with_issues(
+        src_bytes, filename, is_raw, orientation, settings, out_fmt,
+        mem_budget_mb, max_pixels, user_dcp, camdb, user_lens, require_assets,
+    )?
+    .Ok((move req, move plane, ow, oh, has_a))
+}
+
+priv fn ch_decode_to_develop_req_with_issues(
+    src_bytes: [u8],
+    filename: str,
+    is_raw: bool,
+    orientation: u8,
+    settings: doc.DevelopSettings,
+    out_fmt: u8,
+    mem_budget_mb: u64,
+    max_pixels: u64,
+    user_dcp: Option<Vec<u8>>,
+    camdb: Option<Vec<u8>>,
+    user_lens: Option<(str, Vec<u8>)>,
+    require_assets: bool,
+) -> Result<(worker_proto.W6DevelopImageReq, Vec<u8>, u32, u32, bool, Vec<doc.ImportIssue>), catalog.CatError> {
+    let issues: Vec<doc.ImportIssue> = []
+    let want_lens = !settings.lcp_asset.is_empty() && settings.is_section_enabled(.Optics)
+    if ch_is_source_raw(src_bytes, filename, is_raw) {
+        let prof_on = settings.is_section_enabled(.Profile)
+        let has_dcp = prof_on && match user_dcp { .Some(b) => !b.is_empty(), .None => false }
+        if require_assets && prof_on && !settings.dcp_asset.is_empty() && !has_dcp {
+            return .Err(catalog.cat_err(.Unsupported, "missing DCP profile asset '${settings.dcp_asset}'"))
+        }
+        let ext = ext_lower(filename)
+        let fl = worker_proto.RAW6_OPEN_ALLOW_JPEG_FIT
+            | worker_proto.RAW6_OPEN_EXTRACT_MN_LENS
+            | worker_proto.RAW6_OPEN_CROP_ACTIVE_AREA
+        let (ro, plane, _) = if has_dcp {
+            open_raw_bytes(src_bytes, ext, user_dcp, fl, mem_budget_mb, camdb)?
+        } else {
+            open_raw_bytes(src_bytes, ext, .None, fl, mem_budget_mb, camdb)?
+        }
+        let is_dec = (ro.flags & worker_proto.RAW6_RES_DECODED) != 0u32
+            && (ro.flags & worker_proto.RAW6_RES_PREVIEW_ONLY) == 0u32
+        if !is_dec || plane.is_empty() || ro.out_w == 0u32 || ro.out_h == 0u32 {
+            let note = if !ro.preview_note.is_empty() {
+                ro.preview_note
+            } else if !ro.preview_reason_code.is_empty() {
+                ro.preview_reason_code
+            } else {
+                "preview-only RAW cannot be full-RAW developed"
+            }
+            return .Err(catalog.cat_err(.Unsupported, "RAW decode unsupported (preview-only): $note"))
+        }
+        let px = std.u64.saturating_mul(ro.out_w.to_u64(), ro.out_h.to_u64())
+        if px > max_pixels {
+            return .Err(catalog.cat_err(.LimitExceeded, "RAW image exceeds pixel limit"))
+        }
+        if prof_on {
+            for ii in 0u64..ro.issues.len() {
+                if issues.len() >= worker_proto.W6_MAX_ISSUES { break }
+                let it = ro.issues[ii]
+                if it.code == "raw.dcp_hsm_omitted" || it.code == "raw.dcp_look_table_omitted" {
+                    issues.push(it.clone())
+                }
+            }
+        }
+        let ow = ro.out_w; let oh = ro.out_h
+        let lens_cap = if want_lens { ch_lens_capture_from_raw(ro) } else { ChLensCapture {} }
+        let req = ch_make_raw_dev_req(ro, 1u32, settings, out_fmt, orientation, mem_budget_mb)?
+        if want_lens {
+            ch_apply_user_lens(mut req, settings.lcp_asset, user_lens, true, lens_cap, require_assets, mem_budget_mb, mut issues)?
+        }
+        return .Ok((move req, move plane, ow, oh, false, move issues))
+    }
+    let dec0 = ch_decode_raster(src_bytes, max_pixels)?
+    let (dec, src_cs) = ch_apply_input_color(move dec0, "linear-romm-rgb")?
+    let ori = if orientation >= 1u8 && orientation <= 8u8 {
+        orientation
+    } else if dec.orientation >= 1u8 && dec.orientation <= 8u8 {
+        dec.orientation
+    } else {
+        ch_sniff_exif_orientation(src_bytes)
+    }
+    let fl = if dec.premul { worker_proto.W6_DEV_FLAG_SRC_PREMUL } else { 0u32 }
+    let req = worker_proto.W6DevelopImageReq {
+        in_file_id: 1u32,
+        entry: worker_proto.W6_DEV_ENTRY_RENDERED,
+        in_fmt: dec.in_fmt,
+        out_fmt,
+        orientation: ori,
+        flags: fl,
+        w: dec.w,
+        h: dec.h,
+        src_cs,
+        out_cs: "srgb",
+        settings_json: doc.encode_develop_settings(settings),
+    }
+    if want_lens {
+        let lens_cap = ch_lens_capture_from_raster(src_bytes)
+        ch_apply_user_lens(mut req, settings.lcp_asset, user_lens, false, lens_cap, require_assets, mem_budget_mb, mut issues)?
+    }
+    .Ok((move req, move dec.bytes, dec.w, dec.h, dec.has_alpha, move issues))
+}
+
+// ---------------------------------------------------------------------------
+// Mask / external-asset validation & staging
+// ---------------------------------------------------------------------------
+
+priv fn ch_find_matte(mattes: [LoadedMatte], key: str, want_depth: bool) -> Option<u64> {
+    for i in 0u64..mattes.len() {
+        if want_depth && mattes[i].is_depth && (key.is_empty() || mattes[i].key == key) {
+            return .Some(i)
+        }
+        if !want_depth && !mattes[i].is_depth && !key.is_empty() && mattes[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Verifies every enabled mask component and external asset referenced by
+/// `settings` can be rendered honestly, and stages matching mattes into `bs`
+/// starting at `file_id = 10`.
+pub fn stage_develop_mattes(
+    settings: doc.DevelopSettings,
+    mattes: [LoadedMatte],
+    bs: worker_proto.MemByteStore,
+    mut req: worker_proto.W6DevelopImageReq,
+) -> Result<(), catalog.CatError> {
+    if settings.is_section_enabled(.Profile) && !settings.lut_asset.is_empty() {
+        return .Err(catalog.cat_err(.Unsupported, "export with external LUT asset '${settings.lut_asset}' is not supported yet"))
+    }
+    let need_depth = settings.is_section_enabled(.LensBlur)
+        && settings.blur_enabled
+        && std.f32.is_finite(settings.blur_amount)
+        && settings.blur_amount > 1.0e-4f32
+    let depth_key = settings.depth_asset.clone()
+    let needed_keys: Vec<(str, bool)> = []
+    let masks_on = (settings.section_enabled & doc.DEV_SEC_BIT_MASKS) != 0u16
+    let mask_n = if masks_on { settings.masks.len() } else { 0u64 }
+    for mi in 0u64..mask_n {
+        let m = settings.masks[mi]
+        if !m.enabled || m.amount <= 0.0f32 { continue }
+        for ci in 0u64..m.components.len() {
+            let mc = m.components[ci]
+            if !mc.enabled { continue }
+            if mc.needs_recompute {
+                return .Err(catalog.cat_err(.Unsupported, "mask '${m.name}' requires recompute before export"))
+            }
+            match mc.src {
+                .LinearGrad { .. } | .RadialGrad { .. } | .LumaRange { .. } | .ColorRange { .. } => {},
+                .DepthRange { .. } => { need_depth = true },
+                .Brush { mask_asset, brush_strokes, .. } => {
+                    if !mask_asset.is_empty() && brush_strokes.is_empty() {
+                        if ch_find_matte(mattes, mask_asset, false) is .None {
+                            return .Err(catalog.cat_err(.Unsupported, "missing raster brush matte '${mask_asset}' for mask '${m.name}'"))
+                        }
+                        needed_keys.push((mask_asset.clone(), false))
+                    } else if !mask_asset.is_empty() && ch_find_matte(mattes, mask_asset, false) is .Some(_) {
+                        needed_keys.push((mask_asset.clone(), false))
+                    }
+                },
+                .Semantic { kind, mask_asset, .. } => {
+                    if mask_asset.is_empty() || ch_find_matte(mattes, mask_asset, false) is .None {
+                        return .Err(catalog.cat_err(.Unsupported, "missing semantic matte for ${kind.tag()} mask '${m.name}'"))
+                    }
+                    needed_keys.push((mask_asset.clone(), kind is .Subject))
+                },
+            }
+        }
+    }
+    let next_fid: u32 = 10u32
+    if need_depth {
+        let .Some(di) = ch_find_matte(mattes, depth_key, true) else {
+            return .Err(catalog.cat_err(.Unsupported, "missing depth-map asset required by lens blur or depth-range mask"))
+        }
+        let dm = mattes[di]
+        if dm.width == 0u32 || dm.height == 0u32 || dm.bytes.is_empty() {
+            return .Err(catalog.cat_err(.Unsupported, "depth-map asset required by lens blur or depth-range mask is empty"))
+        }
+        if bs.put_ro(next_fid, dm.bytes.view_of()) is .Err(_) {
+            return .Err(catalog.cat_err(.Io, "failed to stage depth map"))
+        }
+        req.depth_file_id = next_fid
+        req.depth_w = dm.width
+        req.depth_h = dm.height
+        if dm.is_u8 { req.flags = req.flags | worker_proto.W6_DEV_FLAG_DEPTH_IS_U8 }
+        next_fid += 1u32
+    }
+    let staged: Set<str> = Set.new()
+    for i in 0u64..needed_keys.len() {
+        let (k, is_subj) = needed_keys[i]
+        if staged.contains(k) { continue }
+        let _ = staged.insert(k.clone())
+        let .Some(mi) = ch_find_matte(mattes, k, false) else { continue }
+        if req.mattes.len() >= worker_proto.W6_MAX_MATTES {
+            return .Err(catalog.cat_err(.LimitExceeded, "too many external mask mattes (max 64)"))
+        }
+        let lm = mattes[mi]
+        if bs.put_ro(next_fid, lm.bytes.view_of()) is .Err(_) {
+            return .Err(catalog.cat_err(.Io, "failed to stage mask matte"))
+        }
+        req.mattes.push(worker_proto.W6MatteRef {
+            key: lm.key.clone(),
+            file_id: next_fid,
+            w: lm.width,
+            h: lm.height,
+            is_u8: lm.is_u8,
+            is_subject: is_subj || lm.is_subject,
+        })
+        next_fid += 1u32
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Separable Lanczos-3 resize & output sharpening (RGBA f32, straight alpha)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn ch_clamp01(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 { 0.0f32 } else if v >= 1.0f32 { 1.0f32 } else { v }
+}
+
+@inline
+priv fn ch_lanczos3(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 1.0e-8 { return 1.0 }
+    if ax >= 3.0 { return 0.0 }
+    let px = CH_PI * ax
+    let px3 = px / 3.0
+    (std.f64.sin(px) / px) * (std.f64.sin(px3) / px3)
+}
+
+priv fn ch_build_lanczos_taps(src_n: u32, dst_n: u32) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
+    let sn = src_n.to_f64()
+    let dn = dst_n.to_f64()
+    let ratio = sn / dn
+    let filter_scale = if ratio > 1.0 { ratio } else { 1.0 }
+    let radius = 3.0 * filter_scale
+    let starts: Vec<u32> = Vec.with_capacity(dst_n.to_u64())
+    let counts: Vec<u32> = Vec.with_capacity(dst_n.to_u64())
+    let weights: Vec<f32> = []
+    let max_i = (src_n - 1u32).to_i64()
+    for d in 0u32..dst_n {
+        let center = (d.to_f64() + 0.5) * ratio - 0.5
+        let lo = std.f64.floor(center - radius).to_i64()
+        let hi = std.f64.ceil(center + radius).to_i64()
+        let c_lo = if lo < 0i64 { 0i64 } else if lo > max_i { max_i } else { lo }
+        let c_hi = if hi < c_lo { c_lo } else if hi > max_i { max_i } else { hi }
+        let w0 = weights.len()
+        let sum = 0.0
+        let k = c_lo
+        while k <= c_hi {
+            let w = ch_lanczos3((k.to_f64() - center) / filter_scale)
+            weights.push(w.to_f32())
+            sum += w
+            k += 1i64
+        }
+        let cnt = (c_hi - c_lo + 1i64).to_u64()
+        if std.f64.abs(sum) > 1.0e-12 {
+            let inv = (1.0 / sum).to_f32()
+            for j in 0u64..cnt { weights[w0 + j] = weights[w0 + j] * inv }
+        } else {
+            weights[w0] = 1.0f32
+        }
+        starts.push(c_lo.to_u32())
+        counts.push(cnt.to_u32())
+    }
+    (move starts, move counts, move weights)
+}
+
+/// Resizes straight RGBA `f32` using separable Lanczos-3 (with widened support
+/// on downsampling to avoid aliasing).
+pub fn resize_rgba_f32(src: [f32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<f32> {
+    if sw == 0u32 || sh == 0u32 || dw == 0u32 || dh == 0u32 { return [] }
+    if sw == dw && sh == dh {
+        let out: Vec<f32> = Vec.with_capacity(src.len())
+        for i in 0u64..src.len() { out.push(src[i]) }
+        return out
+    }
+    let (xs, xc, xw) = ch_build_lanczos_taps(sw, dw)
+    let tmp_len = dw.to_u64() * sh.to_u64() * 4u64
+    let tmp: Vec<f32> = Vec.with_capacity(tmp_len)
+    for y in 0u32..sh {
+        let row = y.to_u64() * sw.to_u64() * 4u64
+        let wo: u64 = 0u64
+        for x in 0u32..dw {
+            let s0 = xs[x.to_u64()].to_u64()
+            let cnt = xc[x.to_u64()].to_u64()
+            let r = 0.0f32; let g = 0.0f32; let b = 0.0f32; let a = 0.0f32
+            for j in 0u64..cnt {
+                let wt = xw[wo + j]
+                let si = row + (s0 + j) * 4u64
+                r += src[si] * wt
+                g += src[si + 1u64] * wt
+                b += src[si + 2u64] * wt
+                a += src[si + 3u64] * wt
+            }
+            wo += cnt
+            tmp.push(r); tmp.push(g); tmp.push(b); tmp.push(a)
+        }
+    }
+    let (ys, yc, yw) = ch_build_lanczos_taps(sh, dh)
+    let out_len = dw.to_u64() * dh.to_u64() * 4u64
+    let out: Vec<f32> = Vec.with_capacity(out_len)
+    let stride = dw.to_u64() * 4u64
+    let wo: u64 = 0u64
+    for y in 0u32..dh {
+        let s0 = ys[y.to_u64()].to_u64()
+        let cnt = yc[y.to_u64()].to_u64()
+        for x in 0u32..dw {
+            let col = x.to_u64() * 4u64
+            let r = 0.0f32; let g = 0.0f32; let b = 0.0f32; let a = 0.0f32
+            for j in 0u64..cnt {
+                let wt = yw[wo + j]
+                let si = (s0 + j) * stride + col
+                r += tmp[si] * wt
+                g += tmp[si + 1u64] * wt
+                b += tmp[si + 2u64] * wt
+                a += tmp[si + 3u64] * wt
+            }
+            out.push(ch_clamp01(r)); out.push(ch_clamp01(g)); out.push(ch_clamp01(b)); out.push(ch_clamp01(a))
+        }
+        wo += cnt
+    }
+    out
+}
+
+/// Applies separable Gaussian unsharp-mask output sharpening in place on
+/// straight RGBA `f32` (RGB only; alpha preserved). Matches `bd-catalog-host.js`.
+pub fn sharpen_rgba_f32(
+    mut px: Vec<f32>,
+    w: u32,
+    h: u32,
+    target: catalog.SharpenTarget,
+    amount: catalog.SharpenAmount,
+) {
+    if target is .None || w < 2u32 || h < 2u32 { return }
+    let (sigma, lo, std_a, hi): (f64, f64, f64, f64) = match target {
+        .None => return,
+        .Screen => (0.60, 0.30, 0.55, 0.85),
+        .Glossy => (0.85, 0.45, 0.75, 1.10),
+        .Matte => (1.15, 0.60, 0.95, 1.35),
+    }
+    let strength: f32 = (match amount { .Low => lo, .Standard => std_a, .High => hi }).to_f32()
+    let rad_i = std.f64.ceil(sigma * 3.0).to_i64()
+    let rad = if rad_i < 1i64 { 1i64 } else if rad_i > 5i64 { 5i64 } else { rad_i }
+    let klen = (rad * 2i64 + 1i64).to_u64()
+    let kern: Vec<f32> = Vec.with_capacity(klen)
+    let ksum = 0.0
+    let denom = 2.0 * sigma * sigma
+    let d = -rad
+    while d <= rad {
+        let kv = std.f64.exp(-(d.to_f64() * d.to_f64()) / denom)
+        kern.push(kv.to_f32())
+        ksum += kv
+        d += 1i64
+    }
+    let kinv = (1.0 / ksum).to_f32()
+    for i in 0u64..klen { kern[i] = kern[i] * kinv }
+
+    let wu = w.to_u64(); let hu = h.to_u64()
+    let wi = w.to_i64(); let hi_i = h.to_i64()
+    let tmp: Vec<f32> = Vec.with_capacity(wu * hu * 3u64)
+    for y in 0u64..hu {
+        let row = y * wu * 4u64
+        for x in 0i64..wi {
+            let r = 0.0f32; let g = 0.0f32; let b = 0.0f32
+            for ki in 0u64..klen {
+                let sx0 = x + ki.to_i64() - rad
+                let sx = (if sx0 < 0i64 { 0i64 } else if sx0 >= wi { wi - 1i64 } else { sx0 }).to_u64()
+                let si = row + sx * 4u64
+                let wt = kern[ki]
+                r += px[si] * wt; g += px[si + 1u64] * wt; b += px[si + 2u64] * wt
+            }
+            tmp.push(r); tmp.push(g); tmp.push(b)
+        }
+    }
+    let thresh = 0.008f32
+    let tstride = wu * 3u64
+    for y in 0i64..hi_i {
+        let prow = y.to_u64() * wu * 4u64
+        for x in 0u64..wu {
+            let col = x * 3u64
+            let br = 0.0f32; let bg = 0.0f32; let bb = 0.0f32
+            for ki in 0u64..klen {
+                let sy0 = y + ki.to_i64() - rad
+                let sy = (if sy0 < 0i64 { 0i64 } else if sy0 >= hi_i { hi_i - 1i64 } else { sy0 }).to_u64()
+                let ti = sy * tstride + col
+                let wt = kern[ki]
+                br += tmp[ti] * wt; bg += tmp[ti + 1u64] * wt; bb += tmp[ti + 2u64] * wt
+            }
+            let pi = prow + x * 4u64
+            let dr = px[pi] - br; let dg = px[pi + 1u64] - bg; let db = px[pi + 2u64] - bb
+            if std.f32.abs(dr) > thresh { px[pi] = ch_clamp01(px[pi] + dr * strength) }
+            if std.f32.abs(dg) > thresh { px[pi + 1u64] = ch_clamp01(px[pi + 1u64] + dg * strength) }
+            if std.f32.abs(db) > thresh { px[pi + 2u64] = ch_clamp01(px[pi + 2u64] + db * strength) }
+        }
+    }
+}
+
+/// Fast deterministic box-average downsample for straight RGBA8 thumbnails.
+pub fn downsample_rgba8(src: [u8], sw: u32, sh: u32, max_edge: u32) -> (Vec<u8>, u32, u32) {
+    let long_e = if sw > sh { sw } else { sh }
+    if long_e <= max_edge || max_edge == 0u32 || sw == 0u32 || sh == 0u32 {
+        return (ch_copy_bytes(src), sw, sh)
+    }
+    let dw = if sw >= sh { max_edge } else {
+        let v = (sw.to_u64() * max_edge.to_u64() + (sh.to_u64() / 2u64)) / sh.to_u64()
+        if v == 0u64 { 1u32 } else { v.to_u32() }
+    }
+    let dh = if sh > sw { max_edge } else {
+        let v = (sh.to_u64() * max_edge.to_u64() + (sw.to_u64() / 2u64)) / sw.to_u64()
+        if v == 0u64 { 1u32 } else { v.to_u32() }
+    }
+    let out = Vec.zeroed_u8(dw.to_u64() * dh.to_u64() * 4u64)
+    for y in 0u32..dh {
+        let y0 = (y.to_u64() * sh.to_u64()) / dh.to_u64()
+        let y1_r = ((y.to_u64() + 1u64) * sh.to_u64()) / dh.to_u64()
+        let y1 = if y1_r > y0 { y1_r } else { y0 + 1u64 }
+        for x in 0u32..dw {
+            let x0 = (x.to_u64() * sw.to_u64()) / dw.to_u64()
+            let x1_r = ((x.to_u64() + 1u64) * sw.to_u64()) / dw.to_u64()
+            let x1 = if x1_r > x0 { x1_r } else { x0 + 1u64 }
+            let sr: u64 = 0u64; let sg: u64 = 0u64; let sb: u64 = 0u64; let sa: u64 = 0u64; let cnt: u64 = 0u64
+            for sy in y0..y1 {
+                let row = sy * sw.to_u64()
+                for sx in x0..x1 {
+                    let i = (row + sx) * 4u64
+                    sr += src[i].to_u64(); sg += src[i + 1u64].to_u64()
+                    sb += src[i + 2u64].to_u64(); sa += src[i + 3u64].to_u64()
+                    cnt += 1u64
+                }
+            }
+            let di = (y.to_u64() * dw.to_u64() + x.to_u64()) * 4u64
+            if cnt > 0u64 {
+                out[di] = (sr / cnt).to_u8(); out[di + 1u64] = (sg / cnt).to_u8()
+                out[di + 2u64] = (sb / cnt).to_u8(); out[di + 3u64] = (sa / cnt).to_u8()
+            }
+        }
+    }
+    (move out, dw, dh)
+}
+
+// ---------------------------------------------------------------------------
+// Pixel packing, encoders (JPEG/PNG8/PNG16/TIFF8/TIFF16/WebP), ICC & meta splice
+// ---------------------------------------------------------------------------
+
+priv fn ch_f32_to_rgba8(px: [f32], flatten_white: bool) -> Vec<u8> {
+    let n = px.len() / 4u64
+    let out = Vec.zeroed_u8(n * 4u64)
+    for i in 0u64..n {
+        let o = i * 4u64
+        let r = ch_clamp01(px[o]); let g = ch_clamp01(px[o + 1u64])
+        let b = ch_clamp01(px[o + 2u64]); let a = ch_clamp01(px[o + 3u64])
+        if flatten_white && a < 0.9999f32 {
+            let ia = 1.0f32 - a
+            out[o] = std.f64.floor((r * a + ia).to_f64() * 255.0 + 0.5).to_u8()
+            out[o + 1u64] = std.f64.floor((g * a + ia).to_f64() * 255.0 + 0.5).to_u8()
+            out[o + 2u64] = std.f64.floor((b * a + ia).to_f64() * 255.0 + 0.5).to_u8()
+            out[o + 3u64] = 255u8
+        } else {
+            out[o] = std.f64.floor(r.to_f64() * 255.0 + 0.5).to_u8()
+            out[o + 1u64] = std.f64.floor(g.to_f64() * 255.0 + 0.5).to_u8()
+            out[o + 2u64] = std.f64.floor(b.to_f64() * 255.0 + 0.5).to_u8()
+            out[o + 3u64] = if flatten_white { 255u8 } else { std.f64.floor(a.to_f64() * 255.0 + 0.5).to_u8() }
+        }
+    }
+    out
+}
+
+priv fn ch_f32_to_u16_le(px: [f32], keep_alpha: bool) -> Vec<u8> {
+    let n = px.len() / 4u64
+    let ch: u64 = if keep_alpha { 4u64 } else { 3u64 }
+    let out = std.bytes.Bytes.with_capacity(n * ch * 2u64)
+    for i in 0u64..n {
+        let o = i * 4u64
+        out.push_u16_le(std.f64.floor(ch_clamp01(px[o]).to_f64() * 65535.0 + 0.5).to_u16())
+        out.push_u16_le(std.f64.floor(ch_clamp01(px[o + 1u64]).to_f64() * 65535.0 + 0.5).to_u16())
+        out.push_u16_le(std.f64.floor(ch_clamp01(px[o + 2u64]).to_f64() * 65535.0 + 0.5).to_u16())
+        if keep_alpha {
+            out.push_u16_le(std.f64.floor(ch_clamp01(px[o + 3u64]).to_f64() * 65535.0 + 0.5).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ch_f32_to_rgb8(px: [f32]) -> Vec<u8> {
+    let n = px.len() / 4u64
+    let out = std.bytes.Bytes.with_capacity(n * 3u64)
+    for i in 0u64..n {
+        let o = i * 4u64
+        out.push_byte(std.f64.floor(ch_clamp01(px[o]).to_f64() * 255.0 + 0.5).to_u8())
+        out.push_byte(std.f64.floor(ch_clamp01(px[o + 1u64]).to_f64() * 255.0 + 0.5).to_u8())
+        out.push_byte(std.f64.floor(ch_clamp01(px[o + 2u64]).to_f64() * 255.0 + 0.5).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ch_insert_jpeg_icc(jpeg: [u8], icc: [u8]) -> Vec<u8> {
+    if icc.is_empty() || jpeg.len() < 4u64 || jpeg[0u64] != 0xFFu8 || jpeg[1u64] != 0xD8u8 {
+        return ch_copy_bytes(jpeg)
+    }
+    let segs = cms.encode_jpeg_icc_segments(icc)
+    if segs.is_empty() { return ch_copy_bytes(jpeg) }
+    let extra: u64 = 0u64
+    for i in 0u64..segs.len() { extra += segs[i].len() }
+    let out = std.bytes.Bytes.with_capacity(jpeg.len() + extra)
+    out.push_byte(0xFFu8); out.push_byte(0xD8u8)
+    for i in 0u64..segs.len() { out.push_bytes(segs[i].view_of()) }
+    out.push_bytes(jpeg[2u64..jpeg.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ch_encode_tiff(w: u32, h: u32, bps: u16, keep_alpha: bool, move data: Vec<u8>, move icc: Vec<u8>) -> Result<Vec<u8>, catalog.CatError> {
+    let bs = worker_proto.MemByteStore.new()
+    if bs.put_rw(1u32, []) is .Err(_) {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.Io, "failed to allocate TIFF output buffer"))
+    }
+    let extra: Vec<codec_raster.TiffExtraSample> = if keep_alpha { [.UnassociatedAlpha] } else { [] }
+    let page = codec_raster.TiffRawImage {
+        width: w,
+        height: h,
+        bits_per_sample: bps,
+        samples_per_pixel: if keep_alpha { 4u16 } else { 3u16 },
+        sample_format: .Uint,
+        photometric: .Rgb,
+        extra_samples: move extra,
+        data: move data,
+        icc,
+        orientation: 1u16,
+    }
+    let wopts = codec_raster.TiffWriteOptions { compression: .Deflate, zlib_level: 6u8 }
+    let wr = provide { worker_proto.MemByteStoreLayer(bs) } {
+        codec_raster.write_tiff_raw(1u32, [page], wopts)
+    }
+    let bytes_opt = bs.get_bytes(1u32)
+    let _ = bs.close()
+    if wr is .Err(e) {
+        return .Err(catalog.cat_err(.Codec, "TIFF encode failed: ${e.detail}"))
+    }
+    let .Some(bytes) = bytes_opt else {
+        return .Err(catalog.cat_err(.Codec, "TIFF encoder produced no output"))
+    }
+    .Ok(move bytes)
+}
+
+priv fn ch_encode_output(
+    px: [f32],
+    w: u32,
+    h: u32,
+    fmt: catalog.ExportFormat,
+    quality: u8,
+    cs: catalog.ExportColorSpace,
+    keep_icc: bool,
+    has_alpha: bool,
+) -> Result<Vec<u8>, catalog.CatError> {
+    let icc: Vec<u8> = if keep_icc {
+        match cms.try_write_rgb_profile(cs.tag(), false, .None) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(catalog.cat_err(.Unsupported, "cannot generate output ICC profile for '${cs.tag()}': $e")),
+        }
+    } else { [] }
+    match fmt {
+        .Jpeg => {
+            let rgba = ch_f32_to_rgba8(px, true)
+            let q = if quality < 1u8 { 1u32 } else if quality > 100u8 { 100u32 } else { quality.to_u32() }
+            let .Ok(jb) = (try image.jpeg_encode(image.Image { w, h, pixels: move rgba }, q)) else {
+                return .Err(catalog.cat_err(.Codec, "JPEG encode failed"))
+            }
+            if !icc.is_empty() {
+                .Ok(ch_insert_jpeg_icc(jb.view_of(), icc.view_of()))
+            } else {
+                .Ok(move jb)
+            }
+        },
+        .Png8 => {
+            let ct: codec_raster.PngColorType = if has_alpha { .Rgba } else { .Rgb }
+            let data = if has_alpha { ch_f32_to_rgba8(px, false) } else { ch_f32_to_rgb8(px) }
+            let pm = codec_raster.PngMeta {
+                icc_name: if icc.is_empty() { "" } else { cs.tag() },
+                icc,
+            }
+            match codec_raster.encode_png_vec(codec_raster.PngImage { width: w, height: h, bit_depth: 8u8, color_type: ct, data: move data, meta: pm }) {
+                .Ok(v) => .Ok(move v),
+                .Err(e) => .Err(catalog.cat_err(.Codec, "PNG encode failed: ${e.detail}")),
+            }
+        },
+        .Png16 => {
+            let ct: codec_raster.PngColorType = if has_alpha { .Rgba } else { .Rgb }
+            let data = ch_f32_to_u16_le(px, has_alpha)
+            let pm = codec_raster.PngMeta {
+                icc_name: if icc.is_empty() { "" } else { cs.tag() },
+                icc,
+            }
+            match codec_raster.encode_png_vec(codec_raster.PngImage { width: w, height: h, bit_depth: 16u8, color_type: ct, data: move data, meta: pm }) {
+                .Ok(v) => .Ok(move v),
+                .Err(e) => .Err(catalog.cat_err(.Codec, "16-bit PNG encode failed: ${e.detail}")),
+            }
+        },
+        .Tiff8 => {
+            let data = if has_alpha { ch_f32_to_rgba8(px, false) } else { ch_f32_to_rgb8(px) }
+            ch_encode_tiff(w, h, 8u16, has_alpha, move data, move icc)
+        },
+        .Tiff16 => {
+            let data = ch_f32_to_u16_le(px, has_alpha)
+            ch_encode_tiff(w, h, 16u16, has_alpha, move data, move icc)
+        },
+        .Webp => {
+            let rgba = ch_f32_to_rgba8(px, false)
+            let .Ok(wb) = (try image.webp_encode(image.Image { w, h, pixels: move rgba })) else {
+                return .Err(catalog.cat_err(.Codec, "WebP encode failed"))
+            }
+            if !icc.is_empty() {
+                match meta.splice_webp_icc(wb.view_of(), icc.view_of()) {
+                    .Ok(v) => .Ok(move v),
+                    .Err(e) => .Err(catalog.cat_err(.Codec, "WebP ICC embed failed: ${e.message}")),
+                }
+            } else {
+                .Ok(move wb)
+            }
+        },
+        .Avif => .Err(catalog.cat_err(.Unsupported, "AVIF export is not supported (no AVIF encoder in this build)")),
+        .Dng => .Err(catalog.cat_err(.Unsupported, "DNG batch export is not supported")),
+    }
+}
+
+/// Splices filtered metadata from `src_bytes` (plus optional catalog overrides
+/// in `meta_json`) into `encoded` via `worker_raw_core` `OP_RAW_META_SPLICE`.
+pub fn splice_export_meta(
+    src_bytes: [u8],
+    encoded: [u8],
+    target_name: str,
+    policy: meta.MetaExportPolicy,
+    meta_json: str,
+    mem_budget_mb: u64 = 0u64,
+) -> Result<Vec<u8>, catalog.CatError> {
+    let bs = worker_proto.MemByteStore.new()
+    let src_fid: u32 = if !src_bytes.is_empty() && !(policy.preset is .None) {
+        if bs.put_ro(1u32, src_bytes) is .Err(_) {
+            let _ = bs.close()
+            return .Err(catalog.cat_err(.Io, "failed to stage source bytes for metadata splice"))
+        }
+        1u32
+    } else { 0u32 }
+    if bs.put_ro(2u32, encoded) is .Err(_) {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.Io, "failed to stage encoded bytes for metadata splice"))
+    }
+    let .Ok(rb) = worker_proto.encode_raw_meta_splice_req(worker_proto.RawMetaSpliceReq {
+        src_file_id: src_fid,
+        dst_file_id: 2u32,
+        policy: policy_to_wire(policy),
+        name: target_name.clone(),
+        meta_json: meta_json.clone(),
+    }) else {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.InvalidInput, "failed to encode RawMetaSpliceReq"))
+    }
+    let r = exec_raw_op_mem(worker_proto.OP_RAW_META_SPLICE, rb.view_of(), bs, mem_budget_mb)
+    let _ = bs.close()
+    let (dp, hbufs) = r?
+    let .Ok(br) = worker_proto.decode_w6_bytes_res(dp.view_of()) else {
+        return .Err(catalog.cat_err(.Codec, "malformed W6BytesRes from OP_RAW_META_SPLICE"))
+    }
+    .Ok(extract_bytes_res(br, hbufs.view_of(), worker_proto.W6_HBUF_META_BYTES))
+}
+
+priv fn ch_unpack_rgba_f32(raw: [u8], w: u32, h: u32) -> Result<Vec<f32>, catalog.CatError> {
+    let n4 = std.u64.saturating_mul(std.u64.saturating_mul(w.to_u64(), h.to_u64()), 4u64)
+    if raw.len() < std.u64.saturating_mul(n4, 4u64) {
+        return .Err(catalog.cat_err(.Codec, "develop output pixel buffer shorter than expected"))
+    }
+    let out: Vec<f32> = Vec.with_capacity(n4)
+    for i in 0u64..n4 {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64))
+        out.push(if std.f32.is_finite(v) { v } else { 0.0f32 })
+    }
+    .Ok(move out)
+}
+
+priv fn ch_source_has_c2pa(src_bytes: [u8]) -> bool {
+    let .Some(fmt) = meta.sniff_image_container(src_bytes) else { return false }
+    let .Ok(pm) = meta.read_container_meta(src_bytes, fmt) else { return false }
+    pm.c2pa.present
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points: export, preview, offline proxy, auto_tone
+// ---------------------------------------------------------------------------
+
+/// Renders one Library photo from `src_bytes` through `raw_core` + `photo_core`,
+/// applying develop settings & masks, resize, output sharpening, encoding, and
+/// metadata splicing per preset through `pkg/meta`.
+pub fn render_export_bytes(
+    src_bytes: [u8],
+    req: catalog.HostRenderRequest,
+    mattes: [LoadedMatte] = [],
+    mem_budget_mb: u64 = 0u64,
+    max_pixels: u64 = CH_DEFAULT_MAX_RENDER_PIXELS,
+    user_dcp: Option<Vec<u8>> = .None,
+    camdb: Option<Vec<u8>> = .None,
+    user_lens: Option<(str, Vec<u8>)> = .None,
+) -> Result<catalog.HostRenderResult, catalog.CatError> {
+    if req.spec.format is .Avif {
+        return .Err(catalog.cat_err(.Unsupported, "AVIF export is not supported (no AVIF encoder in this build)"))
+    }
+    if req.spec.format is .Dng {
+        return .Err(catalog.cat_err(.Unsupported, "DNG batch export is not supported"))
+    }
+    if req.bit_depth == 32u8 {
+        return .Err(catalog.cat_err(.Unsupported, "32-bit batch export is not supported"))
+    }
+    if req.bit_depth == 16u8 && (req.spec.format is .Jpeg | .Webp) {
+        return .Err(catalog.cat_err(.Unsupported, "16-bit output is only supported for PNG and TIFF"))
+    }
+    if !req.spec.watermark_text.is_empty() {
+        return .Err(catalog.cat_err(.Unsupported, "text watermark rendering is not supported in library batch export yet"))
+    }
+    if req.keep_c2pa && ch_source_has_c2pa(src_bytes) {
+        return .Err(catalog.cat_err(.Unsupported, "preserving a signed C2PA manifest across re-encoded export is not supported"))
+    }
+
+    let is_thumb = req.purpose == "thumb"
+    let require_assets = !is_thumb && req.purpose != "preview"
+    let (dreq, plane, _, _, has_alpha, render_issues) = ch_decode_to_develop_req_with_issues(
+        src_bytes, req.filename, req.is_raw, req.orientation, req.settings,
+        worker_proto.W6_DEV_OUT_RGBA_F32, mem_budget_mb, max_pixels, user_dcp, camdb, user_lens, require_assets,
+    )?
+    let bs = worker_proto.MemByteStore.new()
+    if bs.put_vec(1u32, move plane, false) is .Err(_) {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.Io, "failed to stage decoded pixels"))
+    }
+    if stage_develop_mattes(req.settings, mattes, bs, mut dreq) is .Err(e) {
+        let _ = bs.close()
+        return .Err(e)
+    }
+    dreq.out_cs = req.spec.color_space.tag()
+    dreq.flags = dreq.flags | worker_proto.W6_DEV_FLAG_IS_EXPORT | worker_proto.W6_DEV_FLAG_LANCZOS3
+    if req.bit_depth == 8u8 && !is_thumb {
+        dreq.flags = dreq.flags | worker_proto.W6_DEV_FLAG_DITHER_8BIT
+    }
+    // Let photo_core resize directly when uncropped/unrotated for speed; otherwise
+    // develop at full cropped/oriented size and resize with exact Lanczos-3 below.
+    let has_crop = catalog.develop_has_crop(req.settings) || !(req.settings.perspective is .Off)
+    if !has_crop && !(req.spec.resize.mode is .None) {
+        let (ow_in, oh_in) = if dreq.orientation >= 5u8 && dreq.orientation <= 8u8 { (dreq.h, dreq.w) } else { (dreq.w, dreq.h) }
+        match catalog.compute_export_dims(ow_in, oh_in, req.spec.resize) {
+            .Ok((tw, th)) => { dreq.out_w = tw; dreq.out_h = th },
+            .Err(e) => { let _ = bs.close(); return .Err(e) },
+        }
+    }
+    let .Ok(rb) = worker_proto.encode_w6_develop_req(dreq) else {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.InvalidInput, "failed to encode W6DevelopImageReq"))
+    }
+    let pr = exec_photo_op_mem(worker_proto.OP_PHOTO_DEVELOP, rb.view_of(), bs, mem_budget_mb)
+    let _ = bs.close()
+    let (dp, hbufs) = pr?
+    let .Ok(dr) = worker_proto.decode_photo_develop_res(dp.view_of()) else {
+        return .Err(catalog.cat_err(.Codec, "malformed PhotoDevelopRes"))
+    }
+    let raw_px = extract_dev_pixels(dr, hbufs.view_of())
+    let px = ch_unpack_rgba_f32(raw_px.view_of(), dr.w, dr.h)?
+    let fw = dr.w; let fh = dr.h
+    if !(req.spec.resize.mode is .None) {
+        let (tw, th) = catalog.compute_export_dims(fw, fh, req.spec.resize)?
+        if tw != fw || th != fh {
+            px = resize_rgba_f32(px.view_of(), fw, fh, tw, th)
+            fw = tw; fh = th
+        }
+    }
+    if !(req.spec.sharpen_target is .None) {
+        sharpen_rgba_f32(mut px, fw, fh, req.spec.sharpen_target, req.spec.sharpen_amount)
+    }
+    let keep_icc = req.keep_icc && !is_thumb
+    let encoded = ch_encode_output(px.view_of(), fw, fh, req.spec.format, req.spec.quality, req.spec.color_space, keep_icc, has_alpha)?
+    let final_bytes = if is_thumb {
+        encoded
+    } else {
+        let mpol = req.spec.meta_policy
+        mpol.preset = req.spec.meta_preset
+        mpol.strip_gps = req.strip_gps
+        mpol.strip_iptc_location = req.strip_gps
+        mpol.strip_serials = req.strip_serials
+        mpol.strip_paths = req.spec.meta_policy.strip_paths || req.strip_paths
+        mpol.strip_xmp_history = req.strip_xmp_history || mpol.strip_paths
+        if mpol.strip_paths { mpol.strip_makernote = true }
+        mpol.keep_icc = keep_icc
+        mpol.keep_c2pa = false
+        mpol.bake_orientation = true
+        splice_export_meta(src_bytes, encoded.view_of(), req.target_leaf, mpol, req.meta_json, mem_budget_mb)?
+    }
+    .Ok(catalog.HostRenderResult {
+        bytes: move final_bytes,
+        width: fw,
+        height: fh,
+        edits_applied: true,
+        issues: move render_issues,
+    })
+}
+
+priv fn ch_raster_to_rgba8(dec: ChDecodedRaster) -> Vec<u8> {
+    let px = dec.w.to_u64() * dec.h.to_u64()
+    let bv = dec.bytes.view_of()
+    if dec.in_fmt == worker_proto.W6_DEV_IN_RGBA_U8 { return dec.bytes.clone() }
+    let out = Vec.zeroed_u8(px * 4u64)
+    if dec.in_fmt == worker_proto.W6_DEV_IN_RGBA_U16 {
+        for i in 0u64..(px * 4u64) {
+            out[i] = (std.bytes.load_u16_le(bv, i * 2u64) >> 8u16).to_u8()
+        }
+    } else {
+        for i in 0u64..(px * 4u64) {
+            let v = ch_clamp01(std.f32.from_bits(std.bytes.load_u32_le(bv, i * 4u64)))
+            out[i] = std.f64.floor(v.to_f64() * 255.0 + 0.5).to_u8()
+        }
+    }
+    out
+}
+
+priv fn ch_encode_thumb_jpeg(rgba: [u8], w: u32, h: u32, max_edge: u32, orientation: u8 = 1u8) -> Vec<u8> {
+    let (small0, tw0, th0) = downsample_rgba8(rgba, w, h, max_edge)
+    let (small, tw, th) = if orientation >= 2u8 && orientation <= 8u8 {
+        match codec_raster.apply_exif_orientation_u8(small0.view_of(), tw0, th0, 4u64, orientation.to_u16()) {
+            .Ok((ow, oh, ob)) => (move ob, ow, oh),
+            .Err(_) => (move small0, tw0, th0),
+        }
+    } else {
+        (move small0, tw0, th0)
+    }
+    let n = tw.to_u64() * th.to_u64()
+    for i in 0u64..n {
+        let o = i * 4u64
+        let a = small[o + 3u64].to_u32()
+        if a < 255u32 {
+            let ia = 255u32 - a
+            small[o] = ((small[o].to_u32() * a + 255u32 * ia + 127u32) / 255u32).to_u8()
+            small[o + 1u64] = ((small[o + 1u64].to_u32() * a + 255u32 * ia + 127u32) / 255u32).to_u8()
+            small[o + 2u64] = ((small[o + 2u64].to_u32() * a + 255u32 * ia + 127u32) / 255u32).to_u8()
+            small[o + 3u64] = 255u8
+        }
+    }
+    match (try image.jpeg_encode(image.Image { w: tw, h: th, pixels: move small }, 82u32)) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+}
+
+priv fn ch_probe_raw_dims(src_bytes: [u8], ext: str, mem_budget_mb: u64) -> (u32, u32) {
+    match open_raw_bytes(src_bytes, ext, .None, worker_proto.RAW6_OPEN_META_ONLY, mem_budget_mb, .None) {
+        .Ok((ro, _, _)) => if ro.full_w > 0u32 && ro.full_h > 0u32 { (ro.full_w, ro.full_h) } else { (0u32, 0u32) },
+        .Err(_) => (0u32, 0u32),
+    }
+}
+
+priv fn ch_probe_raw_meta(src_bytes: [u8], ext: str, mem_budget_mb: u64, camdb: Option<Vec<u8>>) -> (u32, u32, Option<(f32, f32)>) {
+    match open_raw_bytes(src_bytes, ext, .None, worker_proto.RAW6_OPEN_META_ONLY, mem_budget_mb, camdb) {
+        .Ok((ro, _, _)) => {
+            let (w, h) = if ro.full_w > 0u32 && ro.full_h > 0u32 { (ro.full_w, ro.full_h) } else { (0u32, 0u32) }
+            let wb: Option<(f32, f32)> = match ro.wb {
+                .Some(rw) => if std.f64.is_finite(rw.cct) && rw.cct >= 2000.0 && rw.cct <= 50000.0 && std.f64.is_finite(rw.tint) {
+                    .Some((rw.cct.to_f32(), geom.clamp_f64(rw.tint, -150.0, 150.0).to_f32()))
+                } else { .None },
+                .None => .None,
+            }
+            (w, h, wb)
+        },
+        .Err(_) => (0u32, 0u32, .None),
+    }
+}
+
+priv fn ch_preview_source_dims(json_meta: str, fallback_w: u32, fallback_h: u32) -> (u32, u32) {
+    if !json_meta.is_empty() {
+        if (try std.json.Doc.parse_with(json_meta, std.json.ParseOptions { max_depth: 8u64 })) is .Ok(jd) {
+            let r = jd.root()
+            let sw = if r.get("source_width") is .Some(v) && v.as_u64() is .Some(u) && u <= 0xFFFF_FFFFu64 { u.to_u32() } else { 0u32 }
+            let sh = if r.get("source_height") is .Some(v) && v.as_u64() is .Some(u) && u <= 0xFFFF_FFFFu64 { u.to_u32() } else { 0u32 }
+            if sw > 0u32 && sh > 0u32 { return (sw, sh) }
+        }
+    }
+    (fallback_w, fallback_h)
+}
+
+priv fn ch_develop_raw_preview(
+    src_bytes: [u8],
+    filename: str,
+    edge: u32,
+    want_thumb: bool,
+    want_dhash: bool,
+    mem_budget_mb: u64,
+    max_pixels: u64,
+    camdb: Option<Vec<u8>>,
+) -> Result<catalog.HostDecodedImage, catalog.CatError> {
+    let (dreq, plane, ow, oh, _) = decode_to_develop_req(
+        src_bytes, filename, true, 0u8, doc.DevelopSettings.for_raw(),
+        worker_proto.W6_DEV_OUT_RGBA_U8, mem_budget_mb, max_pixels, .None, camdb,
+    )?
+    let (rw, rh) = if dreq.orientation >= 5u8 && dreq.orientation <= 8u8 { (oh, ow) } else { (ow, oh) }
+    let (tw, th) = ch_fit_dims(rw, rh, edge)
+    dreq.out_w = tw; dreq.out_h = th
+    let pbs = worker_proto.MemByteStore.new()
+    if pbs.put_vec(1u32, move plane, false) is .Err(_) {
+        let _ = pbs.close()
+        return .Err(catalog.cat_err(.Io, "failed to stage RAW preview plane"))
+    }
+    let .Ok(rb) = worker_proto.encode_w6_develop_req(dreq) else {
+        let _ = pbs.close()
+        return .Err(catalog.cat_err(.InvalidInput, "failed to encode preview develop req"))
+    }
+    let pr = exec_photo_op_mem(worker_proto.OP_PHOTO_DEVELOP, rb.view_of(), pbs, mem_budget_mb)
+    let _ = pbs.close()
+    let (dp, hbufs) = pr?
+    let .Ok(dr) = worker_proto.decode_photo_develop_res(dp.view_of()) else {
+        return .Err(catalog.cat_err(.Codec, "malformed preview PhotoDevelopRes"))
+    }
+    let rgba = extract_dev_pixels(dr, hbufs.view_of())
+    let dh: Option<u64> = if want_dhash {
+        match catalog.dhash_from_rgb8(rgba.view_of(), dr.w, dr.h, 4u8, 1u8) { .Ok(v) => .Some(v), .Err(_) => .None }
+    } else { .None }
+    let tb = if want_thumb { ch_encode_thumb_jpeg(rgba.view_of(), dr.w, dr.h, edge, 1u8) } else { [] }
+    .Ok(catalog.HostDecodedImage { width: ow, height: oh, dhash: dh, thumb_bytes: move tb, thumb_fmt: .Jpeg })
+}
+
+priv fn ch_fit_dims(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    let le = if w > h { w } else { h }
+    if max_edge == 0u32 || le <= max_edge || w == 0u32 || h == 0u32 { return (w, h) }
+    if w >= h {
+        let nh = (h.to_u64() * max_edge.to_u64() + (w.to_u64() / 2u64)) / w.to_u64()
+        (max_edge, if nh == 0u64 { 1u32 } else { nh.to_u32() })
+    } else {
+        let nw = (w.to_u64() * max_edge.to_u64() + (h.to_u64() / 2u64)) / h.to_u64()
+        (if nw == 0u64 { 1u32 } else { nw.to_u32() }, max_edge)
+    }
+}
+
+/// Decodes a non-RAW raster (JPEG, PNG 8/16, TIFF 8/16/32f, WebP) into
+/// unoriented straight RGBA8 plus its EXIF orientation (`1..=8`).
+pub fn decode_raster_rgba8_bytes(
+    src_bytes: [u8],
+    max_pixels: u64 = CH_DEFAULT_MAX_RENDER_PIXELS,
+) -> Result<(u32, u32, u8, Vec<u8>), catalog.CatError> {
+    let dec0 = ch_decode_raster(src_bytes, max_pixels)?
+    let (dec, _) = ch_apply_input_color(move dec0, "srgb")?
+    let w = dec.w; let h = dec.h
+    let ori = if dec.orientation >= 1u8 && dec.orientation <= 8u8 {
+        dec.orientation
+    } else {
+        ch_sniff_exif_orientation(src_bytes)
+    }
+    let rgba = ch_raster_to_rgba8(dec)
+    .Ok((w, h, ori, move rgba))
+}
+
+/// Decodes a preview thumbnail and/or perceptual `dHash` for RAW (embedded
+/// preview first, falling back to full RAW draft develop) and raster images
+/// (JPEG, PNG 8/16, TIFF 8/16/32f, WebP).
+pub fn decode_preview_bytes(
+    src_bytes: [u8],
+    filename: str,
+    max_edge: u32,
+    want_thumb: bool,
+    want_dhash: bool,
+    mem_budget_mb: u64 = 0u64,
+    max_pixels: u64 = CH_DEFAULT_MAX_RENDER_PIXELS,
+    camdb: Option<Vec<u8>> = .None,
+) -> Result<catalog.HostDecodedImage, catalog.CatError> {
+    let edge = if max_edge == 0u32 { 256u32 } else { max_edge }
+    if ch_is_source_raw(src_bytes, filename, false) {
+        let ext = ext_lower(filename)
+        if !want_thumb && !want_dhash {
+            let (fw, fh, as_wb) = ch_probe_raw_meta(src_bytes, ext, mem_budget_mb, camdb.clone())
+            if fw > 0u32 && fh > 0u32 {
+                return .Ok(catalog.HostDecodedImage { width: fw, height: fh, dhash: .None, thumb_bytes: [], thumb_fmt: .Jpeg, as_shot_wb: as_wb })
+            }
+        }
+        // 1. Try fast embedded preview extraction first (JPEG or RGB8, oriented and
+        //    downscaled to `edge` inside raw_core; also handles preview-only RAWs).
+        let bs = worker_proto.MemByteStore.new()
+        let prev_opt: Option<(worker_proto.W6BytesRes, Vec<u8>)> = if bs.put_ro(1u32, src_bytes) is .Ok(()) {
+            let dec_fl = worker_proto.W6_PREV_TRANSFORM
+                | worker_proto.W6_REDACT_ALLOW_GPS | worker_proto.W6_REDACT_ALLOW_SERIAL | worker_proto.W6_REDACT_ALLOW_PATHS
+            if worker_proto.encode_raw_preview_req(worker_proto.RawPreviewReq {
+                in_file_id: 1u32, max_edge: edge, flags: dec_fl, ext_hint: ext.clone(), quality: 82u8,
+            }) is .Ok(pq) {
+                match exec_raw_op_mem(worker_proto.OP_RAW_EXTRACT_PREVIEW, pq.view_of(), bs, mem_budget_mb) {
+                    .Ok((dp, hbufs)) => match worker_proto.decode_w6_bytes_res(dp.view_of()) {
+                        .Ok(br) => {
+                            let b = extract_bytes_res(br, hbufs.view_of(), worker_proto.W6_HBUF_PREVIEW_BYTES)
+                            .Some((move br, move b))
+                        }
+                        .Err(_) => .None,
+                    },
+                    .Err(_) => .None,
+                }
+            } else { .None }
+        } else { .None }
+        let _ = bs.close()
+        if prev_opt is .Some((br, prev_bytes)) && !prev_bytes.is_empty() && br.mime == "image/jpeg" {
+            // `prev_bytes` is already oriented (orientation 1) and metadata-free.
+            let dh: Option<u64> = if want_dhash {
+                match ch_decode_image_pkg(prev_bytes.view_of(), max_pixels) {
+                    .Ok(pd) => match catalog.dhash_from_rgb8(pd.bytes.view_of(), pd.w, pd.h, 4u8, 1u8) { .Ok(v) => .Some(v), .Err(_) => .None },
+                    .Err(_) => .None,
+                }
+            } else { .None }
+            let tb: Vec<u8> = if want_thumb { move prev_bytes } else { [] }
+            // Probe RAW headers so callers record full sensor dimensions rather
+            // than a smaller embedded preview's dimensions.
+            let (pw, ph) = ch_probe_raw_dims(src_bytes, ext, mem_budget_mb)
+            let (fw, fh) = if pw > 0u32 && ph > 0u32 { (pw, ph) } else { ch_preview_source_dims(br.json_meta, br.width, br.height) }
+            return .Ok(catalog.HostDecodedImage { width: fw, height: fh, dhash: dh, thumb_bytes: move tb, thumb_fmt: .Jpeg })
+        }
+        // 2. No usable embedded preview (e.g. minimal DNG/NEF): decode & develop at preview size.
+        //    When decoding is unsupported/fails, still return the sensor dimensions `raw.info` knows.
+        match ch_develop_raw_preview(src_bytes, filename, edge, want_thumb, want_dhash, mem_budget_mb, max_pixels, camdb) {
+            .Ok(res) => return .Ok(move res),
+            .Err(e) => {
+                let (fw, fh) = ch_probe_raw_dims(src_bytes, ext, mem_budget_mb)
+                if fw > 0u32 && fh > 0u32 {
+                    return .Ok(catalog.HostDecodedImage { width: fw, height: fh, dhash: .None, thumb_bytes: [], thumb_fmt: .Jpeg })
+                }
+                return .Err(e)
+            }
+        }
+    }
+    let dec0 = ch_decode_raster(src_bytes, max_pixels)?
+    let (dec, _) = ch_apply_input_color(move dec0, "srgb")?
+    let w = dec.w; let h = dec.h
+    let ori = if dec.orientation >= 1u8 && dec.orientation <= 8u8 { dec.orientation } else { ch_sniff_exif_orientation(src_bytes) }
+    let rgba = ch_raster_to_rgba8(dec)
+    let dh: Option<u64> = if want_dhash {
+        match catalog.dhash_from_rgb8(rgba.view_of(), w, h, 4u8, ori) { .Ok(v) => .Some(v), .Err(_) => .None }
+    } else { .None }
+    let tb = if want_thumb { ch_encode_thumb_jpeg(rgba.view_of(), w, h, edge, ori) } else { [] }
+    .Ok(catalog.HostDecodedImage { width: w, height: h, dhash: dh, thumb_bytes: move tb, thumb_fmt: .Jpeg })
+}
+
+/// Decodes a RAW or raster image into interleaved linear `ROMM RGB` `f32`
+/// (unoriented; `ProxyHeader` records orientation) for `.bdp` offline previews.
+pub fn decode_offline_proxy_bytes(
+    src_bytes: [u8],
+    filename: str,
+    is_raw: bool,
+    max_edge: u32,
+    mem_budget_mb: u64 = 0u64,
+    max_pixels: u64 = CH_DEFAULT_MAX_RENDER_PIXELS,
+    camdb: Option<Vec<u8>> = .None,
+) -> Result<catalog.HostLinearProxy, catalog.CatError> {
+    let raw_f = ch_is_source_raw(src_bytes, filename, is_raw)
+    let neutral = if raw_f { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() }
+    let (dreq, plane, ow, oh, _) = decode_to_develop_req(
+        src_bytes, filename, raw_f, 1u8, neutral,
+        worker_proto.W6_DEV_OUT_RGBA_F32, mem_budget_mb, max_pixels, .None, camdb,
+    )?
+    let (tw, th) = ch_fit_dims(ow, oh, if max_edge == 0u32 { 2560u32 } else { max_edge })
+    dreq.orientation = 1u8
+    dreq.out_w = tw
+    dreq.out_h = th
+    dreq.out_cs = "linear-romm-rgb"
+    dreq.flags = dreq.flags | worker_proto.W6_DEV_FLAG_LANCZOS3
+    let bs = worker_proto.MemByteStore.new()
+    if bs.put_vec(1u32, move plane, false) is .Err(_) {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.Io, "failed to stage offline preview input"))
+    }
+    let .Ok(rb) = worker_proto.encode_w6_develop_req(dreq) else {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.InvalidInput, "failed to encode offline preview req"))
+    }
+    let pr = exec_photo_op_mem(worker_proto.OP_PHOTO_DEVELOP, rb.view_of(), bs, mem_budget_mb)
+    let _ = bs.close()
+    let (dp, hbufs) = pr?
+    let .Ok(dr) = worker_proto.decode_photo_develop_res(dp.view_of()) else {
+        return .Err(catalog.cat_err(.Codec, "malformed offline preview PhotoDevelopRes"))
+    }
+    let raw_px = extract_dev_pixels(dr, hbufs.view_of())
+    let n = std.u64.saturating_mul(dr.w.to_u64(), dr.h.to_u64())
+    let rv = raw_px.view_of()
+    if rv.len() < std.u64.saturating_mul(n, 16u64) {
+        return .Err(catalog.cat_err(.Codec, "truncated offline preview pixel buffer"))
+    }
+    let rgb: Vec<f32> = Vec.with_capacity(n * 3u64)
+    for i in 0u64..n {
+        let o = i * 16u64
+        let r = std.f32.from_bits(std.bytes.load_u32_le(rv, o))
+        let g = std.f32.from_bits(std.bytes.load_u32_le(rv, o + 4u64))
+        let b = std.f32.from_bits(std.bytes.load_u32_le(rv, o + 8u64))
+        rgb.push(if std.f32.is_finite(r) && r > 0.0f32 { r } else { 0.0f32 })
+        rgb.push(if std.f32.is_finite(g) && g > 0.0f32 { g } else { 0.0f32 })
+        rgb.push(if std.f32.is_finite(b) && b > 0.0f32 { b } else { 0.0f32 })
+    }
+    .Ok(catalog.HostLinearProxy {
+        width: dr.w,
+        height: dr.h,
+        orig_width: ow,
+        orig_height: oh,
+        rgb_f32: move rgb,
+    })
+}
+
+/// Runs deterministic `OP_PHOTO_DEVELOP_AUTO` (`W6_AUTO_TONE`) on `src_bytes`.
+pub fn auto_tone_bytes(
+    src_bytes: [u8],
+    filename: str,
+    is_raw: bool,
+    orientation: u8,
+    settings: doc.DevelopSettings,
+    mem_budget_mb: u64 = 0u64,
+    max_pixels: u64 = CH_DEFAULT_MAX_RENDER_PIXELS,
+    camdb: Option<Vec<u8>> = .None,
+    user_dcp: Option<Vec<u8>> = .None,
+    user_lens: Option<(str, Vec<u8>)> = .None,
+) -> Result<str, catalog.CatError> {
+    let (dreq, plane, _, _, _) = decode_to_develop_req(
+        src_bytes, filename, is_raw, orientation, settings,
+        worker_proto.W6_DEV_OUT_RGBA_F32, mem_budget_mb, max_pixels, user_dcp, camdb, user_lens, false,
+    )?
+    dreq.auto_mask = worker_proto.W6_AUTO_TONE
+    let bs = worker_proto.MemByteStore.new()
+    if bs.put_vec(1u32, move plane, false) is .Err(_) {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.Io, "failed to stage auto_tone input"))
+    }
+    let .Ok(rb) = worker_proto.encode_w6_develop_req(dreq) else {
+        let _ = bs.close()
+        return .Err(catalog.cat_err(.InvalidInput, "failed to encode auto_tone req"))
+    }
+    let pr = exec_photo_op_mem(worker_proto.OP_PHOTO_DEVELOP_AUTO, rb.view_of(), bs, mem_budget_mb)
+    let _ = bs.close()
+    let (dp, _) = pr?
+    let .Ok(jr) = worker_proto.decode_w6_json_res(dp.view_of()) else {
+        return .Err(catalog.cat_err(.Codec, "malformed W6JsonRes from OP_PHOTO_DEVELOP_AUTO"))
+    }
+    .Ok(jr.json)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "worker_catalog_host.render: 16-bit PNG/TIFF, JPEG/WebP, edits, resize, sharpen, proxy, auto_tone, meta, refusals" {
+    // Build a 16x12 16-bit RGB PNG with a dark-to-mid gradient.
+    let w = 16u32; let h = 12u32
+    let p16 = std.bytes.Bytes.with_capacity((w * h * 6u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let v = (4000u32 + x * 1200u32 + y * 600u32).to_u16()
+            p16.push_u16_le(v); p16.push_u16_le(v); p16.push_u16_le(v)
+        }
+    }
+    let .Ok(png16) = codec_raster.encode_png_vec(codec_raster.PngImage {
+        width: w, height: h, bit_depth: 16u8, color_type: .Rgb, data: std.bytes.Bytes.into_vec(move p16),
+    }) else { assert false; return }
+
+    // 1. Export unedited vs +1.5 EV to 16-bit TIFF, 8-bit JPEG, 16-bit PNG, and WebP.
+    let s0 = doc.DevelopSettings.for_rendered()
+    let s1 = doc.DevelopSettings.for_rendered()
+    s1.exposure = 1.5f32
+    let r_base = render_export_bytes(png16.view_of(), catalog.HostRenderRequest {
+        filename: "g.png", settings: s0.clone(),
+        spec: catalog.ExportSpec { format: .Png16 }, bit_depth: 16u8,
+        target_leaf: "g0.png",
+    })?
+    assert r_base.edits_applied && r_base.width == 16u32 && r_base.height == 12u32
+
+    let r_edit = render_export_bytes(png16.view_of(), catalog.HostRenderRequest {
+        filename: "g.png", has_edits: true, settings: s1.clone(),
+        spec: catalog.ExportSpec {
+            format: .Png16,
+            sharpen_target: .Screen,
+            sharpen_amount: .Standard,
+        },
+        bit_depth: 16u8,
+        target_leaf: "g1.png",
+    })?
+    let .Ok(d0) = codec_raster.decode_png_slice(r_base.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+    let .Ok(d1) = codec_raster.decode_png_slice(r_edit.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+    assert d0.bit_depth == 16u8 && d1.bit_depth == 16u8
+    let mid0 = std.bytes.load_u16_le(d0.data.view_of(), (6u64 * 16u64 + 8u64) * 6u64)
+    let mid1 = std.bytes.load_u16_le(d1.data.view_of(), (6u64 * 16u64 + 8u64) * 6u64)
+    assert mid1 > mid0 + 5000u16
+
+    // 2. TIFF 16-bit with resize + copyright metadata override and GPS stripped.
+    let r_tif = render_export_bytes(png16.view_of(), catalog.HostRenderRequest {
+        filename: "g.png", has_edits: true, settings: s1.clone(),
+        spec: catalog.ExportSpec {
+            format: .Tiff16,
+            resize: catalog.ExportResize { mode: .LongEdge, width: 8u32, dont_enlarge: true },
+            meta_preset: .AllExceptLocation,
+        },
+        bit_depth: 16u8, strip_gps: true, target_leaf: "g.tif",
+        meta_json: r#"{"copyright":"Bleed Test","gps":{"lat":37.7,"lon":-122.4}}"#,
+    })?
+    assert r_tif.width == 8u32 && r_tif.height == 6u32
+    let .Ok(tm) = meta.read_container_meta(r_tif.bytes.view_of(), .Tiff) else { assert false; return }
+    assert tm.reconciled.gps is .None
+    assert tm.exif is .Some(tex) && tex.copyright == "Bleed Test" && (tex.gps is .None)
+
+    // 3. Re-decode that 16-bit TIFF and export to JPEG and WebP.
+    let r_jpg = render_export_bytes(r_tif.bytes.view_of(), catalog.HostRenderRequest {
+        filename: "g.tif", settings: s0.clone(),
+        spec: catalog.ExportSpec { format: .Jpeg, quality: 88u8 }, bit_depth: 8u8, target_leaf: "g.jpg",
+    })?
+    assert r_jpg.bytes.len() > 16u64 && r_jpg.bytes[0u64] == 0xFFu8 && r_jpg.bytes[1u64] == 0xD8u8
+    let r_webp = render_export_bytes(r_tif.bytes.view_of(), catalog.HostRenderRequest {
+        filename: "g.tif", settings: s0.clone(),
+        spec: catalog.ExportSpec { format: .Webp }, bit_depth: 8u8, target_leaf: "g.webp",
+    })?
+    assert r_webp.bytes.len() > 12u64 && r_webp.bytes[0u64] == 'R' && r_webp.bytes[8u64] == 'W'
+    // WebP round-trip decode.
+    let r_wp_prev = decode_preview_bytes(r_webp.bytes.view_of(), "g.webp", 64u32, true, true)?
+    assert r_wp_prev.width == 8u32 && r_wp_prev.height == 6u32 && !r_wp_prev.thumb_bytes.is_empty() && r_wp_prev.dhash is .Some(_)
+
+    // 4. Offline proxy & auto_tone.
+    let lp = decode_offline_proxy_bytes(png16.view_of(), "g.png", false, 8u32)?
+    assert lp.width == 8u32 && lp.height == 6u32 && lp.orig_width == 16u32 && lp.rgb_f32.len() == 8u64 * 6u64 * 3u64
+    let at = auto_tone_bytes(png16.view_of(), "g.png", false, 1u8, s0.clone())?
+    assert at.contains("\"exposure\"")
+
+    // 5. Honest refusals: AVIF, watermark, 16-bit JPEG, missing semantic matte.
+    assert render_export_bytes(png16.view_of(), catalog.HostRenderRequest { filename: "g.png", spec: catalog.ExportSpec { format: .Avif } }) is .Err(_)
+    assert render_export_bytes(png16.view_of(), catalog.HostRenderRequest { filename: "g.png", spec: catalog.ExportSpec { format: .Jpeg, watermark_text: "WM" } }) is .Err(_)
+    assert render_export_bytes(png16.view_of(), catalog.HostRenderRequest { filename: "g.png", spec: catalog.ExportSpec { format: .Jpeg }, bit_depth: 16u8 }) is .Err(_)
+    let sm = doc.DevelopSettings.for_rendered()
+    sm.masks.push(doc.DevelopMask {
+        id: geom.NodeId.new(1u64, 1u64), name: "Sky", enabled: true,
+        components: [doc.MaskComponent {
+            id: geom.NodeId.new(1u64, 2u64), enabled: true,
+            src: .Semantic { kind: .Sky, name: "Sky", mask_asset: "missing_sky", sub_category: 0u32, mask_instance: "", gesture: .None },
+        }],
+    })
+    assert render_export_bytes(png16.view_of(), catalog.HostRenderRequest { filename: "g.png", has_edits: true, settings: sm }) is .Err(_)
+
+    // 6. PNG-encoded semantic mattes (Subject, pre-inverted Background, Sky) via load_mask_assets + render_export_bytes.
+    let m_left = Vec.zeroed_u8((w * h * 4u32).to_u64())
+    let m_right = Vec.zeroed_u8((w * h * 4u32).to_u64())
+    let m_top = Vec.zeroed_u8((w * h * 4u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let o = ((y * w + x) * 4u32).to_u64()
+            let vl: u8 = if x < 8u32 { 255u8 } else { 0u8 }
+            let vr: u8 = 255u8 - vl
+            let vt: u8 = if y < 6u32 { 255u8 } else { 0u8 }
+            m_left[o] = vl; m_left[o + 1u64] = vl; m_left[o + 2u64] = vl; m_left[o + 3u64] = 255u8
+            m_right[o] = vr; m_right[o + 1u64] = vr; m_right[o + 2u64] = vr; m_right[o + 3u64] = 255u8
+            m_top[o] = vt; m_top[o + 1u64] = vt; m_top[o + 2u64] = vt; m_top[o + 3u64] = 255u8
+        }
+    }
+    let .Ok(png_l) = codec_raster.encode_png_vec(codec_raster.PngImage { width: w, height: h, bit_depth: 8u8, color_type: .Rgba, data: move m_left }) else { assert false; return }
+    let .Ok(png_r) = codec_raster.encode_png_vec(codec_raster.PngImage { width: w, height: h, bit_depth: 8u8, color_type: .Rgba, data: move m_right }) else { assert false; return }
+    let .Ok(png_t) = codec_raster.encode_png_vec(codec_raster.PngImage { width: w, height: h, bit_depth: 8u8, color_type: .Rgba, data: move m_top }) else { assert false; return }
+    let recs = [
+        catalog.MaskAssetRecord { mask_key: "k_subj", width: 0u32, height: 0u32, payload: .Some(move png_l) },
+        catalog.MaskAssetRecord { mask_key: "k_bg", width: w, height: h, payload: .Some(move png_r) },
+        catalog.MaskAssetRecord { mask_key: "k_sky", width: w, height: h, payload: .Some(move png_t) },
+    ]
+    let loaded = provide { std.sys.SystemFs, std.os.Libc } { load_mask_assets(HostConfig {}, "", recs) }
+    assert loaded.len() == 3u64 && loaded[0u64].width == w && loaded[0u64].height == h && loaded[0u64].is_u8
+
+    let s_sb = doc.DevelopSettings.for_rendered()
+    let adj_up = doc.LocalDevelop {}; adj_up.exposure = 1.5f32
+    let adj_dn = doc.LocalDevelop {}; adj_dn.exposure = -1.5f32
+    s_sb.masks.push(doc.DevelopMask {
+        id: geom.NodeId.new(1u64, 10u64), name: "Subject", enabled: true, adj: adj_up,
+        components: [doc.MaskComponent {
+            id: geom.NodeId.new(1u64, 11u64), enabled: true,
+            src: .Semantic { kind: .Subject, name: "Subject", mask_asset: "k_subj", sub_category: 0u32, mask_instance: "", gesture: .None },
+        }],
+    })
+    s_sb.masks.push(doc.DevelopMask {
+        id: geom.NodeId.new(1u64, 12u64), name: "Background", enabled: true, adj: adj_dn.clone(),
+        components: [doc.MaskComponent {
+            id: geom.NodeId.new(1u64, 13u64), enabled: true,
+            src: .Semantic { kind: .Background, name: "Background", mask_asset: "k_bg", sub_category: 0u32, mask_instance: "", gesture: .None },
+        }],
+    })
+    let r_sb = render_export_bytes(png16.view_of(), catalog.HostRenderRequest {
+        filename: "g.png", has_edits: true, settings: s_sb,
+        spec: catalog.ExportSpec { format: .Png16 }, bit_depth: 16u8, target_leaf: "gsb.png",
+    }, loaded.view_of())?
+    let .Ok(dsb) = codec_raster.decode_png_slice(r_sb.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+    let l0 = std.bytes.load_u16_le(d0.data.view_of(), (6u64 * 16u64 + 2u64) * 6u64)
+    let l1 = std.bytes.load_u16_le(dsb.data.view_of(), (6u64 * 16u64 + 2u64) * 6u64)
+    let r0 = std.bytes.load_u16_le(d0.data.view_of(), (6u64 * 16u64 + 13u64) * 6u64)
+    let r1 = std.bytes.load_u16_le(dsb.data.view_of(), (6u64 * 16u64 + 13u64) * 6u64)
+    assert l1 > l0 + 2000u16 && r1 + 2000u16 < r0
+
+    let s_sky = doc.DevelopSettings.for_rendered()
+    s_sky.masks.push(doc.DevelopMask {
+        id: geom.NodeId.new(1u64, 14u64), name: "Sky", enabled: true, adj: adj_dn,
+        components: [doc.MaskComponent {
+            id: geom.NodeId.new(1u64, 15u64), enabled: true,
+            src: .Semantic { kind: .Sky, name: "Sky", mask_asset: "k_sky", sub_category: 0u32, mask_instance: "", gesture: .None },
+        }],
+    })
+    let r_sky = render_export_bytes(png16.view_of(), catalog.HostRenderRequest {
+        filename: "g.png", has_edits: true, settings: s_sky,
+        spec: catalog.ExportSpec { format: .Png16 }, bit_depth: 16u8, target_leaf: "gsky.png",
+    }, loaded.view_of())?
+    let .Ok(dsky) = codec_raster.decode_png_slice(r_sky.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+    let t0 = std.bytes.load_u16_le(d0.data.view_of(), (2u64 * 16u64 + 8u64) * 6u64)
+    let t1 = std.bytes.load_u16_le(dsky.data.view_of(), (2u64 * 16u64 + 8u64) * 6u64)
+    let b0 = std.bytes.load_u16_le(d0.data.view_of(), (9u64 * 16u64 + 8u64) * 6u64)
+    let b1 = std.bytes.load_u16_le(dsky.data.view_of(), (9u64 * 16u64 + 8u64) * 6u64)
+    assert t1 + 2000u16 < t0 && b1 == b0
+    let pw_sp = policy_to_wire(meta.MetaExportPolicy { preset: .AllExceptLocation, strip_paths: true })
+    assert (pw_sp.flags & worker_proto.W6_MPOL_STRIP_PATHS) != 0u32
+    let pw_ok = policy_to_wire(meta.MetaExportPolicy.from_preset(.All))
+    assert (pw_ok.flags & worker_proto.W6_MPOL_STRIP_PATHS) == 0u32
+}
+
+test "worker_catalog_host.render: C8 input ICC, C9 WebP ICC, C11 missing depth, M18 camdb guard" {
+    // Build a 4x4 saturated green 8-bit PNG tagged with opRGB vs untagged.
+    let rgb = Vec.zeroed_u8(4u64 * 4u64 * 3u64)
+    for i in 0u64..16u64 { rgb[i * 3u64] = 40u8; rgb[i * 3u64 + 1u64] = 200u8; rgb[i * 3u64 + 2u64] = 60u8 }
+    let .Ok(op_icc) = cms.try_write_rgb_profile("oprgb", false, .None) else { assert false; return }
+    let .Ok(p_tag) = codec_raster.encode_png_vec(codec_raster.PngImage {
+        width: 4u32, height: 4u32, bit_depth: 8u8, color_type: .Rgb, data: rgb.clone(),
+        meta: codec_raster.PngMeta { icc_name: "oprgb", icc: op_icc.clone() },
+    }) else { assert false; return }
+    let .Ok(p_un) = codec_raster.encode_png_vec(codec_raster.PngImage {
+        width: 4u32, height: 4u32, bit_depth: 8u8, color_type: .Rgb, data: rgb.clone(),
+        meta: codec_raster.PngMeta {},
+    }) else { assert false; return }
+    let .Ok(r_tag) = render_export_bytes(p_tag.view_of(), catalog.HostRenderRequest {
+        filename: "t.png", settings: doc.DevelopSettings.for_rendered(),
+        spec: catalog.ExportSpec { format: .Png16, color_space: .Srgb, meta_preset: .None },
+        bit_depth: 16u8, target_leaf: "t.png",
+    }) else { assert false; return }
+    let .Ok(r_un) = render_export_bytes(p_un.view_of(), catalog.HostRenderRequest {
+        filename: "u.png", settings: doc.DevelopSettings.for_rendered(),
+        spec: catalog.ExportSpec { format: .Png16, color_space: .Srgb, meta_preset: .None },
+        bit_depth: 16u8, target_leaf: "u.png",
+    }) else { assert false; return }
+    let .Ok(dt) = codec_raster.decode_png_slice(r_tag.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+    let .Ok(du) = codec_raster.decode_png_slice(r_un.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+    assert dt.data != du.data
+
+    // Unsupported Lab ICC on RGB PNG is refused before encoding.
+    let lab_icc = cms.write_lab_profile()
+    let .Ok(p_lab) = codec_raster.encode_png_vec(codec_raster.PngImage {
+        width: 4u32, height: 4u32, bit_depth: 8u8, color_type: .Rgb, data: move rgb,
+        meta: codec_raster.PngMeta { icc_name: "lab", icc: lab_icc },
+    }) else { assert false; return }
+    assert render_export_bytes(p_lab.view_of(), catalog.HostRenderRequest {
+        filename: "l.png", settings: doc.DevelopSettings.for_rendered(),
+        spec: catalog.ExportSpec { format: .Png8 }, bit_depth: 8u8, target_leaf: "l.png",
+    }) is .Err(el) && (el.kind is .Unsupported)
+
+    // R2A-M21: JPEG SOF component-count detection flags 1-component grayscale and not 3-component RGB.
+    let sof_gray: [u8] = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x00u8, 0x02u8, 0x00u8, 0x02u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8, 0xFFu8, 0xD9u8]
+    let sof_rgb: [u8] = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x11u8, 0x08u8, 0x00u8, 0x02u8, 0x00u8, 0x02u8, 0x03u8, 0x01u8, 0x11u8, 0x00u8, 0x02u8, 0x11u8, 0x01u8, 0x03u8, 0x11u8, 0x01u8, 0xFFu8, 0xD9u8]
+    assert ch_jpeg_is_gray(sof_gray)
+    assert !ch_jpeg_is_gray(sof_rgb)
+
+    // C9: WebP export with keep_icc=true embeds VP8X + ICCP and survives metadata splice.
+    let .Ok(rw) = render_export_bytes(p_un.view_of(), catalog.HostRenderRequest {
+        filename: "u.png", settings: doc.DevelopSettings.for_rendered(),
+        spec: catalog.ExportSpec { format: .Webp, color_space: .OpRgb, meta_preset: .AllExceptLocation },
+        bit_depth: 8u8, keep_icc: true, target_leaf: "u.webp",
+    }) else { assert false; return }
+    let .Ok(.Some(wicc)) = cms.extract_webp_icc(rw.bytes.view_of()) else { assert false; return }
+    assert wicc.len() == op_icc.len()
+
+    // C11: active Lens Blur without depth_asset refuses export.
+    let s_lb = doc.DevelopSettings.for_rendered()
+    s_lb.blur_enabled = true; s_lb.blur_amount = 95.0f32
+    assert render_export_bytes(p_un.view_of(), catalog.HostRenderRequest {
+        filename: "u.png", has_edits: true, settings: s_lb,
+        spec: catalog.ExportSpec { format: .Png8 }, bit_depth: 8u8, target_leaf: "lb.png",
+    }) is .Err(elb) && (elb.kind is .Unsupported)
+
+    // M18: load_camdb_guarded refuses rules.json and returns None when unset.
+    provide { std.sys.SystemFs, std.os.Libc } {
+        assert load_camdb_guarded(HostConfig {}) is .Ok(.None)
+        assert load_camdb_guarded(HostConfig { camdb_path: "/nonexistent/rules.json" }) is .Err(er) && (er.kind is .PathRefused)
+    }
+}
+
+priv fn ch_test_tag_u16(mut b: Vec<u8>, tag: u16, v: u16) {
+    b.push_u16_le(tag); b.push_u16_le(3u16); b.push_u32_le(1u32); b.push_u16_le(v); b.push_u16_le(0u16)
+}
+
+priv fn ch_test_tag_u32(mut b: Vec<u8>, tag: u16, v: u32) {
+    b.push_u16_le(tag); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(v)
+}
+
+test "worker_catalog_host.render: decode_preview_bytes EXIF orientation, RGB8 preview, and no-thumb RAW dims" {
+    // 1. 32x16 JPEG with quadrants (TL red, TR green, BL blue, BR yellow) + EXIF Orientation=6.
+    let px = Vec.zeroed_u8(32u64 * 16u64 * 4u64)
+    for y in 0u64..16u64 {
+        for x in 0u64..32u64 {
+            let o = (y * 32u64 + x) * 4u64
+            if y < 8u64 && x < 16u64 { px[o] = 240u8 }
+            else if y < 8u64 { px[o + 1u64] = 240u8 }
+            else if x < 16u64 { px[o + 2u64] = 240u8 }
+            else { px[o] = 240u8; px[o + 1u64] = 240u8 }
+            px[o + 3u64] = 255u8
+        }
+    }
+    let .Ok(raw_jpg) = (try image.jpeg_encode(image.Image { w: 32u32, h: 16u32, pixels: move px }, 95u32)) else {
+        assert false; return
+    }
+    let rot_jpg: Vec<u8> = []
+    rot_jpg.push_byte(0xFFu8); rot_jpg.push_byte(0xD8u8)
+    rot_jpg.push_byte(0xFFu8); rot_jpg.push_byte(0xE1u8); rot_jpg.push_u16_be(34u16)
+    rot_jpg.push_str("Exif"); rot_jpg.push_byte(0u8); rot_jpg.push_byte(0u8)
+    rot_jpg.push_byte('I'); rot_jpg.push_byte('I'); rot_jpg.push_u16_le(42u16); rot_jpg.push_u32_le(8u32)
+    rot_jpg.push_u16_le(1u16)
+    ch_test_tag_u16(mut rot_jpg, 274u16, 6u16)
+    rot_jpg.push_u32_le(0u32)
+    for i in 2u64..raw_jpg.len() { rot_jpg.push_byte(raw_jpg[i]) }
+
+    let .Ok(dp) = decode_preview_bytes(rot_jpg.view_of(), "rot.jpg", 32u32, true, true) else { assert false; return }
+    assert dp.width == 32u32 && dp.height == 16u32 && !dp.thumb_bytes.is_empty()
+    let .Ok(th) = (try image.decode(dp.thumb_bytes.view_of(), image.Caps { max_pixels: 4096u64 })) else { assert false; return }
+    assert th.w == 16u32 && th.h == 32u32
+    // After 90 deg CW (orient 6): TL is blue, TR is red.
+    assert th.pixels[2u64] > 180u8 && th.pixels[0u64] < 60u8
+    assert th.pixels[15u64 * 4u64] > 180u8 && th.pixels[15u64 * 4u64 + 2u64] < 60u8
+    let .Ok(unori) = (try image.decode(rot_jpg.view_of(), image.Caps { max_pixels: 4096u64 })) else { assert false; return }
+    let .Ok(exp_dh) = catalog.dhash_from_rgb8(unori.pixels.view_of(), 32u32, 16u32, 4u8, 6u8) else { assert false; return }
+    assert dp.dhash == .Some(exp_dh)
+
+    // 2. Preview-only SOF1 DNG (64x48) with NO embedded preview still reports 64x48.
+    let s1: Vec<u8> = []
+    s1.push_byte('I'); s1.push_byte('I'); s1.push_u16_le(42u16); s1.push_u32_le(24u32)
+    // 16 bytes at offset 8: 15-byte SOF1 + 1 pad byte -> IFD0 at 24.
+    let sof1: [u8; 16] = [0xFFu8, 0xD8u8, 0xFFu8, 0xC1u8, 0x00u8, 0x0Bu8, 12u8, 0x00u8, 48u8, 0x00u8, 64u8, 1u8, 1u8, 0x11u8, 0u8, 0u8]
+    for i in 0u64..16u64 { s1.push_byte(sof1[i]) }
+    assert s1.len() == 24u64
+    s1.push_u16_le(10u16)
+    ch_test_tag_u32(mut s1, 254u16, 0u32)
+    ch_test_tag_u32(mut s1, 256u16, 64u32)
+    ch_test_tag_u32(mut s1, 257u16, 48u32)
+    ch_test_tag_u16(mut s1, 258u16, 12u16)
+    ch_test_tag_u16(mut s1, 259u16, 7u16)
+    ch_test_tag_u16(mut s1, 262u16, 32803u16)
+    ch_test_tag_u32(mut s1, 273u16, 8u32)
+    ch_test_tag_u16(mut s1, 277u16, 1u16)
+    ch_test_tag_u32(mut s1, 279u16, 15u32)
+    s1.push_u16_le(50706u16); s1.push_u16_le(1u16); s1.push_u32_le(4u32)
+    s1.push_byte(1u8); s1.push_byte(4u8); s1.push_byte(0u8); s1.push_byte(0u8)
+    s1.push_u32_le(0u32)
+    let .Ok(dp_s1) = decode_preview_bytes(s1.view_of(), "sof1.dng", 256u32, true, true) else { assert false; return }
+    assert dp_s1.width == 64u32 && dp_s1.height == 48u32 && dp_s1.thumb_bytes.is_empty() && dp_s1.dhash is .None
+
+    // 3. DNG with rotated (orient=6) 16x8 RGB8 embedded preview -> upright 8x16 JPEG thumb.
+    let rd: Vec<u8> = []
+    rd.push_byte('I'); rd.push_byte('I'); rd.push_u16_le(42u16); rd.push_u32_le(0u32)
+    let raw_off = rd.len().to_u32()
+    for _ in 0u64..16u64 { rd.push_byte(0u8) } // 4x2 16-bit CFA
+    let bps_off = rd.len().to_u32()
+    rd.push_u16_le(8u16); rd.push_u16_le(8u16); rd.push_u16_le(8u16)
+    let rgb_off = rd.len().to_u32()
+    for _ in 0u64..(16u64 * 8u64) { rd.push_byte(200u8); rd.push_byte(40u8); rd.push_byte(40u8) }
+    let sub_off = rd.len().to_u32()
+    rd.push_u16_le(9u16)
+    ch_test_tag_u32(mut rd, 254u16, 0u32)
+    ch_test_tag_u32(mut rd, 256u16, 4u32)
+    ch_test_tag_u32(mut rd, 257u16, 2u32)
+    ch_test_tag_u16(mut rd, 258u16, 16u16)
+    ch_test_tag_u16(mut rd, 259u16, 1u16)
+    ch_test_tag_u16(mut rd, 262u16, 32803u16)
+    ch_test_tag_u32(mut rd, 273u16, raw_off)
+    ch_test_tag_u16(mut rd, 277u16, 1u16)
+    ch_test_tag_u32(mut rd, 279u16, 16u32)
+    rd.push_u32_le(0u32)
+    let ifd0_off = rd.len().to_u32()
+    rd.push_u16_le(12u16)
+    ch_test_tag_u32(mut rd, 254u16, 1u32)
+    ch_test_tag_u32(mut rd, 256u16, 16u32)
+    ch_test_tag_u32(mut rd, 257u16, 8u32)
+    rd.push_u16_le(258u16); rd.push_u16_le(3u16); rd.push_u32_le(3u32); rd.push_u32_le(bps_off)
+    ch_test_tag_u16(mut rd, 259u16, 1u16)
+    ch_test_tag_u16(mut rd, 262u16, 2u16)
+    ch_test_tag_u32(mut rd, 273u16, rgb_off)
+    ch_test_tag_u16(mut rd, 274u16, 6u16)
+    ch_test_tag_u16(mut rd, 277u16, 3u16)
+    ch_test_tag_u32(mut rd, 279u16, 384u32)
+    ch_test_tag_u32(mut rd, 330u16, sub_off)
+    rd.push_u16_le(50706u16); rd.push_u16_le(1u16); rd.push_u32_le(4u32)
+    rd.push_byte(1u8); rd.push_byte(4u8); rd.push_byte(0u8); rd.push_byte(0u8)
+    rd.push_u32_le(0u32)
+    rd[4u64] = (ifd0_off & 0xFFu32).to_u8()
+    rd[5u64] = ((ifd0_off >> 8u32) & 0xFFu32).to_u8()
+    rd[6u64] = ((ifd0_off >> 16u32) & 0xFFu32).to_u8()
+    rd[7u64] = ((ifd0_off >> 24u32) & 0xFFu32).to_u8()
+    let .Ok(dp_r) = decode_preview_bytes(rd.view_of(), "rgb8.dng", 64u32, true, true) else { assert false; return }
+    assert dp_r.width == 4u32 && dp_r.height == 2u32 && !dp_r.thumb_bytes.is_empty()
+    let .Ok(rth) = (try image.decode(dp_r.thumb_bytes.view_of(), image.Caps { max_pixels: 4096u64 })) else { assert false; return }
+    assert rth.w == 8u32 && rth.h == 16u32
+}
+
+test "worker_catalog_host.render: DCP and lens profile guards, apply, missing export refusal, thumb fallback" {
+    let sha_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sha_a_up = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let sha_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let sha_c = "1111111111111111111111111111111111111111111111111111111111111111"
+    let lens_xml = "<lensdatabase version=\"1\"><lens><maker>BleedTest</maker><model>50mm f/1.8</model><mount>Test</mount><cropfactor>1.0</cropfactor><calibration><distortion model=\"poly3\" focal=\"50\" k1=\"-0.18\"/></calibration></lens></lensdatabase>"
+    let zoom_xml = "<lensdatabase version=\"1\"><lens><maker>BleedTest</maker><model>18-200mm</model><mount>Test</mount><cropfactor>1.0</cropfactor><calibration><distortion model=\"poly3\" focal=\"18\" k1=\"-0.15\"/><distortion model=\"poly3\" focal=\"200\" k1=\"0.10\"/></calibration></lens></lensdatabase>"
+
+    assert resolve_local_profiles_dir("") == ""
+    assert resolve_local_profiles_dir("/tmp/bd_data") == "/tmp/bd_data/blood-design/v1/profiles"
+
+    // 32x24 high-contrast checkerboard PNG so lens distortion visibly shifts pixels.
+    let gw = 32u32; let gh = 24u32
+    let grgb = Vec.zeroed_u8((gw * gh * 3u32).to_u64())
+    for y in 0u32..gh {
+        for x in 0u32..gw {
+            let v: u8 = if ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32 { 230u8 } else { 25u8 }
+            let o = ((y * gw + x) * 3u32).to_u64()
+            grgb[o] = v; grgb[o + 1u64] = v; grgb[o + 2u64] = v
+        }
+    }
+    let .Ok(gpng) = codec_raster.encode_png_vec(codec_raster.PngImage {
+        width: gw, height: gh, bit_depth: 8u8, color_type: .Rgb, data: move grgb,
+    }) else { assert false; return }
+
+    // 1. Missing lens profile fails export with clear message, falls back for thumb/preview and Optics-off.
+    let s_lens = doc.DevelopSettings.for_rendered()
+    s_lens.lcp_asset = sha_a.clone()
+    let .Err(em_l) = render_export_bytes(gpng.view_of(), catalog.HostRenderRequest {
+        filename: "grid.png", has_edits: true, settings: s_lens.clone(),
+        spec: catalog.ExportSpec { format: .Png8, meta_preset: .None }, bit_depth: 8u8, target_leaf: "grid.png",
+    }) else { assert false; return }
+    assert (em_l.kind is .Unsupported) && em_l.message.contains("missing lens profile asset") && em_l.message.contains(sha_a)
+
+    assert render_export_bytes(gpng.view_of(), catalog.HostRenderRequest {
+        filename: "grid.png", has_edits: true, settings: s_lens.clone(),
+        spec: catalog.ExportSpec { format: .Jpeg, meta_preset: .None }, bit_depth: 8u8, target_leaf: "t.jpg", purpose: "thumb",
+    }) is .Ok(_)
+
+    let s_lens_off = s_lens.clone()
+    s_lens_off.set_section_enabled(.Optics, false)
+    assert render_export_bytes(gpng.view_of(), catalog.HostRenderRequest {
+        filename: "grid.png", has_edits: true, settings: s_lens_off.clone(),
+        spec: catalog.ExportSpec { format: .Png8, meta_preset: .None }, bit_depth: 8u8, target_leaf: "off.png",
+    }) is .Ok(_)
+
+    // 2. Missing DCP on RAW fails export before decode; Profile-off skips the missing-DCP check.
+    let s_dcp = doc.DevelopSettings.for_raw()
+    s_dcp.dcp_asset = sha_b.clone()
+    let .Err(em_d) = render_export_bytes(b"not-a-raw", catalog.HostRenderRequest {
+        filename: "a.dng", is_raw: true, has_edits: true, settings: s_dcp.clone(),
+        spec: catalog.ExportSpec { format: .Png8, meta_preset: .None }, bit_depth: 8u8, target_leaf: "a.png",
+    }) else { assert false; return }
+    assert (em_d.kind is .Unsupported) && em_d.message.contains("missing DCP profile asset") && em_d.message.contains(sha_b)
+
+    let s_dcp_off = s_dcp.clone()
+    s_dcp_off.set_section_enabled(.Profile, false)
+    let .Err(em_doff) = render_export_bytes(b"not-a-raw", catalog.HostRenderRequest {
+        filename: "a.dng", is_raw: true, has_edits: true, settings: s_dcp_off,
+        spec: catalog.ExportSpec { format: .Png8, meta_preset: .None }, bit_depth: 8u8, target_leaf: "a.png",
+    }) else { assert false; return }
+    assert !em_doff.message.contains("missing DCP profile asset")
+
+    // 3. Multi-focal zoom XML without EXIF focal length fails export, falls back on thumb.
+    let zb = std.bytes.of_str(zoom_xml)
+    assert render_export_bytes(gpng.view_of(), catalog.HostRenderRequest {
+        filename: "grid.png", has_edits: true, settings: s_lens.clone(),
+        spec: catalog.ExportSpec { format: .Png8, meta_preset: .None }, bit_depth: 8u8, target_leaf: "z.png",
+    }, [], 0u64, CH_DEFAULT_MAX_RENDER_PIXELS, .None, .None, .Some(("xml", zb.clone()))) is .Err(_)
+    assert render_export_bytes(gpng.view_of(), catalog.HostRenderRequest {
+        filename: "grid.png", has_edits: true, settings: s_lens.clone(),
+        spec: catalog.ExportSpec { format: .Jpeg, meta_preset: .None }, bit_depth: 8u8, target_leaf: "zt.jpg", purpose: "thumb",
+    }, [], 0u64, CH_DEFAULT_MAX_RENDER_PIXELS, .None, .None, .Some(("xml", move zb))) is .Ok(_)
+
+    // 4. fs_guard profile loading + render_export_guarded applies lens XML and rejects bad keys/exts/dirs.
+    provide { std.sys.SystemFs, std.os.Libc } {
+        assert load_profile_guarded(HostConfig {}, sha_a, "dcp") is .Ok(.None)
+        assert load_profile_guarded(HostConfig { profiles_dir: "/tmp/nonexistent_bd_prof_dir" }, sha_a, "xml") is .Ok(.None)
+        assert load_profile_guarded(HostConfig { profiles_dir: "/tmp" }, "../rules.json", "dcp") is .Err(e1) && (e1.kind is .PathRefused)
+        assert load_profile_guarded(HostConfig { profiles_dir: "/tmp" }, "abcd", "dcp") is .Err(e2) && (e2.kind is .PathRefused)
+        assert load_profile_guarded(HostConfig { profiles_dir: "/tmp" }, sha_a, "icc") is .Err(e3) && (e3.kind is .PathRefused)
+        assert load_profile_guarded(HostConfig { profiles_dir: "/tmp/rules.json" }, sha_a, "dcp") is .Err(e4) && (e4.kind is .PathRefused)
+
+        let .Ok(base) = (try std.os.temp_dir("/tmp", "bleed_ch_prof")) else { assert false; return }
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let pdir = resolve_local_profiles_dir(base)
+        assert (try std.sys.Fs.make_dir_all(pdir)) is .Ok(_)
+        assert (try std.sys.Fs.write(std.path.join(pdir, "${sha_a}.xml"), std.bytes.of_str(lens_xml))) is .Ok(_)
+        assert (try std.sys.Fs.write(std.path.join(pdir, "${sha_b}.lcp"), std.bytes.of_str("lcp-first"))) is .Ok(_)
+        assert (try std.sys.Fs.write(std.path.join(pdir, "${sha_b}.xml"), std.bytes.of_str("xml-second"))) is .Ok(_)
+        assert (try std.sys.Fs.write(std.path.join(pdir, "${sha_c}.dcp"), [])) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all(std.path.join(pdir, "${sha_c}.xml"))) is .Ok(_)
+        let src_p = std.path.join(base, "grid.png")
+        assert (try std.sys.Fs.write(src_p, gpng.clone())) is .Ok(_)
+
+        let cfg = HostConfig { profiles_dir: pdir }
+        assert load_lens_profile_guarded(cfg, sha_a_up) is .Ok(.Some((ex_a, _))) && ex_a == "xml"
+        assert load_lens_profile_guarded(cfg, sha_b) is .Ok(.Some((ex_b, _))) && ex_b == "lcp"
+        assert load_profile_guarded(cfg, sha_c, "dcp") is .Ok(.None)
+        assert load_profile_guarded(cfg, sha_c, "xml") is .Err(_)
+
+        let .Ok(r_base) = render_export_guarded(cfg, catalog.HostRenderRequest {
+            source: catalog.HostSourceRef { path: src_p.clone() }, filename: "grid.png",
+            settings: doc.DevelopSettings.for_rendered(),
+            spec: catalog.ExportSpec { format: .Png8, meta_preset: .None }, bit_depth: 8u8, target_leaf: "base.png",
+        }) else { assert false; return }
+        let .Ok(r_warp) = render_export_guarded(cfg, catalog.HostRenderRequest {
+            source: catalog.HostSourceRef { path: src_p.clone() }, filename: "grid.png",
+            has_edits: true, settings: s_lens,
+            spec: catalog.ExportSpec { format: .Png8, meta_preset: .None }, bit_depth: 8u8, target_leaf: "warp.png",
+        }) else { assert false; return }
+        let .Ok(r_off) = render_export_guarded(cfg, catalog.HostRenderRequest {
+            source: catalog.HostSourceRef { path: src_p }, filename: "grid.png",
+            has_edits: true, settings: s_lens_off,
+            spec: catalog.ExportSpec { format: .Png8, meta_preset: .None }, bit_depth: 8u8, target_leaf: "off.png",
+        }) else { assert false; return }
+        let .Ok(db) = codec_raster.decode_png_slice(r_base.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+        let .Ok(dw) = codec_raster.decode_png_slice(r_warp.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+        let .Ok(doff) = codec_raster.decode_png_slice(r_off.bytes.view_of(), codec_raster.PngReadOptions.desktop()) else { assert false; return }
+        assert dw.data != db.data
+        assert doff.data == db.data
+        // Ensure lens XML is never embedded in the exported PNG.
+        assert !std.text.from_utf8_lossy(r_warp.bytes.view_of()).contains("lensdatabase")
+    }
+}

@@ -1,0 +1,3355 @@
+/// Shared catalog service helpers: ID resolution, parameterized CRUD helpers,
+/// `DevelopSettings` patch parser, `SmartExpr` rule translator, scoped query
+/// & facet builder, metadata/hash/header probing, sidecar sync via `CatalogHost`,
+/// and redaction-safe JSON serializers.
+///
+/// Zero `pkg/agent` dependency, zero direct recursion,
+/// zero `WITH RECURSIVE`, zero correlated subqueries.
+namespace catalog
+
+// ---------------------------------------------------------------------------
+// ID / UUID / target resolution (oracle-free when scoped)
+// ---------------------------------------------------------------------------
+
+priv fn svc_find_photo_id(mut c: Catalog, tok: str) -> Result<Option<i64>, ServiceError>
+    needs { std.sys.Fs }
+{
+    let t = tok.trim()
+    if t.is_empty() { return .Ok(.None) }
+    if meta.parse_i64_strict(t) is .Some(id) {
+        if id <= 0i64 { return .Ok(.None) }
+        if c.hot.slot_of(id) is .Some(_) { return .Ok(.Some(id)) }
+        return .Ok(.None)
+    }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(t)]
+    let rs = match db_query_params(mut c.db, "SELECT id FROM photos WHERE uuid = ? LIMIT 1", p.view_of(), "find photo uuid") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    if rs.is_empty() { .Ok(.None) } else { .Ok(.Some(cell_i64(rs, 0u64, 0u64, 0i64))) }
+}
+
+/// Resolves a single item token requiring existence AND membership in `allowed`.
+/// Returns identical `not_found` for absent and out-of-scope IDs (no oracle).
+priv fn svc_require_photo_id(
+    mut c: Catalog,
+    tok: str,
+    allowed: Option<Set<i64>>,
+) -> Result<i64, ServiceError> needs { std.sys.Fs } {
+    let .Some(pid) = svc_find_photo_id(mut c, tok)? else {
+        return .Err(svc_not_found("item '${tok}' not found"))
+    }
+    if !svc_photo_in_scope(allowed, pid) {
+        return .Err(svc_not_found("item '${tok}' not found"))
+    }
+    .Ok(pid)
+}
+
+/// Resolves a list of item tokens (deduplicated, order-preserving). When
+/// `strict` is `true`, any missing or out-of-scope token returns `not_found`.
+/// When `false`, missing/out-of-scope tokens are collected into the second vec.
+@inline(never)
+priv fn svc_resolve_photo_ids(
+    mut c: Catalog,
+    tokens: [str],
+    allowed: Option<Set<i64>>,
+    strict: bool,
+) -> Result<(Vec<i64>, Vec<str>), ServiceError> needs { std.sys.Fs } {
+    let out: Vec<i64> = Vec.with_capacity(tokens.len())
+    let missing: Vec<str> = []
+    let seen: Set<i64> = Set.new()
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        match svc_find_photo_id(mut c, tok)? {
+            .Some(pid) => {
+                if !svc_photo_in_scope(allowed, pid) {
+                    if strict { return .Err(svc_not_found("item '${tok}' not found")) }
+                    missing.push(tok.clone())
+                } else if !seen.contains(pid) {
+                    let _ = seen.insert(pid)
+                    out.push(pid)
+                }
+            },
+            .None => {
+                if strict { return .Err(svc_not_found("item '${tok}' not found")) }
+                missing.push(tok.clone())
+            },
+        }
+    }
+    .Ok((move out, move missing))
+}
+
+/// Resolves target photo IDs from `item_ids` and/or `album_id` (enforcing scope).
+@inline(never)
+priv fn svc_resolve_items_or_album(
+    mut c: Catalog,
+    r: std.json.DocNode,
+    sc: ServiceScope,
+    allowed: Option<Set<i64>>,
+    require_non_empty: bool,
+) -> Result<Vec<i64>, ServiceError> needs { std.sys.Fs } {
+    let toks = svc_j_item_tokens(r, "item_ids")?
+    if svc_j_one_item_token(r, "item_id")? is .Some(one) {
+        if toks.len() >= SVC_MAX_ITEMS {
+            return .Err(svc_bad_args("combined item_id + item_ids exceeds ${SVC_MAX_ITEMS}"))
+        }
+        toks.push(move one)
+    }
+    let aid_opt = svc_j_pos_i64(r, "album_id")?
+    if aid_opt is .Some(aid) { sc.require_album(aid)? }
+    if !toks.is_empty() {
+        let (ids, _) = svc_resolve_photo_ids(mut c, toks.view_of(), allowed, true)?
+        return .Ok(move ids)
+    }
+    if aid_opt is .Some(aid) {
+        let alb = match c.get_album(aid) {
+            .Ok(.Some(a)) => a,
+            .Ok(.None) => return .Err(svc_not_found("album ${aid} not found")),
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        let raw_ids = svc_album_member_ids(mut c, alb, sc.redact.allow_gps)?
+        let out: Vec<i64> = []
+        for i in 0u64..raw_ids.len() {
+            if svc_photo_in_scope(allowed, raw_ids[i]) { out.push(raw_ids[i]) }
+        }
+        if require_non_empty && out.is_empty() {
+            return .Err(svc_bad_args("album ${aid} contains no matching items"))
+        }
+        return .Ok(move out)
+    }
+    if require_non_empty {
+        return .Err(svc_bad_args("provide 'item_ids' or 'album_id'"))
+    }
+    .Ok([])
+}
+
+priv fn svc_album_member_ids(mut c: Catalog, alb: AlbumRecord, allow_gps: bool) -> Result<Vec<i64>, ServiceError>
+    needs { std.sys.Fs }
+{
+    if alb.kind is .Smart {
+        let rule_opt = match c.get_smart_album_rule(alb.id) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        let .Some(pair) = rule_opt else { return .Ok([]) }
+        let ctx = match c.prepare_smart_ctx(pair.0, allow_gps) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        let comp = match compile_smart_hot(pair.0, c.hot, ctx) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        let out: Vec<i64> = []
+        for sl in 0u64..c.hot.len() {
+            if eval_compiled_hot_slot(comp, c.hot, sl) {
+                out.push(c.hot.photo_id_at(sl))
+            }
+        }
+        return .Ok(move out)
+    }
+    match c.list_album_photo_ids(alb.id) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(svc_err_cat(e)),
+    }
+}
+
+priv fn svc_resolve_source_for_file(mut c: Catalog, file: FileRecord) -> Result<(HostSourceRef, str), ServiceError>
+    needs { std.sys.Fs }
+{
+    let fl_opt = match c.get_folder(file.folder_id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    let dir_path = ""
+    let rel_file = file.filename.clone()
+    let handle_key = ""
+    if fl_opt is .Some(fl) {
+        rel_file = if fl.rel_path.is_empty() { file.filename.clone() } else { "${fl.rel_path}/${file.filename}" }
+        let rt_opt = match c.get_root(fl.root_id) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        if rt_opt is .Some(rt) {
+            handle_key = rt.handle_key.clone()
+            if !rt.legacy_abs_path.is_empty() {
+                dir_path = if fl.rel_path.is_empty() {
+                    rt.legacy_abs_path.clone()
+                } else {
+                    svc_join_path(rt.legacy_abs_path, fl.rel_path)
+                }
+            }
+        }
+    }
+    let abs = if dir_path.is_empty() { "" } else { svc_join_path(dir_path, file.filename) }
+    .Ok((HostSourceRef {
+        path: move abs,
+        root_handle_key: move handle_key,
+        rel_path: move rel_file,
+        opfs_key: file.opfs_key.clone(),
+    }, move dir_path))
+}
+
+// ---------------------------------------------------------------------------
+// Small parameterized CRUD helpers (albums, keywords, stacks, edit copies, roots)
+// ---------------------------------------------------------------------------
+
+priv fn svc_find_file_in_folder(mut c: Catalog, folder_id: i64, filename: str) -> Result<Option<FileRecord>, ServiceError>
+    needs { std.sys.Fs }
+{
+    let lc = std.text.ascii_lower_str(filename)
+    let p: Vec<bsqlite.OwnedVal> = [.Int(folder_id), bsqlite.OwnedVal.text(lc)]
+    let rs = match db_query_params(mut c.db, "SELECT id FROM files WHERE folder_id = ? AND lc_filename = ? LIMIT 1", p.view_of(), "find file") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    if rs.is_empty() { return .Ok(.None) }
+    let fid = cell_i64(rs, 0u64, 0u64, 0i64)
+    match c.get_file(fid) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(svc_err_cat(e)),
+    }
+}
+
+priv fn svc_find_or_create_root(
+    mut c: Catalog,
+    name: str,
+    kind: RootKind,
+    abs_path: str,
+    handle_key: str,
+    write_sidecars: bool,
+    now_ms: i64,
+) -> Result<i64, ServiceError> needs { std.sys.Fs } {
+    let roots = match c.list_roots(RedactionPolicy.allow_all()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    let norm_abs = normalize_slashes(abs_path)
+    for i in 0u64..roots.len() {
+        let rt = roots[i]
+        if !norm_abs.is_empty() && normalize_slashes(rt.legacy_abs_path) == norm_abs {
+            if write_sidecars && !rt.write_sidecars {
+                if c.set_root_write_sidecars(rt.id, true) is .Err(e) { return .Err(svc_err_cat(e)) }
+            }
+            return .Ok(rt.id)
+        }
+        if !handle_key.is_empty() && rt.handle_key == handle_key && rt.kind == kind {
+            if write_sidecars && !rt.write_sidecars {
+                if c.set_root_write_sidecars(rt.id, true) is .Err(e) { return .Err(svc_err_cat(e)) }
+            }
+            return .Ok(rt.id)
+        }
+    }
+    let rname = if !name.is_empty() {
+        name.clone()
+    } else if !norm_abs.is_empty() {
+        let b = svc_path_basename(norm_abs)
+        if b.is_empty() { "Library" } else { b }
+    } else {
+        "Imported"
+    }
+    match c.add_root(RootRecord {
+        name: move rname,
+        kind,
+        handle_key: handle_key.clone(),
+        legacy_abs_path: move norm_abs,
+        status: .Online,
+        write_sidecars,
+        last_scan_ms: now_ms,
+    }) {
+        .Ok(id) => .Ok(id),
+        .Err(e) => .Err(svc_err_cat(e)),
+    }
+}
+
+priv fn svc_rename_album(mut c: Catalog, album_id: i64, name: str, now_ms: i64) -> Result<(), ServiceError>
+    needs { std.sys.Fs }
+{
+    let t = name.trim()
+    if t.is_empty() || t.len() > SVC_MAX_NAME_BYTES {
+        return .Err(svc_bad_args("album name must be 1..=${SVC_MAX_NAME_BYTES} bytes"))
+    }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(t), .Int(now_ms), .Int(album_id)]
+    let n = match db_exec_params(mut c.db, "UPDATE collections SET name = ?, updated_ms = ? WHERE id = ?", p.view_of(), "rename album") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    if n == 0i64 { return .Err(svc_not_found("album ${album_id} not found")) }
+    .Ok(())
+}
+
+priv fn svc_reorder_album(mut c: Catalog, album_id: i64, photo_ids: [i64], now_ms: i64) -> Result<u64, ServiceError>
+    needs { std.sys.Fs }
+{
+    let alb = match c.get_album(album_id) {
+        .Ok(.Some(a)) => a,
+        .Ok(.None) => return .Err(svc_not_found("album ${album_id} not found")),
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    if !(alb.kind is .Regular) {
+        return .Err(svc_bad_args("only regular albums can be reordered"))
+    }
+    let moved: u64 = 0u64
+    for i in 0u64..photo_ids.len() {
+        let pos = "p${svc_pad_u64(i + 1u64, 8u64)}"
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pos), .Int(album_id), .Int(photo_ids[i])]
+        let n = match db_exec_params(mut c.db, "UPDATE collection_photos SET position = ? WHERE collection_id = ? AND photo_id = ?", p.view_of(), "reorder album") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        if n > 0i64 { moved += 1u64 }
+    }
+    let up: Vec<bsqlite.OwnedVal> = [.Int(now_ms), .Int(album_id)]
+    let _ = db_exec_params(mut c.db, "UPDATE collections SET updated_ms = ? WHERE id = ?", up.view_of(), "touch album")
+    .Ok(moved)
+}
+
+/// Resolves or creates a keyword, supporting `|`-separated hierarchical paths
+/// (e.g. `"Nature|Mountains"`) or an explicit `parent_id`.
+@inline(never)
+priv fn svc_ensure_keyword(
+    mut c: Catalog,
+    raw: str,
+    parent_id: Option<i64>,
+    opts: KeywordOptions,
+    create_missing: bool,
+) -> Result<Option<i64>, ServiceError> needs { std.sys.Fs } {
+    let t = raw.trim()
+    if t.is_empty() { return .Ok(.None) }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= t.len() {
+        if i == t.len() || t.byte(i) == '|' {
+            let seg = t[start..i].trim()
+            if !seg.is_empty() { parts.push(seg.clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.is_empty() { return .Ok(.None) }
+    if parts.len() > MAX_HIERARCHY_DEPTH.to_u64() {
+        return .Err(svc_bad_args("keyword hierarchy exceeds ${MAX_HIERARCHY_DEPTH} levels"))
+    }
+    let cur_parent = parent_id
+    let last_id: Option<i64> = .None
+    for pi in 0u64..parts.len() {
+        let seg = parts[pi]
+        let found = match c.find_keyword_by_name(seg, cur_parent) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        match found {
+            .Some(kw) => {
+                cur_parent = .Some(kw.id)
+                last_id = .Some(kw.id)
+            },
+            .None => {
+                if !create_missing {
+                    // For single-segment lookup with no parent, also match any unique lc_name.
+                    if parts.len() == 1u64 && parent_id is .None {
+                        let lc = std.text.ascii_lower_str(seg)
+                        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(lc)]
+                        let rs = match db_query_params(mut c.db, "SELECT id FROM keywords WHERE lc_name = ? ORDER BY id LIMIT 1", p.view_of(), "find kw any") {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(svc_err_cat(e)),
+                        }
+                        if !rs.is_empty() { return .Ok(.Some(cell_i64(rs, 0u64, 0u64, 0i64))) }
+                    }
+                    return .Ok(.None)
+                }
+                let nid = match c.add_keyword(seg, cur_parent, opts) {
+                    .Ok(id) => id,
+                    .Err(e) => return .Err(svc_err_cat(e)),
+                }
+                cur_parent = .Some(nid)
+                last_id = .Some(nid)
+            },
+        }
+    }
+    .Ok(last_id)
+}
+
+priv fn svc_rename_keyword(mut c: Catalog, kw_id: i64, new_name: str) -> Result<(), ServiceError>
+    needs { std.sys.Fs }
+{
+    let t = new_name.trim()
+    if t.is_empty() || t.len() > SVC_MAX_NAME_BYTES {
+        return .Err(svc_bad_args("keyword new_name must be 1..=${SVC_MAX_NAME_BYTES} bytes"))
+    }
+    let lc = std.text.ascii_lower_str(t)
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(t), bsqlite.OwnedVal.text(lc), .Int(kw_id)]
+    let n = match db_exec_params(mut c.db, "UPDATE keywords SET name = ?, lc_name = ? WHERE id = ?", p.view_of(), "rename keyword") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    if n == 0i64 { return .Err(svc_not_found("keyword ${kw_id} not found")) }
+    let pids = match c.list_keyword_photo_ids(kw_id, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    for i in 0u64..pids.len() {
+        if fts_rebuild_photo(mut c.db, pids[i]) is .Err(e) { return .Err(svc_err_cat(e)) }
+    }
+    .Ok(())
+}
+
+priv fn svc_move_keyword(mut c: Catalog, kw_id: i64, new_parent: Option<i64>) -> Result<(), ServiceError>
+    needs { std.sys.Fs }
+{
+    let kw = match c.get_keyword(kw_id) {
+        .Ok(.Some(k)) => k,
+        .Ok(.None) => return .Err(svc_not_found("keyword ${kw_id} not found")),
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    if new_parent is .Some(pid) {
+        if pid == kw_id { return .Err(svc_bad_args("cannot move keyword under itself")) }
+        if (match c.get_keyword(pid) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }) is .None {
+            return .Err(svc_not_found("parent keyword ${pid} not found"))
+        }
+        let cp: Vec<bsqlite.OwnedVal> = [.Int(kw_id), .Int(pid)]
+        let cyc = match db_query_i64_params(mut c.db, "SELECT COUNT(*) FROM keyword_closure WHERE ancestor_id = ? AND descendant_id = ?", cp.view_of(), "check kw cycle") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        if cyc > 0i64 { return .Err(svc_bad_args("cannot move keyword under its own descendant")) }
+    }
+    let _ = kw
+    let p: Vec<bsqlite.OwnedVal> = [val_opt_i64(new_parent), .Int(kw_id)]
+    if db_exec_params(mut c.db, "UPDATE keywords SET parent_id = ? WHERE id = ?", p.view_of(), "move keyword") is .Err(e) {
+        return .Err(svc_err_cat(e))
+    }
+    if c.rebuild_keyword_closure() is .Err(e) { return .Err(svc_err_cat(e)) }
+    .Ok(())
+}
+
+priv fn svc_promote_stack_top(mut c: Catalog, stack_id: i64, top_photo_id: i64) -> Result<(), ServiceError>
+    needs { std.sys.Fs }
+{
+    let items = match c.list_stack_items(stack_id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    if items.is_empty() { return .Err(svc_not_found("stack ${stack_id} not found")) }
+    let found = false
+    for i in 0u64..items.len() {
+        if items[i].photo_id == top_photo_id { found = true }
+    }
+    if !found { return .Err(svc_bad_args("item ${top_photo_id} is not in stack ${stack_id}")) }
+    let p0: Vec<bsqlite.OwnedVal> = [.Int(0i64), .Int(stack_id), .Int(top_photo_id)]
+    if db_exec_params(mut c.db, "UPDATE stack_items SET pos = ? WHERE stack_id = ? AND photo_id = ?", p0.view_of(), "promote top") is .Err(e) {
+        return .Err(svc_err_cat(e))
+    }
+    let next_pos: i64 = 1i64
+    for i in 0u64..items.len() {
+        if items[i].photo_id == top_photo_id { continue }
+        let pi: Vec<bsqlite.OwnedVal> = [.Int(next_pos), .Int(stack_id), .Int(items[i].photo_id)]
+        if db_exec_params(mut c.db, "UPDATE stack_items SET pos = ? WHERE stack_id = ? AND photo_id = ?", pi.view_of(), "renumber stack") is .Err(e) {
+            return .Err(svc_err_cat(e))
+        }
+        next_pos += 1i64
+    }
+    if refresh_folder_stack_denorm(mut c, stack_id) is .Err(e) { return .Err(svc_err_cat(e)) }
+    .Ok(())
+}
+
+/// Swaps the primary (master) photo's edit state and `master_id` links when
+/// `catalog.edit_copy` is called with `set_primary = true`.
+priv fn svc_promote_edit_copy_primary(mut c: Catalog, copy_id: i64, now_ms: i64) -> Result<(), ServiceError>
+    needs { std.sys.Fs }
+{
+    let cp = match c.get_photo(copy_id) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err(svc_not_found("edit copy ${copy_id} not found")),
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    let .Some(old_master_id) = cp.master_id else { return .Ok(()) }
+    let old_m = match c.get_photo(old_master_id) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Ok(()),
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    let p1: Vec<bsqlite.OwnedVal> = [.Int(now_ms), .Int(copy_id)]
+    if db_exec_params(mut c.db, "UPDATE photos SET master_id = NULL, copy_name = '', updated_ms = ? WHERE id = ?", p1.view_of(), "promote copy") is .Err(e) {
+        return .Err(svc_err_cat(e))
+    }
+    let p2: Vec<bsqlite.OwnedVal> = [.Int(copy_id), .Int(old_master_id), .Int(copy_id)]
+    if db_exec_params(mut c.db, "UPDATE photos SET master_id = ? WHERE master_id = ? AND id != ?", p2.view_of(), "repoint copies") is .Err(e) {
+        return .Err(svc_err_cat(e))
+    }
+    let demoted_name = if old_m.copy_name.is_empty() { "Original" } else { old_m.copy_name.clone() }
+    let p3: Vec<bsqlite.OwnedVal> = [.Int(copy_id), bsqlite.OwnedVal.text(demoted_name), .Int(now_ms), .Int(old_master_id)]
+    if db_exec_params(mut c.db, "UPDATE photos SET master_id = ?, copy_name = ?, updated_ms = ? WHERE id = ?", p3.view_of(), "demote master") is .Err(e) {
+        return .Err(svc_err_cat(e))
+    }
+    if c.rebuild_hot_index() is .Err(e) { return .Err(svc_err_cat(e)) }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Develop patch parser (matches `rpc_develop.blood` `rdev_apply_patch`)
+// ---------------------------------------------------------------------------
+
+priv fn svc_section_bit(name: str) -> Option<u16> {
+    match std.text.ascii_lower_str(name.trim()) {
+        "profile" => .Some(doc.DevSection.Profile.bit()),
+        "basic" => .Some(doc.DevSection.Basic.bit()),
+        "tone-curve" | "tone_curve" | "curve" => .Some(doc.DevSection.ToneCurve.bit()),
+        "color-mixer" | "color_mixer" | "mixer" => .Some(doc.DevSection.ColorMixer.bit()),
+        "color-grading" | "color_grading" | "grading" => .Some(doc.DevSection.ColorGrading.bit()),
+        "detail" => .Some(doc.DevSection.Detail.bit()),
+        "optics" => .Some(doc.DevSection.Optics.bit()),
+        "geometry" | "perspective" => .Some(doc.DevSection.Geometry.bit()),
+        "effects" => .Some(doc.DevSection.Effects.bit()),
+        "calibration" => .Some(doc.DevSection.Calibration.bit()),
+        "lens-blur" | "lens_blur" => .Some(doc.DevSection.LensBlur.bit()),
+        "retouch" | "retouch_spots" | "spots" => .Some(doc.DEV_SEC_BIT_RETOUCH),
+        "red_eye" | "red-eye" => .Some(doc.DEV_SEC_BIT_RED_EYE),
+        "masks" => .Some(doc.DEV_SEC_BIT_MASKS),
+        _ => .None,
+    }
+}
+
+priv fn svc_push_param_range(mut out: Vec<doc.DevParam>, lo: u16, hi: u16) {
+    let id = lo
+    while id <= hi {
+        out.push(doc.DevParam.of(id))
+        if id == 0xFFFFu16 { break }
+        id += 1u16
+    }
+}
+
+priv fn svc_section_allow_params(sections: [str]) -> Result<Vec<doc.DevParam>, ServiceError> {
+    let out: Vec<doc.DevParam> = []
+    for i in 0u64..sections.len() {
+        match std.text.ascii_lower_str(sections[i].trim()) {
+            "profile" => {
+                out.push(doc.DP_PROFILE_ID); out.push(doc.DP_PROFILE_AMOUNT); out.push(doc.DP_LOOK_ID)
+                out.push(doc.DP_DCP_ASSET); out.push(doc.DP_LUT_ASSET); out.push(doc.DP_DCP_EMBED_POLICY)
+            },
+            "raw" => svc_push_param_range(mut out, 5u16, 8u16),
+            "basic" => svc_push_param_range(mut out, 20u16, 33u16),
+            "curve" | "tone_curve" | "tone-curve" => svc_push_param_range(mut out, 40u16, 51u16),
+            "mixer" | "color_mixer" | "color-mixer" => {
+                out.push(doc.DP_BW_MODE)
+                svc_push_param_range(mut out, 60u16, 97u16)
+            },
+            "point_color" => out.push(doc.DP_POINT_COLORS),
+            "grading" | "color_grading" | "color-grading" => svc_push_param_range(mut out, 100u16, 113u16),
+            "detail" => svc_push_param_range(mut out, 120u16, 129u16),
+            "optics" => svc_push_param_range(mut out, 140u16, 154u16),
+            "perspective" | "geometry" => svc_push_param_range(mut out, 160u16, 170u16),
+            "crop" => svc_push_param_range(mut out, 171u16, 175u16),
+            "effects" => svc_push_param_range(mut out, 180u16, 189u16),
+            "calibration" => svc_push_param_range(mut out, 200u16, 206u16),
+            "lens_blur" | "lens-blur" => svc_push_param_range(mut out, 210u16, 218u16),
+            "hdr" => svc_push_param_range(mut out, 220u16, 228u16),
+            "retouch_spots" | "retouch" | "spots" => out.push(doc.DP_RETOUCH_SPOTS),
+            "red_eye" | "red-eye" => out.push(doc.DP_RED_EYE),
+            "masks" => out.push(doc.DP_MASKS),
+            _ => return .Err(svc_bad_args("unknown develop section '${sections[i]}'")),
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn svc_parse_sync_scope(r: std.json.DocNode, sections: [str]) -> Result<(SyncScope, bool), ServiceError> {
+    let so = if r.get("sync_options") is .Some(v) && v.is_object() { v } else { r }
+    let allow_params = if sections.is_empty() { [] } else { svc_section_allow_params(sections)? }
+    let scope = SyncScope {
+        include_crop: svc_j_bool(so, "include_crop") ?? false,
+        include_perspective: svc_j_bool(so, "include_perspective") ?? false,
+        include_retouch_spots: svc_j_bool(so, "include_retouch_spots") ?? false,
+        include_red_eye: svc_j_bool(so, "include_red_eye") ?? false,
+        include_masks: svc_j_bool(so, "include_masks") ?? false,
+        allow_params: move allow_params,
+    }
+    let rel = svc_j_bool(so, "relative") ?? false
+    .Ok((move scope, rel))
+}
+
+priv fn svc_parse_f32_pair(v: std.json.DocNode, lo: f64, hi: f64, field: str) -> Result<[f32; 2], ServiceError> {
+    if !v.is_array() || v.len() != 2u64 { return .Err(svc_bad_args("'${field}' must be [a, b]")) }
+    let .Some(a) = v.at(0u64) else { return .Err(svc_bad_args("invalid '${field}'")) }
+    let .Some(b) = v.at(1u64) else { return .Err(svc_bad_args("invalid '${field}'")) }
+    let .Some(af) = a.as_f64() else { return .Err(svc_bad_args("'${field}[0]' must be a number")) }
+    let .Some(bf) = b.as_f64() else { return .Err(svc_bad_args("'${field}[1]' must be a number")) }
+    if !std.f64.is_finite(af) || !std.f64.is_finite(bf) || af < lo || af > hi || bf < lo || bf > hi {
+        return .Err(svc_bad_args("'${field}' values must be in [${lo}, ${hi}]"))
+    }
+    .Ok([af.to_f32(), bf.to_f32()])
+}
+
+priv fn svc_parse_f32_quad(v: std.json.DocNode, lo: f64, hi: f64, field: str) -> Result<[f32; 4], ServiceError> {
+    if !v.is_array() || v.len() != 4u64 { return .Err(svc_bad_args("'${field}' must be a 4-number array")) }
+    let q: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        let .Some(el) = v.at(i) else { return .Err(svc_bad_args("invalid '${field}'")) }
+        let .Some(x) = el.as_f64() else { return .Err(svc_bad_args("'${field}[${i}]' must be a number")) }
+        if !std.f64.is_finite(x) || x < lo || x > hi {
+            return .Err(svc_bad_args("'${field}[${i}]' must be in [${lo}, ${hi}]"))
+        }
+        q[i] = x.to_f32()
+    }
+    .Ok(q)
+}
+
+priv fn svc_parse_curve_pts(v: std.json.DocNode, field: str) -> Result<Vec<doc.CurvePt>, ServiceError> {
+    if !v.is_array() || v.len() > doc.MAX_DEV_CURVE_PTS {
+        return .Err(svc_bad_args("'${field}' must be an array of at most ${doc.MAX_DEV_CURVE_PTS} points"))
+    }
+    let out: Vec<doc.CurvePt> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        let .Some(el) = v.at(i) else { continue }
+        let (xf, yf) = if el.is_array() && el.len() >= 2u64 {
+            let .Some(xn) = el.at(0u64) else { return .Err(svc_bad_args("invalid curve point")) }
+            let .Some(yn) = el.at(1u64) else { return .Err(svc_bad_args("invalid curve point")) }
+            let .Some(x) = xn.as_f64() else { return .Err(svc_bad_args("curve point x must be a number")) }
+            let .Some(y) = yn.as_f64() else { return .Err(svc_bad_args("curve point y must be a number")) }
+            (x, y)
+        } else if el.is_object() {
+            let .Some(x) = svc_j_f64(el, "x") else { return .Err(svc_bad_args("curve point missing x")) }
+            let .Some(y) = svc_j_f64(el, "y") else { return .Err(svc_bad_args("curve point missing y")) }
+            (x, y)
+        } else {
+            return .Err(svc_bad_args("invalid curve point in '${field}'"))
+        }
+        if !std.f64.is_finite(xf) || !std.f64.is_finite(yf) || xf < 0.0 || xf > 1.0 || yf < 0.0 || yf > 1.0 {
+            return .Err(svc_bad_args("curve point in '${field}' must be in [0, 1]"))
+        }
+        out.push(doc.CurvePt { x: xf.to_f32(), y: yf.to_f32() })
+    }
+    .Ok(move out)
+}
+
+priv fn svc_parse_wheel(n: std.json.DocNode, mut w: doc.ColorWheel) -> Result<(), ServiceError> {
+    if !n.is_object() { return .Err(svc_bad_args("color wheel must be an object")) }
+    if svc_j_f32_range(n, "h", 0.0, 360.0)? is .Some(v) { w.hue = v }
+    if svc_j_f32_range(n, "hue", 0.0, 360.0)? is .Some(v) { w.hue = v }
+    if svc_j_f32_range(n, "s", 0.0, 100.0)? is .Some(v) { w.sat = v }
+    if svc_j_f32_range(n, "sat", 0.0, 100.0)? is .Some(v) { w.sat = v }
+    if svc_j_f32_range(n, "l", -100.0, 100.0)? is .Some(v) { w.lum = v }
+    if svc_j_f32_range(n, "lum", -100.0, 100.0)? is .Some(v) { w.lum = v }
+    .Ok(())
+}
+
+priv fn svc_parse_hs_pair(n: std.json.DocNode, mut pair: [f32; 2]) -> Result<(), ServiceError> {
+    if !n.is_object() { return .Err(svc_bad_args("calibration primary must be an object")) }
+    if svc_j_f32_range(n, "h", -100.0, 100.0)? is .Some(v) { pair[0u64] = v }
+    if svc_j_f32_range(n, "hue", -100.0, 100.0)? is .Some(v) { pair[0u64] = v }
+    if svc_j_f32_range(n, "s", -100.0, 100.0)? is .Some(v) { pair[1u64] = v }
+    if svc_j_f32_range(n, "sat", -100.0, 100.0)? is .Some(v) { pair[1u64] = v }
+    .Ok(())
+}
+
+priv fn svc_band_index(k: str) -> Option<u64> {
+    match k {
+        "red" => .Some(0u64), "orange" => .Some(1u64), "yellow" => .Some(2u64), "green" => .Some(3u64),
+        "aqua" => .Some(4u64), "blue" => .Some(5u64), "purple" => .Some(6u64), "magenta" => .Some(7u64),
+        _ => .None,
+    }
+}
+
+priv fn svc_parse_demosaic(raw: str) -> Result<doc.DemosaicMode, ServiceError> {
+    let lo = std.text.ascii_lower_str(raw.trim())
+    let norm = match lo {
+        "low_noise" => "low-noise",
+        "xtrans_fast" => "xtrans-fast",
+        "xtrans_detail" => "xtrans-detail",
+        _ => lo,
+    }
+    if doc.DemosaicMode.parse_tag(norm) is .Some(dm) { return .Ok(dm) }
+    if doc.DemosaicMode.parse_tag(lo) is .Some(dm) { return .Ok(dm) }
+    .Err(svc_bad_args("invalid demosaic mode '${raw}'"))
+}
+
+priv fn svc_is_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Applies a normalized `rpc_develop` patch object onto `s`.
+/// Rejects unknown top-level patch keys and out-of-range values.
+@inline(never)
+pub fn svc_apply_develop_patch(mut s: doc.DevelopSettings, p: std.json.DocNode) -> Result<(), ServiceError> {
+    if !p.is_object() { return .Err(svc_bad_args("'patch' must be an object")) }
+    let it0 = p.fields()
+    while it0.next(p) is .Some(f) {
+        let k = f.key_str()
+        match k {
+            "is_raw" | "raw" | "profile" | "basic" | "curve" | "mixer" | "grading"
+            | "detail" | "optics" | "perspective" | "crop" | "effects" | "calibration"
+            | "lens_blur" | "hdr" | "sections" | "params" => {},
+            _ => return .Err(svc_bad_args("unknown develop patch key '${k}'")),
+        }
+    }
+    if p.get("raw") is .Some(rv) && rv.is_object() {
+        if svc_j_str(rv, "demosaic") is .Some(dm) { s.demosaic = svc_parse_demosaic(dm)? }
+        if svc_j_str(rv, "highlight_mode") is .Some(hm) {
+            let .Some(m) = doc.HighlightMode.parse_tag(std.text.ascii_lower_str(hm.trim())) else {
+                return .Err(svc_bad_args("invalid highlight_mode '${hm}'"))
+            }
+            s.highlight_mode = m
+        }
+        if svc_j_bool(rv, "raw_ca") is .Some(b) { s.raw_ca = b }
+        if svc_j_f32_range(rv, "raw_nr", 0.0, 100.0)? is .Some(v) { s.raw_nr = v }
+    }
+    if p.get("profile") is .Some(pv) && pv.is_object() {
+        if svc_j_str(pv, "profile_id") is .Some(pid) {
+            let pt = pid.trim()
+            if pt.is_empty() {
+                return .Err(svc_bad_args("profile.profile_id must not be empty"))
+            } else if doc.is_builtin_develop_profile(pt) {
+                s.profile_id = pt.clone()
+                s.dcp_asset = ""
+                s.dcp_embed_policy = .NoRestrictions
+            } else {
+                let da = std.text.ascii_lower_str((svc_j_str(pv, "dcp_asset") ?? "").trim())
+                if !svc_is_hex64(da) {
+                    return .Err(svc_unsupported("non-built-in profile '${pt}' has no resolved DCP asset; import it with scope 'user' and apply via develop.profile"))
+                }
+                let ep: doc.EmbedPolicy = match svc_j_str(pv, "dcp_embed_policy") {
+                    .Some(es) => doc.EmbedPolicy.parse_tag(es.trim()) ?? doc.EmbedPolicy.EmbedNever,
+                    .None => doc.EmbedPolicy.EmbedNever,
+                }
+                s.profile_id = pt.clone()
+                s.dcp_asset = da
+                s.dcp_embed_policy = ep
+            }
+        }
+        if svc_j_f32_range(pv, "amount", 0.0, 200.0)? is .Some(v) { s.profile_amount = v }
+        if svc_j_str(pv, "look_id") is .Some(lk) { s.look_id = lk.trim().clone() }
+        if svc_j_str(pv, "lut_asset") is .Some(lh) {
+            let lt = lh.trim()
+            if lt.is_empty() {
+                s.lut_asset = ""
+            } else {
+                return .Err(svc_unsupported("external LUT assets (profile.lut_asset) are not supported in catalog batch patches"))
+            }
+        }
+    }
+    if p.get("basic") is .Some(bv) && bv.is_object() {
+        let wb_raw = svc_j_str_any(bv, "wb", "wb_preset")
+        if !wb_raw.is_empty() {
+            let .Some(wb) = doc.WbPreset.parse_tag(std.text.ascii_lower_str(wb_raw.trim())) else {
+                return .Err(svc_bad_args("invalid white balance preset '${wb_raw}'"))
+            }
+            if wb is .Auto {
+                return .Err(svc_unsupported("auto white balance requires pixel analysis; call develop.auto with kind 'wb' instead"))
+            }
+            s.wb_preset = wb
+            if s.is_raw {
+                if svc_wb_preset_raw_tt(wb) is .Some((tk, ti)) { s.temp = tk; s.tint = ti }
+            } else if wb is .AsShot {
+                s.temp = 0.0f32; s.tint = 0.0f32
+            }
+        }
+        let t_lo = if s.is_raw { 2000.0 } else { -100.0 }
+        let t_hi = if s.is_raw { 50000.0 } else { 100.0 }
+        let ti_lo = if s.is_raw { -150.0 } else { -100.0 }
+        let ti_hi = if s.is_raw { 150.0 } else { 100.0 }
+        if svc_j_f32_range(bv, "temp", t_lo, t_hi)? is .Some(v) { s.temp = v; if wb_raw.is_empty() { s.wb_preset = .Custom } }
+        if svc_j_f32_range(bv, "tint", ti_lo, ti_hi)? is .Some(v) { s.tint = v; if wb_raw.is_empty() { s.wb_preset = .Custom } }
+        if svc_j_f32_range(bv, "exposure", -5.0, 5.0)? is .Some(v) { s.exposure = v }
+        if svc_j_f32_range(bv, "contrast", -100.0, 100.0)? is .Some(v) { s.contrast = v }
+        if svc_j_f32_range(bv, "highlights", -100.0, 100.0)? is .Some(v) { s.highlights = v }
+        if svc_j_f32_range(bv, "shadows", -100.0, 100.0)? is .Some(v) { s.shadows = v }
+        if svc_j_f32_range(bv, "whites", -100.0, 100.0)? is .Some(v) { s.whites = v }
+        if svc_j_f32_range(bv, "blacks", -100.0, 100.0)? is .Some(v) { s.blacks = v }
+        if svc_j_f32_range(bv, "texture", -100.0, 100.0)? is .Some(v) { s.texture = v }
+        if svc_j_f32_range(bv, "clarity", -100.0, 100.0)? is .Some(v) { s.clarity = v }
+        if svc_j_f32_range(bv, "dehaze", -100.0, 100.0)? is .Some(v) { s.dehaze = v }
+        if svc_j_f32_range(bv, "vibrance", -100.0, 100.0)? is .Some(v) { s.vibrance = v }
+        if svc_j_f32_range(bv, "saturation", -100.0, 100.0)? is .Some(v) { s.saturation = v }
+    }
+    if p.get("curve") is .Some(cv) && cv.is_object() {
+        if svc_j_f32_range(cv, "highlights", -100.0, 100.0)? is .Some(v) { s.curve.highlights = v }
+        if svc_j_f32_range(cv, "lights", -100.0, 100.0)? is .Some(v) { s.curve.lights = v }
+        if svc_j_f32_range(cv, "darks", -100.0, 100.0)? is .Some(v) { s.curve.darks = v }
+        if svc_j_f32_range(cv, "shadows", -100.0, 100.0)? is .Some(v) { s.curve.shadows = v }
+        if svc_j_f32_range(cv, "refine_sat", 0.0, 100.0)? is .Some(v) { s.curve.refine_sat = v }
+        if cv.get("splits") is .Some(sv) && !sv.is_null() {
+            if !sv.is_array() || sv.len() != 3u64 { return .Err(svc_bad_args("curve.splits must have 3 numbers")) }
+            let sp: [f32; 3] = [25.0f32, 50.0f32, 75.0f32]
+            for i in 0u64..3u64 {
+                let .Some(el) = sv.at(i) else { return .Err(svc_bad_args("invalid curve.splits")) }
+                let .Some(x) = el.as_f64() else { return .Err(svc_bad_args("curve.splits must be numeric")) }
+                if !std.f64.is_finite(x) || x < 10.0 || x > 90.0 { return .Err(svc_bad_args("curve.splits out of range")) }
+                sp[i] = x.to_f32()
+            }
+            if !(sp[0u64] < sp[1u64] && sp[1u64] < sp[2u64]) {
+                return .Err(svc_bad_args("curve.splits must be strictly increasing"))
+            }
+            s.curve.splits = sp
+        }
+        if cv.get("rgb") is .Some(av) && !av.is_null() { s.curve.rgb = svc_parse_curve_pts(av, "curve.rgb")? }
+        if cv.get("r") is .Some(av) && !av.is_null() { s.curve.r = svc_parse_curve_pts(av, "curve.r")? }
+        if cv.get("g") is .Some(av) && !av.is_null() { s.curve.g = svc_parse_curve_pts(av, "curve.g")? }
+        if cv.get("b") is .Some(av) && !av.is_null() { s.curve.b = svc_parse_curve_pts(av, "curve.b")? }
+    }
+    if p.get("mixer") is .Some(mv) && mv.is_object() {
+        if svc_j_str(mv, "mode") is .Some(m) {
+            match std.text.ascii_lower_str(m.trim()) {
+                "hsl" => s.bw_mode = false,
+                "bw" => s.bw_mode = true,
+                _ => return .Err(svc_bad_args("invalid mixer mode '${m}'")),
+            }
+        }
+        if svc_j_bool(mv, "bw_mode") is .Some(b) { s.bw_mode = b }
+        if mv.get("bands") is .Some(bv) && bv.is_object() {
+            let it = bv.fields()
+            while it.next(bv) is .Some(f) {
+                let .Some(bi) = svc_band_index(f.key_str()) else {
+                    return .Err(svc_bad_args("unknown mixer band '${f.key_str()}'"))
+                }
+                if f.value.is_null() { continue }
+                if f.value.as_f64() is .Some(num) {
+                    if !std.f64.is_finite(num) || num < -100.0 || num > 100.0 {
+                        return .Err(svc_bad_args("mixer band value out of range"))
+                    }
+                    s.bw_mix[bi] = num.to_f32()
+                } else if f.value.is_object() {
+                    if svc_j_f32_range(f.value, "h", -100.0, 100.0)? is .Some(v) { s.hsl_h[bi] = v }
+                    if svc_j_f32_range(f.value, "hue", -100.0, 100.0)? is .Some(v) { s.hsl_h[bi] = v }
+                    if svc_j_f32_range(f.value, "s", -100.0, 100.0)? is .Some(v) { s.hsl_s[bi] = v }
+                    if svc_j_f32_range(f.value, "sat", -100.0, 100.0)? is .Some(v) { s.hsl_s[bi] = v }
+                    if svc_j_f32_range(f.value, "l", -100.0, 100.0)? is .Some(v) { s.hsl_l[bi] = v }
+                    if svc_j_f32_range(f.value, "lum", -100.0, 100.0)? is .Some(v) { s.hsl_l[bi] = v }
+                    if svc_j_f32_range(f.value, "bw", -100.0, 100.0)? is .Some(v) { s.bw_mix[bi] = v }
+                }
+            }
+        }
+    }
+    if p.get("grading") is .Some(gv) && gv.is_object() {
+        if gv.get("shadows") is .Some(v) && !v.is_null() { svc_parse_wheel(v, mut s.grade_sh)? }
+        if gv.get("midtones") is .Some(v) && !v.is_null() { svc_parse_wheel(v, mut s.grade_mid)? }
+        if gv.get("highlights") is .Some(v) && !v.is_null() { svc_parse_wheel(v, mut s.grade_hi)? }
+        if gv.get("global") is .Some(v) && !v.is_null() { svc_parse_wheel(v, mut s.grade_global)? }
+        if svc_j_f32_range(gv, "blending", 0.0, 100.0)? is .Some(v) { s.grade_blending = v }
+        if svc_j_f32_range(gv, "balance", -100.0, 100.0)? is .Some(v) { s.grade_balance = v }
+    }
+    if p.get("detail") is .Some(dv) && dv.is_object() {
+        if dv.get("sharpen") is .Some(sv) && sv.is_object() {
+            if svc_j_f32_range(sv, "amount", 0.0, 150.0)? is .Some(v) { s.sharp_amount = v }
+            if svc_j_f32_range(sv, "radius", 0.5, 3.0)? is .Some(v) { s.sharp_radius = v }
+            if svc_j_f32_range(sv, "detail", 0.0, 100.0)? is .Some(v) { s.sharp_detail = v }
+            if svc_j_f32_range(sv, "masking", 0.0, 100.0)? is .Some(v) { s.sharp_mask = v }
+        }
+        if dv.get("nr_luma") is .Some(lv) && lv.is_object() {
+            if svc_j_f32_range(lv, "amount", 0.0, 100.0)? is .Some(v) { s.nr_luma = v }
+            if svc_j_f32_range(lv, "detail", 0.0, 100.0)? is .Some(v) { s.nr_luma_detail = v }
+            if svc_j_f32_range(lv, "contrast", 0.0, 100.0)? is .Some(v) { s.nr_luma_contrast = v }
+        }
+        if dv.get("nr_color") is .Some(cv) && cv.is_object() {
+            if svc_j_f32_range(cv, "amount", 0.0, 100.0)? is .Some(v) { s.nr_color = v }
+            if svc_j_f32_range(cv, "detail", 0.0, 100.0)? is .Some(v) { s.nr_color_detail = v }
+            if svc_j_f32_range(cv, "smoothness", 0.0, 100.0)? is .Some(v) { s.nr_color_smooth = v }
+        }
+        if svc_j_str(dv, "demosaic") is .Some(dm) { s.demosaic = svc_parse_demosaic(dm)? }
+        if svc_j_str(dv, "highlight_mode") is .Some(hm) {
+            let .Some(m) = doc.HighlightMode.parse_tag(std.text.ascii_lower_str(hm.trim())) else {
+                return .Err(svc_bad_args("invalid highlight_mode '${hm}'"))
+            }
+            s.highlight_mode = m
+        }
+        if svc_j_bool(dv, "raw_ca") is .Some(b) { s.raw_ca = b }
+        if svc_j_f32_range(dv, "raw_nr", 0.0, 100.0)? is .Some(v) { s.raw_nr = v }
+    }
+    if p.get("optics") is .Some(ov) && ov.is_object() {
+        if svc_j_bool(ov, "remove_ca") is .Some(b) { s.remove_ca = b }
+        if svc_j_bool(ov, "use_profile") is .Some(b) { s.use_embedded_lens = b }
+        if svc_j_str(ov, "lcp_id") is .Some(lid) {
+            let lt = lid.trim()
+            if lt.is_empty() {
+                s.lens_profile_id = ""
+                s.lcp_asset = ""
+            } else {
+                let la = std.text.ascii_lower_str((svc_j_str(ov, "lcp_asset") ?? "").trim())
+                if !svc_is_hex64(la) {
+                    return .Err(svc_unsupported("lens profile '${lt}' has no resolved asset; import it with scope 'user' and apply via develop.optics"))
+                }
+                s.lens_profile_id = lt.clone()
+                s.lcp_asset = la
+            }
+        }
+        if svc_j_f32_range(ov, "distortion", 0.0, 200.0)? is .Some(v) { s.lens_dist_amt = v }
+        if svc_j_f32_range(ov, "vignette", 0.0, 200.0)? is .Some(v) { s.lens_vig_amt = v }
+        if svc_j_f32_range(ov, "manual_distortion", -100.0, 100.0)? is .Some(v) { s.manual_dist = v }
+        if svc_j_f32_range(ov, "manual_vignette", -100.0, 100.0)? is .Some(v) { s.manual_vig = v }
+        if svc_j_f32_range(ov, "manual_vignette_mid", 0.0, 100.0)? is .Some(v) { s.manual_vig_mid = v }
+        if ov.get("defringe") is .Some(df) && df.is_object() {
+            if svc_j_f32_range(df, "purple", 0.0, 20.0)? is .Some(v) { s.defringe_purple = v }
+            if df.get("purple_hue") is .Some(ph) && !ph.is_null() { s.defringe_purple_hue = svc_parse_f32_pair(ph, 0.0, 100.0, "defringe.purple_hue")? }
+            if svc_j_f32_range(df, "green", 0.0, 20.0)? is .Some(v) { s.defringe_green = v }
+            if df.get("green_hue") is .Some(gh) && !gh.is_null() { s.defringe_green_hue = svc_parse_f32_pair(gh, 0.0, 100.0, "defringe.green_hue")? }
+        }
+    }
+    if p.get("perspective") is .Some(pv) && pv.is_object() {
+        if svc_j_str(pv, "mode") is .Some(ms) {
+            let .Some(pm) = doc.PerspectiveMode.parse_tag(std.text.ascii_lower_str(ms.trim())) else {
+                return .Err(svc_bad_args("invalid perspective mode '${ms}'"))
+            }
+            s.perspective = pm
+        }
+        if svc_j_f32_range(pv, "vertical", -100.0, 100.0)? is .Some(v) { s.geom_vert = v }
+        if svc_j_f32_range(pv, "horizontal", -100.0, 100.0)? is .Some(v) { s.geom_horiz = v }
+        if svc_j_f32_range(pv, "rotate", -10.0, 10.0)? is .Some(v) { s.geom_rot = v }
+        if svc_j_f32_range(pv, "aspect", -100.0, 100.0)? is .Some(v) { s.geom_aspect = v }
+        if svc_j_f32_range(pv, "scale", 50.0, 150.0)? is .Some(v) { s.geom_scale = v }
+        if svc_j_f32_range(pv, "offset_x", -100.0, 100.0)? is .Some(v) { s.geom_ox = v }
+        if svc_j_f32_range(pv, "offset_y", -100.0, 100.0)? is .Some(v) { s.geom_oy = v }
+        if svc_j_bool(pv, "constrain_crop") is .Some(b) { s.constrain_crop = b }
+        if pv.get("crop") is .Some(cv) && !cv.is_null() {
+            let q = svc_parse_f32_quad(cv, 0.0, 1.0, "perspective.crop")?
+            if q[2u64] <= q[0u64] || q[3u64] <= q[1u64] { return .Err(svc_bad_args("crop requires left < right and top < bottom")) }
+            s.crop = q
+        }
+        if svc_j_f32_range(pv, "crop_angle", -180.0, 180.0)? is .Some(v) { s.crop_angle = v }
+        if pv.get("guides") is .Some(gv) && gv.is_array() {
+            if gv.len() > doc.MAX_DEV_GUIDES { return .Err(svc_bad_args("too many perspective guides")) }
+            let gs: Vec<doc.GuideSeg> = []
+            for i in 0u64..gv.len() {
+                if gv.at(i) is .Some(el) {
+                    if el.is_array() {
+                        let q = svc_parse_f32_quad(el, 0.0, 1.0, "guides")?
+                        gs.push(doc.GuideSeg { x0: q[0u64], y0: q[1u64], x1: q[2u64], y1: q[3u64] })
+                    } else if el.is_object() {
+                        let x0 = svc_j_f32_range(el, "x0", 0.0, 1.0)? ?? 0.0f32
+                        let y0 = svc_j_f32_range(el, "y0", 0.0, 1.0)? ?? 0.0f32
+                        let x1 = svc_j_f32_range(el, "x1", 0.0, 1.0)? ?? 0.0f32
+                        let y1 = svc_j_f32_range(el, "y1", 0.0, 1.0)? ?? 0.0f32
+                        gs.push(doc.GuideSeg { x0, y0, x1, y1 })
+                    }
+                }
+            }
+            s.guides = move gs
+        }
+        if pv.get("homography") is .Some(hv) {
+            if hv.is_null() {
+                s.stored_homography = .None
+            } else if hv.is_array() && hv.len() == 9u64 {
+                let m: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+                for i in 0u64..9u64 {
+                    let .Some(el) = hv.at(i) else { return .Err(svc_bad_args("invalid homography")) }
+                    let .Some(x) = el.as_f64() else { return .Err(svc_bad_args("homography must be numeric")) }
+                    if !std.f64.is_finite(x) || std.f64.abs(x) > 1_000_000.0 { return .Err(svc_bad_args("homography out of range")) }
+                    m[i] = x
+                }
+                s.stored_homography = .Some(doc.Homography3 { m })
+            } else {
+                return .Err(svc_bad_args("homography must be a 9-element array"))
+            }
+        }
+    }
+    if p.get("crop") is .Some(cv) && cv.is_object() {
+        if cv.get("rect") is .Some(rv) && !rv.is_null() {
+            let q = svc_parse_f32_quad(rv, 0.0, 1.0, "crop.rect")?
+            if q[2u64] <= q[0u64] || q[3u64] <= q[1u64] { return .Err(svc_bad_args("crop.rect requires left < right and top < bottom")) }
+            s.crop = q
+        }
+        if svc_j_f32_range(cv, "angle", -180.0, 180.0)? is .Some(a) { s.crop_angle = a }
+    }
+    if p.get("effects") is .Some(ev) && ev.is_object() {
+        if ev.get("vignette") is .Some(vv) && vv.is_object() {
+            if svc_j_f32_range(vv, "amount", -100.0, 100.0)? is .Some(v) { s.vig_amount = v }
+            if svc_j_f32_range(vv, "midpoint", 0.0, 100.0)? is .Some(v) { s.vig_mid = v }
+            if svc_j_f32_range(vv, "roundness", -100.0, 100.0)? is .Some(v) { s.vig_round = v }
+            if svc_j_f32_range(vv, "feather", 0.0, 100.0)? is .Some(v) { s.vig_feather = v }
+            if svc_j_f32_range(vv, "highlights", 0.0, 100.0)? is .Some(v) { s.vig_highlights = v }
+            if svc_j_str(vv, "style") is .Some(st) {
+                let .Some(vs) = doc.VignetteStyle.parse_tag(std.text.ascii_lower_str(st.trim())) else {
+                    return .Err(svc_bad_args("invalid vignette style '${st}'"))
+                }
+                s.vig_style = vs
+            }
+        }
+        if ev.get("grain") is .Some(gv) && gv.is_object() {
+            if svc_j_f32_range(gv, "amount", 0.0, 100.0)? is .Some(v) { s.grain_amount = v }
+            if svc_j_f32_range(gv, "size", 0.0, 100.0)? is .Some(v) { s.grain_size = v }
+            if svc_j_f32_range(gv, "roughness", 0.0, 100.0)? is .Some(v) { s.grain_rough = v }
+            if svc_j_u32(gv, "seed") is .Some(sd) { s.grain_seed = sd }
+        }
+    }
+    if p.get("calibration") is .Some(cv) && cv.is_object() {
+        if svc_j_f32_range(cv, "shadow_tint", -100.0, 100.0)? is .Some(v) { s.cal_shadow_tint = v }
+        if cv.get("red") is .Some(v) && !v.is_null() { svc_parse_hs_pair(v, mut s.cal_r)? }
+        if cv.get("green") is .Some(v) && !v.is_null() { svc_parse_hs_pair(v, mut s.cal_g)? }
+        if cv.get("blue") is .Some(v) && !v.is_null() { svc_parse_hs_pair(v, mut s.cal_b)? }
+    }
+    if p.get("lens_blur") is .Some(lv) && lv.is_object() {
+        if svc_j_bool(lv, "enabled") is .Some(b) { s.blur_enabled = b }
+        if svc_j_f32_range(lv, "blur_amount", 0.0, 100.0)? is .Some(v) { s.blur_amount = v }
+        if svc_j_str(lv, "bokeh") is .Some(bs) {
+            let lo = std.text.ascii_lower_str(bs.trim())
+            let norm = if lo == "five_blade" || lo == "five-blade" { "blade5" } else { lo }
+            let .Some(bk) = doc.BokehShape.parse_tag(norm) else {
+                return .Err(svc_bad_args("invalid bokeh shape '${bs}'"))
+            }
+            s.blur_shape = bk
+        }
+        if svc_j_f32_range(lv, "boost", 0.0, 100.0)? is .Some(v) { s.blur_boost = v }
+        if svc_j_f32_range(lv, "cat_eye", 0.0, 100.0)? is .Some(v) { s.blur_cat_eye = v }
+        if lv.get("focal_range") is .Some(fv) && !fv.is_null() {
+            if fv.is_array() && fv.len() == 2u64 {
+                let pr = svc_parse_f32_pair(fv, 0.0, 1.0, "focal_range")?
+                let nf = geom.clamp_f64(pr[0u64].to_f64() - 0.1, 0.0, 1.0).to_f32()
+                let ff = geom.clamp_f64(pr[1u64].to_f64() + 0.1, 0.0, 1.0).to_f32()
+                s.blur_range = [nf, pr[0u64], pr[1u64], ff]
+            } else {
+                s.blur_range = svc_parse_f32_quad(fv, 0.0, 1.0, "focal_range")?
+            }
+        }
+        if svc_j_str(lv, "depth_asset") is .Some(dh) { s.depth_asset = dh.trim().clone() }
+    }
+    if p.get("hdr") is .Some(hv) && hv.is_object() {
+        if svc_j_bool(hv, "enabled") is .Some(b) { s.hdr_mode = b }
+        if svc_j_f32_range(hv, "headroom", 0.0, 10.0)? is .Some(v) { s.headroom = v }
+        if svc_j_f32_range(hv, "sdr_brightness", -100.0, 100.0)? is .Some(v) { s.sdr_rendition.brightness = v }
+        if svc_j_f32_range(hv, "sdr_contrast", -100.0, 100.0)? is .Some(v) { s.sdr_rendition.contrast = v }
+        if svc_j_f32_range(hv, "sdr_clarity", -100.0, 100.0)? is .Some(v) { s.sdr_rendition.clarity = v }
+        if svc_j_f32_range(hv, "sdr_highlights", -100.0, 100.0)? is .Some(v) { s.sdr_rendition.highlights = v }
+        if svc_j_f32_range(hv, "sdr_shadows", -100.0, 100.0)? is .Some(v) { s.sdr_rendition.shadows = v }
+        if svc_j_f32_range(hv, "sdr_whites", -100.0, 100.0)? is .Some(v) { s.sdr_rendition.whites = v }
+        if svc_j_f32_range(hv, "sdr_blend", 0.0, 100.0)? is .Some(v) { s.sdr_rendition.blend = v }
+    }
+    if p.get("sections") is .Some(sv) && sv.is_object() {
+        let it = sv.fields()
+        while it.next(sv) is .Some(f) {
+            let .Some(bit) = svc_section_bit(f.key_str()) else {
+                return .Err(svc_bad_args("unknown section '${f.key_str()}'"))
+            }
+            let .Some(on) = f.value.as_bool() else {
+                return .Err(svc_bad_args("sections.${f.key_str()} must be a boolean"))
+            }
+            s.section_enabled = if on { s.section_enabled | bit } else { s.section_enabled & (doc.DEV_SECTIONS_ALL ^ bit) }
+        }
+    }
+    if p.get("params") is .Some(pv) && pv.is_object() {
+        let it = pv.fields()
+        while it.next(pv) is .Some(f) {
+            let k = f.key_str()
+            let .Some(sp) = doc.param_spec_by_key(k, s.is_raw) else {
+                return .Err(svc_bad_args("unknown develop param '${k}'"))
+            }
+            let .Some(val) = f.value.as_f64() else {
+                return .Err(svc_bad_args("params.${k} must be a number"))
+            }
+            if !std.f64.is_finite(val) || val < sp.min || val > sp.max {
+                return .Err(svc_bad_args("params.${k} must be in [${sp.min}, ${sp.max}]"))
+            }
+            let _ = s.set_num(sp.id, val)
+        }
+    }
+    .Ok(())
+}
+
+/// Resolves a catalog `preset_id` (integer ID or UUID, or `builtin:*`) into a
+/// `DevDelta` and optional DB preset row ID.
+@inline(never)
+priv fn svc_resolve_preset_delta(mut c: Catalog, preset_tok: str) -> Result<(doc.DevDelta, Option<i64>, str), ServiceError>
+    needs { std.sys.Fs }
+{
+    let t = preset_tok.trim()
+    if t.starts_with("builtin:") {
+        return match doc.builtin_develop_preset_delta(t) {
+            .Some((nm, _, d)) => .Ok((move d, .None, nm)),
+            .None => .Err(svc_not_found("preset '${t}' not found")),
+        }
+    }
+    let rec_opt: Option<PresetRecord> = if meta.parse_i64_strict(t) is .Some(id) && id > 0i64 {
+        match c.get_preset(id) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(t)]
+        let rs = match db_query_params(mut c.db, "SELECT id FROM presets WHERE uuid = ? LIMIT 1", p.view_of(), "find preset uuid") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        if rs.is_empty() {
+            .None
+        } else {
+            match c.get_preset(cell_i64(rs, 0u64, 0u64, 0i64)) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+        }
+    }
+    let .Some(rec) = rec_opt else { return .Err(svc_not_found("preset '${t}' not found")) }
+    if !(rec.kind is .DevelopPreset) {
+        return .Err(svc_bad_args("preset '${t}' is not a develop preset"))
+    }
+    let raw = match decompress_payload(rec.payload.view_of(), MAX_PRESET_PAYLOAD_BYTES) {
+        .Ok(v) => v,
+        .Err(_) => rec.payload.clone(),
+    }
+    let txt = match (try std.text.from_utf8_slice(raw.view_of())) {
+        .Ok(s) => s.clone(),
+        .Err(_) => return .Err(svc_err("corrupt", "preset '${t}' payload is not UTF-8", .Corrupt)),
+    }
+    if doc.decode_dev_delta(txt) is .Ok(d) {
+        return .Ok((move d, .Some(rec.id), rec.name))
+    }
+    if doc.decode_develop_settings(txt) is .Ok(st) {
+        let base = if st.is_raw { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() }
+        return .Ok((doc.DevDelta.diff(base, st, false), .Some(rec.id), rec.name))
+    }
+    if decode_sidecar_xmp(raw.view_of(), false, MAX_SIDECAR_BYTES) is .Ok(pd) {
+        return .Ok((pd.delta, .Some(rec.id), rec.name))
+    }
+    .Err(svc_unsupported("preset '${t}' payload format is not a supported DevDelta/DevelopSettings/XMP"))
+}
+
+// ---------------------------------------------------------------------------
+// Smart-album rule translator (`rpc_catalog` `{field, op, value}` -> `SmartExpr`)
+// ---------------------------------------------------------------------------
+
+priv fn svc_json_scalar_str(v: std.json.DocNode) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    if v.as_i64() is .Some(i) { return "${i}" }
+    if v.as_f64() is .Some(f) { return "${f}" }
+    ""
+}
+
+/// Resolves either a host-supplied `preset_delta` (from the user preset store)
+/// or a `preset_id` (built-in or catalog DB row).
+@inline(never)
+priv fn svc_resolve_preset_arg(
+    mut c: Catalog,
+    r: std.json.DocNode,
+    preset_tok: str,
+) -> Result<(Option<doc.DevDelta>, Option<i64>, str), ServiceError>
+    needs { std.sys.Fs }
+{
+    if r.get("preset_delta") is .Some(dv) && !dv.is_null() {
+        let raw = if dv.as_str() is .Some(s) { s.clone() } else { dv.encode() }
+        let dl = match doc.decode_dev_delta(raw) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(svc_bad_args("invalid preset_delta: ${m}")),
+        }
+        let lbl = (svc_j_str(r, "preset_label") ?? "").trim().clone()
+        return .Ok((.Some(move dl), .None, lbl))
+    }
+    if preset_tok.is_empty() { return .Ok((.None, .None, "")) }
+    let (d, id, nm) = svc_resolve_preset_delta(mut c, preset_tok)?
+    .Ok((.Some(move d), id, nm))
+}
+
+@inline(never)
+priv fn svc_wb_preset_raw_tt(wb: doc.WbPreset) -> Option<(f32, f32)> {
+    wb.raw_temp_tint()
+}
+
+priv fn svc_smart_field_from_ord(o: u32) -> Option<SmartField> {
+    match o {
+        0u32 => .Some(.Rating), 1u32 => .Some(.Flag), 2u32 => .Some(.ColorLabel),
+        3u32 => .Some(.CaptureMs), 4u32 => .Some(.ImportMs), 5u32 => .Some(.UpdatedMs),
+        6u32 => .Some(.CameraId), 7u32 => .Some(.LensId), 8u32 => .Some(.Iso),
+        9u32 => .Some(.FocalX10), 10u32 => .Some(.ApertureX100), 11u32 => .Some(.ShutterLog2Q8),
+        12u32 => .Some(.FolderId), 13u32 => .Some(.FolderPrefix), 14u32 => .Some(.AlbumId),
+        15u32 => .Some(.KeywordId), 16u32 => .Some(.StackId), 17u32 => .Some(.PresetId),
+        18u32 => .Some(.FileFormat), 19u32 => .Some(.IsRaw), 20u32 => .Some(.IsEditCopy),
+        21u32 => .Some(.HasEdits), 22u32 => .Some(.HasCrop), 23u32 => .Some(.HasMasks),
+        24u32 => .Some(.HasGps), 25u32 => .Some(.HasProxy), 26u32 => .Some(.Offline),
+        27u32 => .Some(.NeedsMaskRecompute), 28u32 => .Some(.EditLock), 29u32 => .Some(.HasDhash),
+        30u32 => .Some(.Filename), 31u32 => .Some(.Text),
+        _ => .None,
+    }
+}
+
+priv fn svc_smart_field_ord(f: SmartField) -> u8 {
+    match f {
+        .Rating => 0u8, .Flag => 1u8, .ColorLabel => 2u8,
+        .CaptureMs => 3u8, .ImportMs => 4u8, .UpdatedMs => 5u8,
+        .CameraId => 6u8, .LensId => 7u8, .Iso => 8u8,
+        .FocalX10 => 9u8, .ApertureX100 => 10u8, .ShutterLog2Q8 => 11u8,
+        .FolderId => 12u8, .FolderPrefix => 13u8, .AlbumId => 14u8,
+        .KeywordId => 15u8, .StackId => 16u8, .PresetId => 17u8,
+        .FileFormat => 18u8, .IsRaw => 19u8, .IsEditCopy => 20u8,
+        .HasEdits => 21u8, .HasCrop => 22u8, .HasMasks => 23u8,
+        .HasGps => 24u8, .HasProxy => 25u8, .Offline => 26u8,
+        .NeedsMaskRecompute => 27u8, .EditLock => 28u8, .HasDhash => 29u8,
+        .Filename => 30u8, .Text => 31u8,
+    }
+}
+
+priv fn svc_smart_op_from_ord(o: u32) -> Option<SmartOp> {
+    match o {
+        0u32 => .Some(.Eq), 1u32 => .Some(.Ne), 2u32 => .Some(.Lt), 3u32 => .Some(.Le),
+        4u32 => .Some(.Gt), 5u32 => .Some(.Ge), 6u32 => .Some(.Between), 7u32 => .Some(.Contains),
+        8u32 => .Some(.StartsWith), 9u32 => .Some(.In), 10u32 => .Some(.IsNull),
+        11u32 => .Some(.IsNotNull), 12u32 => .Some(.Match),
+        _ => .None,
+    }
+}
+
+priv fn svc_smart_op_ord(o: SmartOp) -> u8 {
+    match o {
+        .Eq => 0u8, .Ne => 1u8, .Lt => 2u8, .Le => 3u8,
+        .Gt => 4u8, .Ge => 5u8, .Between => 6u8, .Contains => 7u8,
+        .StartsWith => 8u8, .In => 9u8, .IsNull => 10u8,
+        .IsNotNull => 11u8, .Match => 12u8,
+    }
+}
+
+priv fn svc_fold_smart_group(mode: u8, parts: [SmartExpr]) -> Option<SmartExpr> {
+    if parts.is_empty() { return .None }
+    let base = if parts.len() == 1u64 {
+        parts[0u64].clone()
+    } else if mode == 0u8 {
+        SmartExpr.and_all(parts)
+    } else {
+        SmartExpr.or_any(parts)
+    }
+    if mode == 2u8 { .Some(SmartExpr.negate(base)) } else { .Some(base) }
+}
+
+@inline(never)
+priv fn svc_parse_ui_smart_rules(uv: std.json.DocNode, top_mode: u8, red: RedactionPolicy) -> Result<SmartExpr, ServiceError> {
+    if uv.len() == 0u64 || uv.len() > MAX_SMART_NODES.to_u64() {
+        return .Err(svc_bad_args("'ui_rules' must be a non-empty array of at most ${MAX_SMART_NODES} rows"))
+    }
+    let modes: Vec<u8> = [if top_mode <= 2u8 { top_mode } else { 0u8 }]
+    let buckets: Vec<Vec<SmartExpr>> = [[]]
+    for i in 0u64..uv.len() {
+        let .Some(el) = uv.at(i) else { continue }
+        if !el.is_object() { return .Err(svc_bad_args("ui_rules[${i}] must be an object")) }
+        let d = std.num.min(svc_j_u32(el, "depth") ?? 0u32, 8u32).to_u64()
+        while buckets.len() > d + 1u64 {
+            let .Ok(ch) = (try buckets.pop()) else { break }
+            let .Ok(md) = (try modes.pop()) else { break }
+            if svc_fold_smart_group(md, ch.view_of()) is .Some(se) {
+                let last = buckets.len() - 1u64
+                buckets[last].push(move se)
+            }
+        }
+        if svc_j_bool(el, "is_group") ?? false {
+            if buckets.len() <= 8u64 {
+                let gm = (svc_j_u32(el, "match_mode") ?? 0u32).to_u8()
+                modes.push(if gm <= 2u8 { gm } else { 0u8 })
+                buckets.push([])
+            }
+            continue
+        }
+        let .Some(field) = svc_smart_field_from_ord(svc_j_u32(el, "field") ?? 255u32) else {
+            return .Err(svc_bad_args("invalid smart rule field at index ${i}"))
+        }
+        if field is .HasGps && !red.allow_gps {
+            return .Err(svc_forbidden("smart album rule on has_gps requires allow_gps"))
+        }
+        if field is .FolderPrefix && !red.allow_paths {
+            return .Err(svc_forbidden("smart album rule on folder_prefix requires allow_paths"))
+        }
+        let .Some(op0) = svc_smart_op_from_ord(svc_j_u32(el, "op") ?? 255u32) else {
+            return .Err(svc_bad_args("invalid smart rule op at index ${i}"))
+        }
+        let op = if field is .Text && (op0 is .Contains | .Eq) { SmartOp.Match } else { op0 }
+        let raw_v = match el.get("value") { .Some(vn) => svc_json_scalar_str(vn), .None => "" }
+        let val = if field is .FileFormat {
+            let f1 = FileFormat.from_tag(raw_v)
+            let f2 = if f1 is .Unknown { FileFormat.from_ext(raw_v) } else { f1 }
+            if !(f2 is .Unknown) { f2.tag() } else { std.text.ascii_lower_str(raw_v.trim()) }
+        } else {
+            raw_v
+        }
+        let rule = SmartRule { field, op, val }
+        let last = buckets.len() - 1u64
+        buckets[last].push(SmartExpr.rule(move rule))
+    }
+    while buckets.len() > 1u64 {
+        let .Ok(ch) = (try buckets.pop()) else { break }
+        let .Ok(md) = (try modes.pop()) else { break }
+        if svc_fold_smart_group(md, ch.view_of()) is .Some(se) {
+            let last = buckets.len() - 1u64
+            buckets[last].push(move se)
+        }
+    }
+    let .Some(expr) = svc_fold_smart_group(modes[0u64], buckets[0u64].view_of()) else {
+        return .Err(svc_bad_args("smart album needs at least one rule"))
+    }
+    if expr.validate() is .Err(e) { return .Err(svc_err_cat(e)) }
+    .Ok(move expr)
+}
+
+@inline(never)
+priv fn svc_push_ui_smart_rules(mut out: std.bytes.Bytes, expr: SmartExpr) {
+    if expr.nodes.is_empty() || expr.root.to_u64() >= expr.nodes.len() { return }
+    let top_match: u8 = 0u8
+    let stack: Vec<(u32, u8)> = []
+    match expr.nodes[expr.root.to_u64()] {
+        .And { children } => {
+            top_match = 0u8
+            let k = children.len()
+            while k > 0u64 { k -= 1u64; stack.push((children[k], 0u8)) }
+        },
+        .Or { children } => {
+            top_match = 1u8
+            let k = children.len()
+            while k > 0u64 { k -= 1u64; stack.push((children[k], 0u8)) }
+        },
+        .Not { child } => {
+            top_match = 2u8
+            if child.to_u64() < expr.nodes.len() {
+                match expr.nodes[child.to_u64()] {
+                    .Or { children } => {
+                        let k = children.len()
+                        while k > 0u64 { k -= 1u64; stack.push((children[k], 0u8)) }
+                    },
+                    _ => stack.push((child, 0u8)),
+                }
+            }
+        },
+        .Rule(_) => stack.push((expr.root, 0u8)),
+    }
+    out.push_str(",\"ui_match\":"); out.push_u64(top_match.to_u64())
+    out.push_str(",\"ui_rules\":[")
+    let n: u64 = 0u64
+    while !stack.is_empty() && n < MAX_SMART_NODES.to_u64() {
+        let .Ok((nid, depth)) = (try stack.pop()) else { break }
+        if nid.to_u64() >= expr.nodes.len() { continue }
+        let nd = if depth < 8u8 { depth + 1u8 } else { 8u8 }
+        match expr.nodes[nid.to_u64()] {
+            .And { children } => {
+                if n > 0u64 { out.push_byte(',') }
+                n += 1u64
+                out.push_str("{\"depth\":"); out.push_u64(depth.to_u64())
+                out.push_str(",\"is_group\":true,\"match_mode\":0,\"field\":0,\"op\":0,\"value\":\"\"}")
+                let k = children.len()
+                while k > 0u64 { k -= 1u64; stack.push((children[k], nd)) }
+            },
+            .Or { children } => {
+                if n > 0u64 { out.push_byte(',') }
+                n += 1u64
+                out.push_str("{\"depth\":"); out.push_u64(depth.to_u64())
+                out.push_str(",\"is_group\":true,\"match_mode\":1,\"field\":0,\"op\":0,\"value\":\"\"}")
+                let k = children.len()
+                while k > 0u64 { k -= 1u64; stack.push((children[k], nd)) }
+            },
+            .Not { child } => {
+                if n > 0u64 { out.push_byte(',') }
+                n += 1u64
+                out.push_str("{\"depth\":"); out.push_u64(depth.to_u64())
+                out.push_str(",\"is_group\":true,\"match_mode\":2,\"field\":0,\"op\":0,\"value\":\"\"}")
+                if child.to_u64() < expr.nodes.len() {
+                    match expr.nodes[child.to_u64()] {
+                        .Or { children } => {
+                            let k = children.len()
+                            while k > 0u64 { k -= 1u64; stack.push((children[k], nd)) }
+                        },
+                        _ => stack.push((child, nd)),
+                    }
+                }
+            },
+            .Rule(rl) => {
+                if n > 0u64 { out.push_byte(',') }
+                n += 1u64
+                let uv = if rl.field is .FileFormat {
+                    match std.text.ascii_lower_str(rl.val.trim()) {
+                        "raw" => "RAW", "dng" => "DNG", "jpeg" | "jpg" => "JPEG",
+                        "png" => "PNG", "tiff" | "tif" => "TIFF", "webp" => "WEBP",
+                        "avif" => "AVIF", "heif" | "heic" => "HEIF", "psd" => "PSD",
+                        _ => rl.val.clone(),
+                    }
+                } else if is_bool_field(rl.field) {
+                    if rl.val == "1" || std.text.eq_ignore_ascii_case(rl.val, "true") { "1" } else { "0" }
+                } else {
+                    rl.val.clone()
+                }
+                out.push_str("{\"depth\":"); out.push_u64(depth.to_u64())
+                out.push_str(",\"is_group\":false,\"match_mode\":0,\"field\":"); out.push_u64(svc_smart_field_ord(rl.field).to_u64())
+                out.push_str(",\"op\":"); out.push_u64(svc_smart_op_ord(rl.op).to_u64())
+                out.push_str(",\"value\":"); doc.push_json_str(mut out, uv)
+                out.push_byte('}')
+            },
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn svc_parse_smart_rules(
+    mut c: Catalog,
+    r: std.json.DocNode,
+    red: RedactionPolicy,
+) -> Result<SmartExpr, ServiceError> needs { std.sys.Fs } {
+    if r.get("expr") is .Some(ev) && !ev.is_null() {
+        let raw = if ev.as_str() is .Some(s) { s.clone() } else { ev.encode() }
+        let expr = match decode_smart_json(raw) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        for i in 0u64..expr.nodes.len() {
+            if expr.nodes[i] is .Rule(rl) {
+                if rl.field is .HasGps && !red.allow_gps {
+                    return .Err(svc_forbidden("smart album rule on has_gps requires allow_gps"))
+                }
+                if rl.field is .FolderPrefix && !red.allow_paths {
+                    return .Err(svc_forbidden("smart album rule on folder_prefix requires allow_paths"))
+                }
+            }
+        }
+        return .Ok(move expr)
+    }
+    if r.get("ui_rules") is .Some(uv) && uv.is_array() {
+        let mm = (svc_j_u32(r, "match_mode") ?? 0u32).to_u8()
+        return svc_parse_ui_smart_rules(uv, mm, red)
+    }
+    let match_all = svc_j_bool(r, "match_all") ?? true
+    let .Some(rv) = r.get("rules") else { return .Err(svc_bad_args("smart_album requires 'rules' or 'expr'")) }
+    if !rv.is_array() || rv.len() == 0u64 || rv.len() > MAX_SMART_NODES.to_u64() {
+        return .Err(svc_bad_args("'rules' must be a non-empty array of at most ${MAX_SMART_NODES} rules"))
+    }
+    let parts: Vec<SmartExpr> = []
+    for i in 0u64..rv.len() {
+        let .Some(el) = rv.at(i) else { continue }
+        if !el.is_object() { return .Err(svc_bad_args("rules[${i}] must be an object")) }
+        let fraw = std.text.ascii_lower_str((svc_j_str(el, "field") ?? "").trim())
+        let oraw = std.text.ascii_lower_str((svc_j_str(el, "op") ?? "").trim())
+        if fraw.is_empty() || oraw.is_empty() {
+            return .Err(svc_bad_args("rules[${i}] requires 'field' and 'op'"))
+        }
+        if !red.allow_gps && svc_is_gps_field(fraw) {
+            return .Err(svc_forbidden("smart album rule on '${fraw}' requires allow_gps"))
+        }
+        if !red.allow_serial && svc_is_serial_field(fraw) {
+            return .Err(svc_forbidden("smart album rule on '${fraw}' requires allow_serial"))
+        }
+        if !red.allow_paths && svc_is_path_field(fraw) {
+            return .Err(svc_forbidden("smart album rule on '${fraw}' requires allow_paths"))
+        }
+        if oraw == "ends_with" {
+            return .Err(svc_unsupported("smart album operator 'ends_with' is not supported"))
+        }
+        let val_node = el.get("value")
+        let negate = false
+        let op: SmartOp = match oraw {
+            "eq" | "==" | "=" | "is_true" | "is_false" => .Eq,
+            "neq" | "ne" | "!=" => .Ne,
+            "gt" | ">" => .Gt,
+            "gte" | "ge" | ">=" => .Ge,
+            "lt" | "<" => .Lt,
+            "lte" | "le" | "<=" => .Le,
+            "contains" => .Contains,
+            "not_contains" => { negate = true; .Contains },
+            "starts_with" => .StartsWith,
+            "in" => .In,
+            "between" => .Between,
+            "is_empty" | "is_null" => .IsNull,
+            "not_empty" | "is_not_null" => .IsNotNull,
+            "match" => .Match,
+            _ => return .Err(svc_bad_args("invalid smart album operator '${oraw}'")),
+        }
+
+        // Friendly field aliases (including name -> ID lookup for keyword/camera/lens).
+        let override_val: Option<str> = .None
+        let override_list: Option<Vec<str>> = .None
+        let field: SmartField = if fraw == "keyword" || fraw == "keywords" {
+            let s = match val_node { .Some(vn) => svc_json_scalar_str(vn), .None => "" }
+            if meta.parse_i64_strict(s.trim()) is .Some(kid) {
+                override_val = .Some("${kid}")
+            } else {
+                let kid = svc_ensure_keyword(mut c, s, .None, KeywordOptions {}, false)? ?? -1i64
+                override_val = .Some("${kid}")
+            }
+            if op is .Contains { op = .Eq }
+            .KeywordId
+        } else if fraw == "camera" {
+            let s = std.text.ascii_lower_str(match val_node { .Some(vn) => svc_json_scalar_str(vn), .None => "" }.trim())
+            let cams = match c.list_cameras() { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+            let hits: Vec<str> = []
+            for ci in 0u64..cams.len() {
+                let full = std.text.ascii_lower_str("${cams[ci].make} ${cams[ci].model}".trim())
+                let mdl = std.text.ascii_lower_str(cams[ci].model)
+                let ok = if op is .Contains { full.contains(s) } else { full == s || mdl == s }
+                if ok { hits.push("${cams[ci].id}") }
+            }
+            if hits.is_empty() { hits.push("-1") }
+            if op is .Ne { negate = !negate }
+            op = .In
+            override_list = .Some(move hits)
+            .CameraId
+        } else if fraw == "lens" {
+            let s = std.text.ascii_lower_str(match val_node { .Some(vn) => svc_json_scalar_str(vn), .None => "" }.trim())
+            let lenses = match c.list_lenses() { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+            let hits: Vec<str> = []
+            for li in 0u64..lenses.len() {
+                let ln = std.text.ascii_lower_str(lenses[li].name)
+                let ok = if op is .Contains { ln.contains(s) } else { ln == s }
+                if ok { hits.push("${lenses[li].id}") }
+            }
+            if hits.is_empty() { hits.push("-1") }
+            if op is .Ne { negate = !negate }
+            op = .In
+            override_list = .Some(move hits)
+            .LensId
+        } else {
+            let mapped: Option<SmartField> = match fraw {
+                "label" => .Some(SmartField.ColorLabel),
+                "name" => .Some(SmartField.Filename),
+                "missing" => .Some(SmartField.Offline),
+                "edited" => .Some(SmartField.HasEdits),
+                "cropped" => .Some(SmartField.HasCrop),
+                "raw" | "raw_only" => .Some(SmartField.IsRaw),
+                "edit_copy" => .Some(SmartField.IsEditCopy),
+                "has_offline_preview" | "offline_preview" => .Some(SmartField.HasProxy),
+                "ext" => .Some(SmartField.FileFormat),
+                "capture_time" | "date" => .Some(SmartField.CaptureMs),
+                "import_time" => .Some(SmartField.ImportMs),
+                "edit_time" => .Some(SmartField.UpdatedMs),
+                "album" => .Some(SmartField.AlbumId),
+                "folder" => .Some(SmartField.FolderId),
+                "title" | "caption" | "q" => .Some(SmartField.Text),
+                _ => SmartField.parse_tag(fraw),
+            }
+            let .Some(sf) = mapped else {
+                return .Err(svc_bad_args("unsupported smart album field '${fraw}'"))
+            }
+            sf
+        }
+
+        if field is .Text && (op is .Contains | .Eq) { op = .Match }
+
+        let rule = SmartRule { field, op }
+        if oraw == "is_true" {
+            rule.val = "true"
+        } else if oraw == "is_false" {
+            rule.val = "false"
+        } else if override_list is .Some(ol) {
+            rule.list = ol
+        } else if override_val is .Some(ov) {
+            rule.val = ov
+        } else if op is .Between {
+            let .Some(vn) = val_node else { return .Err(svc_bad_args("between rule requires [lo, hi]")) }
+            if !vn.is_array() || vn.len() != 2u64 { return .Err(svc_bad_args("between rule requires [lo, hi]")) }
+            if vn.at(0u64) is .Some(a) { rule.val = svc_json_scalar_str(a) }
+            if vn.at(1u64) is .Some(b) { rule.val2 = svc_json_scalar_str(b) }
+        } else if op is .In {
+            let .Some(vn) = val_node else { return .Err(svc_bad_args("in rule requires an array")) }
+            if !vn.is_array() { return .Err(svc_bad_args("in rule requires an array")) }
+            for li in 0u64..vn.len() {
+                if vn.at(li) is .Some(x) { rule.list.push(svc_json_scalar_str(x)) }
+            }
+        } else if val_node is .Some(vn) && !vn.is_null() {
+            let raw_s = svc_json_scalar_str(vn)
+            if field is .FileFormat {
+                let ff = FileFormat.from_ext(raw_s)
+                rule.val = if !(ff is .Unknown) { ff.tag() } else { raw_s }
+            } else {
+                rule.val = raw_s
+            }
+        }
+
+        let se = SmartExpr.rule(move rule)
+        let final_se = if negate { SmartExpr.negate(se) } else { se }
+        parts.push(move final_se)
+    }
+    let expr = if parts.len() == 1u64 {
+        parts[0u64].clone()
+    } else if match_all {
+        SmartExpr.and_all(parts.view_of())
+    } else {
+        SmartExpr.or_any(parts.view_of())
+    }
+    if expr.validate() is .Err(e) { return .Err(svc_err_cat(e)) }
+    .Ok(move expr)
+}
+
+// ---------------------------------------------------------------------------
+// Scoped query + extended facet builder
+// ---------------------------------------------------------------------------
+
+priv struct SvcQueryResult {
+    page_ids: Vec<i64> = []
+    all_matched_ids: Vec<i64> = []
+    total: u64 = 0u64
+    offset: u64 = 0u64
+    facets: FacetCounts = FacetCounts {}
+    has_facets: bool = false
+}
+
+priv fn svc_parse_date_bound(raw: str, is_end: bool) -> Result<i64, ServiceError> {
+    let t = raw.trim()
+    if meta.parse_i64_strict(t) is .Some(ms) { return .Ok(ms) }
+    if t.len() == 10u64 {
+        let full = if is_end { "${t}T23:59:59.999Z" } else { "${t}T00:00:00Z" }
+        if parse_iso8601_ms(full) is .Some(p) { return .Ok(p.0) }
+    }
+    if parse_iso8601_ms(t) is .Some(p) { return .Ok(p.0) }
+    .Err(svc_bad_args("invalid date '${raw}' (expected ISO-8601 or epoch ms)"))
+}
+
+priv fn svc_match_camera_ids(mut c: Catalog, names: [str]) -> Result<Set<u32>, ServiceError>
+    needs { std.sys.Fs }
+{
+    let out: Set<u32> = Set.new()
+    let cams = match c.list_cameras() { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    for ni in 0u64..names.len() {
+        let want = std.text.ascii_lower_str(names[ni].trim())
+        if want.is_empty() { continue }
+        for ci in 0u64..cams.len() {
+            let full = std.text.ascii_lower_str("${cams[ci].make} ${cams[ci].model}".trim())
+            let mdl = std.text.ascii_lower_str(cams[ci].model)
+            let mk = std.text.ascii_lower_str(cams[ci].make)
+            if full == want || mdl == want || mk == want || "${cams[ci].id}" == want {
+                let _ = out.insert(clamp_u32_from_i64(cams[ci].id))
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn svc_match_lens_ids(mut c: Catalog, names: [str]) -> Result<Set<u32>, ServiceError>
+    needs { std.sys.Fs }
+{
+    let out: Set<u32> = Set.new()
+    let lenses = match c.list_lenses() { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    for ni in 0u64..names.len() {
+        let want = std.text.ascii_lower_str(names[ni].trim())
+        if want.is_empty() { continue }
+        for li in 0u64..lenses.len() {
+            let ln = std.text.ascii_lower_str(lenses[li].name)
+            if ln == want || "${lenses[li].id}" == want {
+                let _ = out.insert(clamp_u32_from_i64(lenses[li].id))
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Runs a scoped `HotIndex` + FTS5 + `SmartExpr` query supporting every
+/// `catalog.query` and `catalog.ui.window` / `catalog.ui.facets` filter.
+@inline(never)
+priv fn svc_run_scoped_query(
+    mut c: Catalog,
+    r: std.json.DocNode,
+    sc: ServiceScope,
+    allowed: Option<Set<i64>>,
+    default_limit: u32,
+    max_limit: u32,
+    want_facets: bool,
+    want_all_matched: bool,
+) -> Result<SvcQueryResult, ServiceError> needs { std.sys.Fs } {
+    let sort_raw = std.text.ascii_lower_str((svc_j_str(r, "sort") ?? "capture_time").trim())
+    let order_raw = std.text.ascii_lower_str((svc_j_str(r, "order") ?? "desc").trim())
+    if order_raw != "asc" && order_raw != "desc" {
+        return .Err(svc_bad_args("invalid 'order': '${order_raw}' (expected asc or desc)"))
+    }
+    let desc = order_raw == "desc"
+    let sort_file_size = sort_raw == "file_size"
+    let sort_custom = sort_raw == "custom"
+    let sort_field: SortField = match sort_raw {
+        "capture_time" | "capture" | "captured" => .CaptureTime,
+        "import_time" | "import" | "imported" => .ImportTime,
+        "name" | "filename" => .Filename,
+        "rating" => .Rating,
+        "flag" => .Flag,
+        "label" | "color" => .ColorLabel,
+        "edit_time" | "edited" | "updated" => .UpdatedTime,
+        "file_size" | "custom" => .PhotoId,
+        _ => return .Err(svc_bad_args("invalid 'sort': '${sort_raw}'")),
+    }
+
+    let offset = svc_j_u64(r, "offset") ?? 0u64
+    if svc_j_str(r, "cursor") is .Some(cur) && !cur.trim().is_empty() {
+        let ct = cur.trim()
+        let num_s = if ct.starts_with("off:") { ct[4u64..ct.len()].clone() } else { ct.clone() }
+        if meta.parse_i64_strict(num_s) is .Some(cv) && cv >= 0i64 {
+            offset = cv.to_u64()
+        } else {
+            return .Err(svc_bad_args("invalid 'cursor'"))
+        }
+    }
+    let raw_lim = svc_j_u32(r, "limit") ?? default_limit
+    let limit = if raw_lim == 0u32 { 1u32 } else if raw_lim > max_limit { max_limit } else { raw_lim }
+
+    let aid_opt = svc_j_pos_i64(r, "album_id")?
+    let fid_opt = svc_j_pos_i64(r, "folder_id")?
+    let source = std.text.ascii_lower_str((svc_j_str(r, "source") ?? "all").trim())
+
+    let f = HotFilter {
+        min_rating: 0u8,
+        max_rating: 5u8,
+        flag_mask: 0x7u8,
+        color_mask: 0x7Fu8,
+        format_mask: 0x03FFu16,
+        collapse_stacks: svc_j_bool(r, "collapse_stacks") ?? false,
+        sort_keys: [SortKey { field: sort_field, desc }],
+        offset: if offset > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { offset.to_u32() },
+        limit,
+        want_facets,
+        want_gear_facets: want_facets,
+        allow_gps: sc.redact.allow_gps,
+    }
+
+    let want_last_import = false
+    let want_dups = false
+    match source {
+        "" | "all" | "folder" | "album" | "smart_album" | "recent" => {},
+        "last_import" => want_last_import = true,
+        "offline_preview" => f.has_proxy = .Some(true),
+        "duplicates" => want_dups = true,
+        "missing" => f.offline = .Some(true),
+        "rejected" => f.flag_mask = (1u32 << ReviewFlag.Reject.to_code()).to_u8(),
+        "quick" => {
+            if aid_opt is .None {
+                let qa = match c.get_album_by_role(.Quick) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(svc_err_cat(e)),
+                }
+                match qa {
+                    .Some(a) => aid_opt = .Some(a.id),
+                    .None => return .Ok(SvcQueryResult { offset, has_facets: want_facets }),
+                }
+            }
+        },
+        _ => return .Err(svc_bad_args("invalid 'source': '${source}'")),
+    }
+    let respect_stack_collapse = svc_j_bool(r, "respect_stack_collapse") ?? false
+    let explicit_id_toks: Vec<str> = []
+    let has_explicit_ids = false
+    if r.get("item_ids") is .Some(iv) && iv.is_array() {
+        has_explicit_ids = true
+        explicit_id_toks = svc_j_item_tokens(r, "item_ids")?
+    }
+
+    let kw_names: Vec<str> = []
+    let cam_names: Vec<str> = []
+    let lens_names: Vec<str> = []
+    let iso_set: Set<u32> = Set.new()
+    let has_iso_set = false
+    let date_set: Set<str> = Set.new()
+    let has_date_set = false
+    let ext_filter = ""
+    let custom_label_filter = ""
+    let stack_only: Option<bool> = .None
+    let text_q = svc_j_str(r, "text") ?? ""
+    let include_subfolders = svc_j_bool(r, "include_subfolders") ?? true
+    let smart_expr: Option<SmartExpr> = .None
+
+    if r.get("filter") is .Some(fv) && !fv.is_null() {
+        if !fv.is_object() { return .Err(svc_bad_args("'filter' must be an object")) }
+        if svc_j_u32(fv, "rating_gte") is .Some(v) {
+            if v > 5u32 { return .Err(svc_bad_args("filter.rating_gte must be 0..5")) }
+            f.min_rating = v.to_u8()
+        }
+        if svc_j_u32(fv, "rating_lte") is .Some(v) {
+            if v > 5u32 { return .Err(svc_bad_args("filter.rating_lte must be 0..5")) }
+            f.max_rating = v.to_u8()
+        }
+        if svc_j_u32(fv, "rating_eq") is .Some(v) {
+            if v > 5u32 { return .Err(svc_bad_args("filter.rating_eq must be 0..5")) }
+            f.min_rating = v.to_u8()
+            f.max_rating = v.to_u8()
+        }
+        if svc_j_u32(fv, "min_rating") is .Some(mr) && mr > 0u32 {
+            let rv = std.num.min(mr, 5u32).to_u8()
+            match svc_j_u32(fv, "rating_op") ?? 0u32 {
+                1u32 => f.max_rating = rv,
+                2u32 => { f.min_rating = rv; f.max_rating = rv },
+                _ => f.min_rating = rv,
+            }
+        }
+        if svc_j_u32(fv, "bool_mask") is .Some(bm) && bm != 0u32 {
+            if (bm & 1u32) != 0u32 { f.has_edits = .Some(true) }
+            if (bm & 2u32) != 0u32 { f.has_masks = .Some(true) }
+            if (bm & 4u32) != 0u32 { f.has_crop = .Some(true) }
+            if (bm & 8u32) != 0u32 { f.offline = .Some(true) }
+            if (bm & 16u32) != 0u32 {
+                if !sc.redact.allow_gps { return .Err(svc_forbidden("filtering by has_gps requires allow_gps")) }
+                f.has_gps = .Some(true)
+            }
+            if (bm & 32u32) != 0u32 { f.is_raw = .Some(true) }
+            if (bm & 64u32) != 0u32 { stack_only = .Some(true) }
+        }
+        if fv.get("item_ids") is .Some(fiv) && fiv.is_array() {
+            has_explicit_ids = true
+            explicit_id_toks = svc_j_item_tokens(fv, "item_ids")?
+        }
+        if svc_j_str(fv, "flag") is .Some(fl) && !fl.trim().is_empty() {
+            let .Some(rf) = ReviewFlag.parse_tag(fl) else {
+                return .Err(svc_bad_args("invalid filter.flag '${fl}'"))
+            }
+            f.flag_mask = f.flag_mask & (1u32 << rf.to_code()).to_u8()
+        }
+        // UI flag_mask bits (from LibraryFilter): 0=keep, 1=unflagged, 2=reject (0 = any).
+        if svc_j_u32(fv, "flag_mask") is .Some(fm) && fm != 0u32 {
+            let hm: u8 = 0u8
+            if (fm & 1u32) != 0u32 { hm = hm | (1u32 << ReviewFlag.Keep.to_code()).to_u8() }
+            if (fm & 2u32) != 0u32 { hm = hm | (1u32 << ReviewFlag.Unflagged.to_code()).to_u8() }
+            if (fm & 4u32) != 0u32 { hm = hm | (1u32 << ReviewFlag.Reject.to_code()).to_u8() }
+            f.flag_mask = f.flag_mask & hm
+        }
+        if svc_j_str(fv, "label") is .Some(lb) && !lb.trim().is_empty() {
+            let (cl, ct) = ColorLabel.parse_text(lb)
+            f.color_mask = (1u32 << cl.to_u32()).to_u8()
+            if cl is .Custom { custom_label_filter = std.text.ascii_lower_str(ct) }
+        }
+        if svc_j_u32(fv, "label_mask") is .Some(lm) && lm != 0u32 {
+            f.color_mask = f.color_mask & (lm & 0x7Fu32).to_u8()
+        }
+        kw_names = svc_j_str_list(fv, "keywords", SVC_MAX_ITEMS)?
+        if svc_j_str(fv, "camera") is .Some(cm) && !cm.trim().is_empty() { cam_names.push(cm) }
+        let cams_arr = svc_j_str_list(fv, "cameras", 256u64)?
+        for i in 0u64..cams_arr.len() { cam_names.push(cams_arr[i].clone()) }
+        if svc_j_str(fv, "lens") is .Some(ln) && !ln.trim().is_empty() { lens_names.push(ln) }
+        let lens_arr = svc_j_str_list(fv, "lenses", 256u64)?
+        for i in 0u64..lens_arr.len() { lens_names.push(lens_arr[i].clone()) }
+        let isos_arr = svc_j_str_list(fv, "isos", 256u64)?
+        if !isos_arr.is_empty() {
+            has_iso_set = true
+            for i in 0u64..isos_arr.len() {
+                if meta.parse_i64_strict(isos_arr[i].trim()) is .Some(iv) && iv > 0i64 {
+                    let _ = iso_set.insert(clamp_u32_from_i64(iv))
+                }
+            }
+        }
+        let dates_arr = svc_j_str_list(fv, "dates", 256u64)?
+        if !dates_arr.is_empty() {
+            has_date_set = true
+            for i in 0u64..dates_arr.len() {
+                let _ = date_set.insert(dates_arr[i].trim().clone())
+            }
+        }
+        let fmts_arr = svc_j_str_list(fv, "formats", 32u64)?
+        if !fmts_arr.is_empty() {
+            let mm: u16 = 0u16
+            for i in 0u64..fmts_arr.len() {
+                let ff = FileFormat.from_tag(fmts_arr[i])
+                let ff2 = if ff is .Unknown { FileFormat.from_ext(fmts_arr[i]) } else { ff }
+                mm = mm | (1u32 << ff2.to_u32()).to_u16()
+            }
+            f.format_mask = f.format_mask & mm
+        }
+        if svc_j_str(fv, "ext") is .Some(ex) && !ex.trim().is_empty() {
+            let et = std.text.ascii_lower_str(ex.trim())
+            ext_filter = if et.starts_with(".") { et[1u64..et.len()].clone() } else { et }
+        }
+        if fv.get("iso_range") is .Some(ir) && !ir.is_null() {
+            if !ir.is_array() || ir.len() != 2u64 { return .Err(svc_bad_args("filter.iso_range must be [min, max]")) }
+            let lo = match ir.at(0u64) { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let hi = match ir.at(1u64) { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            if lo > hi { return .Err(svc_bad_args("filter.iso_range[0] must be <= [1]")) }
+            f.iso_min = .Some(if lo > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { lo.to_u32() })
+            f.iso_max = .Some(if hi > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { hi.to_u32() })
+        }
+        if fv.get("date_range") is .Some(dr) && !dr.is_null() {
+            let ds = svc_j_str_list(fv, "date_range", 2u64)?
+            if ds.len() != 2u64 { return .Err(svc_bad_args("filter.date_range must be [start, end]")) }
+            f.capture_min_ms = .Some(svc_parse_date_bound(ds[0u64], false)?)
+            f.capture_max_ms = .Some(svc_parse_date_bound(ds[1u64], true)?)
+        }
+        if aid_opt is .None { aid_opt = svc_j_pos_i64(fv, "album_id")? }
+        if fid_opt is .None { fid_opt = svc_j_pos_i64(fv, "folder_id")? }
+        if svc_j_bool(fv, "include_subfolders") is .Some(b) { include_subfolders = b }
+        if svc_j_bool(fv, "missing") is .Some(b) { f.offline = .Some(b) }
+        if svc_j_bool(fv, "has_edits") is .Some(b) { f.has_edits = .Some(b) }
+        if svc_j_bool(fv, "has_masks") is .Some(b) { f.has_masks = .Some(b) }
+        if svc_j_bool(fv, "has_crop") is .Some(b) { f.has_crop = .Some(b) }
+        if svc_j_bool(fv, "has_proxy") is .Some(b) { f.has_proxy = .Some(b) }
+        if svc_j_bool(fv, "raw_only") is .Some(b) { f.is_raw = .Some(b) }
+        if svc_j_bool(fv, "is_raw") is .Some(b) { f.is_raw = .Some(b) }
+        if svc_j_bool(fv, "is_edit_copy") is .Some(b) { f.is_edit_copy = .Some(b) }
+        if svc_j_bool(fv, "has_gps") is .Some(b) {
+            if !sc.redact.allow_gps {
+                return .Err(svc_forbidden("filtering by has_gps requires allow_gps"))
+            }
+            f.has_gps = .Some(b)
+        }
+        stack_only = svc_j_bool(fv, "stack_only")
+        if svc_j_str(fv, "preset_id") is .Some(pt) && !pt.trim().is_empty() {
+            if meta.parse_i64_strict(pt.trim()) is .Some(pid) && pid > 0i64 {
+                f.preset_id = .Some(clamp_u32_from_i64(pid))
+            } else {
+                let (_, pid_opt, _) = svc_resolve_preset_delta(mut c, pt)?
+                match pid_opt {
+                    .Some(pid) => f.preset_id = .Some(clamp_u32_from_i64(pid)),
+                    .None => return .Ok(SvcQueryResult { offset, has_facets: want_facets }),
+                }
+            }
+        }
+        if svc_j_str(fv, "text") is .Some(tq) && !tq.trim().is_empty() { text_q = tq }
+        if svc_j_str(fv, "query") is .Some(tq) && !tq.trim().is_empty() && text_q.is_empty() { text_q = tq }
+        if fv.get("smart") is .Some(sv) && !sv.is_null() {
+            let raw = if sv.as_str() is .Some(s) { s.clone() } else { sv.encode() }
+            match decode_smart_json(raw) {
+                .Ok(se) => {
+                    svc_check_smart_expr_redaction(se, sc.redact)?
+                    smart_expr = .Some(se)
+                },
+                .Err(e) => return .Err(svc_err_cat(e)),
+            }
+        }
+    }
+
+    if aid_opt is .Some(aid) { sc.require_album(aid)? }
+    if fid_opt is .Some(fid) {
+        svc_require_folder(mut c, sc, fid)?
+        if include_subfolders {
+            let fl_opt = match c.get_folder(fid) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+            let .Some(fl) = fl_opt else { return .Ok(SvcQueryResult { offset, has_facets: want_facets }) }
+            f.folder_prefix = fl.path_key
+        } else {
+            f.folder_id = .Some(clamp_u32_from_i64(fid))
+        }
+    }
+
+    // Build combined include_mask (scope ∩ album ∩ keywords ∩ text ∩ extra filters).
+    let has_inc = false
+    let inc = SlotMask {}
+    if allowed is .Some(aset) {
+        inc = svc_scope_slot_mask(c, aset)
+        has_inc = true
+    }
+
+    if aid_opt is .Some(aid) {
+        let alb_opt = match c.get_album(aid) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+        let .Some(alb) = alb_opt else { return .Ok(SvcQueryResult { offset, has_facets: want_facets }) }
+        if alb.kind is .Smart {
+            let ro = match c.get_smart_album_rule(aid) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+            let .Some(pair) = ro else { return .Ok(SvcQueryResult { offset, has_facets: want_facets }) }
+            smart_expr = match smart_expr {
+                .Some(ex) => .Some(SmartExpr.and_all([pair.0, ex])),
+                .None => .Some(pair.0),
+            }
+        } else {
+            let ids = match c.list_album_photo_ids(aid) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+            let am = c.hot.mask_from_photo_ids(ids.view_of())
+            if has_inc { inc.intersect_with(am) } else { inc = move am; has_inc = true }
+        }
+    }
+
+    for i in 0u64..kw_names.len() {
+        let .Some(kid) = svc_ensure_keyword(mut c, kw_names[i], .None, KeywordOptions {}, false)? else {
+            return .Ok(SvcQueryResult { offset, has_facets: want_facets })
+        }
+        let ids = match c.list_keyword_photo_ids(kid, true) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+        let km = c.hot.mask_from_photo_ids(ids.view_of())
+        if has_inc { inc.intersect_with(km) } else { inc = move km; has_inc = true }
+    }
+
+    if !text_q.trim().is_empty() {
+        let ids = match fts_search(mut c.db, text_q, FtsOptions {
+            field: .All,
+            allow_location: sc.redact.allow_gps,
+            prefix_last: true,
+            max_results: MAX_FTS_RESULTS,
+        }) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        let tm = c.hot.mask_from_photo_ids(ids.view_of())
+        if has_inc { inc.intersect_with(tm) } else { inc = move tm; has_inc = true }
+    }
+
+    if !ext_filter.is_empty() {
+        let ep: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ext_filter)]
+        let rs = match db_query_params(mut c.db, "SELECT p.id FROM photos p JOIN files f ON f.id = p.file_id WHERE lower(f.ext) = ?", ep.view_of(), "filter ext") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        let ids: Vec<i64> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() { ids.push(cell_i64(rs, i, 0u64, 0i64)) }
+        let em = c.hot.mask_from_photo_ids(ids.view_of())
+        if has_inc { inc.intersect_with(em) } else { inc = move em; has_inc = true }
+    }
+
+    if !custom_label_filter.is_empty() {
+        let lp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(custom_label_filter)]
+        let rs = match db_query_params(mut c.db, "SELECT id FROM photos WHERE color_label = 6 AND lower(color_label_text) = ?", lp.view_of(), "filter custom label") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        let ids: Vec<i64> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() { ids.push(cell_i64(rs, i, 0u64, 0i64)) }
+        let lm = c.hot.mask_from_photo_ids(ids.view_of())
+        if has_inc { inc.intersect_with(lm) } else { inc = move lm; has_inc = true }
+    }
+
+    if want_dups && !has_explicit_ids {
+        return .Ok(SvcQueryResult { offset, has_facets: want_facets })
+    }
+    if has_explicit_ids {
+        if explicit_id_toks.is_empty() {
+            return .Ok(SvcQueryResult { offset, has_facets: want_facets })
+        }
+        let (eids, _) = svc_resolve_photo_ids(mut c, explicit_id_toks.view_of(), allowed, false)?
+        let em = c.hot.mask_from_photo_ids(eids.view_of())
+        if has_inc { inc.intersect_with(em) } else { inc = move em; has_inc = true }
+    }
+    let last_imp_ms: i64 = -1i64
+    if want_last_import {
+        for sl in 0u64..c.hot.len() {
+            let pid = c.hot.photo_id_at(sl)
+            if !svc_photo_in_scope(allowed, pid) { continue }
+            if c.hot.get(pid) is .Some(he) && he.import_ms > last_imp_ms {
+                last_imp_ms = he.import_ms
+            }
+        }
+        if last_imp_ms < 0i64 {
+            return .Ok(SvcQueryResult { offset, has_facets: want_facets })
+        }
+    }
+    let collapsed_stacks: Set<u32> = Set.new()
+    if respect_stack_collapse {
+        if db_query(mut c.db, "SELECT id FROM stacks WHERE collapsed = 1", "collapsed stacks") is .Ok(srs) {
+            for si in 0u64..srs.len() {
+                let sid = cell_i64(srs, si, 0u64, 0i64)
+                if sid > 0i64 { let _ = collapsed_stacks.insert(clamp_u32_from_i64(sid)) }
+            }
+        }
+    }
+    let has_collapsed = !collapsed_stacks.is_empty()
+
+    let need_slot_scan = !cam_names.is_empty() || !lens_names.is_empty()
+        || has_iso_set || has_date_set || (stack_only is .Some(_))
+        || want_last_import || has_collapsed
+    if need_slot_scan {
+        let cam_ids = if cam_names.is_empty() { Set.new() } else { svc_match_camera_ids(mut c, cam_names.view_of())? }
+        let lens_ids = if lens_names.is_empty() { Set.new() } else { svc_match_lens_ids(mut c, lens_names.view_of())? }
+        let sm = SlotMask.new(c.hot.len())
+        for sl in 0u64..c.hot.len() {
+            if has_inc && !inc.contains(sl) { continue }
+            let pid = c.hot.photo_id_at(sl)
+            let .Some(he) = c.hot.get(pid) else { continue }
+            if want_last_import && he.import_ms != last_imp_ms { continue }
+            if has_collapsed && he.stack_id != 0u32 && !he.stack_top && collapsed_stacks.contains(he.stack_id) { continue }
+            if !cam_names.is_empty() && !cam_ids.contains(he.camera_id) { continue }
+            if !lens_names.is_empty() && !lens_ids.contains(he.lens_id) { continue }
+            if has_iso_set && !iso_set.contains(he.iso) { continue }
+            if has_date_set {
+                let ym = svc_ms_to_year_month(he.capture_ms)
+                let ymd = svc_ms_to_ymd(he.capture_ms)
+                if !date_set.contains(ym) && !date_set.contains(ymd) { continue }
+            }
+            if stack_only is .Some(so) {
+                let in_st = he.stack_id != 0u32
+                if in_st != so { continue }
+            }
+            sm.set(sl)
+        }
+        inc = move sm
+        has_inc = true
+    }
+
+    if has_inc { f.include_mask = .Some(move inc) }
+
+    let compiled: Option<CompiledHotExpr> = match smart_expr {
+        .Some(se) => {
+            let ctx = match c.prepare_smart_ctx(se, sc.redact.allow_gps) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(svc_err_cat(e)),
+            }
+            match compile_smart_hot(se, c.hot, ctx) {
+                .Ok(cp) => .Some(cp),
+                .Err(e) => return .Err(svc_err_cat(e)),
+            }
+        },
+        .None => .None,
+    }
+
+    let need_all = sort_file_size || sort_custom || want_all_matched
+    if !need_all {
+        let pg = c.hot.query_with_smart(f, compiled)
+        return .Ok(SvcQueryResult {
+            page_ids: pg.photo_ids,
+            total: pg.total_count,
+            offset,
+            facets: pg.facets,
+            has_facets: want_facets,
+        })
+    }
+
+    // Collect all matched IDs in pages of MAX_QUERY_LIMIT (bounded) for custom/file_size sort or extended facets.
+    let all_ids: Vec<i64> = []
+    let facets = FacetCounts {}
+    let total: u64 = 0u64
+    let cur_off: u32 = 0u32
+    let first = true
+    loop {
+        let fp = f.clone()
+        fp.offset = cur_off
+        fp.limit = MAX_QUERY_LIMIT
+        fp.want_facets = first && want_facets
+        fp.want_gear_facets = first && want_facets
+        let pg = c.hot.query_with_smart(fp, compiled.clone())
+        if first {
+            total = pg.total_count
+            facets = pg.facets
+            first = false
+        }
+        if pg.photo_ids.is_empty() { break }
+        for i in 0u64..pg.photo_ids.len() { all_ids.push(pg.photo_ids[i]) }
+        if all_ids.len() >= total || all_ids.len() >= 200_000u64 { break }
+        cur_off += MAX_QUERY_LIMIT
+    }
+
+    if sort_file_size && all_ids.len() > 1u64 {
+        let sz_map: Map<i64, i64> = Map.new()
+        let rs = match db_query(mut c.db, "SELECT p.id, COALESCE(f.size_bytes, 0) FROM photos p JOIN files f ON f.id = p.file_id", "sort file_size") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        for i in 0u64..rs.len() {
+            sz_map.insert(cell_i64(rs, i, 0u64, 0i64), cell_i64(rs, i, 1u64, 0i64))
+        }
+        let pairs: Vec<(i64, i64)> = Vec.with_capacity(all_ids.len())
+        for i in 0u64..all_ids.len() {
+            let pid = all_ids[i]
+            pairs.push((sz_map.lookup(pid) ?? 0i64, pid))
+        }
+        svc_sort_i64_pairs(mut pairs, desc)
+        for i in 0u64..pairs.len() { all_ids[i] = pairs[i].1 }
+    } else if sort_custom && all_ids.len() > 1u64 {
+        let rank_map: Map<i64, i64> = Map.new()
+        if aid_opt is .Some(aid) {
+            let ap: Vec<bsqlite.OwnedVal> = [.Int(aid)]
+            let rs = match db_query_params(mut c.db, "SELECT photo_id FROM collection_photos WHERE collection_id = ? ORDER BY position ASC, photo_id ASC", ap.view_of(), "sort album custom") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(svc_err_cat(e)),
+            }
+            for i in 0u64..rs.len() { rank_map.insert(cell_i64(rs, i, 0u64, 0i64), i.to_i64()) }
+        } else {
+            let rs = match db_query(mut c.db, "SELECT id FROM photos ORDER BY sort_key ASC, id ASC", "sort custom") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(svc_err_cat(e)),
+            }
+            for i in 0u64..rs.len() { rank_map.insert(cell_i64(rs, i, 0u64, 0i64), i.to_i64()) }
+        }
+        let pairs: Vec<(i64, i64)> = Vec.with_capacity(all_ids.len())
+        for i in 0u64..all_ids.len() {
+            let pid = all_ids[i]
+            pairs.push((rank_map.lookup(pid) ?? std.i64.MAX, pid))
+        }
+        svc_sort_i64_pairs(mut pairs, desc)
+        for i in 0u64..pairs.len() { all_ids[i] = pairs[i].1 }
+    }
+
+    let page_ids: Vec<i64> = []
+    if offset < all_ids.len() {
+        let end = std.u64.saturating_add(offset, limit.to_u64())
+        let stop = if end < all_ids.len() { end } else { all_ids.len() }
+        for i in offset..stop { page_ids.push(all_ids[i]) }
+    }
+    .Ok(SvcQueryResult {
+        page_ids: move page_ids,
+        all_matched_ids: if want_all_matched { move all_ids } else { [] },
+        total,
+        offset,
+        facets: move facets,
+        has_facets: want_facets,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Image header dimension probe + streaming hash + metadata extraction
+// ---------------------------------------------------------------------------
+
+/// Lightweight header-only `(width, height)` probe for PNG, JPEG, GIF, BMP, and WebP.
+priv fn svc_probe_image_dims(b: [u8]) -> (u32, u32) {
+    let n = b.len()
+    // PNG: 89 50 4E 47 0D 0A 1A 0A ... IHDR w(BE u32) h(BE u32)
+    if n >= 24u64 && b[0u64] == 0x89u8 && b[1u64] == 0x50u8 && b[2u64] == 0x4Eu8 && b[3u64] == 0x47u8 {
+        let w = (b[16u64].to_u32() << 24u32) | (b[17u64].to_u32() << 16u32) | (b[18u64].to_u32() << 8u32) | b[19u64].to_u32()
+        let h = (b[20u64].to_u32() << 24u32) | (b[21u64].to_u32() << 16u32) | (b[22u64].to_u32() << 8u32) | b[23u64].to_u32()
+        return (w, h)
+    }
+    // GIF: GIF87a / GIF89a
+    if n >= 10u64 && b[0u64] == 'G' && b[1u64] == 'I' && b[2u64] == 'F' && b[3u64] == '8' {
+        let w = b[6u64].to_u32() | (b[7u64].to_u32() << 8u32)
+        let h = b[8u64].to_u32() | (b[9u64].to_u32() << 8u32)
+        return (w, h)
+    }
+    // BMP: BM ... DIB width(i32 LE @18) height(i32 LE @22)
+    if n >= 26u64 && b[0u64] == 'B' && b[1u64] == 'M' {
+        let w = std.bytes.load_u32_le(b, 18u64)
+        let hr = std.bytes.load_u32_le(b, 22u64).to_i32()
+        let h = if hr < 0i32 { (-hr).to_u32() } else { hr.to_u32() }
+        if w < 1_000_000u32 && h < 1_000_000u32 { return (w, h) }
+    }
+    // WebP: RIFF....WEBP VP8X / VP8  / VP8L
+    if n >= 30u64 && b[0u64] == 'R' && b[1u64] == 'I' && b[2u64] == 'F' && b[3u64] == 'F'
+        && b[8u64] == 'W' && b[9u64] == 'E' && b[10u64] == 'B' && b[11u64] == 'P' {
+        if b[12u64] == 'V' && b[13u64] == 'P' && b[14u64] == '8' && b[15u64] == 'X' {
+            let w = 1u32 + (b[24u64].to_u32() | (b[25u64].to_u32() << 8u32) | (b[26u64].to_u32() << 16u32))
+            let h = 1u32 + (b[27u64].to_u32() | (b[28u64].to_u32() << 8u32) | (b[29u64].to_u32() << 16u32))
+            return (w, h)
+        }
+        if b[12u64] == 'V' && b[13u64] == 'P' && b[14u64] == '8' && b[15u64] == ' ' && n >= 30u64 {
+            let w = (b[26u64].to_u32() | (b[27u64].to_u32() << 8u32)) & 0x3FFFu32
+            let h = (b[28u64].to_u32() | (b[29u64].to_u32() << 8u32)) & 0x3FFFu32
+            return (w, h)
+        }
+        if b[12u64] == 'V' && b[13u64] == 'P' && b[14u64] == '8' && b[15u64] == 'L' && n >= 25u64 {
+            let bits = std.bytes.load_u32_le(b, 21u64)
+            let w = (bits & 0x3FFFu32) + 1u32
+            let h = ((bits >> 14u32) & 0x3FFFu32) + 1u32
+            return (w, h)
+        }
+    }
+    // JPEG: scan SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15 markers.
+    if n >= 4u64 && b[0u64] == 0xFFu8 && b[1u64] == 0xD8u8 {
+        let i: u64 = 2u64
+        while i + 3u64 < n {
+            if b[i] != 0xFFu8 { i += 1u64; continue }
+            while i < n && b[i] == 0xFFu8 { i += 1u64 }
+            if i >= n { break }
+            let mk = b[i]
+            i += 1u64
+            if mk == 0xD9u8 || mk == 0xDAu8 { break }
+            if mk == 0x01u8 || (mk >= 0xD0u8 && mk <= 0xD8u8) { continue }
+            if i + 2u64 > n { break }
+            let seg_len = ((b[i].to_u64() << 8u64) | b[i + 1u64].to_u64())
+            if seg_len < 2u64 { break }
+            let is_sof = (mk >= 0xC0u8 && mk <= 0xC3u8) || (mk >= 0xC5u8 && mk <= 0xC7u8)
+                || (mk >= 0xC9u8 && mk <= 0xCBu8) || (mk >= 0xCDu8 && mk <= 0xCFu8)
+            if is_sof && i + 7u64 <= n {
+                let h = (b[i + 3u64].to_u32() << 8u32) | b[i + 4u64].to_u32()
+                let w = (b[i + 5u64].to_u32() << 8u32) | b[i + 6u64].to_u32()
+                return (w, h)
+            }
+            i += seg_len
+        }
+    }
+    (0u32, 0u32)
+}
+
+priv fn svc_rat_f64(num: u32, den: u32) -> Option<f64> {
+    if den == 0u32 { return .None }
+    let v = num.to_f64() / den.to_f64()
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn svc_srat_f64(num: i32, den: i32) -> Option<f64> {
+    if den == 0i32 { return .None }
+    let v = num.to_f64() / den.to_f64()
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv struct SvcReadDigest {
+    head: Vec<u8> = []
+    sha256: Vec<u8> = []
+    fast_hash: Vec<u8> = []
+    size_bytes: u64 = 0u64
+}
+
+/// Streams a source file through `CatalogHost.read_source` in 1 MiB chunks,
+/// returning its full SHA-256, `fast_hash`, total size, and up to
+/// `SVC_MAX_META_READ_BYTES` head bytes for container metadata parsing.
+@inline(never)
+priv fn svc_stream_source_digest(src: HostSourceRef, max_head: u64) -> Result<SvcReadDigest, CatError>
+    needs { CatalogHost }
+{
+    let h = std.crypto.Sha256.new()
+    let head = std.bytes.Bytes.new()
+    let first64 = std.bytes.Bytes.new()
+    let tail64: Vec<u8> = []
+    let off: u64 = 0u64
+    let cap_head = if max_head > SVC_MAX_META_READ_BYTES { SVC_MAX_META_READ_BYTES } else { max_head }
+    loop {
+        let chunk = CatalogHost.read_source(src.clone(), off, SVC_HASH_CHUNK_BYTES)?
+        if chunk.is_empty() { break }
+        let clen = chunk.len()
+        h.update(chunk.view_of())
+        if head.len() < cap_head {
+            let room = cap_head - head.len()
+            let take = if clen < room { clen } else { room }
+            head.push_bytes(chunk[0u64..take])
+        }
+        if first64.len() < 65_536u64 {
+            let room = 65_536u64 - first64.len()
+            let take = if clen < room { clen } else { room }
+            first64.push_bytes(chunk[0u64..take])
+        }
+        if clen >= 65_536u64 {
+            tail64 = copy_bytes(chunk[(clen - 65_536u64)..clen])
+        } else {
+            let keep = if tail64.len() + clen > 65_536u64 { 65_536u64 - clen } else { tail64.len() }
+            let start = tail64.len() - keep
+            let nt: Vec<u8> = Vec.with_capacity(keep + clen)
+            for i in start..tail64.len() { nt.push(tail64[i]) }
+            for i in 0u64..clen { nt.push(chunk[i]) }
+            tail64 = move nt
+        }
+        off += clen
+        if clen < SVC_HASH_CHUNK_BYTES { break }
+    }
+    let sha = h.finish()
+    let fh = std.crypto.Sha256.new()
+    fh.update(first64.view_of())
+    fh.update(tail64.view_of())
+    let sz_b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut sz_b, 0u64, off)
+    fh.update(sz_b[0u64..8u64])
+    let fd = fh.finish()
+    .Ok(SvcReadDigest {
+        head: std.bytes.Bytes.into_vec(move head),
+        sha256: copy_bytes(sha[0u64..32u64]),
+        fast_hash: copy_bytes(fd[0u64..32u64]),
+        size_bytes: off,
+    })
+}
+
+priv struct SvcExtractedMeta {
+    width: u32 = 0u32
+    height: u32 = 0u32
+    orientation: u8 = 1u8
+    capture_ms: i64 = 0i64
+    capture_tz_s: i32 = 0i32
+    camera_make: str = ""
+    camera_model: str = ""
+    lens_name: str = ""
+    iso: u32 = 0u32
+    rating: u8 = 0u8
+    flag: ReviewFlag = .Unflagged
+    color_label: ColorLabel = .None
+    color_label_text: str = ""
+    has_gps: bool = false
+    exif: Option<PhotoExif> = .None
+    iptc: Option<PhotoIptc> = .None
+    keywords: Vec<str> = []
+    embedded_thumb: Vec<u8> = []
+}
+
+@inline(never)
+priv fn svc_extract_meta(head: [u8], is_raw: bool, fallback_ms: i64) -> SvcExtractedMeta {
+    let out = SvcExtractedMeta { capture_ms: fallback_ms }
+    let (pw, ph) = svc_probe_image_dims(head)
+    out.width = pw
+    out.height = ph
+    let fmt_opt = meta.sniff_image_container(head)
+    let .Some(fmt) = fmt_opt else { return out }
+    let eff_fmt = if is_raw { meta.ImageContainer.Raw } else { fmt }
+    let .Ok(pm) = meta.read_container_meta(head, eff_fmt) else { return out }
+
+    let rm = pm.reconciled
+    if rm.orientation >= 1u16 && rm.orientation <= 8u16 {
+        out.orientation = rm.orientation.to_u8()
+    }
+    let dt_s = if !rm.date_time_original.is_empty() { rm.date_time_original } else { rm.date_created }
+    if !dt_s.is_empty() {
+        if parse_iso8601_ms(dt_s) is .Some(pair) {
+            out.capture_ms = pair.0
+            out.capture_tz_s = pair.1
+        }
+    }
+    if rm.has_rating {
+        if rm.rating < 0i8 {
+            out.flag = .Reject
+        } else {
+            out.rating = if rm.rating > 5i8 { 5u8 } else { rm.rating.to_u8() }
+        }
+    }
+    let sf = ReviewFlag.from_sidecar(rm.flag)
+    if !(sf is .Unflagged) { out.flag = sf }
+    if !rm.label.is_empty() {
+        let (cl, ct) = ColorLabel.parse_text(rm.label)
+        out.color_label = cl
+        out.color_label_text = ct
+    }
+    for i in 0u64..rm.keywords.len() {
+        let k = rm.keywords[i].trim()
+        if !k.is_empty() { out.keywords.push(k.clone()) }
+    }
+    for i in 0u64..rm.hierarchical_keywords.len() {
+        let k = rm.hierarchical_keywords[i].trim()
+        if !k.is_empty() { out.keywords.push(k.clone()) }
+    }
+
+    let pe = PhotoExif {}
+    let has_ex = false
+    if pm.exif is .Some(ex) {
+        has_ex = true
+        out.camera_make = ex.make.trim().clone()
+        out.camera_model = ex.model.trim().clone()
+        let lm = ex.lens_model.trim()
+        if !lm.is_empty() { out.lens_name = lm.clone() }
+        if out.width == 0u32 && ex.pixel_x_dimension is .Some(wx) { out.width = wx }
+        if out.height == 0u32 && ex.pixel_y_dimension is .Some(hy) { out.height = hy }
+        if ex.effective_iso() is .Some(iso) { out.iso = iso }
+        if ex.exposure_time is .Some(r) { pe.exposure_s = svc_rat_f64(r.num, r.den) }
+        if ex.f_number is .Some(r) { pe.f_number = svc_rat_f64(r.num, r.den) }
+        if ex.focal_length is .Some(r) { pe.focal_mm = svc_rat_f64(r.num, r.den) }
+        if ex.focal_length_35mm is .Some(v) { pe.focal_35_mm = .Some(v.to_i64()) }
+        if ex.exposure_bias_value is .Some(r) { pe.exp_bias = svc_srat_f64(r.num, r.den) }
+        if ex.flash is .Some(v) { pe.flash = .Some(v.to_i64()) }
+        if ex.metering_mode is .Some(v) { pe.metering = .Some(v.to_i64()) }
+        if ex.exposure_program is .Some(v) { pe.program = .Some(v.to_i64()) }
+        if ex.subject_distance is .Some(r) { pe.focus_dist_m = svc_rat_f64(r.num, r.den) }
+        pe.body_serial = ex.body_serial_number.trim().clone()
+        pe.lens_serial = ex.lens_serial_number.trim().clone()
+        if ex.thumbnail is .Some(th) && !th.jpeg_bytes.is_empty() {
+            out.embedded_thumb = th.jpeg_bytes.clone()
+        }
+    }
+    if rm.gps is .Some(g) {
+        if g.latitude is .Some(_) || g.longitude is .Some(_) || g.altitude_m is .Some(_) {
+            has_ex = true
+            out.has_gps = true
+            pe.gps_lat = g.latitude
+            pe.gps_lon = g.longitude
+            pe.gps_alt_m = g.altitude_m
+            pe.gps_dir = g.img_direction
+        }
+    }
+    if has_ex { out.exif = .Some(move pe) }
+
+    let has_ip = !rm.title.is_empty() || !rm.description.is_empty() || !rm.headline.is_empty()
+        || !rm.creator.is_empty() || !rm.copyright.is_empty() || !rm.credit.is_empty()
+        || !rm.source.is_empty() || !rm.city.is_empty() || !rm.state.is_empty()
+        || !rm.country.is_empty() || !rm.alt_text.is_empty()
+    if has_ip {
+        out.iptc = .Some(PhotoIptc {
+            title: rm.title.clone(),
+            caption: rm.description.clone(),
+            headline: rm.headline.clone(),
+            creator: rm.creator.clone(),
+            creator_title: rm.authors_position.clone(),
+            copyright: rm.copyright.clone(),
+            credit: rm.credit.clone(),
+            source: rm.source.clone(),
+            job_id: rm.job_id.clone(),
+            city: rm.city.clone(),
+            sublocation: rm.sub_location.clone(),
+            state: rm.state.clone(),
+            country: rm.country.clone(),
+            country_code: rm.country_code.clone(),
+            alt_text: rm.alt_text.clone(),
+            ext_desc: rm.ext_description.clone(),
+        })
+    }
+    out
+}
+
+/// Applies raw `.xmp` sidecar bytes (already read via `CatalogHost`) into `c`
+/// for `file_id` and records a clean `sync_state`.
+@inline(never)
+priv fn svc_apply_sidecar_bytes(
+    mut c: Catalog,
+    file_id: i64,
+    sc_name: str,
+    raw: [u8],
+    mtime_ms: i64,
+    mode: u32,
+    now_ms: i64,
+    mut issues: Vec<doc.ImportIssue>,
+    target_photo_id: Option<i64> = .None,
+) -> Result<SidecarSyncOutcome, ServiceError> needs { std.sys.Fs } {
+    let photo = match target_photo_id {
+        .Some(pid) => match c.get_photo(pid) {
+            .Ok(.Some(p)) => {
+                if p.file_id != file_id {
+                    return .Err(svc_bad_args("photo ${pid} does not belong to file ${file_id}"))
+                }
+                p
+            },
+            .Ok(.None) => return .Err(svc_not_found("photo ${pid} not found")),
+            .Err(e) => return .Err(svc_err_cat(e)),
+        },
+        .None => match c.find_master_photo_for_file(file_id) {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => return .Err(svc_not_found("no master photo for file ${file_id}")),
+            .Err(e) => return .Err(svc_err_cat(e)),
+        },
+    }
+    let pd = match decode_sidecar_xmp(raw, photo.is_raw, MAX_SIDECAR_BYTES) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    let sm = pd.sidecar
+    let cur_clr = match c.get_meta_cleared(photo.id) { .Ok(v) => v, .Err(_) => 0u32 }
+    let next_clr = cur_clr
+    let flag = ReviewFlag.from_sidecar(sm.flag)
+    if sm.has_rating {
+        if sm.doc_meta.rating < 0i8 {
+            if c.set_flag(photo.id, .Reject, now_ms) is .Err(e) { return .Err(svc_err_cat(e)) }
+        } else {
+            let r = if sm.doc_meta.rating > 5i8 { 5u8 } else { sm.doc_meta.rating.to_u8() }
+            if c.set_rating(photo.id, r, now_ms) is .Err(e) { return .Err(svc_err_cat(e)) }
+            if c.set_flag(photo.id, flag, now_ms) is .Err(e) { return .Err(svc_err_cat(e)) }
+        }
+        next_clr = bt_set_clr_bit(next_clr, META_OVR_RATING, true)
+    } else if !(flag is .Unflagged) {
+        if c.set_flag(photo.id, flag, now_ms) is .Err(e) { return .Err(svc_err_cat(e)) }
+        if flag is .Reject { next_clr = bt_set_clr_bit(next_clr, META_OVR_RATING, true) }
+    }
+    if !sm.doc_meta.label.is_empty() {
+        let (cl, ct) = ColorLabel.parse_text(sm.doc_meta.label)
+        if c.set_color_label(photo.id, cl, ct, now_ms) is .Err(e) { return .Err(svc_err_cat(e)) }
+        next_clr = bt_set_clr_bit(next_clr, META_OVR_LABEL, true)
+    }
+    let ip = match c.get_iptc(photo.id, RedactionPolicy.allow_all()) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => PhotoIptc { photo_id: photo.id },
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    if !sm.doc_meta.title.is_empty() { ip.title = sm.doc_meta.title.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_TITLE, false) }
+    if !sm.doc_meta.description.is_empty() { ip.caption = sm.doc_meta.description.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_CAPTION, false) }
+    if !sm.doc_meta.creator.is_empty() { ip.creator = sm.doc_meta.creator.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_CREATOR, false) }
+    if !sm.doc_meta.copyright.is_empty() { ip.copyright = sm.doc_meta.copyright.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_COPYRIGHT, false) }
+    if !sm.doc_meta.credit.is_empty() { ip.credit = sm.doc_meta.credit.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_CREDIT, false) }
+    if !sm.headline.is_empty() { ip.headline = sm.headline.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_HEADLINE, false) }
+    if !sm.source.is_empty() { ip.source = sm.source.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_SOURCE, false) }
+    if !sm.authors_position.is_empty() { ip.creator_title = sm.authors_position.clone() }
+    if !sm.city.is_empty() { ip.city = sm.city.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_CITY, false) }
+    if !sm.sublocation.is_empty() { ip.sublocation = sm.sublocation.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_SUBLOCATION, false) }
+    if !sm.state.is_empty() { ip.state = sm.state.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_STATE, false) }
+    if !sm.country.is_empty() { ip.country = sm.country.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_COUNTRY, false) }
+    if !sm.country_code.is_empty() { ip.country_code = sm.country_code.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_COUNTRY_CODE, false) }
+    if !sm.alt_text.is_empty() { ip.alt_text = sm.alt_text.clone(); next_clr = bt_set_clr_bit(next_clr, META_CLR_ALT_TEXT, false) }
+    if c.set_iptc(ip, false) is .Err(e) { return .Err(svc_err_cat(e)) }
+
+    if apply_sidecar_gps_and_orientation(mut c, photo.id, sm, now_ms, mut next_clr) is .Err(e) {
+        return .Err(svc_err_cat(e))
+    }
+
+    let added_kw = false
+    for i in 0u64..sm.doc_meta.keywords.len() {
+        if svc_ensure_keyword(mut c, sm.doc_meta.keywords[i], .None, KeywordOptions {}, true)? is .Some(kid) {
+            if c.assign_keyword(photo.id, kid, false) is .Err(e) { return .Err(svc_err_cat(e)) }
+            added_kw = true
+        }
+    }
+    for i in 0u64..sm.hierarchical_keywords.len() {
+        if svc_ensure_keyword(mut c, sm.hierarchical_keywords[i], .None, KeywordOptions {}, true)? is .Some(kid) {
+            if c.assign_keyword(photo.id, kid, false) is .Err(e) { return .Err(svc_err_cat(e)) }
+            added_kw = true
+        }
+    }
+    if added_kw { next_clr = bt_set_clr_bit(next_clr, META_CLR_KEYWORDS, false) }
+    if next_clr != cur_clr {
+        if c.set_meta_cleared(photo.id, next_clr) is .Err(e) { return .Err(svc_err_cat(e)) }
+    }
+    if pd.has_settings || !pd.delta.is_empty() {
+        let pv: i64 = match pd.process_ver {
+            .V1 => 1i64, .V2 => 2i64, .V3 => 3i64, .V4 => 4i64, .V5 => 5i64, .V6 => 6i64,
+        }
+        if c.set_develop(photo.id, pd.settings, .Some(copy_bytes(raw)), "Import XMP sidecar", now_ms, true, pv) is .Err(e) {
+            return .Err(svc_err_cat(e))
+        }
+    }
+    if fts_rebuild_photo(mut c.db, photo.id) is .Err(e) { return .Err(svc_err_cat(e)) }
+    // The file-level `sync_state` belongs to the master photo; never overwrite
+    // it when applying an explicit sidecar read to an edit copy.
+    if photo.master_id is .None {
+        let (_, _, _, _, _, new_digest) = match load_sidecar_photo_state(mut c, photo.id) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(svc_err_cat(e)),
+        }
+        let sha = sha256_vec(raw)
+        if c.put_sync_state(SyncStateRecord {
+            file_id,
+            sidecar_name: sc_name.clone(),
+            sidecar_mtime_ms: mtime_ms,
+            sidecar_sha256: .Some(sha),
+            sidecar_mode: mode,
+            catalog_digest: new_digest,
+            state: .Clean,
+            last_sync_ms: now_ms,
+        }) is .Err(e) { return .Err(svc_err_cat(e)) }
+    }
+    for i in 0u64..pd.issues.len() {
+        let ii = pd.issues[i].to_import_issue()
+        push_import_issue(mut issues, MAX_IMPORT_ISSUES, ii.severity, ii.code, sc_name, if ii.args.is_empty() { "" } else { ii.args[0u64] })
+    }
+    .Ok(SidecarSyncOutcome {
+        file_id,
+        state: .Clean,
+        sidecar_name: sc_name.clone(),
+        read_bytes: raw.len(),
+        preserved_mode: mode,
+        issues: issues.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Redaction-safe JSON serializers
+// ---------------------------------------------------------------------------
+
+priv fn svc_push_issues(mut out: std.bytes.Bytes, issues: [doc.ImportIssue], allow_paths: bool) {
+    out.push_byte('[')
+    let cap = if issues.len() > 256u64 { 256u64 } else { issues.len() }
+    for i in 0u64..cap {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(codec.encode_import_issue_json(issues[i], allow_paths))
+    }
+    out.push_byte(']')
+}
+
+priv fn svc_push_batch_result(mut out: std.bytes.Bytes, br: BatchResult) {
+    out.push_str("{\"ok\":true,\"batch_id\":"); out.push_i64(br.batch_id)
+    out.push_str(",\"op_kind\":"); doc.push_json_str(mut out, br.op_kind)
+    out.push_str(",\"updated\":"); out.push_u64(br.updated_count)
+    out.push_str(",\"unchanged\":"); out.push_u64(br.unchanged_count)
+    out.push_str(",\"excluded_params\":"); out.push_u64(br.excluded_params.to_u64())
+    out.push_str(",\"skipped_locked\":"); svc_push_i64_arr(mut out, br.skipped_locked.view_of())
+    out.push_str(",\"skipped_missing\":"); svc_push_i64_arr(mut out, br.skipped_missing.view_of())
+    out.push_str(",\"dirty_sidecar_files\":"); out.push_u64(br.dirty_sidecar_files)
+    out.push_byte('}')
+}
+
+priv fn svc_push_photo_item(
+    mut out: std.bytes.Bytes,
+    raw_d: PhotoDetail,
+    red: RedactionPolicy,
+    include_meta: bool,
+    dev_opt: Option<DevelopRecord>,
+    include_dev: bool,
+    hist: [HistoryStepRecord],
+    include_hist: bool,
+    snaps: [SnapshotRecord],
+    include_snaps: bool,
+) {
+    let d = redact_photo_detail(raw_d, red)
+    let p = d.photo
+    out.push_str("{\"id\":"); out.push_i64(p.id)
+    out.push_str(",\"item_id\":"); doc.push_json_str(mut out, "${p.id}")
+    out.push_str(",\"uuid\":"); doc.push_json_str(mut out, p.uuid)
+    out.push_str(",\"file_id\":"); out.push_i64(p.file_id)
+    out.push_str(",\"folder_id\":"); out.push_i64(p.folder_id)
+    out.push_str(",\"master_id\":"); svc_push_opt_i64(mut out, p.master_id)
+    out.push_str(",\"copy_name\":"); doc.push_json_str(mut out, p.copy_name)
+    if d.file is .Some(fl) {
+        out.push_str(",\"filename\":"); doc.push_json_str(mut out, fl.filename)
+        out.push_str(",\"ext\":"); doc.push_json_str(mut out, fl.ext)
+        out.push_str(",\"size_bytes\":")
+        match fl.size_bytes { .Some(sz) => out.push_u64(sz), .None => out.push_str("null") }
+        out.push_str(",\"mtime_ms\":"); out.push_i64(fl.mtime_ms)
+        out.push_str(",\"pair_id\":"); svc_push_opt_i64(mut out, fl.pair_id)
+        out.push_str(",\"sidecar_exts\":"); doc.push_json_str(mut out, fl.sidecar_exts)
+        if fl.sha256 is .Some(sh) {
+            out.push_str(",\"sha256\":"); doc.push_json_str(mut out, hex_lower_bytes(sh.view_of()))
+        }
+        if red.allow_paths {
+            out.push_str(",\"orig_filename\":"); doc.push_json_str(mut out, fl.orig_filename)
+            out.push_str(",\"opfs_key\":"); doc.push_json_str(mut out, fl.opfs_key)
+        }
+    }
+    if red.allow_paths {
+        out.push_str(",\"folder_rel_path\":"); doc.push_json_str(mut out, d.folder_rel_path)
+        out.push_str(",\"root_legacy_path\":"); doc.push_json_str(mut out, d.root_legacy_path)
+    }
+    out.push_str(",\"capture_ms\":"); out.push_i64(p.capture_ms)
+    out.push_str(",\"capture_tz_s\":"); out.push_i64(p.capture_tz_s.to_i64())
+    out.push_str(",\"import_ms\":"); out.push_i64(p.import_ms)
+    out.push_str(",\"updated_ms\":"); out.push_i64(p.updated_ms)
+    out.push_str(",\"width\":"); out.push_u64(p.width.to_u64())
+    out.push_str(",\"height\":"); out.push_u64(p.height.to_u64())
+    out.push_str(",\"orientation\":"); out.push_u64(p.orientation.to_u64())
+    out.push_str(",\"format\":"); doc.push_json_str(mut out, p.format.tag())
+    out.push_str(",\"is_raw\":"); svc_push_bool(mut out, p.is_raw)
+    out.push_str(",\"rating\":"); out.push_u64(p.rating.to_u64())
+    out.push_str(",\"flag\":"); doc.push_json_str(mut out, svc_flag_rpc_tag(p.flag))
+    out.push_str(",\"label\":"); doc.push_json_str(mut out, p.color_label.tag())
+    out.push_str(",\"custom_label\":"); doc.push_json_str(mut out, p.color_label_text)
+    out.push_str(",\"has_edits\":"); svc_push_bool(mut out, p.has_edits)
+    out.push_str(",\"has_crop\":"); svc_push_bool(mut out, p.has_crop)
+    out.push_str(",\"has_masks\":"); svc_push_bool(mut out, p.has_masks)
+    out.push_str(",\"has_gps\":"); svc_push_bool(mut out, red.allow_gps && p.has_gps)
+    out.push_str(",\"has_offline_preview\":"); svc_push_bool(mut out, p.has_proxy)
+    out.push_str(",\"needs_mask_recompute\":"); svc_push_bool(mut out, p.needs_mask_recompute)
+    out.push_str(",\"edit_lock\":"); svc_push_bool(mut out, p.edit_lock)
+    out.push_str(",\"missing\":"); svc_push_bool(mut out, p.offline)
+    out.push_str(",\"stack_id\":"); out.push_i64(p.stack_id)
+    out.push_str(",\"stack_top\":"); svc_push_bool(mut out, p.stack_top)
+    out.push_str(",\"preset_id\":"); svc_push_opt_i64(mut out, p.preset_id)
+    out.push_str(",\"camera_make\":"); doc.push_json_str(mut out, d.camera_make)
+    out.push_str(",\"camera_model\":"); doc.push_json_str(mut out, d.camera_model)
+    out.push_str(",\"lens\":"); doc.push_json_str(mut out, d.lens_name)
+    out.push_str(",\"iso\":"); out.push_u64(p.iso.to_u64())
+    out.push_str(",\"develop_digest\":"); doc.push_json_str(mut out, p.develop_digest)
+    if p.dhash is .Some(dh) {
+        out.push_str(",\"dhash\":"); doc.push_json_str(mut out, dhash_hex(dh))
+    }
+    out.push_str(",\"keywords\":"); svc_push_str_arr(mut out, d.keywords.view_of())
+
+    if include_meta {
+        out.push_str(",\"exif\":")
+        match d.exif {
+            .None => out.push_str("null"),
+            .Some(ex) => {
+                out.push_str("{\"exposure_s\":"); svc_push_opt_f64(mut out, ex.exposure_s)
+                out.push_str(",\"f_number\":"); svc_push_opt_f64(mut out, ex.f_number)
+                out.push_str(",\"focal_mm\":"); svc_push_opt_f64(mut out, ex.focal_mm)
+                out.push_str(",\"focal_35_mm\":"); svc_push_opt_i64(mut out, ex.focal_35_mm)
+                out.push_str(",\"exp_bias\":"); svc_push_opt_f64(mut out, ex.exp_bias)
+                out.push_str(",\"flash\":"); svc_push_opt_i64(mut out, ex.flash)
+                out.push_str(",\"metering\":"); svc_push_opt_i64(mut out, ex.metering)
+                out.push_str(",\"program\":"); svc_push_opt_i64(mut out, ex.program)
+                out.push_str(",\"focus_dist_m\":"); svc_push_opt_f64(mut out, ex.focus_dist_m)
+                out.push_str(",\"shutter_count\":"); svc_push_opt_i64(mut out, ex.shutter_count)
+                if red.allow_serial {
+                    out.push_str(",\"body_serial\":"); doc.push_json_str(mut out, ex.body_serial)
+                    out.push_str(",\"lens_serial\":"); doc.push_json_str(mut out, ex.lens_serial)
+                }
+                if red.allow_gps {
+                    out.push_str(",\"gps_lat\":"); svc_push_opt_f64(mut out, ex.gps_lat)
+                    out.push_str(",\"gps_lon\":"); svc_push_opt_f64(mut out, ex.gps_lon)
+                    out.push_str(",\"gps_alt_m\":"); svc_push_opt_f64(mut out, ex.gps_alt_m)
+                    out.push_str(",\"gps_dir\":"); svc_push_opt_f64(mut out, ex.gps_dir)
+                }
+                out.push_byte('}')
+            },
+        }
+        out.push_str(",\"iptc\":")
+        match d.iptc {
+            .None => out.push_str("null"),
+            .Some(ip) => {
+                out.push_str("{\"title\":"); doc.push_json_str(mut out, ip.title)
+                out.push_str(",\"caption\":"); doc.push_json_str(mut out, ip.caption)
+                out.push_str(",\"headline\":"); doc.push_json_str(mut out, ip.headline)
+                out.push_str(",\"creator\":"); doc.push_json_str(mut out, ip.creator)
+                out.push_str(",\"creator_title\":"); doc.push_json_str(mut out, ip.creator_title)
+                out.push_str(",\"copyright\":"); doc.push_json_str(mut out, ip.copyright)
+                out.push_str(",\"credit\":"); doc.push_json_str(mut out, ip.credit)
+                out.push_str(",\"source\":"); doc.push_json_str(mut out, ip.source)
+                out.push_str(",\"job_id\":"); doc.push_json_str(mut out, ip.job_id)
+                out.push_str(",\"alt_text\":"); doc.push_json_str(mut out, ip.alt_text)
+                out.push_str(",\"ext_desc\":"); doc.push_json_str(mut out, ip.ext_desc)
+                if red.allow_gps {
+                    out.push_str(",\"city\":"); doc.push_json_str(mut out, ip.city)
+                    out.push_str(",\"sublocation\":"); doc.push_json_str(mut out, ip.sublocation)
+                    out.push_str(",\"state\":"); doc.push_json_str(mut out, ip.state)
+                    out.push_str(",\"country\":"); doc.push_json_str(mut out, ip.country)
+                    out.push_str(",\"country_code\":"); doc.push_json_str(mut out, ip.country_code)
+                }
+                out.push_byte('}')
+            },
+        }
+    }
+
+    if include_dev {
+        out.push_str(",\"develop\":")
+        match dev_opt {
+            .None => out.push_str("null"),
+            .Some(dr) => {
+                out.push_str("{\"process_ver\":"); out.push_i64(dr.process_ver)
+                out.push_str(",\"digest\":"); doc.push_json_str(mut out, dr.digest)
+                out.push_str(",\"updated_ms\":"); out.push_i64(dr.updated_ms)
+                out.push_str(",\"settings\":"); out.push_str(doc.encode_develop_settings(dr.settings))
+                out.push_byte('}')
+            },
+        }
+    }
+
+    if include_hist {
+        out.push_str(",\"history\":[")
+        for i in 0u64..hist.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let h = hist[i]
+            out.push_str("{\"id\":"); out.push_i64(h.id)
+            out.push_str(",\"seq\":"); out.push_i64(h.seq)
+            out.push_str(",\"created_ms\":"); out.push_i64(h.created_ms)
+            out.push_str(",\"label\":"); doc.push_json_str(mut out, h.label)
+            let vtxt = if red.allow_gps && red.allow_serial && red.allow_paths { h.value_text.clone() } else { "" }
+            out.push_str(",\"value_text\":"); doc.push_json_str(mut out, vtxt)
+            out.push_str(",\"digest\":"); doc.push_json_str(mut out, h.digest)
+            out.push_str(",\"has_payload\":"); svc_push_bool(mut out, h.has_payload)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if include_snaps {
+        out.push_str(",\"snapshots\":[")
+        for i in 0u64..snaps.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let sn = snaps[i]
+            out.push_str("{\"id\":"); out.push_i64(sn.id)
+            out.push_str(",\"uuid\":"); doc.push_json_str(mut out, sn.uuid)
+            out.push_str(",\"name\":"); doc.push_json_str(mut out, sn.name)
+            out.push_str(",\"created_ms\":"); out.push_i64(sn.created_ms)
+            out.push_str(",\"locked\":"); svc_push_bool(mut out, sn.locked)
+            out.push_str(",\"digest\":"); doc.push_json_str(mut out, sn.digest)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    out.push_byte('}')
+}
+
+/// Serializes compact `LibItemRow`-shaped JSON rows for a paged window.
+/// `flags` bitmask matches `apps/editor/state.blood` `LibItemRow`:
+/// 0=edited, 1=cropped, 2=has_masks, 3=is_raw, 4=raw_jpeg_pair, 5=missing,
+/// 6=has_offline_preview, 7=preview_only, 8=sidecar_dirty, 9=sidecar_conflict,
+/// 10=has_gps (0 when `!allow_gps`), 11=is_edit_copy, 12=stack_expanded.
+@inline(never)
+priv fn svc_push_window_rows(
+    mut c: Catalog,
+    mut out: std.bytes.Bytes,
+    photo_ids: [i64],
+    red: RedactionPolicy,
+) -> Result<(), ServiceError> needs { std.sys.Fs } {
+    let stack_counts: Map<i64, u64> = Map.new()
+    let stack_open: Map<i64, bool> = Map.new()
+    out.push_byte('[')
+    let emitted: u64 = 0u64
+    for i in 0u64..photo_ids.len() {
+        let pid = photo_ids[i]
+        let .Some(p) = (match c.get_photo(pid) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }) else { continue }
+        let fl_opt = match c.get_file(p.file_id) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+        let name = ""
+        let ext = ""
+        let paired = false
+        let sc_dirty = false
+        let sc_conflict = false
+        if fl_opt is .Some(fl) {
+            name = fl.filename.clone()
+            ext = fl.ext.clone()
+            paired = fl.pair_id is .Some(_)
+            if c.get_sync_state(fl.id) is .Ok(.Some(ss)) {
+                sc_dirty = ss.state is .CatalogNewer | .SidecarNewer
+                sc_conflict = ss.state is .BothChanged
+            }
+        }
+        let st_cnt: u64 = 0u64
+        let st_exp = false
+        if p.stack_id > 0i64 {
+            if stack_counts.lookup(p.stack_id) is .Some(cnt) {
+                st_cnt = cnt
+                st_exp = stack_open.lookup(p.stack_id) ?? false
+            } else {
+                let items: Vec<StackItemRecord> = match c.list_stack_items(p.stack_id) { .Ok(v) => v, .Err(_) => [] }
+                let sr: Option<StackRecord> = match c.get_stack(p.stack_id) { .Ok(v) => v, .Err(_) => .None }
+                st_cnt = items.len()
+                st_exp = match sr { .Some(s) => !s.collapsed, .None => false }
+                stack_counts.insert(p.stack_id, st_cnt)
+                stack_open.insert(p.stack_id, st_exp)
+            }
+        }
+        let flags: u32 = 0u32
+        if p.has_edits { flags = flags | 1u32 }
+        if p.has_crop { flags = flags | 2u32 }
+        if p.has_masks { flags = flags | 4u32 }
+        if p.is_raw { flags = flags | 8u32 }
+        if paired { flags = flags | 16u32 }
+        if p.offline { flags = flags | 32u32 }
+        if p.has_proxy { flags = flags | 64u32 }
+        if p.offline && p.has_proxy { flags = flags | 128u32 }
+        if sc_dirty { flags = flags | 256u32 }
+        if sc_conflict { flags = flags | 512u32 }
+        if red.allow_gps && p.has_gps { flags = flags | 1024u32 }
+        if p.master_id is .Some(_) { flags = flags | 2048u32 }
+        if st_exp { flags = flags | 4096u32 }
+
+        let ml1 = if p.width > 0u32 && p.height > 0u32 { "${p.width}x${p.height}" } else { "" }
+        let ml2 = svc_ms_to_ymd(p.capture_ms)
+        let d_short = if p.develop_digest.len() >= 12u64 { p.develop_digest[0u64..12u64].clone() } else { p.develop_digest.clone() }
+        let thumb_key = if d_short.is_empty() { "cat:${p.id}" } else { "cat:${p.id}:${d_short}" }
+
+        if emitted > 0u64 { out.push_byte(',') }
+        emitted += 1u64
+        out.push_str("{\"id\":"); out.push_i64(p.id)
+        out.push_str(",\"name\":"); doc.push_json_str(mut out, name)
+        out.push_str(",\"ext\":"); doc.push_json_str(mut out, ext)
+        out.push_str(",\"meta_line1\":"); doc.push_json_str(mut out, ml1)
+        out.push_str(",\"meta_line2\":"); doc.push_json_str(mut out, ml2)
+        out.push_str(",\"thumb_key\":"); doc.push_json_str(mut out, thumb_key)
+        out.push_str(",\"w\":"); out.push_u64(p.width.to_u64())
+        out.push_str(",\"h\":"); out.push_u64(p.height.to_u64())
+        out.push_str(",\"rating\":"); out.push_u64(p.rating.to_u64())
+        out.push_str(",\"flag\":"); doc.push_json_str(mut out, svc_flag_rpc_tag(p.flag))
+        out.push_str(",\"label\":"); out.push_u64(p.color_label.to_u32().to_u64())
+        out.push_str(",\"label_tag\":"); doc.push_json_str(mut out, p.color_label.tag())
+        out.push_str(",\"custom_label\":"); doc.push_json_str(mut out, p.color_label_text)
+        out.push_str(",\"flags\":"); out.push_u64(flags.to_u64())
+        let copy_idx: u64 = match p.master_id {
+            .Some(mid) => {
+                let cp_q: Vec<bsqlite.OwnedVal> = [.Int(mid), .Int(p.id)]
+                match db_query_i64_params(mut c.db, "SELECT COUNT(*) FROM photos WHERE master_id = ? AND id <= ?", cp_q.view_of(), "edit copy index") {
+                    .Ok(n) => if n > 0i64 { n.to_u64() } else { 1u64 },
+                    .Err(_) => 1u64,
+                }
+            },
+            .None => 0u64,
+        }
+        out.push_str(",\"copy_name\":"); doc.push_json_str(mut out, p.copy_name)
+        out.push_str(",\"copy_index\":"); out.push_u64(copy_idx)
+        out.push_str(",\"stack_id\":"); out.push_i64(p.stack_id)
+        out.push_str(",\"stack_count\":"); out.push_u64(st_cnt)
+        out.push_str(",\"orientation\":"); out.push_u64(p.orientation.to_u64())
+        out.push_str(",\"develop_digest\":"); doc.push_json_str(mut out, p.develop_digest)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    .Ok(())
+}
+
+priv fn svc_push_facet_pairs(mut out: std.bytes.Bytes, pairs: [(str, u64)], query_lo: str) {
+    out.push_byte('[')
+    let n: u64 = 0u64
+    for i in 0u64..pairs.len() {
+        let (k, cnt) = pairs[i]
+        if !query_lo.is_empty() && !std.text.ascii_lower_str(k).contains(query_lo) { continue }
+        if n > 0u64 { out.push_byte(',') }
+        n += 1u64
+        out.push_str("{\"value\":"); doc.push_json_str(mut out, k)
+        out.push_str(",\"label\":"); doc.push_json_str(mut out, k)
+        out.push_str(",\"count\":"); out.push_u64(cnt)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+@inline(never)
+priv fn svc_push_facets(
+    mut c: Catalog,
+    mut out: std.bytes.Bytes,
+    fc: FacetCounts,
+    matched_ids: [i64],
+    include_iso_date: bool,
+    query_lo: str,
+    allow_gps: bool,
+) -> Result<(), ServiceError> needs { std.sys.Fs } {
+    out.push_str("{\"ratings\":[")
+    for i in 0u64..6u64 {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_u64(fc.ratings[i].to_u64())
+    }
+    out.push_str("],\"flags\":{\"reject\":"); out.push_u64(fc.flags[ReviewFlag.Reject.to_code().to_u64()].to_u64())
+    out.push_str(",\"none\":"); out.push_u64(fc.flags[ReviewFlag.Unflagged.to_code().to_u64()].to_u64())
+    out.push_str(",\"keep\":"); out.push_u64(fc.flags[ReviewFlag.Keep.to_code().to_u64()].to_u64())
+    out.push_str("},\"colors\":[")
+    for i in 0u64..7u64 {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_u64(fc.colors[i].to_u64())
+    }
+    out.push_str("],\"raw_count\":"); out.push_u64(fc.raw_count.to_u64())
+    out.push_str(",\"edit_copy_count\":"); out.push_u64(fc.edit_copy_count.to_u64())
+    out.push_str(",\"edited_count\":"); out.push_u64(fc.edited_count.to_u64())
+    out.push_str(",\"masked_count\":"); out.push_u64(fc.masked_count.to_u64())
+    out.push_str(",\"missing_count\":"); out.push_u64(fc.offline_count.to_u64())
+    out.push_str(",\"offline_preview_count\":"); out.push_u64(fc.proxy_count.to_u64())
+    out.push_str(",\"gps_count\":"); out.push_u64(if allow_gps { fc.gps_count.to_u64() } else { 0u64 })
+
+    let fmt_pairs: Vec<(str, u64)> = []
+    let fmt_tags: [str; 10] = ["UNKNOWN", "RAW", "DNG", "JPEG", "PNG", "TIFF", "WEBP", "AVIF", "HEIF", "PSD"]
+    for i in 0u64..10u64 {
+        if fc.formats[i] > 0u32 {
+            fmt_pairs.push((fmt_tags[i].clone(), fc.formats[i].to_u64()))
+        }
+    }
+    svc_sort_facet_pairs(mut fmt_pairs, false)
+    out.push_str(",\"formats\":"); svc_push_facet_pairs(mut out, fmt_pairs.view_of(), query_lo)
+
+    let cams = match c.list_cameras() { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    let cam_names: Map<u32, str> = Map.new()
+    for i in 0u64..cams.len() {
+        let lbl = "${cams[i].make} ${cams[i].model}".trim().clone()
+        cam_names.insert(clamp_u32_from_i64(cams[i].id), lbl)
+    }
+    let cam_pairs: Vec<(str, u64)> = []
+    for i in 0u64..fc.cameras.len() {
+        let (cid, cnt) = fc.cameras[i]
+        if cid == 0u32 || cnt == 0u32 { continue }
+        let lbl = cam_names.lookup(cid) ?? "Camera ${cid}"
+        if !lbl.is_empty() { cam_pairs.push((lbl, cnt.to_u64())) }
+    }
+    svc_sort_facet_pairs(mut cam_pairs, false)
+    out.push_str(",\"cameras\":"); svc_push_facet_pairs(mut out, cam_pairs.view_of(), query_lo)
+
+    let lenses = match c.list_lenses() { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    let lens_names: Map<u32, str> = Map.new()
+    for i in 0u64..lenses.len() {
+        lens_names.insert(clamp_u32_from_i64(lenses[i].id), lenses[i].name.clone())
+    }
+    let lens_pairs: Vec<(str, u64)> = []
+    for i in 0u64..fc.lenses.len() {
+        let (lid, cnt) = fc.lenses[i]
+        if lid == 0u32 || cnt == 0u32 { continue }
+        let lbl = lens_names.lookup(lid) ?? "Lens ${lid}"
+        if !lbl.is_empty() { lens_pairs.push((lbl, cnt.to_u64())) }
+    }
+    svc_sort_facet_pairs(mut lens_pairs, false)
+    out.push_str(",\"lenses\":"); svc_push_facet_pairs(mut out, lens_pairs.view_of(), query_lo)
+
+    if include_iso_date {
+        let iso_map: Map<u32, u64> = Map.new()
+        let iso_keys: Vec<u32> = []
+        let date_map: Map<str, u64> = Map.new()
+        let date_keys: Vec<str> = []
+        for i in 0u64..matched_ids.len() {
+            let .Some(he) = c.hot.get(matched_ids[i]) else { continue }
+            if he.iso > 0u32 {
+                let prev = iso_map.lookup(he.iso) ?? 0u64
+                if prev == 0u64 { iso_keys.push(he.iso) }
+                iso_map.insert(he.iso, prev + 1u64)
+            }
+            let ym = svc_ms_to_year_month(he.capture_ms)
+            if !ym.is_empty() {
+                let prev = date_map.lookup(ym) ?? 0u64
+                if prev == 0u64 { date_keys.push(ym.clone()) }
+                date_map.insert(ym, prev + 1u64)
+            }
+        }
+        let iso_pairs: Vec<(str, u64)> = []
+        for i in 0u64..iso_keys.len() {
+            let k = iso_keys[i]
+            iso_pairs.push(("${k}", iso_map.lookup(k) ?? 0u64))
+        }
+        svc_sort_facet_pairs(mut iso_pairs, false)
+        let date_pairs: Vec<(str, u64)> = []
+        for i in 0u64..date_keys.len() {
+            let k = date_keys[i]
+            date_pairs.push((k.clone(), date_map.lookup(k) ?? 0u64))
+        }
+        svc_sort_facet_pairs(mut date_pairs, true)
+        out.push_str(",\"isos\":"); svc_push_facet_pairs(mut out, iso_pairs.view_of(), query_lo)
+        out.push_str(",\"dates\":"); svc_push_facet_pairs(mut out, date_pairs.view_of(), query_lo)
+    }
+    out.push_byte('}')
+    .Ok(())
+}
+
+priv fn svc_push_dedup_report(mut out: std.bytes.Bytes, rep: DedupReport) {
+    out.push_str("{\"kind\":"); doc.push_json_str(mut out, rep.kind.tag())
+    out.push_str(",\"scanned\":"); out.push_u64(rep.scanned_count)
+    out.push_str(",\"comparisons\":"); out.push_u64(rep.comparisons)
+    out.push_str(",\"skipped_pairs\":"); out.push_u64(rep.skipped_pairs)
+    out.push_str(",\"truncated\":"); svc_push_bool(mut out, rep.truncated)
+    out.push_str(",\"groups\":[")
+    for i in 0u64..rep.groups.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let g = rep.groups[i]
+        out.push_str("{\"kind\":"); doc.push_json_str(mut out, g.kind.tag())
+        out.push_str(",\"key\":"); doc.push_json_str(mut out, g.key_hex)
+        out.push_str(",\"keep_photo_id\":"); out.push_i64(g.keep_photo_id)
+        out.push_str(",\"keep_reason\":"); doc.push_json_str(mut out, g.keep_reason)
+        out.push_str(",\"max_distance\":"); out.push_u64(g.max_distance.to_u64())
+        out.push_str(",\"reclaimable_bytes\":"); out.push_u64(g.reclaimable_bytes)
+        out.push_str(",\"members\":[")
+        for j in 0u64..g.members.len() {
+            if j > 0u64 { out.push_byte(',') }
+            let m = g.members[j]
+            out.push_str("{\"photo_id\":"); out.push_i64(m.photo_id)
+            out.push_str(",\"file_id\":"); out.push_i64(m.file_id)
+            out.push_str(",\"distance\":"); out.push_u64(m.distance_to_keep.to_u64())
+            out.push_str(",\"size_bytes\":"); out.push_u64(m.size_bytes)
+            out.push_str(",\"keep\":"); svc_push_bool(mut out, m.is_recommended_keep)
+            out.push_str(",\"action\":"); doc.push_json_str(mut out, m.suggested_action.tag())
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+}
+
+priv fn svc_push_lrcat_result(p: LrcatProgress, allow_paths: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"db_version\":"); doc.push_json_str(mut out, p.db_version)
+    out.push_str(",\"had_lock_file\":"); svc_push_bool(mut out, p.had_lock_file)
+    out.push_str(",\"steps\":"); out.push_u64(p.steps)
+    out.push_str(",\"rows_processed\":"); out.push_u64(p.rows_processed)
+    out.push_str(",\"roots\":"); out.push_u64(p.roots_imported)
+    out.push_str(",\"folders\":"); out.push_u64(p.folders_imported)
+    out.push_str(",\"files\":"); out.push_u64(p.files_imported)
+    out.push_str(",\"photos\":"); out.push_u64(p.photos_imported)
+    out.push_str(",\"edit_copies\":"); out.push_u64(p.edit_copies_imported)
+    out.push_str(",\"videos_skipped\":"); out.push_u64(p.videos_skipped)
+    out.push_str(",\"raw_jpeg_pairs\":"); out.push_u64(p.raw_jpeg_pairs)
+    out.push_str(",\"paired_sidecars\":"); out.push_u64(p.paired_sidecars)
+    out.push_str(",\"develop\":"); out.push_u64(p.develop_imported)
+    out.push_str(",\"luts\":"); out.push_u64(p.luts_imported)
+    out.push_str(",\"snapshots\":"); out.push_u64(p.snapshots_imported)
+    out.push_str(",\"history\":"); out.push_u64(p.history_imported)
+    out.push_str(",\"keywords\":"); out.push_u64(p.keywords_imported)
+    out.push_str(",\"albums\":"); out.push_u64(p.albums_imported)
+    out.push_str(",\"smart_albums\":"); out.push_u64(p.smart_albums_imported)
+    out.push_str(",\"quick_album_id\":"); svc_push_opt_i64(mut out, p.quick_album_id)
+    out.push_str(",\"stacks\":"); out.push_u64(p.stacks_imported)
+    out.push_str(",\"masks_needing_recompute\":"); out.push_u64(p.masks_needing_recompute)
+    out.push_str(",\"issue_count\":"); out.push_u64(p.issues.len())
+    out.push_str(",\"issues\":"); svc_push_issues(mut out, p.issues.view_of(), allow_paths)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Computes iterative tree depth from a `parent_of` map (bounded by `MAX_HIERARCHY_DEPTH`).
+priv fn svc_tree_depth(id: i64, parent_of: Map<i64, i64>) -> u32 {
+    let d: u32 = 0u32
+    let cur = id
+    while d < MAX_HIERARCHY_DEPTH {
+        let .Some(pid) = parent_of.lookup(cur) else { break }
+        if pid <= 0i64 || pid == cur { break }
+        d += 1u32
+        cur = pid
+    }
+    d
+}
+
+/// Serializes folder, album, and keyword trees (scoped & redacted) for `catalog.ui.trees`
+/// and `catalog.info` / `catalog.album(list)` / `catalog.keyword(list)`.
+@inline(never)
+priv fn svc_push_albums_json(
+    mut c: Catalog,
+    mut out: std.bytes.Bytes,
+    sc: ServiceScope,
+    allowed: Option<Set<i64>>,
+    smart_only: bool,
+) -> Result<(), ServiceError> needs { std.sys.Fs } {
+    let albs = match c.list_albums() { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    let parent_of: Map<i64, i64> = Map.new()
+    let has_child: Set<i64> = Set.new()
+    for i in 0u64..albs.len() {
+        if albs[i].parent_id is .Some(pid) {
+            parent_of.insert(albs[i].id, pid)
+            let _ = has_child.insert(pid)
+        }
+    }
+    // Iterative pre-order so children always follow their parent group.
+    let order: Vec<u64> = Vec.with_capacity(albs.len())
+    let seen: Set<i64> = Set.new()
+    let id_set: Set<i64> = Set.new()
+    for i in 0u64..albs.len() { let _ = id_set.insert(albs[i].id) }
+    let stk: Vec<u64> = []
+    let ri = albs.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let is_top = match albs[ri].parent_id { .Some(pid) => !id_set.contains(pid), .None => true }
+        if is_top { stk.push(ri) }
+    }
+    while !stk.is_empty() {
+        let .Ok(ix) = (try stk.pop()) else { break }
+        let aid = albs[ix].id
+        if seen.contains(aid) { continue }
+        let _ = seen.insert(aid)
+        order.push(ix)
+        if has_child.contains(aid) {
+            let ci = albs.len()
+            while ci > 0u64 {
+                ci -= 1u64
+                if albs[ci].parent_id is .Some(pid) && pid == aid && !seen.contains(albs[ci].id) {
+                    stk.push(ci)
+                }
+            }
+        }
+    }
+    for i in 0u64..albs.len() {
+        if !seen.contains(albs[i].id) { order.push(i) }
+    }
+    out.push_byte('[')
+    let n: u64 = 0u64
+    for oi in 0u64..order.len() {
+        let a = albs[order[oi]]
+        if smart_only && !(a.kind is .Smart) { continue }
+        if sc.deny_all { continue }
+        if !sc.allowed_albums.is_empty() && !svc_i64_contains(sc.allowed_albums.view_of(), a.id) { continue }
+        let cnt: u64 = if a.kind is .Set {
+            0u64
+        } else {
+            let ids = svc_album_member_ids(mut c, a, sc.redact.allow_gps)?
+            if allowed is .None {
+                ids.len()
+            } else {
+                let k: u64 = 0u64
+                for j in 0u64..ids.len() {
+                    if svc_photo_in_scope(allowed, ids[j]) { k += 1u64 }
+                }
+                k
+            }
+        }
+        let depth = svc_tree_depth(a.id, parent_of)
+        if n > 0u64 { out.push_byte(',') }
+        n += 1u64
+        out.push_str("{\"id\":"); out.push_i64(a.id)
+        out.push_str(",\"uuid\":"); doc.push_json_str(mut out, a.uuid)
+        out.push_str(",\"parent_id\":"); out.push_i64(a.parent_id ?? 0i64)
+        out.push_str(",\"name\":"); doc.push_json_str(mut out, a.name)
+        out.push_str(",\"kind\":"); doc.push_json_str(mut out, match a.kind { .Regular => "regular", .Set => "group", .Smart => "smart" })
+        out.push_str(",\"role\":"); doc.push_json_str(mut out, match a.role { .None => "none", .Quick => "quick", .Target => "target", .RecentImport => "recent_import" })
+        out.push_str(",\"count\":"); out.push_u64(cnt)
+        out.push_str(",\"depth\":"); out.push_u64(depth.to_u64())
+        out.push_str(",\"has_children\":"); svc_push_bool(mut out, has_child.contains(a.id))
+        out.push_str(",\"is_group\":"); svc_push_bool(mut out, a.kind is .Set)
+        out.push_str(",\"is_smart\":"); svc_push_bool(mut out, a.kind is .Smart)
+        out.push_str(",\"is_quick\":"); svc_push_bool(mut out, a.role is .Quick)
+        out.push_str(",\"is_target\":"); svc_push_bool(mut out, a.role is .Target)
+        if a.kind is .Smart {
+            if c.get_smart_album_rule(a.id) is .Ok(.Some(pair)) {
+                if encode_smart_json(pair.0) is .Ok(ej) {
+                    out.push_str(",\"expr\":"); out.push_str(ej)
+                }
+                if sc.local_host { svc_push_ui_smart_rules(mut out, pair.0) }
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    .Ok(())
+}
+
+@inline(never)
+priv fn svc_push_keywords_json(
+    mut c: Catalog,
+    mut out: std.bytes.Bytes,
+    sc: ServiceScope,
+    allowed: Option<Set<i64>>,
+    selected_ids: [i64],
+) -> Result<(), ServiceError> needs { std.sys.Fs } {
+    let kws = match c.list_keywords() { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    let parent_of: Map<i64, i64> = Map.new()
+    let has_child: Set<i64> = Set.new()
+    for i in 0u64..kws.len() {
+        if kws[i].parent_id is .Some(pid) {
+            parent_of.insert(kws[i].id, pid)
+            let _ = has_child.insert(pid)
+        }
+    }
+    let sel_set: Set<i64> = Set.new()
+    for i in 0u64..selected_ids.len() { let _ = sel_set.insert(selected_ids[i]) }
+    let sel_n = selected_ids.len()
+
+    let counts: Map<i64, u64> = Map.new()
+    let sel_hits: Map<i64, u64> = Map.new()
+    let rs = match db_query(mut c.db, "SELECT keyword_id, photo_id FROM photo_keywords", "kw counts") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(svc_err_cat(e)),
+    }
+    for i in 0u64..rs.len() {
+        let kid = cell_i64(rs, i, 0u64, 0i64)
+        let pid = cell_i64(rs, i, 1u64, 0i64)
+        if !svc_photo_in_scope(allowed, pid) { continue }
+        counts.insert(kid, (counts.lookup(kid) ?? 0u64) + 1u64)
+        if sel_n > 0u64 && sel_set.contains(pid) {
+            sel_hits.insert(kid, (sel_hits.lookup(kid) ?? 0u64) + 1u64)
+        }
+    }
+
+    // When scoped, only expose keywords attached to in-scope photos (plus their ancestors).
+    let visible: Set<i64> = Set.new()
+    let scoped = sc.is_scoped()
+    if scoped {
+        for i in 0u64..kws.len() {
+            let kid = kws[i].id
+            if (counts.lookup(kid) ?? 0u64) > 0u64 {
+                let cur = kid
+                let steps: u32 = 0u32
+                while steps <= MAX_HIERARCHY_DEPTH {
+                    let _ = visible.insert(cur)
+                    let .Some(pid) = parent_of.lookup(cur) else { break }
+                    if pid <= 0i64 || pid == cur { break }
+                    cur = pid
+                    steps += 1u32
+                }
+            }
+        }
+    }
+
+    out.push_byte('[')
+    let n: u64 = 0u64
+    for i in 0u64..kws.len() {
+        let k = kws[i]
+        if scoped && !visible.contains(k.id) { continue }
+        let cnt = counts.lookup(k.id) ?? 0u64
+        let sh = sel_hits.lookup(k.id) ?? 0u64
+        let state: u64 = if sel_n == 0u64 || sh == 0u64 { 0u64 } else if sh >= sel_n { 1u64 } else { 2u64 }
+        let depth = svc_tree_depth(k.id, parent_of)
+        if n > 0u64 { out.push_byte(',') }
+        n += 1u64
+        out.push_str("{\"id\":"); out.push_i64(k.id)
+        out.push_str(",\"parent_id\":"); out.push_i64(k.parent_id ?? 0i64)
+        out.push_str(",\"name\":"); doc.push_json_str(mut out, k.name)
+        out.push_str(",\"count\":"); out.push_u64(cnt)
+        out.push_str(",\"depth\":"); out.push_u64(depth.to_u64())
+        out.push_str(",\"has_children\":"); svc_push_bool(mut out, has_child.contains(k.id))
+        out.push_str(",\"state\":"); out.push_u64(state)
+        out.push_str(",\"include_export\":"); svc_push_bool(mut out, k.include_export)
+        out.push_str(",\"include_parents\":"); svc_push_bool(mut out, k.include_parents)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    .Ok(())
+}
+
+@inline(never)
+priv fn svc_push_folders_json(
+    mut c: Catalog,
+    mut out: std.bytes.Bytes,
+    sc: ServiceScope,
+    allowed: Option<Set<i64>>,
+) -> Result<(), ServiceError> needs { std.sys.Fs } {
+    let roots = match c.list_roots(sc.redact) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    let f_allow: Option<Set<i64>> = if sc.allowed_folder_ids.is_empty() {
+        .None
+    } else {
+        .Some(svc_expand_allowed_folders(mut c, sc.allowed_folder_ids.view_of())?)
+    }
+    let f_counts: Map<i64, u64> = Map.new()
+    for sl in 0u64..c.hot.len() {
+        let pid = c.hot.photo_id_at(sl)
+        if !svc_photo_in_scope(allowed, pid) { continue }
+        if c.hot.get(pid) is .Some(he) {
+            let fid = he.folder_id.to_i64()
+            f_counts.insert(fid, (f_counts.lookup(fid) ?? 0u64) + 1u64)
+        }
+    }
+    out.push_byte('[')
+    let n: u64 = 0u64
+    for ri in 0u64..roots.len() {
+        if sc.deny_all { break }
+        let rt = roots[ri]
+        let fls = match c.list_folders(rt.id) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+        let parent_of: Map<i64, i64> = Map.new()
+        let has_child: Set<i64> = Set.new()
+        for fi in 0u64..fls.len() {
+            if fls[fi].parent_id is .Some(pid) {
+                parent_of.insert(fls[fi].id, pid)
+                let _ = has_child.insert(pid)
+            }
+        }
+        for fi in 0u64..fls.len() {
+            let fl = fls[fi]
+            if f_allow is .Some(fa) && !fa.contains(fl.id) { continue }
+            let cnt = f_counts.lookup(fl.id) ?? 0u64
+            if !sc.allowed_albums.is_empty() && cnt == 0u64 { continue }
+            let is_root = fl.parent_id is .None && fl.rel_path.is_empty()
+            let depth = svc_tree_depth(fl.id, parent_of)
+            let disp = if is_root { rt.name.clone() } else if !fl.name.is_empty() { fl.name.clone() } else { rt.name.clone() }
+            if n > 0u64 { out.push_byte(',') }
+            n += 1u64
+            out.push_str("{\"id\":"); out.push_i64(fl.id)
+            out.push_str(",\"root_id\":"); out.push_i64(rt.id)
+            out.push_str(",\"parent_id\":"); out.push_i64(fl.parent_id ?? 0i64)
+            out.push_str(",\"name\":"); doc.push_json_str(mut out, disp)
+            out.push_str(",\"count\":"); out.push_u64(cnt)
+            out.push_str(",\"depth\":"); out.push_u64(depth.to_u64())
+            out.push_str(",\"is_root\":"); svc_push_bool(mut out, is_root)
+            out.push_str(",\"has_children\":"); svc_push_bool(mut out, has_child.contains(fl.id))
+            out.push_str(",\"kind\":"); doc.push_json_str(mut out, svc_root_kind_tag(rt.kind))
+            out.push_str(",\"status\":"); doc.push_json_str(mut out, svc_root_status_tag(rt.status))
+            out.push_str(",\"write_sidecars\":"); svc_push_bool(mut out, rt.write_sidecars)
+            if sc.redact.allow_paths {
+                out.push_str(",\"rel_path\":"); doc.push_json_str(mut out, fl.rel_path)
+                if is_root {
+                    out.push_str(",\"legacy_abs_path\":"); doc.push_json_str(mut out, rt.legacy_abs_path)
+                    out.push_str(",\"handle_key\":"); doc.push_json_str(mut out, rt.handle_key)
+                }
+            }
+            out.push_byte('}')
+        }
+    }
+    out.push_byte(']')
+    .Ok(())
+}
+
+/// Returns `(batch_id, label)` for the latest `Applied` batch whose items are
+/// all within `allowed` (or `None`).
+priv fn svc_latest_undoable_batch(mut c: Catalog, allowed: Option<Set<i64>>) -> Result<Option<(i64, str)>, ServiceError>
+    needs { std.sys.Fs }
+{
+    let bs = match c.list_batches(50u32) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if !(b.status is .Applied) { continue }
+        if allowed is .Some(aset) {
+            let items = match c.list_batch_items(b.id) { .Ok(v) => v, .Err(e) => return .Err(svc_err_cat(e)) }
+            let ok = true
+            for j in 0u64..items.len() {
+                if !aset.contains(items[j].photo_id) { ok = false; break }
+            }
+            if !ok { continue }
+        }
+        return .Ok(.Some((b.id, b.label.clone())))
+    }
+    .Ok(.None)
+}

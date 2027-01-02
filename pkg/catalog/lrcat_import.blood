@@ -1,0 +1,2715 @@
+/// Strictly read-only, streaming `.lrcat` importer backed by `RoFs`.
+///
+/// Safety & memory guarantees:
+/// - Opens, queries, and closes the source `.lrcat` exclusively inside
+///   `provide { RoFs(...) }`: refuses `ReadWrite`, never touches or creates
+///   `-shm`, refuses symlinks (`O_NOFOLLOW`), enforces `PRAGMA trusted_schema = OFF`,
+///   and rejects any view, trigger, virtual table, or generated column
+///   (`STORED` or `VIRTUAL`).
+/// - Checks for a sibling `.lrcat.lock` read-only and emits an honest warning
+///   issue without modifying or removing it.
+/// - Uses per-table keyset paging (never `OFFSET`, and uses `stack` for
+///   `AgLibraryFolderStackData`/`AgLibraryCollectionStackData` which have no
+///   `id_local`, and `fileId` for `AgLibraryFileAssetMetadata`), bounded by
+///   BOTH row count and byte count (`CASE WHEN length(col) <= ?` plus
+///   `query_page_bounded`) and a per-step cumulative inflate cap so peak heap
+///   stays well under 128 MiB even on multi-GB `.lrcat` files.
+/// - Commits each page to the destination `Catalog` in its own transaction and
+///   periodically runs `PRAGMA wal_checkpoint(TRUNCATE)` in `ExclusiveWal` mode.
+/// - Never opens or mutates original image files; imported roots start
+///   `RootStatus.Offline` and files start `offline = true` for explicit relink.
+///
+/// Note: SQLite table/column names and `creationId` strings below are mandatory
+/// `.lrcat` wire-format identifiers (exempt under glossary §1.9).
+namespace catalog
+
+@derive(Copy, Eq, Show)
+pub enum LrcatStage {
+    Variables
+    Roots
+    Folders
+    Interned
+    FileAssetMeta
+    Files
+    PhotosMaster
+    PhotosCopy
+    Exif
+    Iptc
+    HarvestedIptc
+    AdditionalMeta
+    LutTables
+    DevelopSettings
+    Snapshots
+    History
+    Keywords
+    KeywordSynonyms
+    KeywordImages
+    Collections
+    CollectionContent
+    CollectionImages
+    FolderStacks
+    FolderStackData
+    FolderStackImages
+    CollectionStacks
+    CollectionStackData
+    CollectionStackImages
+    Finalize
+    Done
+}
+
+pub fn LrcatStage.tag(s: LrcatStage) -> str {
+    match s {
+        .Variables => "variables",
+        .Roots => "roots",
+        .Folders => "folders",
+        .Interned => "interned",
+        .FileAssetMeta => "file_asset_meta",
+        .Files => "files",
+        .PhotosMaster => "photos_master",
+        .PhotosCopy => "photos_copy",
+        .Exif => "exif",
+        .Iptc => "iptc",
+        .HarvestedIptc => "harvested_iptc",
+        .AdditionalMeta => "additional_meta",
+        .LutTables => "lut_tables",
+        .DevelopSettings => "develop_settings",
+        .Snapshots => "snapshots",
+        .History => "history",
+        .Keywords => "keywords",
+        .KeywordSynonyms => "keyword_synonyms",
+        .KeywordImages => "keyword_images",
+        .Collections => "albums",
+        .CollectionContent => "smart_albums",
+        .CollectionImages => "album_photos",
+        .FolderStacks => "folder_stacks",
+        .FolderStackData => "folder_stack_data",
+        .FolderStackImages => "folder_stack_images",
+        .CollectionStacks => "album_stacks",
+        .CollectionStackData => "album_stack_data",
+        .CollectionStackImages => "album_stack_images",
+        .Finalize => "finalize",
+        .Done => "done",
+    }
+}
+
+@derive(Eq, Show)
+pub struct LrcatOptions {
+    pub max_page_rows: u32 = 1_000u32
+    pub max_page_bytes: u64 = 16_777_216u64
+    pub max_cell_bytes: u64 = 16_777_216u64
+    pub max_batch_decode_bytes: u64 = 67_108_864u64
+    pub import_albums: bool = true
+    pub import_keywords: bool = true
+    pub import_develop: bool = true
+    pub import_edit_copies: bool = true
+    pub import_history: bool = true
+    pub import_full_history: bool = false
+    pub max_history_per_photo: u32 = 20u32
+    pub import_snapshots: bool = true
+    pub import_luts: bool = true
+    pub import_xmp_meta: bool = true
+    pub auto_pair_raw_jpeg: bool = true
+    pub allow_wal: bool = true
+    pub checkpoint_every_rows: u64 = 10_000u64
+    pub cache_kib: u32 = 8_192u32
+    pub now_ms: i64 = 0i64
+    pub max_issues: u64 = 1_024u64
+    pub max_file_bytes: u64 = 68_719_476_736u64
+    pub max_total_read_bytes: u64 = 137_438_953_472u64
+    pub max_total_rows: u64 = 50_000_000u64
+    pub max_total_steps: u64 = 1_000_000u64
+}
+
+@derive(Eq, Show)
+pub struct LrcatProgress {
+    pub stage: LrcatStage = .Variables
+    pub done: bool = false
+    pub db_version: str = ""
+    pub had_lock_file: bool = false
+    pub steps: u64 = 0u64
+    pub rows_processed: u64 = 0u64
+    pub peak_page_bytes: u64 = 0u64
+    pub roots_imported: u64 = 0u64
+    pub folders_imported: u64 = 0u64
+    pub files_imported: u64 = 0u64
+    pub photos_imported: u64 = 0u64
+    pub edit_copies_imported: u64 = 0u64
+    pub videos_skipped: u64 = 0u64
+    pub raw_jpeg_pairs: u64 = 0u64
+    pub paired_sidecars: u64 = 0u64
+    pub develop_imported: u64 = 0u64
+    pub luts_imported: u64 = 0u64
+    pub snapshots_imported: u64 = 0u64
+    pub history_imported: u64 = 0u64
+    pub keywords_imported: u64 = 0u64
+    pub albums_imported: u64 = 0u64
+    pub smart_albums_imported: u64 = 0u64
+    pub quick_album_id: Option<i64> = .None
+    pub stacks_imported: u64 = 0u64
+    pub masks_needing_recompute: u64 = 0u64
+    pub ro_stats: RoFsStats = RoFsStats {}
+    pub issues: Vec<doc.ImportIssue> = []
+}
+
+pub linear struct LrcatJob {
+    priv src: bsqlite.Database
+    priv ro: RoFsHandle
+    priv schema: UntrustedSchemaReport
+    priv options: LrcatOptions
+    priv progress: LrcatProgress
+    priv has_cursor: bool
+    priv cursor: i64
+    priv intern_idx: u8
+    priv rows_since_ckpt: u64
+    priv root_tag_id: Option<i64>
+    priv root_map: Map<i64, i64>
+    priv folder_map: Map<i64, i64>
+    priv folder_deferred: Vec<(i64, i64)>
+    priv file_sizes: Map<i64, u64>
+    priv file_map: Map<i64, i64>
+    priv file_folder: Map<i64, i64>
+    priv file_is_raw: Set<i64>
+    priv photo_map: Map<i64, i64>
+    priv photo_file: Map<i64, i64>
+    priv photo_is_raw: Set<i64>
+    priv kw_map: Map<i64, i64>
+    priv kw_deferred: Vec<(i64, i64)>
+    priv col_map: Map<i64, i64>
+    priv col_deferred: Vec<(i64, i64)>
+    priv fstack_map: Map<i64, i64>
+    priv cstack_map: Map<i64, i64>
+    priv lut_hashes: Set<str>
+    priv hist_counts: Map<i64, u32>
+    priv int_cam: Map<i64, str>
+    priv int_lens: Map<i64, str>
+    priv int_sn: Map<i64, str>
+    priv int_city: Map<i64, str>
+    priv int_state: Map<i64, str>
+    priv int_country: Map<i64, str>
+    priv int_cc: Map<i64, str>
+    priv int_loc: Map<i64, str>
+    priv int_creator: Map<i64, str>
+    priv int_job: Map<i64, str>
+}
+
+// ---------------------------------------------------------------------------
+// Compressed BLOB decoding (BE u32 length + RFC 1950 zlib, raw zlib, or UTF-8)
+// ---------------------------------------------------------------------------
+
+priv fn is_zlib_header(b0: u8, b1: u8) -> bool {
+    if (b0 & 0x0Fu8) != 8u8 { return false }
+    if (b0 >> 4u8) > 7u8 { return false }
+    let word = (b0.to_u32() << 8u32) | b1.to_u32()
+    (word % 31u32) == 0u32
+}
+
+priv fn u32_be(b: [u8]) -> u32 {
+    (b[0u64].to_u32() << 24u32)
+        | (b[1u64].to_u32() << 16u32)
+        | (b[2u64].to_u32() << 8u32)
+        | b[3u64].to_u32()
+}
+
+/// Decodes a `.lrcat` `TEXT` or compressed `BLOB` column (4-byte big-endian
+/// expected length + RFC 1950 zlib, headerless zlib fallback, or plain UTF-8
+/// text starting with `s =`, `s=`, `{`, `<`, or `return`).
+pub fn decode_lrcat_text_blob(
+    val: view bsqlite.OwnedVal,
+    max_out: u64 = 16_777_216u64,
+) -> Result<Option<Vec<u8>>, CatError> {
+    let cap = if max_out > MAX_BLOB_DECODE_BYTES { MAX_BLOB_DECODE_BYTES } else { max_out }
+    match val {
+        .Null => .Ok(.None),
+        .Text(b) => {
+            if b.len() > cap {
+                return .Err(cat_err(.LimitExceeded, "text cell exceeds ${cap} bytes"))
+            }
+            if (try std.text.from_utf8_slice(b.view_of())) is .Err(_) {
+                return .Err(cat_err(.Corrupt, "text cell is not valid UTF-8"))
+            }
+            .Ok(.Some(copy_bytes(b.view_of())))
+        },
+        .Blob(b) => {
+            let v = b.view_of()
+            if v.len() == 0u64 { return .Ok(.None) }
+            if v.len() >= 6u64 && is_zlib_header(v[4u64], v[5u64]) {
+                let expected = u32_be(v[0u64..4u64]).to_u64()
+                if expected > cap {
+                    return .Err(cat_err(.LimitExceeded, "compressed blob expected size ${expected} exceeds ${cap}"))
+                }
+                match codec_io.zlib_inflate_exact(v[4u64..v.len()], expected) {
+                    .Ok(out) => {
+                        if (try std.text.from_utf8_slice(out.view_of())) is .Err(_) {
+                            return .Err(cat_err(.Corrupt, "inflated blob is not valid UTF-8"))
+                        }
+                        return .Ok(.Some(move out))
+                    },
+                    .Err(e) => return .Err(cat_err(.Corrupt, "zlib inflate failed: ${e.message()}")),
+                }
+            }
+            if v.len() >= 2u64 && is_zlib_header(v[0u64], v[1u64]) {
+                let zopts = codec_io.ZlibDecodeOptions.unbounded(cap, 256u32)
+                match codec_io.zlib_inflate_bounded(v, zopts) {
+                    .Ok(pair) => {
+                        let out = pair.0
+                        if (try std.text.from_utf8_slice(out.view_of())) is .Err(_) {
+                            return .Err(cat_err(.Corrupt, "inflated blob is not valid UTF-8"))
+                        }
+                        return .Ok(.Some(move out))
+                    },
+                    .Err(e) => return .Err(cat_err(.Corrupt, "raw zlib inflate failed: ${e.message()}")),
+                }
+            }
+            if v.len() <= cap {
+                if (try std.text.from_utf8_slice(v)) is .Ok(s) {
+                    let t = meta.ascii_trim(s)
+                    if t.starts_with("s =") || t.starts_with("s=") || t.starts_with("{")
+                        || t.starts_with("<") || t.starts_with("return") {
+                        return .Ok(.Some(copy_bytes(v)))
+                    }
+                }
+            }
+            .Err(cat_err(.Corrupt, "unrecognized compressed blob format"))
+        },
+        _ => .Ok(.None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row/SQL projection helpers (compile-time allowlisted identifiers only!)
+// ---------------------------------------------------------------------------
+
+priv fn row_i64(row: [bsqlite.OwnedVal], col: u64, fallback: i64 = 0i64) -> i64 {
+    if col >= row.len() { return fallback }
+    ov_opt_i64(row[col]) ?? fallback
+}
+
+priv fn row_opt_i64(row: [bsqlite.OwnedVal], col: u64) -> Option<i64> {
+    if col >= row.len() { return .None }
+    ov_opt_i64(row[col])
+}
+
+priv fn row_opt_f64(row: [bsqlite.OwnedVal], col: u64) -> Option<f64> {
+    if col >= row.len() { return .None }
+    ov_opt_f64(row[col])
+}
+
+priv fn row_str(row: [bsqlite.OwnedVal], col: u64) -> str {
+    if col >= row.len() { return "" }
+    match row[col] {
+        .Text(b) => std.text.from_utf8_lossy(b.view_of()),
+        .Int(n) => "${n}",
+        .Real(r) => if std.f64.is_finite(r) { meta.fmt_f64_trim(r, 6u8) } else { "" },
+        _ => "",
+    }
+}
+
+priv fn row_opt_str(row: [bsqlite.OwnedVal], col: u64) -> Option<str> {
+    if col >= row.len() { return .None }
+    ov_opt_str(row[col])
+}
+
+priv fn row_truthy(row: [bsqlite.OwnedVal], col: u64) -> bool {
+    if col >= row.len() { return false }
+    match row[col] {
+        .Null => false,
+        .Int(n) => n != 0i64,
+        .Real(r) => std.f64.is_finite(r) && r != 0.0,
+        .Text(b) => {
+            let s = meta.ascii_trim(std.text.from_utf8_lossy(b.view_of()))
+            !s.is_empty() && s != "0" && !std.text.eq_ignore_ascii_case(s, "false")
+        },
+        .Blob(b) => !b.is_empty(),
+    }
+}
+
+priv fn pick_key_col(t: UntrustedTableInfo, preferred: str) -> str {
+    if !preferred.is_empty() && t.has_col(preferred) { preferred.clone() }
+    else if t.has_col("id_local") { "id_local" }
+    else { "rowid" }
+}
+
+/// Builds a keyset-paged `SELECT` projecting `key_col` at slot 0, each column
+/// in `cols` (or `NULL` if absent in this `.lrcat` version), and optionally a
+/// length-guarded blob column (`CASE WHEN length(b) <= ? THEN b ELSE NULL END,
+/// COALESCE(length(b), 0)`) at the end.
+priv fn fetch_keyset_page(
+    mut job: LrcatJob,
+    t: UntrustedTableInfo,
+    key_col: str,
+    cols: [str],
+    blob_col: str,
+    extra_where: str,
+    desc: bool,
+    max_rows: u32,
+) -> Result<PagedRows, CatError> needs { std.sys.Fs } {
+    let sql = std.bytes.Bytes.with_capacity(256u64)
+    let params: Vec<bsqlite.OwnedVal> = []
+    sql.push_str("SELECT ")
+    sql.push_str(key_col)
+    for i in 0u64..cols.len() {
+        sql.push_str(", ")
+        if t.has_col(cols[i]) {
+            sql.push_str(cols[i])
+        } else {
+            sql.push_str("NULL")
+        }
+    }
+    if !blob_col.is_empty() {
+        if t.has_col(blob_col) {
+            sql.push_str(", CASE WHEN length(")
+            sql.push_str(blob_col)
+            sql.push_str(") <= ? THEN ")
+            sql.push_str(blob_col)
+            sql.push_str(" ELSE NULL END, COALESCE(length(")
+            sql.push_str(blob_col)
+            sql.push_str("), 0)")
+            let cap_i = if job.options.max_cell_bytes > 0x7FFF_FFFF_FFFF_FFFFu64 {
+                0x7FFF_FFFF_FFFF_FFFFi64
+            } else {
+                job.options.max_cell_bytes.to_i64()
+            }
+            params.push(.Int(cap_i))
+        } else {
+            sql.push_str(", NULL, 0")
+        }
+    }
+    sql.push_str(" FROM ")
+    sql.push_str(t.name)
+    let has_w = false
+    if !extra_where.is_empty() {
+        sql.push_str(" WHERE (")
+        sql.push_str(extra_where)
+        sql.push_str(")")
+        has_w = true
+    }
+    if job.has_cursor {
+        sql.push_str(if has_w { " AND " } else { " WHERE " })
+        sql.push_str(key_col)
+        sql.push_str(if desc { " < ?" } else { " > ?" })
+        params.push(.Int(job.cursor))
+    }
+    sql.push_str(" ORDER BY ")
+    sql.push_str(key_col)
+    sql.push_str(if desc { " DESC LIMIT ?" } else { " ASC LIMIT ?" })
+    let mr = if max_rows == 0u32 { 1u32 } else { max_rows }
+    params.push(.Int(mr.to_i64()))
+
+    let budget = PageBudget {
+        max_rows: mr,
+        max_bytes: job.options.max_page_bytes,
+        max_cell_bytes: job.options.max_cell_bytes,
+    }
+    let page = query_page_bounded(
+        mut job.src,
+        job.ro,
+        std.text.from_utf8_lossy(sql.view_of()),
+        params.view_of(),
+        budget,
+    )?
+    if page.bytes > job.progress.peak_page_bytes {
+        job.progress.peak_page_bytes = page.bytes
+    }
+    // Fail closed on missing, non-INTEGER, NULL, duplicate, or non-advancing cursor keys.
+    let has_prev = job.has_cursor
+    let prev = job.cursor
+    for i in 0u64..page.rows.len() {
+        let r = page.rows[i].view_of()
+        if r.is_empty() {
+            return .Err(cat_err(.Corrupt, "table '${t.name}' row missing cursor key '${key_col}'"))
+        }
+        let .Int(k) = r[0u64] else {
+            return .Err(cat_err(.Corrupt, "table '${t.name}' cursor key '${key_col}' must be INTEGER"))
+        }
+        if has_prev && (if desc { k >= prev } else { k <= prev }) {
+            return .Err(cat_err(.Corrupt, "table '${t.name}' cursor key '${key_col}' is duplicate or not advancing"))
+        }
+        prev = k
+        has_prev = true
+    }
+    .Ok(move page)
+}
+
+priv fn advance_stage(mut job: LrcatJob, next: LrcatStage) {
+    job.progress.stage = next
+    job.has_cursor = false
+    job.cursor = 0i64
+    if next is .Done {
+        job.progress.done = true
+    }
+}
+
+priv fn page_is_finished(page: PagedRows, requested_rows: u32) -> bool {
+    if page.rows.is_empty() { return true }
+    if page.hit_byte_cap || page.hit_row_cap { return false }
+    page.done && page.rows.len() < requested_rows.to_u64()
+}
+
+priv fn update_cursor_from_page(mut job: LrcatJob, page: PagedRows) {
+    if !page.rows.is_empty() {
+        let last = page.rows[page.rows.len() - 1u64]
+        job.cursor = row_i64(last.view_of(), 0u64, job.cursor)
+        job.has_cursor = true
+    }
+}
+
+priv fn note_issue(mut job: LrcatJob, sev: doc.IssueSeverity, code: str, path: str, detail: str) {
+    push_import_issue(mut job.progress.issues, job.options.max_issues, sev, code, path, detail)
+}
+
+priv fn sanitize_lrcat_rel_folder(raw: str) -> str {
+    let norm = normalize_slashes(raw)
+    let b: [u8] = norm
+    let s: u64 = 0u64
+    let e: u64 = b.len()
+    while s < e && b[s] == '/' { s += 1u64 }
+    while e > s && b[e - 1u64] == '/' { e -= 1u64 }
+    if s >= e { return "" }
+    let trimmed = std.text.from_utf8_lossy(b[s..e])
+    if path_safe.is_valid_rel_path(trimmed) { return trimmed }
+    // Sanitize each segment lossily while dropping `.` / `..` / empty segments.
+    let segs: Vec<str> = []
+    let tb: [u8] = trimmed
+    let st: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= tb.len() {
+        if i == tb.len() || tb[i] == '/' {
+            if i > st {
+                let seg = std.text.from_utf8_lossy(tb[st..i])
+                if seg != "." && seg != ".." && !path_safe.is_git_segment(seg) && !is_rules_json_name(seg) {
+                    segs.push(path_safe.sanitize_leaf_lossy(seg, "folder"))
+                }
+            }
+            st = i + 1u64
+        }
+        i += 1u64
+    }
+    join_strs(segs.view_of(), "/")
+}
+
+priv fn last_path_segment(rel: str) -> str {
+    let b: [u8] = rel
+    let i = b.len()
+    while i > 0u64 && b[i - 1u64] != '/' { i -= 1u64 }
+    std.text.from_utf8_lossy(b[i..b.len()])
+}
+
+/// Iteratively rebuilds `path_key` for an allowlisted hierarchy table
+/// (`"folders"` or `"collections"`), cycle-safe and bounded.
+priv fn rebuild_table_path_keys(mut db: bsqlite.Database, is_folders: bool) -> Result<(), CatError> needs { std.sys.Fs } {
+    let q = if is_folders {
+        "SELECT id, parent_id FROM folders ORDER BY id"
+    } else {
+        "SELECT id, parent_id FROM collections ORDER BY id"
+    }
+    let uq = if is_folders {
+        "UPDATE folders SET path_key = ? WHERE id = ?"
+    } else {
+        "UPDATE collections SET path_key = ? WHERE id = ?"
+    }
+    let rs = db_query(mut db, q, "load hierarchy")?
+    let parent_of: Map<i64, i64> = Map.with_capacity(rs.len())
+    let ids: Vec<i64> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        let id = cell_i64(rs, i, 0u64, 0i64)
+        ids.push(id)
+        if cell_opt_i64(rs, i, 1u64) is .Some(pid) {
+            parent_of.insert(id, pid)
+        }
+    }
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let chain: Vec<i64> = [id]
+        let cur = id
+        let d: u32 = 0u32
+        while d < MAX_HIERARCHY_DEPTH {
+            let .Some(pid) = parent_of.lookup(cur) else { break }
+            let cyc = for j in 0u64..chain.len() {
+                if chain[j] == pid { break true }
+            } else { false }
+            if cyc { break }
+            chain.push(pid)
+            cur = pid
+            d += 1u32
+        }
+        let pk = std.bytes.Bytes.new()
+        pk.push_bytes(b"/")
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            pk.push_str("${chain[k]}/")
+        }
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(std.text.from_utf8_lossy(pk.view_of())), .Int(id)]
+        let _ = db_exec_params(mut db, uq, p.view_of(), "update path_key")?
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Best-effort `.lrcat` smart-album Lua rule -> `SmartExpr` (strictly iterative)
+// ---------------------------------------------------------------------------
+
+priv fn lua_scalar_str(ld: meta.LuaDoc, id: u32) -> str {
+    if ld.as_str(id) is .Some(s) { return s }
+    if ld.as_i64(id) is .Some(n) { return "${n}" }
+    if ld.as_bool(id) is .Some(b) { return if b { "true" } else { "false" } }
+    if ld.as_f64(id) is .Some(f) && std.f64.is_finite(f) { return meta.fmt_f64_trim(f, 4u8) }
+    ""
+}
+
+priv fn map_lrcat_cmp_op(op: str) -> Option<(SmartOp, bool)> {
+    match op {
+        "==" | "is" | "isTrue" | "isFalse" => .Some((.Eq, false)),
+        "!=" | "isNot" => .Some((.Ne, false)),
+        "<" | "before" => .Some((.Lt, false)),
+        "<=" => .Some((.Le, false)),
+        ">" | "after" => .Some((.Gt, false)),
+        ">=" => .Some((.Ge, false)),
+        "in" | "inRange" => .Some((.Between, false)),
+        "any" | "all" | "words" | "contains" => .Some((.Contains, false)),
+        "noneOf" | "notContains" => .Some((.Contains, true)),
+        "beginsWith" => .Some((.StartsWith, false)),
+        "empty" => .Some((.IsNull, false)),
+        "notEmpty" => .Some((.IsNotNull, false)),
+        _ => .None,
+    }
+}
+
+priv fn map_lrcat_criterion(
+    ld: meta.LuaDoc,
+    tbl: u32,
+    mut expr: SmartExpr,
+) -> Option<u32> {
+    let .Some(cid) = ld.table_get_str(tbl, "criteria") else { return .None }
+    let .Some(crit) = ld.as_str(cid) else { return .None }
+    let op_s = match ld.table_get_str(tbl, "operation") {
+        .Some(oid) => ld.as_str(oid) ?? "==",
+        .None => "==",
+    }
+    let v1 = match ld.table_get_str(tbl, "value") {
+        .Some(vid) => lua_scalar_str(ld, vid),
+        .None => "",
+    }
+    let v2 = match ld.table_get_str(tbl, "value2") {
+        .Some(vid) => lua_scalar_str(ld, vid),
+        .None => "",
+    }
+    let .Some(op_pair) = map_lrcat_cmp_op(op_s) else { return .None }
+    let (op, neg) = op_pair
+
+    let rule_opt: Option<SmartRule> = match crit {
+        "rating" => .Some(SmartRule { field: .Rating, op, val: v1, val2: v2 }),
+        "pick" => .Some(SmartRule { field: .Flag, op, val: v1, val2: v2 }),
+        "labelColor" => {
+            let (cl, _) = ColorLabel.parse_text(v1)
+            .Some(SmartRule { field: .ColorLabel, op, val: cl.tag() })
+        },
+        "captureTime" => {
+            if op is .Between {
+                .Some(SmartRule { field: .CaptureMs, op: .Between, val: v1, val2: v2 })
+            } else {
+                .Some(SmartRule { field: .CaptureMs, op, val: v1 })
+            }
+        },
+        "isoSpeedRating" => .Some(SmartRule { field: .Iso, op, val: v1, val2: v2 }),
+        "focalLength" => {
+            let f1 = match meta.parse_finite_f64(v1) { .Some(x) => "${focal_to_x10(x)}", .None => "" }
+            let f2 = match meta.parse_finite_f64(v2) { .Some(x) => "${focal_to_x10(x)}", .None => "" }
+            .Some(SmartRule { field: .FocalX10, op, val: f1, val2: f2 })
+        },
+        "aperture" => {
+            let a1 = match meta.parse_finite_f64(v1) { .Some(x) => "${fnum_to_x100(x)}", .None => "" }
+            let a2 = match meta.parse_finite_f64(v2) { .Some(x) => "${fnum_to_x100(x)}", .None => "" }
+            .Some(SmartRule { field: .ApertureX100, op, val: a1, val2: a2 })
+        },
+        "fileFormat" => {
+            let fmt = FileFormat.from_tag(v1)
+            if fmt is .Unknown { .None } else { .Some(SmartRule { field: .FileFormat, op, val: fmt.tag() }) }
+        },
+        "hasAdjustments" => {
+            let bv = if op_s == "isFalse" { "false" } else if op_s == "isTrue" { "true" } else { v1 }
+            .Some(SmartRule { field: .HasEdits, op: .Eq, val: bv })
+        },
+        "hasGPSData" => {
+            let bv = if op_s == "isFalse" { "false" } else if op_s == "isTrue" { "true" } else { v1 }
+            .Some(SmartRule { field: .HasGps, op: .Eq, val: bv })
+        },
+        "cropped" => {
+            let bv = if op_s == "isFalse" { "false" } else if op_s == "isTrue" { "true" } else { v1 }
+            .Some(SmartRule { field: .HasCrop, op: .Eq, val: bv })
+        },
+        "filename" => {
+            let fop: SmartOp = if op is .Eq | .Ne | .Contains | .StartsWith { op } else { .Contains }
+            .Some(SmartRule { field: .Filename, op: fop, val: v1 })
+        },
+        "all" | "any" | "keywords" | "title" | "caption" | "creator" => {
+            .Some(SmartRule { field: .Text, op: .Match, val: v1 })
+        },
+        _ => .None,
+    }
+    let .Some(rule) = rule_opt else { return .None }
+    if validate_rule(rule) is .Err(_) { return .None }
+    if expr.nodes.len() + 2u64 > MAX_SMART_NODES.to_u64() { return .None }
+    let rid = expr.add_rule(move rule)
+    if neg { .Some(expr.add_not(rid)) } else { .Some(rid) }
+}
+
+priv struct SmartLuaFrame {
+    combine: str
+    items: Vec<u32>
+    next_i: u64
+    built: Vec<u32>
+}
+
+/// Converts a `.lrcat` smart-album Lua rule string into `(SmartExpr, skipped_count)`.
+pub fn parse_lrcat_smart_rule(raw_bytes: [u8]) -> Result<(SmartExpr, u32), CatError> {
+    let ld = match meta.parse_lua_data(raw_bytes, meta.MetaLimits.for_preset()) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(cat_err_meta(e, "parse smart album lua")),
+    }
+    if !ld.is_table(ld.root) {
+        return .Err(cat_err(.InvalidInput, "smart album rule root is not a table"))
+    }
+    let expr = SmartExpr.new()
+    let skipped: u32 = 0u32
+    let root_comb = match ld.table_get_str(ld.root, "combine") {
+        .Some(id) => ld.as_str(id) ?? "intersect",
+        .None => "intersect",
+    }
+    let stack: Vec<SmartLuaFrame> = [SmartLuaFrame {
+        combine: root_comb,
+        items: ld.table_array(ld.root),
+        next_i: 0u64,
+        built: [],
+    }]
+    let root_nid: u32 = SMART_NO_NODE
+
+    while !stack.is_empty() {
+        let top = stack.len() - 1u64
+        if stack[top].next_i < stack[top].items.len() {
+            let child_lua = stack[top].items[stack[top].next_i]
+            stack[top].next_i += 1u64
+            if !ld.is_table(child_lua) { skipped += 1u32; continue }
+            if ld.table_get_str(child_lua, "criteria") is .Some(_) {
+                match map_lrcat_criterion(ld, child_lua, mut expr) {
+                    .Some(nid) => stack[top].built.push(nid),
+                    .None => skipped += 1u32,
+                }
+            } else if ld.table_get_str(child_lua, "combine") is .Some(cid) {
+                if stack.len() + 2u64 >= MAX_SMART_DEPTH.to_u64() {
+                    skipped += 1u32
+                    continue
+                }
+                let comb = ld.as_str(cid) ?? "intersect"
+                stack.push(SmartLuaFrame {
+                    combine: comb,
+                    items: ld.table_array(child_lua),
+                    next_i: 0u64,
+                    built: [],
+                })
+            } else {
+                skipped += 1u32
+            }
+            continue
+        }
+        let .Ok(done_f) = (try stack.pop()) else { break }
+        if expr.nodes.len() + 2u64 > MAX_SMART_NODES.to_u64() {
+            return .Err(cat_err(.LimitExceeded, "smart album rule exceeds node limit"))
+        }
+        let nid = if done_f.combine == "union" {
+            expr.add_or(done_f.built)
+        } else if done_f.combine == "exclude" {
+            let inner = expr.add_or(done_f.built)
+            expr.add_not(inner)
+        } else {
+            expr.add_and(done_f.built)
+        }
+        if stack.is_empty() {
+            root_nid = nid
+        } else {
+            let pt = stack.len() - 1u64
+            stack[pt].built.push(nid)
+        }
+    }
+    expr.root = root_nid
+    expr.validate()?
+    .Ok((move expr, skipped))
+}
+
+// ---------------------------------------------------------------------------
+// `LrcatJob` lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn LrcatJob.open(
+    src_path: str,
+    sip: std.crypto.SipKey,
+    options: LrcatOptions = LrcatOptions {},
+) -> Result<LrcatJob, CatError> needs { std.sys.Fs } {
+    if src_path.is_empty() {
+        return .Err(cat_err(.InvalidInput, "source .lrcat path is empty"))
+    }
+    // Read-only probe for sibling `.lrcat.lock` (never modified or removed).
+    let lock_path = "${src_path}.lock"
+    let had_lock = (try std.sys.Fs.stat(lock_path)) is .Ok(_)
+
+    let ro = RoFsHandle.new(RoFsOptions {
+        main_path: src_path.clone(),
+        allow_wal: options.allow_wal,
+        allow_journal: true,
+        max_file_bytes: options.max_file_bytes,
+        max_single_read_bytes: MAX_RO_SINGLE_READ_BYTES,
+        max_total_read_bytes: options.max_total_read_bytes,
+    })
+    let policy = UntrustedSchemaPolicy {
+        reject_any_view: true,
+        reject_any_trigger: true,
+        reject_any_virtual_table: true,
+        reject_any_generated_col: true,
+    }
+    let open_res = open_untrusted_readonly(src_path, sip, ro, policy, options.cache_kib)
+    let pair = match move open_res {
+        .Ok(p) => move p,
+        .Err(e) => {
+            RoFsHandle.close(move ro)
+            return .Err(e)
+        },
+    }
+    let (src, schema) = move pair
+    // Require at least `Adobe_images` and `AgLibraryFile` as plain tables.
+    if schema.require_table("Adobe_images") is .Err(e) {
+        close_untrusted_readonly(move src, ro)
+        RoFsHandle.close(move ro)
+        return .Err(e)
+    }
+    if schema.require_table("AgLibraryFile") is .Err(e) {
+        close_untrusted_readonly(move src, ro)
+        RoFsHandle.close(move ro)
+        return .Err(e)
+    }
+    let prog = LrcatProgress {
+        stage: .Variables,
+        had_lock_file: had_lock,
+        ro_stats: ro.stats(),
+    }
+    if had_lock {
+        push_import_issue(
+            mut prog.issues,
+            options.max_issues,
+            .Warning,
+            ISSUE_LRCAT_LOCK,
+            lock_path,
+            "This catalog may still be open in another app; close it first to avoid missing recent edits",
+        )
+    }
+    .Ok(LrcatJob {
+        src: move src,
+        ro: move ro,
+        schema: move schema,
+        options: options.clone(),
+        progress: move prog,
+        has_cursor: false,
+        cursor: 0i64,
+        intern_idx: 0u8,
+        rows_since_ckpt: 0u64,
+        root_tag_id: .None,
+        root_map: Map.new(),
+        folder_map: Map.new(),
+        folder_deferred: [],
+        file_sizes: Map.new(),
+        file_map: Map.new(),
+        file_folder: Map.new(),
+        file_is_raw: Set.new(),
+        photo_map: Map.new(),
+        photo_file: Map.new(),
+        photo_is_raw: Set.new(),
+        kw_map: Map.new(),
+        kw_deferred: [],
+        col_map: Map.new(),
+        col_deferred: [],
+        fstack_map: Map.new(),
+        cstack_map: Map.new(),
+        lut_hashes: Set.new(),
+        hist_counts: Map.new(),
+        int_cam: Map.new(),
+        int_lens: Map.new(),
+        int_sn: Map.new(),
+        int_city: Map.new(),
+        int_state: Map.new(),
+        int_country: Map.new(),
+        int_cc: Map.new(),
+        int_loc: Map.new(),
+        int_creator: Map.new(),
+        int_job: Map.new(),
+    })
+}
+
+pub fn LrcatJob.progress(job: LrcatJob) -> LrcatProgress {
+    let p = job.progress.clone()
+    p.ro_stats = job.ro.stats()
+    p
+}
+
+pub fn LrcatJob.ro_stats(job: LrcatJob) -> RoFsStats {
+    job.ro.stats()
+}
+
+pub fn LrcatJob.schema_report(job: LrcatJob) -> UntrustedSchemaReport {
+    job.schema.clone()
+}
+
+pub fn LrcatJob.close(move job: LrcatJob) needs { std.sys.Fs } {
+    let LrcatJob {
+        src,
+        ro,
+        schema: _s, options: _o, progress: _p, has_cursor: _hc, cursor: _c,
+        intern_idx: _ii, rows_since_ckpt: _rc, root_tag_id: _rt,
+        root_map: _rm, folder_map: _fm, folder_deferred: _fd, file_sizes: _fsz,
+        file_map: _flm, file_folder: _ff, file_is_raw: _fir,
+        photo_map: _pm, photo_file: _pf, photo_is_raw: _pir,
+        kw_map: _km, kw_deferred: _kd, col_map: _cm, col_deferred: _cd,
+        fstack_map: _fsm, cstack_map: _csm, lut_hashes: _lh, hist_counts: _hcnt,
+        int_cam: _ic, int_lens: _il, int_sn: _isn, int_city: _ici, int_state: _ist,
+        int_country: _ico, int_cc: _icc, int_loc: _ilo, int_creator: _icr, int_job: _ij,
+    } = move job
+    close_untrusted_readonly(move src, ro)
+    RoFsHandle.close(move ro)
+}
+
+// ---------------------------------------------------------------------------
+// Per-stage bounded step handlers
+// ---------------------------------------------------------------------------
+
+priv fn step_variables(mut job: LrcatJob, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("Adobe_variablesTable") else {
+        advance_stage(mut job, .Roots); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["name", "value"], "", "", false, mr)?
+    let n = page.rows.len()
+    for i in 0u64..n {
+        let r = page.rows[i].view_of()
+        let nm = row_str(r, 1u64)
+        let val = row_str(r, 2u64)
+        if nm == "Adobe_DBVersion" {
+            job.progress.db_version = val
+        } else if nm == "AgLibraryKeyword_rootTagID" {
+            if meta.parse_i64_strict(meta.ascii_trim(val)) is .Some(id) {
+                job.root_tag_id = .Some(id)
+            } else if meta.parse_finite_f64(val) is .Some(fv) {
+                job.root_tag_id = .Some(std.f64.round(fv).to_i64())
+            }
+        }
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .Roots) }
+    .Ok(n)
+}
+
+priv fn step_roots(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryRootFolder") else {
+        advance_stage(mut job, .Folders); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["id_global", "absolutePath", "name", "relativePathFromCatalog"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_id = row_i64(r, 0u64, 0i64)
+            let abs_p = normalize_slashes(row_str(r, 2u64))
+            let nm = row_str(r, 3u64)
+            let rel_h = normalize_slashes(row_str(r, 4u64))
+            let g = row_str(r, 1u64)
+            let uid = if g.is_empty() { "" } else { "lrcat-root-${g}" }
+            let rec = RootRecord {
+                uuid: uid,
+                name: if nm.is_empty() { last_path_segment(abs_p) } else { nm },
+                kind: .NativeDir,
+                legacy_abs_path: abs_p,
+                rel_hint: rel_h,
+                status: .Offline,
+                write_sidecars: false,
+                last_scan_ms: 0i64,
+            }
+            match dst.add_root(rec) {
+                .Ok(did) => {
+                    job.root_map.insert(src_id, did)
+                    job.progress.roots_imported += 1u64
+                },
+                .Err(e) => { err = .Some(e); break },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .Folders) }
+    .Ok(n)
+}
+
+priv fn step_folders(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryFolder") else {
+        advance_stage(mut job, .Interned); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["parentId", "pathFromRoot", "rootFolder"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_id = row_i64(r, 0u64, 0i64)
+            let src_parent = row_opt_i64(r, 1u64)
+            let rel = sanitize_lrcat_rel_folder(row_str(r, 2u64))
+            let src_root = row_i64(r, 3u64, 0i64)
+            let .Some(dst_root) = job.root_map.lookup(src_root) else {
+                note_issue(mut job, .Warning, ISSUE_LRCAT_ROW_SKIPPED, "AgLibraryFolder#${src_id}", "missing rootFolder")
+                continue
+            }
+            let existing = match dst.find_folder(dst_root, rel) {
+                .Ok(v) => v,
+                .Err(e) => { err = .Some(e); break },
+            }
+            if existing is .Some(ef) {
+                job.folder_map.insert(src_id, ef.id)
+                continue
+            }
+            let dst_parent: Option<i64> = match src_parent {
+                .Some(sp) => job.folder_map.lookup(sp),
+                .None => .None,
+            }
+            let nm = if rel.is_empty() { "" } else { last_path_segment(rel) }
+            match dst.add_folder(dst_root, dst_parent, rel, nm) {
+                .Ok(did) => {
+                    job.folder_map.insert(src_id, did)
+                    job.progress.folders_imported += 1u64
+                    if src_parent is .Some(sp) && dst_parent is .None {
+                        job.folder_deferred.push((did, sp))
+                    }
+                },
+                .Err(e) => { err = .Some(e); break },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) {
+        if !job.folder_deferred.is_empty() {
+            dst.begin_tx()?
+            for i in 0u64..job.folder_deferred.len() {
+                let (did, sp) = job.folder_deferred[i]
+                if job.folder_map.lookup(sp) is .Some(dp) && dp != did {
+                    let p: Vec<bsqlite.OwnedVal> = [.Int(dp), .Int(did)]
+                    let _ = db_exec_params(mut dst.db, "UPDATE folders SET parent_id = ? WHERE id = ?", p.view_of(), "defer folder parent")
+                }
+            }
+            if rebuild_table_path_keys(mut dst.db, true) is .Err(e) {
+                dst.rollback_tx(); return .Err(e)
+            }
+            dst.commit_tx()?
+            job.folder_deferred.clear()
+        }
+        job.intern_idx = 0u8
+        advance_stage(mut job, .Interned)
+    }
+    .Ok(n)
+}
+
+priv fn intern_table_name(idx: u8) -> str {
+    match idx {
+        0u8 => "AgInternedExifCameraModel",
+        1u8 => "AgInternedExifLens",
+        2u8 => "AgInternedExifCameraSN",
+        3u8 => "AgInternedIptcCity",
+        4u8 => "AgInternedIptcState",
+        5u8 => "AgInternedIptcCountry",
+        6u8 => "AgInternedIptcIsoCountryCode",
+        7u8 => "AgInternedIptcLocation",
+        8u8 => "AgInternedIptcCreator",
+        _ => "AgInternedIptcJobIdentifier",
+    }
+}
+
+priv fn step_interned(mut job: LrcatJob, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    while job.intern_idx < 10u8 {
+        let tname = intern_table_name(job.intern_idx)
+        let .Some(t) = job.schema.get_table(tname) else {
+            job.intern_idx += 1u8
+            job.has_cursor = false
+            continue
+        }
+        let key = pick_key_col(t, "id_local")
+        let page = fetch_keyset_page(mut job, t, key, ["value"], "", "", false, mr)?
+        let n = page.rows.len()
+        let which = job.intern_idx
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let id = row_i64(r, 0u64, 0i64)
+            let v = row_str(r, 1u64)
+            match which {
+                0u8 => job.int_cam.insert(id, move v),
+                1u8 => job.int_lens.insert(id, move v),
+                2u8 => job.int_sn.insert(id, move v),
+                3u8 => job.int_city.insert(id, move v),
+                4u8 => job.int_state.insert(id, move v),
+                5u8 => job.int_country.insert(id, move v),
+                6u8 => job.int_cc.insert(id, move v),
+                7u8 => job.int_loc.insert(id, move v),
+                8u8 => job.int_creator.insert(id, move v),
+                _ => job.int_job.insert(id, move v),
+            }
+        }
+        update_cursor_from_page(mut job, page)
+        if page_is_finished(page, mr) {
+            job.intern_idx += 1u8
+            job.has_cursor = false
+            if job.intern_idx >= 10u8 {
+                advance_stage(mut job, .FileAssetMeta)
+            }
+        }
+        return .Ok(n)
+    }
+    advance_stage(mut job, .FileAssetMeta)
+    .Ok(0u64)
+}
+
+/// Reads `AgLibraryFileAssetMetadata.fileSize` (paged by `fileId`, NOT `id_local`!).
+/// Missing/NULL/negative sizes remain absent (`None` = wildcard during relink).
+priv fn step_file_asset_meta(mut job: LrcatJob, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryFileAssetMetadata") else {
+        advance_stage(mut job, .Files); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "fileId")
+    let page = fetch_keyset_page(mut job, t, key, ["fileId", "fileSize"], "", "", false, mr)?
+    let n = page.rows.len()
+    for i in 0u64..n {
+        let r = page.rows[i].view_of()
+        let fid = row_opt_i64(r, 1u64) ?? row_i64(r, 0u64, 0i64)
+        if row_opt_i64(r, 2u64) is .Some(sz) && sz >= 0i64 {
+            job.file_sizes.insert(fid, sz.to_u64())
+        }
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .Files) }
+    .Ok(n)
+}
+
+priv fn step_files(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let t = job.schema.require_table("AgLibraryFile")?
+    let key = pick_key_col(t, "id_local")
+    let cols = [
+        "id_global", "baseName", "extension", "folder", "idx_filename",
+        "originalFilename", "sidecarExtensions", "importHash", "modTime", "externalModTime",
+    ]
+    let page = fetch_keyset_page(mut job, t, key, cols, "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_id = row_i64(r, 0u64, 0i64)
+            let src_folder = row_i64(r, 4u64, 0i64)
+            let .Some(dst_folder) = job.folder_map.lookup(src_folder) else {
+                note_issue(mut job, .Warning, ISSUE_LRCAT_ROW_SKIPPED, "AgLibraryFile#${src_id}", "missing folder")
+                continue
+            }
+            let base = row_str(r, 2u64)
+            let ext = row_str(r, 3u64)
+            let idx_fn = row_str(r, 5u64)
+            let raw_fn = if !idx_fn.is_empty() {
+                idx_fn
+            } else if !ext.is_empty() {
+                "${base}.${ext}"
+            } else {
+                base.clone()
+            }
+            if is_rules_json_name(raw_fn) {
+                note_issue(mut job, .Warning, ISSUE_LRCAT_ROW_SKIPPED, raw_fn, "rules.json refused")
+                continue
+            }
+            let safe_fn = if path_safe.is_valid_leaf(raw_fn) {
+                raw_fn
+            } else {
+                path_safe.sanitize_leaf_lossy(raw_fn, "file_${src_id}")
+            }
+            let sc_list = split_sidecar_extensions(row_str(r, 7u64))
+            let has_xmp = for si in 0u64..sc_list.len() {
+                if sc_list[si] == "xmp" { break true }
+            } else { false }
+            let sc_norm = join_strs(sc_list.view_of(), ",")
+            let mtime_ms = match row_opt_f64(r, 10u64) {
+                .Some(mt) => cocoa_secs_to_unix_ms(mt) ?? 0i64,
+                .None => match row_opt_f64(r, 9u64) {
+                    .Some(mt) => cocoa_secs_to_unix_ms(mt) ?? 0i64,
+                    .None => 0i64,
+                },
+            }
+            let sz = job.file_sizes.lookup(src_id)
+            let g = row_str(r, 1u64)
+            let uid = if g.is_empty() { "" } else { "lrcat-file-${g}" }
+            let (_, parsed_ext) = split_stem_ext(safe_fn)
+            let is_raw = FileFormat.from_ext(if ext.is_empty() { parsed_ext } else { ext }).is_raw()
+            let rec = FileRecord {
+                uuid: uid,
+                folder_id: dst_folder,
+                filename: safe_fn.clone(),
+                ext: std.text.ascii_lower_str(if ext.is_empty() { parsed_ext } else { ext }),
+                orig_filename: row_str(r, 6u64),
+                size_bytes: sz,
+                mtime_ms,
+                import_hash: row_str(r, 8u64),
+                is_raw,
+                offline: true,
+                sidecar_exts: sc_norm,
+            }
+            match dst.add_file(rec) {
+                .Ok(did) => {
+                    job.file_map.insert(src_id, did)
+                    job.file_folder.insert(did, dst_folder)
+                    if is_raw { let _ = job.file_is_raw.insert(did) }
+                    job.progress.files_imported += 1u64
+                    if has_xmp {
+                        if default_sidecar_name(safe_fn) is .Ok(sc_name) {
+                            let _ = dst.put_sync_state(SyncStateRecord {
+                                file_id: did,
+                                sidecar_name: sc_name,
+                                state: .Clean,
+                                last_sync_ms: 0i64,
+                            })
+                            job.progress.paired_sidecars += 1u64
+                        }
+                    }
+                },
+                .Err(e) => {
+                    if e.kind is .Constraint || e.kind is .PathRefused {
+                        note_issue(mut job, .Warning, ISSUE_LRCAT_ROW_SKIPPED, "AgLibraryFile#${src_id}", e.message)
+                    } else {
+                        err = .Some(e); break
+                    }
+                },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) {
+        // Free file_sizes map immediately once files are imported.
+        job.file_sizes.clear()
+        advance_stage(mut job, .PhotosMaster)
+    }
+    .Ok(n)
+}
+
+priv fn step_photos(mut job: LrcatJob, mut dst: Catalog, copies: bool, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let t = job.schema.require_table("Adobe_images")?
+    let has_master_col = t.has_col("masterImage")
+    if copies && !has_master_col {
+        advance_stage(mut job, .Exif); return .Ok(0u64)
+    }
+    let extra = if !has_master_col {
+        ""
+    } else if copies {
+        "masterImage IS NOT NULL"
+    } else {
+        "masterImage IS NULL"
+    }
+    let key = pick_key_col(t, "id_local")
+    let cols = [
+        "id_global", "rootFile", "masterImage", "copyName", "copyCreationTime",
+        "captureTime", "originalCaptureTime", "fileFormat", "fileWidth", "fileHeight",
+        "orientation", "rating", "pick", "colorLabels", "positionInFolder",
+        "editLock", "touchTime",
+    ]
+    let page = fetch_keyset_page(mut job, t, key, cols, "", extra, false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_id = row_i64(r, 0u64, 0i64)
+            let fmt_raw = row_str(r, 8u64)
+            if std.text.eq_ignore_ascii_case(meta.ascii_trim(fmt_raw), "VIDEO") {
+                job.progress.videos_skipped += 1u64
+                note_issue(mut job, .Skipped, ISSUE_LRCAT_VIDEO_SKIPPED, "Adobe_images", "video item skipped")
+                continue
+            }
+            let src_file = row_i64(r, 2u64, 0i64)
+            let .Some(dst_file) = job.file_map.lookup(src_file) else {
+                note_issue(mut job, .Warning, ISSUE_LRCAT_ROW_SKIPPED, "Adobe_images#${src_id}", "missing rootFile")
+                continue
+            }
+            let dst_master: Option<i64> = if copies {
+                match row_opt_i64(r, 3u64) {
+                    .Some(sm) => match job.photo_map.lookup(sm) {
+                        .Some(dm) => .Some(dm),
+                        .None => {
+                            note_issue(mut job, .Warning, ISSUE_LRCAT_ROW_SKIPPED, "Adobe_images#${src_id}", "missing masterImage")
+                            continue
+                        },
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let cap_s = row_str(r, 6u64)
+            let orig_cap_s = row_str(r, 7u64)
+            let (cap_ms, cap_tz) = match parse_iso8601_ms(cap_s) {
+                .Some(p) => p,
+                .None => parse_iso8601_ms(orig_cap_s) ?? (0i64, 0i32),
+            }
+            let touch_ms = match row_opt_f64(r, 17u64) {
+                .Some(tv) => cocoa_secs_to_unix_ms(tv) ?? job.options.now_ms,
+                .None => job.options.now_ms,
+            }
+            let copy_ms = match row_opt_f64(r, 5u64) {
+                .Some(cv) => cocoa_secs_to_unix_ms(cv) ?? touch_ms,
+                .None => touch_ms,
+            }
+            let fmt = FileFormat.from_tag(fmt_raw)
+            let is_raw = fmt.is_raw() || job.file_is_raw.contains(dst_file)
+            let rating = clamp_u8_rating(row_i64(r, 12u64, 0i64))
+            let flag: ReviewFlag = match row_opt_f64(r, 13u64) {
+                .Some(pv) => if pv >= 0.5 { .Keep } else if pv <= -0.5 { .Reject } else { .Unflagged },
+                .None => .Unflagged,
+            }
+            let (cl, cl_txt) = ColorLabel.parse_text(row_str(r, 14u64))
+            let g = row_str(r, 1u64)
+            let uid = if g.is_empty() { "" } else { "lrcat-img-${g}" }
+            let sort_k = row_str(r, 15u64)
+            let rec = PhotoRecord {
+                uuid: uid,
+                file_id: dst_file,
+                master_id: dst_master,
+                copy_name: row_str(r, 4u64),
+                folder_id: job.file_folder.lookup(dst_file) ?? 0i64,
+                capture_ms: cap_ms,
+                capture_tz_s: cap_tz,
+                import_ms: if copies { copy_ms } else { job.options.now_ms },
+                updated_ms: touch_ms,
+                width: clamp_u32_from_i64(row_i64(r, 9u64, 0i64)),
+                height: clamp_u32_from_i64(row_i64(r, 10u64, 0i64)),
+                orientation: lrcat_orientation_to_exif(row_str(r, 11u64)),
+                format: fmt,
+                is_raw,
+                rating,
+                flag,
+                color_label: cl,
+                color_label_text: cl_txt,
+                edit_lock: row_truthy(r, 16u64),
+                offline: true,
+                sort_key: if sort_k.is_empty() { "z" } else { sort_k },
+            }
+            match dst.add_photo(rec, false) {
+                .Ok(did) => {
+                    job.photo_map.insert(src_id, did)
+                    job.photo_file.insert(did, dst_file)
+                    if is_raw { let _ = job.photo_is_raw.insert(did) }
+                    if copies { job.progress.edit_copies_imported += 1u64 }
+                    else { job.progress.photos_imported += 1u64 }
+                },
+                .Err(e) => {
+                    if e.kind is .Constraint {
+                        note_issue(mut job, .Warning, ISSUE_LRCAT_ROW_SKIPPED, "Adobe_images#${src_id}", e.message)
+                    } else {
+                        err = .Some(e); break
+                    }
+                },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) {
+        advance_stage(mut job, if copies { .Exif } else { .PhotosCopy })
+    }
+    .Ok(n)
+}
+
+priv fn step_exif(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgHarvestedExifMetadata") else {
+        advance_stage(mut job, .Iptc); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let cols = [
+        "image", "aperture", "shutterSpeed", "focalLength", "isoSpeedRating",
+        "flashFired", "hasGPS", "gpsLatitude", "gpsLongitude",
+        "cameraModelRef", "lensRef", "cameraSNRef",
+    ]
+    let page = fetch_keyset_page(mut job, t, key, cols, "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let .Some(pid) = job.photo_map.lookup(row_i64(r, 1u64, 0i64)) else { continue }
+            let fnum: Option<f64> = match row_opt_f64(r, 2u64) { .Some(av) => apex_aperture_to_fnum(av), .None => .None }
+            let exp_s: Option<f64> = match row_opt_f64(r, 3u64) { .Some(tv) => apex_shutter_to_secs(tv), .None => .None }
+            let focal = row_opt_f64(r, 4u64)
+            let iso = clamp_u32_from_i64(row_i64(r, 5u64, 0i64))
+            let flash = row_opt_i64(r, 6u64)
+            let has_gps_flag = row_truthy(r, 7u64)
+            let lat = row_opt_f64(r, 8u64)
+            let lon = row_opt_f64(r, 9u64)
+            let cam_id: i64 = match row_opt_i64(r, 10u64) {
+                .Some(cr) => match job.int_cam.get_cloned(cr) {
+                    .Some(cm) => match dst.intern_camera("", cm) {
+                        .Ok(id) => id,
+                        .Err(e) => { err = .Some(e); break },
+                    },
+                    .None => 0i64,
+                },
+                .None => 0i64,
+            }
+            let lens_id: i64 = match row_opt_i64(r, 11u64) {
+                .Some(lr) => match job.int_lens.get_cloned(lr) {
+                    .Some(ln) => match dst.intern_lens(ln) {
+                        .Ok(id) => id,
+                        .Err(e) => { err = .Some(e); break },
+                    },
+                    .None => 0i64,
+                },
+                .None => 0i64,
+            }
+            let sn = match row_opt_i64(r, 12u64) {
+                .Some(sr) => job.int_sn.get_cloned(sr) ?? "",
+                .None => "",
+            }
+            let ex = PhotoExif {
+                photo_id: pid,
+                exposure_s: exp_s,
+                f_number: fnum,
+                focal_mm: focal,
+                flash,
+                body_serial: sn,
+                gps_lat: if has_gps_flag || lat is .Some(_) { lat } else { .None },
+                gps_lon: if has_gps_flag || lon is .Some(_) { lon } else { .None },
+            }
+            if dst.set_exif(ex) is .Err(e) { err = .Some(e); break }
+            let fx10 = match focal { .Some(f) => focal_to_x10(f), .None => 0u32 }
+            let ax100 = match fnum { .Some(f) => fnum_to_x100(f), .None => 0u16 }
+            let sq8 = match exp_s { .Some(s) => shutter_secs_to_log2_q8(s), .None => 0i16 }
+            let has_gps = has_gps_flag || (lat is .Some(_) && lon is .Some(_))
+            let up: Vec<bsqlite.OwnedVal> = [
+                .Int(cam_id), .Int(lens_id), .Int(iso.to_i64()),
+                .Int(fx10.to_i64()), .Int(ax100.to_i64()), .Int(sq8.to_i64()),
+                bsqlite.OwnedVal.bool(has_gps), .Int(pid),
+            ]
+            if db_exec_params(
+                mut dst.db,
+                "UPDATE photos SET camera_id = ?, lens_id = ?, iso = ?, focal_x10 = ?, aperture_x100 = ?, shutter_log2_q8 = ?, has_gps = ? WHERE id = ?",
+                up.view_of(),
+                "import exif denorm",
+            ) is .Err(e) { err = .Some(e); break }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) {
+        job.int_cam.clear(); job.int_lens.clear(); job.int_sn.clear()
+        advance_stage(mut job, .Iptc)
+    }
+    .Ok(n)
+}
+
+priv fn step_iptc(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryIPTC") else {
+        advance_stage(mut job, .HarvestedIptc); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let cols = ["image", "caption", "copyright", "altTextAccessibility", "extDescrAccessibility"]
+    let page = fetch_keyset_page(mut job, t, key, cols, "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let .Some(pid) = job.photo_map.lookup(row_i64(r, 1u64, 0i64)) else { continue }
+            let ip = match dst.get_iptc(pid, RedactionPolicy.allow_all()) {
+                .Ok(.Some(v)) => v,
+                .Ok(.None) => PhotoIptc { photo_id: pid },
+                .Err(e) => { err = .Some(e); break },
+            }
+            let cap = row_str(r, 2u64)
+            let cpy = row_str(r, 3u64)
+            let alt = row_str(r, 4u64)
+            let extd = row_str(r, 5u64)
+            if !cap.is_empty() { ip.caption = cap }
+            if !cpy.is_empty() { ip.copyright = cpy }
+            if !alt.is_empty() { ip.alt_text = alt }
+            if !extd.is_empty() { ip.ext_desc = extd }
+            if dst.set_iptc(ip, false) is .Err(e) { err = .Some(e); break }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .HarvestedIptc) }
+    .Ok(n)
+}
+
+priv fn step_harvested_iptc(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgHarvestedIptcMetadata") else {
+        advance_stage(mut job, .AdditionalMeta); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let cols = [
+        "image", "cityRef", "stateRef", "countryRef", "isoCountryCodeRef",
+        "locationRef", "creatorRef", "jobIdentifierRef", "copyrightState",
+    ]
+    let page = fetch_keyset_page(mut job, t, key, cols, "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let .Some(pid) = job.photo_map.lookup(row_i64(r, 1u64, 0i64)) else { continue }
+            let ip = match dst.get_iptc(pid, RedactionPolicy.allow_all()) {
+                .Ok(.Some(v)) => v,
+                .Ok(.None) => PhotoIptc { photo_id: pid },
+                .Err(e) => { err = .Some(e); break },
+            }
+            if row_opt_i64(r, 2u64) is .Some(k) { if job.int_city.get_cloned(k) is .Some(v) { ip.city = v } }
+            if row_opt_i64(r, 3u64) is .Some(k) { if job.int_state.get_cloned(k) is .Some(v) { ip.state = v } }
+            if row_opt_i64(r, 4u64) is .Some(k) { if job.int_country.get_cloned(k) is .Some(v) { ip.country = v } }
+            if row_opt_i64(r, 5u64) is .Some(k) { if job.int_cc.get_cloned(k) is .Some(v) { ip.country_code = v } }
+            if row_opt_i64(r, 6u64) is .Some(k) { if job.int_loc.get_cloned(k) is .Some(v) { ip.sublocation = v } }
+            if row_opt_i64(r, 7u64) is .Some(k) { if job.int_creator.get_cloned(k) is .Some(v) { ip.creator = v } }
+            if row_opt_i64(r, 8u64) is .Some(k) { if job.int_job.get_cloned(k) is .Some(v) { ip.job_id = v } }
+            if row_opt_i64(r, 9u64) is .Some(cs) { ip.copyright_state = cs }
+            if dst.set_iptc(ip, false) is .Err(e) { err = .Some(e); break }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) {
+        job.int_city.clear(); job.int_state.clear(); job.int_country.clear()
+        job.int_cc.clear(); job.int_loc.clear(); job.int_creator.clear(); job.int_job.clear()
+        advance_stage(mut job, .AdditionalMeta)
+    }
+    .Ok(n)
+}
+
+priv fn step_additional_meta(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    if !job.options.import_xmp_meta {
+        advance_stage(mut job, .LutTables); return .Ok(0u64)
+    }
+    let .Some(t) = job.schema.get_table("Adobe_AdditionalMetadata") else {
+        advance_stage(mut job, .LutTables); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let cols = ["image", "externalXmpIsDirty", "isRawFile", "lastSynchronizedTimestamp"]
+    let page = fetch_keyset_page(mut job, t, key, cols, "xmp", "", false, mr)?
+    let n = page.rows.len()
+    let decoded_bytes: u64 = 0u64
+    let processed: u64 = 0u64
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let row_key = row_i64(r, 0u64, 0i64)
+            let src_img = row_i64(r, 1u64, 0i64)
+            let dirty = row_truthy(r, 2u64)
+            let sync_ms = match row_opt_f64(r, 4u64) {
+                .Some(ts) => cocoa_secs_to_unix_ms(ts) ?? 0i64,
+                .None => 0i64,
+            }
+            let xmp_len = row_i64(r, 6u64, 0i64)
+            if job.photo_map.lookup(src_img) is .Some(pid) {
+                if dirty {
+                    if job.photo_file.lookup(pid) is .Some(fid) {
+                        let prev = match dst.get_sync_state(fid) {
+                            .Ok(.Some(s)) => s,
+                            _ => SyncStateRecord { file_id: fid },
+                        }
+                        prev.state = .CatalogNewer
+                        prev.last_sync_ms = sync_ms
+                        let _ = dst.put_sync_state(prev)
+                    }
+                }
+                if xmp_len > 0i64 && xmp_len.to_u64() > job.options.max_cell_bytes {
+                    note_issue(mut job, .Warning, ISSUE_LRCAT_OVERSIZED_BLOB, "Adobe_AdditionalMetadata#${row_key}", "xmp blob exceeds max_cell_bytes")
+                } else if r.len() > 5u64 && !(r[5u64] is .Null) {
+                    if decoded_bytes >= job.options.max_batch_decode_bytes && processed > 0u64 {
+                        break
+                    }
+                    match decode_lrcat_text_blob(r[5u64], job.options.max_cell_bytes) {
+                        .Ok(.Some(xb)) => {
+                            decoded_bytes += xb.len()
+                            if meta.parse_xmp(xb.view_of(), meta.MetaLimits.default()) is .Ok(xd) {
+                                let mi: Vec<meta.MetaIssue> = []
+                                let sm = meta.extract_sidecar_meta(xd, mut mi, 32u64)
+                                let ip = match dst.get_iptc(pid, RedactionPolicy.allow_all()) {
+                                    .Ok(.Some(v)) => v,
+                                    .Ok(.None) => PhotoIptc { photo_id: pid },
+                                    .Err(e) => { err = .Some(e); break },
+                                }
+                                if ip.title.is_empty() && !sm.doc_meta.title.is_empty() { ip.title = sm.doc_meta.title }
+                                if ip.caption.is_empty() && !sm.doc_meta.description.is_empty() { ip.caption = sm.doc_meta.description }
+                                if ip.creator.is_empty() && !sm.doc_meta.creator.is_empty() { ip.creator = sm.doc_meta.creator }
+                                if ip.copyright.is_empty() && !sm.doc_meta.copyright.is_empty() { ip.copyright = sm.doc_meta.copyright }
+                                if ip.credit.is_empty() && !sm.doc_meta.credit.is_empty() { ip.credit = sm.doc_meta.credit }
+                                if ip.headline.is_empty() && !sm.headline.is_empty() { ip.headline = sm.headline }
+                                if ip.city.is_empty() && !sm.city.is_empty() { ip.city = sm.city }
+                                if ip.state.is_empty() && !sm.state.is_empty() { ip.state = sm.state }
+                                if ip.country.is_empty() && !sm.country.is_empty() { ip.country = sm.country }
+                                if dst.set_iptc(ip, false) is .Err(e) { err = .Some(e); break }
+                            }
+                        },
+                        .Ok(.None) => {},
+                        .Err(e) => note_issue(mut job, .Warning, ISSUE_LRCAT_CORRUPT_BLOB, "Adobe_AdditionalMetadata#${row_key}", e.message),
+                    }
+                }
+            }
+            job.cursor = row_key
+            job.has_cursor = true
+            processed += 1u64
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    if processed == n && page_is_finished(page, mr) { advance_stage(mut job, .LutTables) }
+    .Ok(processed)
+}
+
+/// Imports `Adobe_libraryImageDevelop3DLUTColorTable(LUTHash, LUTFullString)`
+/// into `presets` (`kind = .ColorTable3d`, `blob_key = "lut3d:<HASH>"`) so
+/// imported look profiles keep their 3D LUT tables (C-M14).
+priv fn step_lut_tables(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    if !job.options.import_luts {
+        advance_stage(mut job, .DevelopSettings); return .Ok(0u64)
+    }
+    let .Some(t) = job.schema.get_table("Adobe_libraryImageDevelop3DLUTColorTable") else {
+        advance_stage(mut job, .DevelopSettings); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["LUTHash"], "LUTFullString", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let row_key = row_i64(r, 0u64, 0i64)
+            let raw_hash = meta.ascii_trim(row_str(r, 1u64))
+            let lut_len = row_i64(r, 3u64, 0i64)
+            if raw_hash.is_empty() {
+                note_issue(mut job, .Warning, ISSUE_LRCAT_LUT_CORRUPT, "3DLUT#${row_key}", "empty LUTHash")
+                continue
+            }
+            if lut_len > 0i64 && lut_len.to_u64() > job.options.max_cell_bytes {
+                note_issue(mut job, .Warning, ISSUE_LRCAT_OVERSIZED_BLOB, "3DLUT#${raw_hash}", "LUTFullString exceeds max_cell_bytes")
+                continue
+            }
+            let norm_hash = std.text.ascii_lower_str(raw_hash)
+            let bkey = "lut3d:${norm_hash}"
+            if job.lut_hashes.contains_str(norm_hash) { continue }
+            let decoded = match decode_lrcat_text_blob(r[2u64], job.options.max_cell_bytes) {
+                .Ok(.Some(v)) => v,
+                .Ok(.None) => {
+                    note_issue(mut job, .Warning, ISSUE_LRCAT_LUT_CORRUPT, "3DLUT#${raw_hash}", "empty LUTFullString")
+                    continue
+                },
+                .Err(e) => {
+                    note_issue(mut job, .Warning, ISSUE_LRCAT_LUT_CORRUPT, "3DLUT#${raw_hash}", e.message)
+                    continue
+                },
+            }
+            // Validate/decode base85+zlib `Table_*` payload via `pkg/meta/big_table`
+            // when formatted as a big table; otherwise preserve compressed raw bytes
+            // with an honest info note so no LUT is silently dropped.
+            let payload_raw = match meta.decode_big_table_raw(decoded.view_of(), meta.MetaLimits.default()) {
+                .Ok(bt) => {
+                    if meta.parse_big_table_payload(bt.view_of(), meta.MetaLimits.default()) is .Err(_) {
+                        note_issue(mut job, .Info, ISSUE_LRCAT_LUT_RAW, "3DLUT#${raw_hash}", "stored decoded binary LUT table")
+                    }
+                    bt
+                },
+                .Err(_) => {
+                    note_issue(mut job, .Info, ISSUE_LRCAT_LUT_RAW, "3DLUT#${raw_hash}", "stored raw LUTFullString (non-base85 format)")
+                    decoded
+                },
+            }
+            let comp = compress_payload(payload_raw.view_of())
+            if comp.len() > MAX_PRESET_PAYLOAD_BYTES {
+                note_issue(mut job, .Warning, ISSUE_LRCAT_OVERSIZED_BLOB, "3DLUT#${raw_hash}", "compressed LUT exceeds preset limit")
+                continue
+            }
+            let already = match dst.find_preset_by_blob_key(bkey) {
+                .Ok(v) => v is .Some(_),
+                .Err(e) => { err = .Some(e); break },
+            }
+            if !already {
+                let rec = PresetRecord {
+                    uuid: "lrcat-lut-${norm_hash}",
+                    kind: .ColorTable3d,
+                    name: "LUT ${raw_hash}",
+                    group_name: "Imported LUTs",
+                    payload: move comp,
+                    blob_key: bkey,
+                    created_ms: job.options.now_ms,
+                }
+                match dst.add_preset(rec) {
+                    .Ok(_) => job.progress.luts_imported += 1u64,
+                    .Err(e) => {
+                        if e.kind is .Constraint { () } else { err = .Some(e); break }
+                    },
+                }
+            }
+            let _ = job.lut_hashes.insert(move norm_hash)
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .DevelopSettings) }
+    .Ok(n)
+}
+
+priv fn step_develop_settings(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("Adobe_imageDevelopSettings") else {
+        advance_stage(mut job, .Snapshots); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let cols = ["image", "processVersion", "hasMasks", "hasAIMasks", "hasBigData"]
+    let page = fetch_keyset_page(mut job, t, key, cols, "text", "", false, mr)?
+    let n = page.rows.len()
+    let decoded_bytes: u64 = 0u64
+    let processed: u64 = 0u64
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let row_key = row_i64(r, 0u64, 0i64)
+            let src_img = row_i64(r, 1u64, 0i64)
+            let has_ai = row_truthy(r, 4u64) || row_truthy(r, 5u64)
+            let has_masks_col = row_truthy(r, 3u64) || has_ai
+            let txt_len = row_i64(r, 7u64, 0i64)
+            if job.photo_map.lookup(src_img) is .Some(pid) {
+                if txt_len > 0i64 && txt_len.to_u64() > job.options.max_cell_bytes {
+                    note_issue(mut job, .Warning, ISSUE_LRCAT_OVERSIZED_BLOB, "Adobe_imageDevelopSettings#${row_key}", "develop text exceeds max_cell_bytes")
+                } else if r.len() > 6u64 && !(r[6u64] is .Null) {
+                    if decoded_bytes >= job.options.max_batch_decode_bytes && processed > 0u64 {
+                        break
+                    }
+                    match decode_lrcat_text_blob(r[6u64], job.options.max_cell_bytes) {
+                        .Ok(.Some(tb)) => {
+                            decoded_bytes += tb.len()
+                            let is_raw = job.photo_is_raw.contains(pid)
+                            match meta.parse_lua_develop_settings(tb.view_of(), is_raw, meta.MetaLimits.default()) {
+                                .Ok(pd) => {
+                                    let s = pd.settings
+                                    if s.lut_asset.is_empty() && pd.look is .Some(lk) {
+                                        let cand = if !lk.rgb_table.is_empty() { lk.rgb_table } else { lk.look_table }
+                                        let cl = std.text.ascii_lower_str(doc.sanitize_profile_id(meta.ascii_trim(cand)))
+                                        if !cl.is_empty() {
+                                            s.lut_asset = "lut3d:${cl}"
+                                        }
+                                    }
+                                    s.sanitize_profile_ids()
+                                    let pv: i64 = match pd.process_ver {
+                                        .V1 => 1i64, .V2 => 2i64, .V3 => 3i64, .V4 => 4i64, .V5 => 5i64, .V6 => 6i64,
+                                    }
+                                    // Temporarily allow importing develop settings even on edit-locked photos.
+                                    let json = doc.encode_develop_settings(s)
+                                    let jb: [u8] = json
+                                    let digest = sha256_hex(jb)
+                                    let comp = compress_payload(jb)
+                                    let dp: Vec<bsqlite.OwnedVal> = [
+                                        .Int(pid), .Int(pv), bsqlite.OwnedVal.text(digest),
+                                        .Int(DEVELOP_CODEC_VERSION), bsqlite.OwnedVal.blob(comp.view_of()),
+                                        .Int(job.options.now_ms),
+                                    ]
+                                    if db_exec_params(
+                                        mut dst.db,
+                                        "INSERT OR REPLACE INTO develop_settings(photo_id, process_ver, digest, codec_ver, payload, xmp_extras, updated_ms)
+                                         VALUES (?, ?, ?, ?, ?, NULL, ?)",
+                                        dp.view_of(),
+                                        "import develop_settings",
+                                    ) is .Err(e) { err = .Some(e); break }
+                                    let he = develop_has_edits(s)
+                                    let hc = develop_has_crop(s)
+                                    let hm = !s.masks.is_empty() || has_masks_col
+                                    let nr = develop_needs_mask_recompute(s) || has_ai
+                                    if nr { job.progress.masks_needing_recompute += 1u64 }
+                                    let up: Vec<bsqlite.OwnedVal> = [
+                                        bsqlite.OwnedVal.bool(he), bsqlite.OwnedVal.bool(hc),
+                                        bsqlite.OwnedVal.bool(hm), bsqlite.OwnedVal.bool(nr),
+                                        bsqlite.OwnedVal.text(digest), .Int(pid),
+                                    ]
+                                    if db_exec_params(
+                                        mut dst.db,
+                                        "UPDATE photos SET has_edits = ?, has_crop = ?, has_masks = ?, needs_mask_recompute = ?, develop_digest = ? WHERE id = ?",
+                                        up.view_of(),
+                                        "import develop flags",
+                                    ) is .Err(e) { err = .Some(e); break }
+                                    job.progress.develop_imported += 1u64
+                                },
+                                .Err(e) => {
+                                    note_issue(mut job, .Warning, ISSUE_LRCAT_CORRUPT_BLOB, "Adobe_imageDevelopSettings#${row_key}", e.message)
+                                },
+                            }
+                        },
+                        .Ok(.None) => {},
+                        .Err(e) => note_issue(mut job, .Warning, ISSUE_LRCAT_CORRUPT_BLOB, "Adobe_imageDevelopSettings#${row_key}", e.message),
+                    }
+                }
+            }
+            job.cursor = row_key
+            job.has_cursor = true
+            processed += 1u64
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    if processed == n && page_is_finished(page, mr) { advance_stage(mut job, .Snapshots) }
+    .Ok(processed)
+}
+
+priv fn step_snapshots(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    if !job.options.import_snapshots {
+        advance_stage(mut job, .History); return .Ok(0u64)
+    }
+    let .Some(t) = job.schema.get_table("Adobe_libraryImageDevelopSnapshot") else {
+        advance_stage(mut job, .History); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["id_global", "image", "name", "digest", "locked"], "text", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let row_key = row_i64(r, 0u64, 0i64)
+            let .Some(pid) = job.photo_map.lookup(row_i64(r, 2u64, 0i64)) else { continue }
+            let raw_payload = match decode_lrcat_text_blob(r[6u64], job.options.max_cell_bytes) {
+                .Ok(.Some(v)) => compress_payload(v.view_of()),
+                .Ok(.None) => [],
+                .Err(e) => {
+                    note_issue(mut job, .Warning, ISSUE_LRCAT_CORRUPT_BLOB, "Snapshot#${row_key}", e.message)
+                    []
+                },
+            }
+            let g = row_str(r, 1u64)
+            let rec = SnapshotRecord {
+                uuid: if g.is_empty() { "" } else { "lrcat-snap-${g}" },
+                photo_id: pid,
+                name: row_str(r, 3u64),
+                created_ms: job.options.now_ms,
+                locked: row_truthy(r, 5u64),
+                digest: row_str(r, 4u64),
+                payload: move raw_payload,
+            }
+            match dst.add_snapshot(rec) {
+                .Ok(_) => job.progress.snapshots_imported += 1u64,
+                .Err(e) => if e.kind is .Constraint { () } else { err = .Some(e); break },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .History) }
+    .Ok(n)
+}
+
+priv fn step_history(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    if !job.options.import_history {
+        advance_stage(mut job, .Keywords); return .Ok(0u64)
+    }
+    let tbl_opt: Option<UntrustedTableInfo> = match job.schema.get_table("Adobe_libraryImageDevelopHistoryStep") {
+        .Some(t) => .Some(t),
+        .None => job.schema.get_table("Adobe_imageDevelopHistoryStep"),
+    }
+    let .Some(t) = tbl_opt else {
+        advance_stage(mut job, .Keywords); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let want_text = job.options.import_full_history || job.options.max_history_per_photo > 0u32
+    let blob_col = if want_text { "text" } else { "" }
+    // Page newest-first (DESC) so `max_history_per_photo` retains the latest steps' payloads.
+    let page = fetch_keyset_page(mut job, t, key, ["image", "dateCreated", "name", "valueString", "digest"], blob_col, "", true, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let row_key = row_i64(r, 0u64, 0i64)
+            let .Some(pid) = job.photo_map.lookup(row_i64(r, 1u64, 0i64)) else { continue }
+            let seen = job.hist_counts.lookup(pid) ?? 0u32
+            let keep_payload = job.options.import_full_history || seen < job.options.max_history_per_photo
+            job.hist_counts.insert(pid, seen + 1u32)
+            let created_ms = match row_opt_f64(r, 2u64) {
+                .Some(ts) => cocoa_secs_to_unix_ms(ts) ?? 0i64,
+                .None => 0i64,
+            }
+            let payload: Option<Vec<u8>> = if keep_payload && want_text && r.len() > 6u64 && !(r[6u64] is .Null) {
+                match decode_lrcat_text_blob(r[6u64], job.options.max_cell_bytes) {
+                    .Ok(.Some(v)) => .Some(compress_payload(v.view_of())),
+                    _ => .None,
+                }
+            } else {
+                if !keep_payload {
+                    note_issue(mut job, .Info, ISSUE_LRCAT_HISTORY_TRIMMED, "develop_history", "older history step payload omitted (metadata kept)")
+                }
+                .None
+            }
+            let p: Vec<bsqlite.OwnedVal> = [
+                .Int(pid), .Int(row_key), .Int(created_ms),
+                bsqlite.OwnedVal.text(row_str(r, 3u64)),
+                bsqlite.OwnedVal.text(row_str(r, 4u64)),
+                bsqlite.OwnedVal.text(row_str(r, 5u64)),
+                val_opt_blob(payload),
+            ]
+            if db_exec_params(
+                mut dst.db,
+                "INSERT OR IGNORE INTO develop_history(photo_id, seq, created_ms, label, value_text, digest, payload, delta_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, '')",
+                p.view_of(),
+                "import history step",
+            ) is .Err(e) { err = .Some(e); break }
+            job.progress.history_imported += 1u64
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) {
+        job.hist_counts.clear()
+        advance_stage(mut job, .Keywords)
+    }
+    .Ok(n)
+}
+
+priv fn step_keywords(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryKeyword") else {
+        advance_stage(mut job, .KeywordSynonyms); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let cols = ["id_global", "name", "parent", "includeOnExport", "includeParents", "includeSynonyms", "keywordType"]
+    let page = fetch_keyset_page(mut job, t, key, cols, "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_id = row_i64(r, 0u64, 0i64)
+            if job.root_tag_id is .Some(rt) && rt == src_id { continue }
+            let .Some(nm_raw) = row_opt_str(r, 2u64) else { continue }
+            let nm = meta.ascii_trim(nm_raw)
+            if nm.is_empty() { continue }
+            let src_parent: Option<i64> = match row_opt_i64(r, 3u64) {
+                .Some(sp) => if job.root_tag_id is .Some(rt) && rt == sp { .None } else { .Some(sp) },
+                .None => .None,
+            }
+            let dst_parent: Option<i64> = match src_parent { .Some(sp) => job.kw_map.lookup(sp), .None => .None }
+            let inc_exp = if r[4u64] is .Null { true } else { row_truthy(r, 4u64) }
+            let inc_par = if r[5u64] is .Null { true } else { row_truthy(r, 5u64) }
+            let inc_syn = if r[6u64] is .Null { true } else { row_truthy(r, 6u64) }
+            let kind = if std.text.eq_ignore_ascii_case(row_str(r, 7u64), "person") { KeywordKind.Person } else { KeywordKind.Normal }
+            let g = row_str(r, 1u64)
+            let uid = if g.is_empty() { "" } else { "lrcat-kw-${g}" }
+            let kw_opts = KeywordOptions { kind, include_export: inc_exp, include_parents: inc_par, include_synonyms: inc_syn }
+            match dst.add_keyword(nm, dst_parent, kw_opts, uid) {
+                .Ok(did) => {
+                    job.kw_map.insert(src_id, did)
+                    job.progress.keywords_imported += 1u64
+                    if src_parent is .Some(sp) && dst_parent is .None {
+                        job.kw_deferred.push((did, sp))
+                    }
+                },
+                .Err(e) => if e.kind is .Constraint { () } else { err = .Some(e); break },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) {
+        if !job.kw_deferred.is_empty() {
+            dst.begin_tx()?
+            for i in 0u64..job.kw_deferred.len() {
+                let (did, sp) = job.kw_deferred[i]
+                if job.kw_map.lookup(sp) is .Some(dp) && dp != did {
+                    let p: Vec<bsqlite.OwnedVal> = [.Int(dp), .Int(did)]
+                    let _ = db_exec_params(mut dst.db, "UPDATE keywords SET parent_id = ? WHERE id = ?", p.view_of(), "defer kw parent")
+                }
+            }
+            dst.commit_tx()?
+            job.kw_deferred.clear()
+        }
+        advance_stage(mut job, .KeywordSynonyms)
+    }
+    .Ok(n)
+}
+
+priv fn step_keyword_synonyms(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryKeywordSynonym") else {
+        advance_stage(mut job, .KeywordImages); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["keyword", "name"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            if job.kw_map.lookup(row_i64(r, 1u64, 0i64)) is .Some(kid) {
+                let nm = meta.ascii_trim(row_str(r, 2u64))
+                if !nm.is_empty() { let _ = dst.add_keyword_synonym(kid, nm) }
+            }
+        }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .KeywordImages) }
+    .Ok(n)
+}
+
+priv fn step_keyword_images(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryKeywordImage") else {
+        advance_stage(mut job, .Collections); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["image", "tag"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            if job.photo_map.lookup(row_i64(r, 1u64, 0i64)) is .Some(pid)
+                && job.kw_map.lookup(row_i64(r, 2u64, 0i64)) is .Some(kid) {
+                if dst.assign_keyword(pid, kid, false) is .Err(e) { err = .Some(e); break }
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .Collections) }
+    .Ok(n)
+}
+
+priv fn is_quick_collection_row(creation_id: str, name: str, system_only: bool) -> bool {
+    let cl = std.text.ascii_lower_str(creation_id)
+    if cl.contains("quick_collection") || cl == "com.adobe.ag.temporary_collection" {
+        return true
+    }
+    system_only && std.text.eq_ignore_ascii_case(meta.ascii_trim(name), "Quick Collection")
+}
+
+priv fn step_collections(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryCollection") else {
+        advance_stage(mut job, .CollectionContent); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["creationId", "name", "parent", "systemOnly"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_id = row_i64(r, 0u64, 0i64)
+            let cid = row_str(r, 1u64)
+            let nm = row_str(r, 2u64)
+            let src_parent = row_opt_i64(r, 3u64)
+            let sys_only = row_truthy(r, 4u64)
+            let is_quick = is_quick_collection_row(cid, nm, sys_only)
+            if sys_only && !is_quick { continue }
+            let kind: AlbumKind = if is_quick {
+                .Regular
+            } else if cid == "com.adobe.ag.library.group" {
+                .Set
+            } else if cid == "com.adobe.ag.library.smart_collection" {
+                .Smart
+            } else {
+                .Regular
+            }
+            let role: AlbumRole = if is_quick { .Quick } else { .None }
+            let dst_parent: Option<i64> = if is_quick { .None } else {
+                match src_parent { .Some(sp) => job.col_map.lookup(sp), .None => .None }
+            }
+            let label = if is_quick && nm.is_empty() { "Quick Album" } else { nm }
+            match dst.create_album(label, kind, role, dst_parent, job.options.now_ms, "") {
+                .Ok(did) => {
+                    job.col_map.insert(src_id, did)
+                    job.progress.albums_imported += 1u64
+                    if is_quick { job.progress.quick_album_id = .Some(did) }
+                    if !is_quick && src_parent is .Some(sp) && dst_parent is .None {
+                        job.col_deferred.push((did, sp))
+                    }
+                },
+                .Err(e) => { err = .Some(e); break },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) {
+        if !job.col_deferred.is_empty() {
+            dst.begin_tx()?
+            for i in 0u64..job.col_deferred.len() {
+                let (did, sp) = job.col_deferred[i]
+                if job.col_map.lookup(sp) is .Some(dp) && dp != did {
+                    let p: Vec<bsqlite.OwnedVal> = [.Int(dp), .Int(did)]
+                    let _ = db_exec_params(mut dst.db, "UPDATE collections SET parent_id = ? WHERE id = ?", p.view_of(), "defer col parent")
+                }
+            }
+            if rebuild_table_path_keys(mut dst.db, false) is .Err(e) {
+                dst.rollback_tx(); return .Err(e)
+            }
+            dst.commit_tx()?
+            job.col_deferred.clear()
+        }
+        advance_stage(mut job, .CollectionContent)
+    }
+    .Ok(n)
+}
+
+priv fn step_collection_content(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryCollectionContent") else {
+        advance_stage(mut job, .CollectionImages); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["collection", "owningModule"], "content", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_col = row_i64(r, 1u64, 0i64)
+            let owner = row_str(r, 2u64)
+            if owner != "ag.library.smart_collection" { continue }
+            let .Some(dst_col) = job.col_map.lookup(src_col) else { continue }
+            let raw_b = match decode_lrcat_text_blob(r[3u64], job.options.max_cell_bytes) {
+                .Ok(.Some(v)) => v,
+                _ => continue,
+            }
+            let raw_str = std.text.from_utf8_lossy(raw_b.view_of())
+            match parse_lrcat_smart_rule(raw_b.view_of()) {
+                .Ok(pair) => {
+                    let (expr, skipped) = pair
+                    if skipped > 0u32 {
+                        note_issue(mut job, .Approx, ISSUE_LRCAT_SMART_APPROX, "album#${dst_col}", "${skipped} unsupported smart-album criteria skipped")
+                    }
+                    if dst.set_smart_album_rule(dst_col, expr, raw_str) is .Err(e) { err = .Some(e); break }
+                    job.progress.smart_albums_imported += 1u64
+                },
+                .Err(e) => {
+                    note_issue(mut job, .Warning, ISSUE_LRCAT_SMART_UNSUPPORTED, "album#${dst_col}", e.message)
+                    let empty_expr = SmartExpr.or_any([])
+                    if dst.set_smart_album_rule(dst_col, empty_expr, raw_str) is .Err(e2) { err = .Some(e2); break }
+                },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .CollectionImages) }
+    .Ok(n)
+}
+
+priv fn step_collection_images(mut job: LrcatJob, mut dst: Catalog, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let .Some(t) = job.schema.get_table("AgLibraryCollectionImage") else {
+        advance_stage(mut job, .FolderStacks); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["collection", "image", "pick", "positionInCollection"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            if job.col_map.lookup(row_i64(r, 1u64, 0i64)) is .Some(cid)
+                && job.photo_map.lookup(row_i64(r, 2u64, 0i64)) is .Some(pid) {
+                let fl = ReviewFlag.from_i64(row_i64(r, 3u64, 0i64))
+                let pos = row_str(r, 4u64)
+                if dst.add_photo_to_album(cid, pid, fl, pos) is .Err(e) { err = .Some(e); break }
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, .FolderStacks) }
+    .Ok(n)
+}
+
+priv fn step_stacks(mut job: LrcatJob, mut dst: Catalog, is_folder: bool, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let tname = if is_folder { "AgLibraryFolderStack" } else { "AgLibraryCollectionStack" }
+    let next: LrcatStage = if is_folder { .FolderStackData } else { .CollectionStackData }
+    let .Some(t) = job.schema.get_table(tname) else {
+        advance_stage(mut job, next); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["collapsed"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_id = row_i64(r, 0u64, 0i64)
+            let col = if r[1u64] is .Null { true } else { row_truthy(r, 1u64) }
+            let scope: StackScope = if is_folder { .Folder } else { .Album }
+            match dst.create_stack(scope, 0i64, [], col, "") {
+                .Ok(did) => {
+                    if is_folder { job.fstack_map.insert(src_id, did) }
+                    else { job.cstack_map.insert(src_id, did) }
+                    job.progress.stacks_imported += 1u64
+                },
+                .Err(e) => { err = .Some(e); break },
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, next) }
+    .Ok(n)
+}
+
+/// `AgLibraryFolderStackData` and `AgLibraryCollectionStackData` have NO
+/// `id_local` column — paged strictly by `stack` (C-M14).
+priv fn step_stack_data(mut job: LrcatJob, mut dst: Catalog, is_folder: bool, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let tname = if is_folder { "AgLibraryFolderStackData" } else { "AgLibraryCollectionStackData" }
+    let next: LrcatStage = if is_folder { .FolderStackImages } else { .CollectionStackImages }
+    let .Some(t) = job.schema.get_table(tname) else {
+        advance_stage(mut job, next); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "stack")
+    let page = fetch_keyset_page(mut job, t, key, ["stack", "stackParent"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_stack = row_opt_i64(r, 1u64) ?? row_i64(r, 0u64, 0i64)
+            let dst_stack = if is_folder { job.fstack_map.lookup(src_stack) } else { job.cstack_map.lookup(src_stack) }
+            let .Some(ds) = dst_stack else { continue }
+            if row_opt_i64(r, 2u64) is .Some(sp) {
+                let owner = if is_folder {
+                    match job.photo_map.lookup(sp) {
+                        .Some(pid) => match job.photo_file.lookup(pid) {
+                            .Some(fid) => job.file_folder.lookup(fid) ?? 0i64,
+                            .None => 0i64,
+                        },
+                        .None => job.folder_map.lookup(sp) ?? 0i64,
+                    }
+                } else {
+                    job.col_map.lookup(sp) ?? 0i64
+                }
+                if owner > 0i64 {
+                    let p: Vec<bsqlite.OwnedVal> = [.Int(owner), .Int(ds)]
+                    let _ = db_exec_params(mut dst.db, "UPDATE stacks SET owner_id = ? WHERE id = ?", p.view_of(), "set stack owner")
+                }
+            }
+        }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, next) }
+    .Ok(n)
+}
+
+priv fn step_stack_images(mut job: LrcatJob, mut dst: Catalog, is_folder: bool, mr: u32) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let tname = if is_folder { "AgLibraryFolderStackImage" } else { "AgLibraryCollectionStackImage" }
+    let next: LrcatStage = if is_folder { .CollectionStacks } else { .Finalize }
+    let .Some(t) = job.schema.get_table(tname) else {
+        advance_stage(mut job, next); return .Ok(0u64)
+    }
+    let key = pick_key_col(t, "id_local")
+    let page = fetch_keyset_page(mut job, t, key, ["stack", "image", "position", "collapsed"], "", "", false, mr)?
+    let n = page.rows.len()
+    if n > 0u64 {
+        dst.begin_tx()?
+        let err: Option<CatError> = .None
+        for i in 0u64..n {
+            let r = page.rows[i].view_of()
+            let src_stack = row_i64(r, 1u64, 0i64)
+            let dst_stack = if is_folder { job.fstack_map.lookup(src_stack) } else { job.cstack_map.lookup(src_stack) }
+            if dst_stack is .Some(ds) && job.photo_map.lookup(row_i64(r, 2u64, 0i64)) is .Some(pid) {
+                let pos = match row_opt_i64(r, 3u64) {
+                    .Some(p) => p,
+                    .None => meta.parse_i64_strict(meta.ascii_trim(row_str(r, 3u64))) ?? row_i64(r, 0u64, 0i64),
+                }
+                if dst.add_to_stack(ds, pid, pos) is .Err(e) { err = .Some(e); break }
+            }
+        }
+        if err is .Some(e) { dst.rollback_tx(); return .Err(e) }
+        dst.commit_tx()?
+    }
+    update_cursor_from_page(mut job, page)
+    if page_is_finished(page, mr) { advance_stage(mut job, next) }
+    .Ok(n)
+}
+
+priv fn step_finalize(mut job: LrcatJob, mut dst: Catalog) -> Result<u64, CatError> needs { std.sys.Fs } {
+    dst.begin_tx()?
+    let ok = true
+    let fail_err = cat_err(.Io, "")
+    if job.options.auto_pair_raw_jpeg {
+        let fids = job.folder_map.values()
+        for i in 0u64..fids.len() {
+            match dst.auto_pair_raw_jpeg_in_folder(fids[i]) {
+                .Ok(cnt) => job.progress.raw_jpeg_pairs += cnt.to_u64(),
+                .Err(e) => { ok = false; fail_err = e; break },
+            }
+        }
+    }
+    if ok {
+        if dst.rebuild_keyword_closure() is .Err(e) { ok = false; fail_err = e }
+    }
+    if ok {
+        if dst.refresh_folder_counts() is .Err(e) { ok = false; fail_err = e }
+    }
+    if ok {
+        if fts_rebuild_all(mut dst.db) is .Err(e) { ok = false; fail_err = e }
+    }
+    if !ok {
+        dst.rollback_tx()
+        return .Err(fail_err)
+    }
+    dst.commit_tx()?
+    dst.rebuild_hot_index()?
+    if dst.mode() is .ExclusiveWal {
+        let _ = dst.checkpoint(.Truncate)
+    }
+    if job.progress.masks_needing_recompute > 0u64 {
+        let m = job.progress.masks_needing_recompute
+        note_issue(mut job, .Info, ISSUE_LRCAT_MASK_RECOMPUTE, "develop_settings", "${m} semantic masks will be regenerated locally when opened")
+    }
+    advance_stage(mut job, .Done)
+    .Ok(0u64)
+}
+
+/// Executes one bounded, cancellable import step and returns updated progress.
+pub fn LrcatJob.step(
+    mut job: LrcatJob,
+    mut dst: Catalog,
+    max_rows_override: u32 = 0u32,
+) -> Result<LrcatProgress, CatError> needs { std.sys.Fs } {
+    if job.progress.done {
+        return .Ok(job.progress())
+    }
+    if job.options.max_total_steps > 0u64 && job.progress.steps >= job.options.max_total_steps {
+        return .Err(cat_err(.LimitExceeded, ".lrcat import exceeded max_total_steps"))
+    }
+    if job.options.max_total_rows > 0u64 && job.progress.rows_processed >= job.options.max_total_rows {
+        return .Err(cat_err(.LimitExceeded, ".lrcat import exceeded max_total_rows"))
+    }
+    let mr = if max_rows_override > 0u32 { max_rows_override } else { job.options.max_page_rows }
+    let mr_c = if mr == 0u32 { 1u32 } else if mr > 10_000u32 { 10_000u32 } else { mr }
+    let n = match job.progress.stage {
+        .Variables => step_variables(mut job, mr_c)?,
+        .Roots => step_roots(mut job, mut dst, mr_c)?,
+        .Folders => step_folders(mut job, mut dst, mr_c)?,
+        .Interned => step_interned(mut job, mr_c)?,
+        .FileAssetMeta => step_file_asset_meta(mut job, mr_c)?,
+        .Files => step_files(mut job, mut dst, mr_c)?,
+        .PhotosMaster => step_photos(mut job, mut dst, false, mr_c)?,
+        .PhotosCopy => if job.options.import_edit_copies { step_photos(mut job, mut dst, true, mr_c)? } else { advance_stage(mut job, .Exif); 0u64 },
+        .Exif => step_exif(mut job, mut dst, mr_c)?,
+        .Iptc => step_iptc(mut job, mut dst, mr_c)?,
+        .HarvestedIptc => step_harvested_iptc(mut job, mut dst, mr_c)?,
+        .AdditionalMeta => step_additional_meta(mut job, mut dst, mr_c)?,
+        .LutTables => if job.options.import_develop { step_lut_tables(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .Keywords); 0u64 },
+        .DevelopSettings => if job.options.import_develop { step_develop_settings(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .Keywords); 0u64 },
+        .Snapshots => if job.options.import_develop { step_snapshots(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .Keywords); 0u64 },
+        .History => if job.options.import_develop { step_history(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .Keywords); 0u64 },
+        .Keywords => if job.options.import_keywords { step_keywords(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .Collections); 0u64 },
+        .KeywordSynonyms => if job.options.import_keywords { step_keyword_synonyms(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .Collections); 0u64 },
+        .KeywordImages => if job.options.import_keywords { step_keyword_images(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .Collections); 0u64 },
+        .Collections => if job.options.import_albums { step_collections(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .FolderStacks); 0u64 },
+        .CollectionContent => if job.options.import_albums { step_collection_content(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .FolderStacks); 0u64 },
+        .CollectionImages => if job.options.import_albums { step_collection_images(mut job, mut dst, mr_c)? } else { advance_stage(mut job, .FolderStacks); 0u64 },
+        .FolderStacks => step_stacks(mut job, mut dst, true, mr_c)?,
+        .FolderStackData => step_stack_data(mut job, mut dst, true, mr_c)?,
+        .FolderStackImages => step_stack_images(mut job, mut dst, true, mr_c)?,
+        .CollectionStacks => if job.options.import_albums { step_stacks(mut job, mut dst, false, mr_c)? } else { advance_stage(mut job, .Finalize); 0u64 },
+        .CollectionStackData => if job.options.import_albums { step_stack_data(mut job, mut dst, false, mr_c)? } else { advance_stage(mut job, .Finalize); 0u64 },
+        .CollectionStackImages => if job.options.import_albums { step_stack_images(mut job, mut dst, false, mr_c)? } else { advance_stage(mut job, .Finalize); 0u64 },
+        .Finalize => step_finalize(mut job, mut dst)?,
+        .Done => 0u64,
+    }
+    job.progress.steps += 1u64
+    job.progress.rows_processed += n
+    job.rows_since_ckpt += n
+    if job.options.checkpoint_every_rows > 0u64
+        && job.rows_since_ckpt >= job.options.checkpoint_every_rows
+        && dst.mode() is .ExclusiveWal
+        && !dst.is_in_transaction() {
+        let _ = dst.checkpoint(.Truncate)
+        job.rows_since_ckpt = 0u64
+    }
+    .Ok(job.progress())
+}
+
+/// Runs a complete read-only `.lrcat` import to completion into `dst`.
+pub fn import_lrcat(
+    mut dst: Catalog,
+    src_path: str,
+    options: LrcatOptions = LrcatOptions {},
+) -> Result<LrcatProgress, CatError> needs { std.sys.Fs } {
+    let job = LrcatJob.open(src_path, dst.sip_key(), options)?
+    loop {
+        match job.step(mut dst, 0u32) {
+            .Ok(p) => {
+                if p.done {
+                    LrcatJob.close(move job)
+                    return .Ok(move p)
+                }
+            },
+            .Err(e) => {
+                LrcatJob.close(move job)
+                return .Err(e)
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn encode_be_zlib(raw: [u8]) -> Vec<u8> {
+    let enc = codec_io.ZlibStreamEncoder.new()
+    let z: Vec<u8> = []
+    let _ = enc.push(raw, mut z)
+    let _ = enc.finish(mut z)
+    let n = raw.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(4u64 + z.len())
+    let hdr: [u8; 4] = [
+        ((n >> 24u32) & 0xFFu32).to_u8(),
+        ((n >> 16u32) & 0xFFu32).to_u8(),
+        ((n >> 8u32) & 0xFFu32).to_u8(),
+        (n & 0xFFu32).to_u8(),
+    ]
+    out.push_bytes(hdr[0u64..4u64])
+    out.push_bytes(z.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn has_issue(issues: [doc.ImportIssue], code: str) -> bool {
+    for i in 0u64..issues.len() {
+        if issues[i].code == code { break true }
+    } else { false }
+}
+
+test "catalog.lrcat: full read-only import (3DLUT, fileSize wildcard, sidecarExtensions, Quick Collection, stacks, BE-zlib, -shm untouched)" {
+    provide { std.sys.MemFs } {
+        let sip = cat_test_sip()
+        let src_path = "/import/sample.lrcat"
+        std.sys.Fs.make_dir_all("/import")?
+        std.sys.Fs.make_dir_all("/tmp")?
+
+        let .Ok((lut_md5, lut_b85)) = meta.encode_big_table_raw(b"FAKE-3DLUT-PAYLOAD-0123456789", 1u8) else {
+            assert false; return
+        }
+
+        {
+            let s = bsqlite.Database.open_writer_with_key(src_path, "/tmp", sip)?
+            defer bsqlite.Database.close(move s)
+            let _ = s.exec("
+                CREATE TABLE Adobe_variablesTable(id_local INTEGER PRIMARY KEY, name TEXT, type TEXT, value TEXT);
+                CREATE TABLE AgLibraryRootFolder(id_local INTEGER PRIMARY KEY, id_global TEXT, absolutePath TEXT, name TEXT, relativePathFromCatalog TEXT);
+                CREATE TABLE AgLibraryFolder(id_local INTEGER PRIMARY KEY, id_global TEXT, parentId INTEGER, pathFromRoot TEXT, rootFolder INTEGER);
+                CREATE TABLE AgLibraryFileAssetMetadata(fileId INTEGER PRIMARY KEY, fileSize INTEGER);
+                CREATE TABLE AgLibraryFile(id_local INTEGER PRIMARY KEY, id_global TEXT, baseName TEXT, extension TEXT, folder INTEGER, idx_filename TEXT, originalFilename TEXT, sidecarExtensions TEXT, importHash TEXT, modTime REAL, externalModTime REAL);
+                CREATE TABLE Adobe_images(id_local INTEGER PRIMARY KEY, id_global TEXT, rootFile INTEGER, masterImage INTEGER, copyName TEXT, copyCreationTime REAL, captureTime TEXT, originalCaptureTime TEXT, fileFormat TEXT, fileWidth INTEGER, fileHeight INTEGER, orientation TEXT, rating REAL, pick REAL, colorLabels TEXT, positionInFolder TEXT, editLock INTEGER, touchTime REAL);
+                CREATE TABLE AgInternedExifCameraModel(id_local INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE AgInternedExifLens(id_local INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE AgInternedExifCameraSN(id_local INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE AgInternedIptcCity(id_local INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE AgHarvestedExifMetadata(id_local INTEGER PRIMARY KEY, image INTEGER, aperture REAL, shutterSpeed REAL, focalLength REAL, isoSpeedRating REAL, flashFired INTEGER, hasGPS INTEGER, gpsLatitude REAL, gpsLongitude REAL, cameraModelRef INTEGER, lensRef INTEGER, cameraSNRef INTEGER);
+                CREATE TABLE AgLibraryIPTC(id_local INTEGER PRIMARY KEY, image INTEGER, caption TEXT, copyright TEXT);
+                CREATE TABLE AgHarvestedIptcMetadata(id_local INTEGER PRIMARY KEY, image INTEGER, cityRef INTEGER);
+                CREATE TABLE Adobe_AdditionalMetadata(id_local INTEGER PRIMARY KEY, image INTEGER, xmp BLOB, externalXmpIsDirty INTEGER, isRawFile INTEGER, lastSynchronizedTimestamp REAL);
+                CREATE TABLE Adobe_libraryImageDevelop3DLUTColorTable(id_local INTEGER PRIMARY KEY, LUTHash TEXT, LUTFullString TEXT);
+                CREATE TABLE Adobe_imageDevelopSettings(id_local INTEGER PRIMARY KEY, image INTEGER, text BLOB, processVersion TEXT, hasMasks INTEGER, hasAIMasks INTEGER, hasBigData INTEGER);
+                CREATE TABLE Adobe_libraryImageDevelopSnapshot(id_local INTEGER PRIMARY KEY, id_global TEXT, image INTEGER, name TEXT, digest TEXT, locked INTEGER, text TEXT);
+                CREATE TABLE Adobe_libraryImageDevelopHistoryStep(id_local INTEGER PRIMARY KEY, image INTEGER, dateCreated REAL, name TEXT, valueString TEXT, digest TEXT, text TEXT);
+                CREATE TABLE AgLibraryKeyword(id_local INTEGER PRIMARY KEY, id_global TEXT, name TEXT, parent INTEGER, includeOnExport INTEGER, includeParents INTEGER, includeSynonyms INTEGER, keywordType TEXT);
+                CREATE TABLE AgLibraryKeywordSynonym(id_local INTEGER PRIMARY KEY, keyword INTEGER, name TEXT);
+                CREATE TABLE AgLibraryKeywordImage(id_local INTEGER PRIMARY KEY, image INTEGER, tag INTEGER);
+                CREATE TABLE AgLibraryCollection(id_local INTEGER PRIMARY KEY, creationId TEXT, name TEXT, parent INTEGER, systemOnly TEXT);
+                CREATE TABLE AgLibraryCollectionContent(id_local INTEGER PRIMARY KEY, collection INTEGER, owningModule TEXT, content TEXT);
+                CREATE TABLE AgLibraryCollectionImage(id_local INTEGER PRIMARY KEY, collection INTEGER, image INTEGER, pick REAL, positionInCollection TEXT);
+                CREATE TABLE AgLibraryFolderStack(id_local INTEGER PRIMARY KEY, collapsed INTEGER);
+                CREATE TABLE AgLibraryFolderStackData(stack INTEGER PRIMARY KEY, stackCount INTEGER, stackParent INTEGER);
+                CREATE TABLE AgLibraryFolderStackImage(id_local INTEGER PRIMARY KEY, stack INTEGER, image INTEGER, position TEXT, collapsed INTEGER);
+                CREATE TABLE AgLibraryCollectionStack(id_local INTEGER PRIMARY KEY, collapsed INTEGER);
+                CREATE TABLE AgLibraryCollectionStackData(stack INTEGER PRIMARY KEY, stackCount INTEGER, stackParent INTEGER);
+                CREATE TABLE AgLibraryCollectionStackImage(id_local INTEGER PRIMARY KEY, stack INTEGER, image INTEGER, position TEXT, collapsed INTEGER);
+
+                INSERT INTO Adobe_variablesTable VALUES (1, 'Adobe_DBVersion', 'string', '1300000'), (2, 'AgLibraryKeyword_rootTagID', 'string', '100');
+                INSERT INTO AgLibraryRootFolder VALUES (1, 'R1', 'C:\\Photos\\2026\\', '2026', '../2026');
+                -- Out-of-order parent: child id 10 references parent id 20!
+                INSERT INTO AgLibraryFolder VALUES (10, 'F10', 20, 'Trip/Day1/', 1), (20, 'F20', NULL, '', 1);
+                -- File 1 has known size, file 2 has NULL size (wildcard), file 3 omitted (wildcard).
+                INSERT INTO AgLibraryFileAssetMetadata VALUES (1, 12345678), (2, NULL);
+                INSERT INTO AgLibraryFile VALUES
+                    (1, 'FL1', 'DSC_0001', 'ARW', 10, 'DSC_0001.ARW', 'DSC_0001.ARW', 'JPG, xmp, XMP', 'ih1', 700000000.0, NULL),
+                    (2, 'FL2', 'DSC_0001', 'JPG', 10, 'DSC_0001.JPG', 'DSC_0001.JPG', '', 'ih2', 700000000.0, NULL),
+                    (3, 'FL3', 'DSC_0002', 'DNG', 10, 'DSC_0002.DNG', 'DSC_0002.DNG', 'xmp', 'ih3', 700000000.0, NULL),
+                    (4, 'FL4', 'CLIP_01', 'MP4', 10, 'CLIP_01.MP4', 'CLIP_01.MP4', '', '', 700000000.0, NULL);
+                INSERT INTO Adobe_images VALUES
+                    (1, 'I1', 1, NULL, NULL, NULL, '2026-06-15T18:30:00+09:00', NULL, 'RAW', 6000, 4000, 'BC', 5.0, 1.0, 'Red', 'a', 0, 700000100.0),
+                    (2, 'I2', 2, NULL, NULL, NULL, '2026-06-15T18:30:00Z', NULL, 'JPG', 6000, 4000, 'AB', 2.0, -1.0, 'Blue', 'b', 0, 700000100.0),
+                    (3, 'I3', 3, NULL, NULL, NULL, '2026-06-16T07:00:00Z', NULL, 'DNG', 4000, 3000, 'DA', NULL, 0.0, 'CustomTag', 'c', 1, -63113817600.0),
+                    (4, 'I4', 1, 1, 'Copy 1', 700000200.0, '2026-06-15T18:30:00+09:00', NULL, 'RAW', 6000, 4000, 'BC', 4.0, 0.0, '', 'd', 0, 700000200.0),
+                    (5, 'I5', 4, NULL, NULL, NULL, '2026-06-16T08:00:00Z', NULL, 'VIDEO', 1920, 1080, 'AB', 0.0, 0.0, '', 'e', 0, 700000200.0);
+                INSERT INTO AgInternedExifCameraModel VALUES (1, 'ILCE-7RM5');
+                INSERT INTO AgInternedExifLens VALUES (1, 'FE 35mm F1.4 GM');
+                INSERT INTO AgInternedExifCameraSN VALUES (1, 'CAM-SN-42');
+                INSERT INTO AgInternedIptcCity VALUES (1, 'Kyoto');
+                -- APEX Av=4.0 -> f/4.0, Tv=8.0 -> 1/256 s.
+                INSERT INTO AgHarvestedExifMetadata VALUES (1, 1, 4.0, 8.0, 35.0, 200.0, 0, 1, 35.0116, 135.7681, 1, 1, 1);
+                INSERT INTO AgLibraryIPTC VALUES (1, 1, 'Temple lantern', '2026 Alice');
+                INSERT INTO AgHarvestedIptcMetadata VALUES (1, 1, 1);
+                INSERT INTO Adobe_libraryImageDevelopSnapshot VALUES (1, 'SN1', 1, 'Initial', 'd0', 0, 's = { Exposure2012 = 0.0 }');
+                INSERT INTO Adobe_libraryImageDevelopHistoryStep VALUES
+                    (1, 1, 700000001.0, 'Import', '', 'h1', 's = { Exposure2012 = 0.0 }'),
+                    (2, 1, 700000002.0, 'Exposure', '+0.5', 'h2', 's = { Exposure2012 = 0.5 }'),
+                    (3, 1, 700000003.0, 'Exposure', '+1.0', 'h3', 's = { Exposure2012 = 1.0 }');
+                -- Out-of-order keyword + synthetic rootTagID 100 skipped.
+                INSERT INTO AgLibraryKeyword VALUES
+                    (100, 'KR', NULL, NULL, 1, 1, 1, ''),
+                    (101, 'K1', 'Alice', 102, 1, 1, 1, 'person'),
+                    (102, 'K2', 'People', 100, 1, 1, 1, '');
+                INSERT INTO AgLibraryKeywordSynonym VALUES (1, 101, 'Ali');
+                INSERT INTO AgLibraryKeywordImage VALUES (1, 1, 101);
+                -- Quick Collection (systemOnly=1) MUST be kept; other systemOnly=1 MUST be skipped!
+                INSERT INTO AgLibraryCollection VALUES
+                    (1, 'com.adobe.ag.library.collection', 'Quick Collection', NULL, '1'),
+                    (2, 'com.adobe.ag.library.collection', 'Internal Trash', NULL, '1'),
+                    (3, 'com.adobe.ag.library.collection', 'Favorites', NULL, ''),
+                    (4, 'com.adobe.ag.library.smart_collection', 'Five Stars', NULL, '0');
+                INSERT INTO AgLibraryCollectionContent VALUES
+                    (1, 4, 'ag.library.smart_collection', 's = { combine = \"intersect\", { criteria = \"rating\", operation = \">=\", value = 5 }, { criteria = \"unknownVendorField\", operation = \"==\", value = \"x\" } }');
+                INSERT INTO AgLibraryCollectionImage VALUES (1, 1, 1, 1.0, 'a'), (2, 3, 1, 0.0, 'a');
+                INSERT INTO AgLibraryFolderStack VALUES (1, 1);
+                INSERT INTO AgLibraryFolderStackData VALUES (1, 2, 1);
+                INSERT INTO AgLibraryFolderStackImage VALUES (1, 1, 1, '1', 1), (2, 1, 2, '2', 1);
+                INSERT INTO AgLibraryCollectionStack VALUES (1, 0);
+                INSERT INTO AgLibraryCollectionStackData VALUES (1, 1, 3);
+                INSERT INTO AgLibraryCollectionStackImage VALUES (1, 1, 1, '1', 0);
+            ")?
+            let lp: Vec<bsqlite.OwnedVal> = [.Int(1i64), bsqlite.OwnedVal.text(lut_md5), bsqlite.OwnedVal.text(lut_b85)]
+            let _ = s.exec_params("INSERT INTO Adobe_libraryImageDevelop3DLUTColorTable VALUES (?, ?, ?)", lp.view_of())?
+
+            // BE-u32-len + zlib compressed develop settings for image 1 (and higher id_local wins!).
+            let lua_old = b"s = { Exposure2012 = 0.25 }"
+            let lua_new = "s = { Exposure2012 = 1.5, Contrast2012 = 15, Look = { Name = \"Film\", UUID = \"0123456789ABCDEF0123456789ABCDEF\", Parameters = { RGBTable = \"${lut_md5}\" } } }"
+            let lua_new_b: [u8] = lua_new
+            let z_new = encode_be_zlib(lua_new_b)
+            let dp1: Vec<bsqlite.OwnedVal> = [.Int(1i64), .Int(1i64), bsqlite.OwnedVal.text(std.text.from_utf8_lossy(lua_old)), bsqlite.OwnedVal.text("15.4"), .Int(0i64), .Int(0i64), .Int(0i64)]
+            let dp2: Vec<bsqlite.OwnedVal> = [.Int(2i64), .Int(1i64), bsqlite.OwnedVal.blob(z_new.view_of()), bsqlite.OwnedVal.text("15.4"), .Int(1i64), .Int(1i64), .Int(0i64)]
+            // Corrupt blob + Lua code-injection attempt must NOT abort import!
+            let dp3: Vec<bsqlite.OwnedVal> = [.Int(3i64), .Int(2i64), bsqlite.OwnedVal.blob(b"\x00\x00\x00\x10notzlib"), bsqlite.OwnedVal.text("15.4"), .Int(0i64), .Int(0i64), .Int(0i64)]
+            let dp4: Vec<bsqlite.OwnedVal> = [.Int(4i64), .Int(3i64), bsqlite.OwnedVal.text("s = { x = os.execute('id') }"), bsqlite.OwnedVal.text("15.4"), .Int(0i64), .Int(0i64), .Int(0i64)]
+            let _ = s.exec_params("INSERT INTO Adobe_imageDevelopSettings VALUES (?, ?, ?, ?, ?, ?, ?)", dp1.view_of())?
+            let _ = s.exec_params("INSERT INTO Adobe_imageDevelopSettings VALUES (?, ?, ?, ?, ?, ?, ?)", dp2.view_of())?
+            let _ = s.exec_params("INSERT INTO Adobe_imageDevelopSettings VALUES (?, ?, ?, ?, ?, ?, ?)", dp3.view_of())?
+            let _ = s.exec_params("INSERT INTO Adobe_imageDevelopSettings VALUES (?, ?, ?, ?, ?, ?, ?)", dp4.view_of())?
+
+            let xmp_d = meta.XmpDoc.new()
+            xmp_d.set_lang_default(meta.NS_DC, "dc", "title", "Evening Glow")
+            let .Ok(xmp_raw_v) = meta.write_xmp(xmp_d) else { assert false; return }
+            let xmp_z = encode_be_zlib(xmp_raw_v.view_of())
+            let xp: Vec<bsqlite.OwnedVal> = [.Int(1i64), .Int(1i64), bsqlite.OwnedVal.blob(xmp_z.view_of()), .Int(1i64), .Int(1i64), .Real(700000050.0)]
+            let _ = s.exec_params("INSERT INTO Adobe_AdditionalMetadata VALUES (?, ?, ?, ?, ?, ?)", xp.view_of())?
+        }
+
+        // Plant .lrcat.lock and .lrcat-shm sentinels.
+        std.sys.Fs.write("${src_path}.lock", copy_bytes(b"locked"))?
+        std.sys.Fs.write("${src_path}-shm", copy_bytes(b"SHM-KEEP-UNTOUCHED"))?
+        let src_hash_before = sha256_hex(std.sys.Fs.read(src_path)?.view_of())
+        let shm_before = std.sys.Fs.read("${src_path}-shm")?
+
+        let .Ok(dst) = Catalog.open("/dst/cat.db", "/dst/tmp", sip, OpenOptions { mode: .ExclusiveWal, now_ms: 12345i64 }) else {
+            assert false; return
+        }
+        defer Catalog.close(move dst)
+
+        // Force tiny max_page_rows = 2 to exercise multi-page keyset paging everywhere.
+        let .Ok(prog) = import_lrcat(mut dst, src_path, LrcatOptions {
+            max_page_rows: 2u32,
+            max_history_per_photo: 2u32,
+            now_ms: 12345i64,
+        }) else { assert false; return }
+
+        assert prog.done
+        assert prog.db_version == "1300000"
+        assert prog.had_lock_file
+        assert prog.roots_imported == 1u64
+        assert prog.folders_imported == 2u64
+        assert prog.files_imported == 4u64
+        assert prog.photos_imported == 3u64
+        assert prog.edit_copies_imported == 1u64
+        assert prog.videos_skipped == 1u64
+        assert prog.raw_jpeg_pairs == 1u64
+        assert prog.paired_sidecars == 2u64
+        assert prog.luts_imported == 1u64
+        assert prog.snapshots_imported == 1u64
+        assert prog.history_imported == 3u64
+        assert prog.keywords_imported == 2u64
+        assert prog.albums_imported == 3u64 // Quick Collection + Favorites + Five Stars (Internal Trash skipped!)
+        assert prog.smart_albums_imported == 1u64
+        assert prog.quick_album_id is .Some(_)
+        assert prog.stacks_imported == 2u64
+        assert prog.masks_needing_recompute == 1u64
+        assert prog.ro_stats.hidden_shm > 0u64
+        assert prog.ro_stats.refused_writes > 0u64
+
+        assert has_issue(prog.issues.view_of(), ISSUE_LRCAT_LOCK)
+        assert has_issue(prog.issues.view_of(), ISSUE_LRCAT_VIDEO_SKIPPED)
+        assert has_issue(prog.issues.view_of(), ISSUE_LRCAT_CORRUPT_BLOB)
+        assert has_issue(prog.issues.view_of(), ISSUE_LRCAT_SMART_APPROX)
+        assert has_issue(prog.issues.view_of(), ISSUE_LRCAT_HISTORY_TRIMMED)
+        assert has_issue(prog.issues.view_of(), ISSUE_LRCAT_MASK_RECOMPUTE)
+
+        // Source .lrcat and -shm and .lock are byte-for-byte untouched!
+        assert sha256_hex(std.sys.Fs.read(src_path)?.view_of()) == src_hash_before
+        assert std.sys.Fs.read("${src_path}-shm")?.view_of().eq(shm_before.view_of())
+        assert std.sys.Fs.exists("${src_path}.lock")?
+
+        // Verify 3DLUTColorTable imported and decompressible.
+        let bkey = "lut3d:${std.text.ascii_lower_str(lut_md5)}"
+        let .Ok(.Some(lut_rec)) = dst.find_preset_by_blob_key(bkey) else { assert false; return }
+        assert lut_rec.kind is .ColorTable3d
+        let .Ok(lut_raw) = decompress_payload(lut_rec.payload.view_of(), 1024u64) else { assert false; return }
+        assert lut_raw.view_of().eq(b"FAKE-3DLUT-PAYLOAD-0123456789")
+
+        // Verify root normalized & offline, sidecars off.
+        let .Ok(roots) = dst.list_roots() else { assert false; return }
+        assert roots[0u64].status is .Offline
+        assert roots[0u64].legacy_abs_path == "C:/Photos/2026"
+        assert !roots[0u64].write_sidecars
+
+        // Verify fileSize (known vs NULL/missing -> None wildcard) & comma-split sidecarExtensions.
+        let .Ok(off_files) = dst.list_offline_files() else { assert false; return }
+        assert off_files.len() == 4u64
+        assert off_files[0u64].size_bytes == .Some(12345678u64)
+        assert off_files[0u64].sidecar_exts == "jpg,xmp"
+        assert off_files[0u64].pair_id == .Some(off_files[1u64].id)
+        assert off_files[1u64].size_bytes is .None
+        assert off_files[2u64].size_bytes is .None
+
+        // Verify photo 1 develop (higher id_local BE-zlib won), orientation BC->6, APEX, XMP title, history trim.
+        let .Ok(.Some(p1)) = dst.find_master_photo_for_file(off_files[0u64].id) else { assert false; return }
+        assert p1.orientation == 6u8 && p1.rating == 5u8 && p1.flag is .Keep && p1.color_label is .Red
+        assert p1.aperture_x100 == 400u16 && p1.focal_x10 == 350u32 && p1.iso == 200u32
+        assert p1.has_masks && p1.needs_mask_recompute && p1.has_gps && p1.offline
+        let .Ok(.Some(dr1)) = dst.get_develop(p1.id) else { assert false; return }
+        assert dr1.settings.exposure == 1.5f32 && dr1.settings.contrast == 15.0f32
+        let .Ok(.Some(ip1)) = dst.get_iptc(p1.id, RedactionPolicy.allow_all()) else { assert false; return }
+        assert ip1.title == "Evening Glow" && ip1.caption == "Temple lantern" && ip1.city == "Kyoto"
+        let .Ok(h1) = dst.list_history(p1.id) else { assert false; return }
+        assert h1.len() == 3u64
+        assert h1[0u64].has_payload && h1[1u64].has_payload && !h1[2u64].has_payload
+
+        // Verify Quick Collection & smart album query + FTS5 (incl. synonym & location redaction).
+        let .Ok(.Some(qa)) = dst.get_album_by_role(.Quick) else { assert false; return }
+        let .Ok(qa_ids) = dst.list_album_photo_ids(qa.id) else { assert false; return }
+        assert qa_ids == [p1.id]
+        let .Ok(fts_syn) = dst.search_text("Ali") else { assert false; return }
+        assert fts_syn == [p1.id]
+        let .Ok(fts_loc_off) = dst.search_text("Kyoto") else { assert false; return }
+        assert fts_loc_off.is_empty()
+        let .Ok(fts_loc_on) = dst.search_text("Kyoto", FtsOptions { allow_location: true }) else { assert false; return }
+        assert fts_loc_on == [p1.id]
+
+        // Verify out-of-order keyword closure (People -> Alice -> p1).
+        let .Ok(.Some(kw_people)) = dst.find_keyword_by_name("People") else { assert false; return }
+        let .Ok(kp_ids) = dst.list_keyword_photo_ids(kw_people.id, true) else { assert false; return }
+        assert kp_ids == [p1.id]
+
+        let .Ok(vr) = dst.verify() else { assert false; return }
+        assert vr.ok
+    }
+}
+
+test "catalog.lrcat: rejects malicious view/trigger/virtual-table and enforces byte-capped paging" {
+    provide { std.sys.MemFs } {
+        let sip = cat_test_sip()
+        // Malicious view masquerading as Adobe_images.
+        {
+            let s = bsqlite.Database.open_writer_with_key("/bad_view.lrcat", "/", sip)?
+            defer bsqlite.Database.close(move s)
+            let _ = s.exec("CREATE TABLE AgLibraryFile(id_local INTEGER PRIMARY KEY); CREATE VIEW Adobe_images AS SELECT 1 AS id_local;")?
+        }
+        let .Ok(dst) = Catalog.open_memory(sip) else { assert false; return }
+        defer Catalog.close(move dst)
+        assert import_lrcat(mut dst, "/bad_view.lrcat") is .Err(e1) && e1.kind is .UntrustedSchema;
+
+        // Malicious trigger.
+        {
+            let s = bsqlite.Database.open_writer_with_key("/bad_trig.lrcat", "/", sip)?
+            defer bsqlite.Database.close(move s)
+            let _ = s.exec("CREATE TABLE AgLibraryFile(id_local INTEGER PRIMARY KEY); CREATE TABLE Adobe_images(id_local INTEGER PRIMARY KEY); CREATE TRIGGER t AFTER DELETE ON Adobe_images BEGIN SELECT 1; END;")?
+        }
+        assert import_lrcat(mut dst, "/bad_trig.lrcat") is .Err(e2) && e2.kind is .UntrustedSchema;
+
+        // Byte-capped streaming paging with oversized develop blob skipped via length(text) SQL guard.
+        {
+            let s = bsqlite.Database.open_writer_with_key("/big.lrcat", "/", sip)?
+            defer bsqlite.Database.close(move s)
+            let _ = s.exec("
+                CREATE TABLE AgLibraryRootFolder(id_local INTEGER PRIMARY KEY, name TEXT, absolutePath TEXT);
+                CREATE TABLE AgLibraryFolder(id_local INTEGER PRIMARY KEY, rootFolder INTEGER, pathFromRoot TEXT);
+                CREATE TABLE AgLibraryFile(id_local INTEGER PRIMARY KEY, folder INTEGER, idx_filename TEXT);
+                CREATE TABLE Adobe_images(id_local INTEGER PRIMARY KEY, rootFile INTEGER, fileFormat TEXT);
+                CREATE TABLE Adobe_imageDevelopSettings(id_local INTEGER PRIMARY KEY, image INTEGER, text BLOB);
+                INSERT INTO AgLibraryRootFolder VALUES (1, 'R', '/r');
+                INSERT INTO AgLibraryFolder VALUES (1, 1, '');
+            ")?
+            let huge = Vec.filled(65_536u64, 0x58u8)
+            for i in 1i64..21i64 {
+                let fp: Vec<bsqlite.OwnedVal> = [.Int(i), .Int(1i64), bsqlite.OwnedVal.text("P_${i}.ARW")]
+                let _ = s.exec_params("INSERT INTO AgLibraryFile VALUES (?, ?, ?)", fp.view_of())?
+                let ip: Vec<bsqlite.OwnedVal> = [.Int(i), .Int(i), bsqlite.OwnedVal.text("RAW")]
+                let _ = s.exec_params("INSERT INTO Adobe_images VALUES (?, ?, ?)", ip.view_of())?
+                let dp: Vec<bsqlite.OwnedVal> = if i == 10i64 {
+                    [.Int(i), .Int(i), bsqlite.OwnedVal.blob(huge.view_of())]
+                } else {
+                    [.Int(i), .Int(i), bsqlite.OwnedVal.text("s = { Exposure2012 = 0.5 }")]
+                }
+                let _ = s.exec_params("INSERT INTO Adobe_imageDevelopSettings VALUES (?, ?, ?)", dp.view_of())?
+            }
+        }
+        let .Ok(prog) = import_lrcat(mut dst, "/big.lrcat", LrcatOptions {
+            max_page_rows: 100u32,
+            max_page_bytes: 8192u64,
+            max_cell_bytes: 4096u64,
+        }) else { assert false; return }
+        assert prog.photos_imported == 20u64
+        assert prog.develop_imported == 19u64
+        assert prog.peak_page_bytes <= 8192u64
+        assert has_issue(prog.issues.view_of(), ISSUE_LRCAT_OVERSIZED_BLOB)
+    }
+}

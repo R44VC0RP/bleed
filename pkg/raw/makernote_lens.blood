@@ -1,0 +1,1648 @@
+/// Validated, clean-room extractor for embedded RAW MakerNote / SubIFD
+/// lens-correction tables (strict `C-M8` allowlist).
+///
+/// **Strictly limited to:**
+/// - Fujifilm: `0xF00B` (distortion), `0xF00F` (lateral CA), `0xF010` (vignetting)
+/// - Panasonic: `0x0119` (`DistortionInfo`, 16 `i16` values)
+/// - Olympus / OM System: `0x2040` (`ImageProcessing`) `0x1011` (enable flag),
+///   `0x0800` (`LensDistortionParams`, `f32[9]`), `0x0801` (`LensShadingParams`, `u16[16]`)
+/// - Sony (unencrypted raw SubIFD / MakerNote only; never `SR2SubIFD`):
+///   `0x7032` (vignetting), `0x7035` (lateral CA), `0x7037` (distortion)
+///
+/// **Nikon and Canon are NEVER decoded (`C-M8`):** Nikon `0x002A`/`0x002B` and
+/// Canon `0x4010`/`0x4018` are camera settings, not correction tables. Both
+/// (and all other vendors) immediately return `correction: .None` with an
+/// explicit diagnostic note.
+///
+/// Every extracted `LensCorrection` is checked for bounded counts, finite
+/// values, physical parameter ranges, and strict radial monotonicity (no
+/// fold-over), and sets `requires_jpeg_check = true` until verified `<= 1 px`
+/// against the file's embedded JPEG via `verify_makernote_lens_residual`.
+namespace raw
+
+/// Maximum IFD entries scanned inside a MakerNote or sub-IFD.
+pub const DEFAULT_MAX_MN_LENS_ENTRIES: u64 = 512u64
+/// Maximum MakerNote payload bytes accepted by `extract_makernote_lens`.
+pub const DEFAULT_MAX_MN_LENS_BYTES: u64 = 4_194_304u64
+/// Maximum single lens-tag payload in bytes.
+pub const MAX_MN_LENS_TAG_BYTES: u64 = 4_096u64
+/// Maximum radial knots accepted from any embedded table.
+pub const MAX_MN_LENS_KNOTS: u64 = 32u64
+/// Default embedded-JPEG residual gate (pixels, Master Plan §2.2).
+pub const MAKERNOTE_LENS_MAX_RESIDUAL_PX: f64 = 1.0
+
+priv const ML_POLY_KNOTS: u64 = 17u64
+priv const ML_POLY_CHECK_STEPS: u64 = 32u64
+
+/// Outcome status of an embedded MakerNote lens-correction extraction.
+@derive(Copy, Eq, Show)
+pub enum MakerNoteLensStatus {
+    /// At least one validated lens-correction component was extracted.
+    Extracted
+    /// Vendor is supported, but no lens-correction tags were present.
+    NotPresent
+    /// Embedded enable flag explicitly marks correction as off.
+    Disabled
+    /// Vendor is outside the strict `C-M8` allowlist (including Nikon and Canon).
+    UnsupportedVendor
+    /// A present lens-correction tag failed bounds, finiteness, or monotonicity checks.
+    RejectedInvalid
+}
+
+/// Options controlling `extract_makernote_lens*`.
+@derive(Copy, Eq, Show)
+pub struct MakerNoteLensOptions {
+    /// When `true` (default), any corrupt/non-monotone lens tag fails closed and
+    /// discards the entire extraction rather than returning a partial result.
+    pub strict: bool = true
+    pub max_bytes: u64 = DEFAULT_MAX_MN_LENS_BYTES
+    pub max_entries: u64 = DEFAULT_MAX_MN_LENS_ENTRIES
+}
+
+/// Returns default `MakerNoteLensOptions`.
+pub fn MakerNoteLensOptions.default() -> MakerNoteLensOptions {
+    MakerNoteLensOptions {}
+}
+
+/// One raw, already-located IFD tag supplied to `extract_makernote_lens_from_tags`.
+@derive(Eq, Show)
+pub struct MakerNoteTag {
+    pub tag: u16
+    pub raw_type: u16
+    pub count: u64
+    pub bytes: Vec<u8>
+}
+
+/// Result of attempting to extract embedded MakerNote lens corrections.
+@derive(Eq, Show)
+pub struct MakerNoteLensOutcome {
+    pub vendor: meta.MakerNoteVendor = .Unknown
+    pub status: MakerNoteLensStatus = .NotPresent
+    pub correction: Option<LensCorrection> = .None
+    pub note: str = ""
+}
+
+/// Returns `true` iff `vendor` is in the strict `C-M8` lens-correction allowlist.
+@inline
+pub fn is_supported_makernote_lens_vendor(vendor: meta.MakerNoteVendor) -> bool {
+    match vendor {
+        .Fujifilm | .Panasonic | .Olympus | .OmSystem | .Sony => true,
+        _ => false,
+    }
+}
+
+/// Clears `corr.requires_jpeg_check` iff `max_residual_px` is finite, non-negative,
+/// and `<= limit_px` (default `1.0` px per Master Plan §2.2).
+pub fn verify_makernote_lens_residual(
+    mut corr: LensCorrection,
+    max_residual_px: f64,
+    limit_px: f64 = MAKERNOTE_LENS_MAX_RESIDUAL_PX,
+) -> bool {
+    if !std.f64.is_finite(max_residual_px) || !std.f64.is_finite(limit_px) { return false }
+    if max_residual_px < 0.0 || limit_px <= 0.0 || max_residual_px > limit_px { return false }
+    corr.requires_jpeg_check = false
+    true
+}
+
+/// Outcome of verifying an embedded MakerNote lens correction against the
+/// RAW file's embedded JPEG preview (`C-M8`, `<= 1.0 px` residual gate).
+@derive(Eq, Show)
+pub struct MakerNoteJpegCheck {
+    pub verified: bool = false
+    pub max_residual_px: f64 = -1.0
+    pub matched_patches: u32 = 0u32
+    pub outer_patches: u32 = 0u32
+    pub reason: str = ""
+}
+
+priv const ML_CHECK_MAX_JPEG_BYTES: u64 = 16_777_216u64
+priv const ML_CHECK_MAX_JPEG_PIXELS: u64 = 16_777_216u64
+priv const ML_CHECK_MIN_DIM: u32 = 64u32
+priv const ML_CHECK_MAX_SCALE: f64 = 4.0
+priv const ML_CHECK_PATCH_R: i32 = 6i32 // 13x13 patch
+priv const ML_CHECK_SEARCH_R: i32 = 4i32
+priv const ML_CHECK_MIN_PATCHES: u32 = 6u32
+priv const ML_CHECK_MIN_OUTER: u32 = 3u32
+priv const ML_CHECK_MIN_ZNCC: f64 = 0.85
+
+priv fn ml_sample_luma_uv(img: [f32], w: u32, h: u32, u: f64, v: f64) -> f64 {
+    let fx = clamp_f64(u * w.to_f64() - 0.5, 0.0, (w - 1u32).to_f64())
+    let fy = clamp_f64(v * h.to_f64() - 0.5, 0.0, (h - 1u32).to_f64())
+    let x0 = std.f64.floor(fx).to_u64()
+    let y0 = std.f64.floor(fy).to_u64()
+    let wm1 = (w - 1u32).to_u64()
+    let hm1 = (h - 1u32).to_u64()
+    let x1 = if x0 < wm1 { x0 + 1u64 } else { wm1 }
+    let y1 = if y0 < hm1 { y0 + 1u64 } else { hm1 }
+    let tx = fx - x0.to_f64()
+    let ty = fy - y0.to_f64()
+    let ws = w.to_u64()
+    let p00 = img[y0 * ws + x0].to_f64()
+    let p10 = img[y0 * ws + x1].to_f64()
+    let p01 = img[y1 * ws + x0].to_f64()
+    let p11 = img[y1 * ws + x1].to_f64()
+    let top = p00 + (p10 - p00) * tx
+    let bot = p01 + (p11 - p01) * tx
+    top + (bot - top) * ty
+}
+
+priv fn ml_parabola_peak(ym: f64, y0: f64, yp: f64) -> f64 {
+    let denom = ym - 2.0 * y0 + yp
+    if !std.f64.is_finite(denom) || denom >= -1.0e-9 { return 0.0 }
+    clamp_f64(0.5 * (ym - yp) / denom, -0.5, 0.5)
+}
+
+/// Measures the maximum geometric residual (in full-resolution `full_w x full_h`
+/// pixels) between `raw_luma` backward-warped by `corr.distort_uv` and the
+/// reference `jpg_luma` (both normalized perceptual luma, e.g. `sqrt(linear)`
+/// vs sRGB `[0, 1]`), using sub-pixel ZNCC over a 5x5 grid of 2D-textured
+/// patches. Clears `corr.requires_jpeg_check` via `verify_makernote_lens_residual`
+/// **only** when enough interior and outer patches match within `limit_px`.
+pub fn verify_makernote_lens_against_luma(
+    mut corr: LensCorrection,
+    raw_luma: [f32],
+    rw: u32,
+    rh: u32,
+    jpg_luma: [f32],
+    jw: u32,
+    jh: u32,
+    full_w: u32,
+    full_h: u32,
+    limit_px: f64 = MAKERNOTE_LENS_MAX_RESIDUAL_PX,
+) -> MakerNoteJpegCheck {
+    if corr.distortion_kind is .None {
+        return MakerNoteJpegCheck { reason: "embedded MakerNote lens entry has no geometric distortion to verify against JPEG" }
+    }
+    if rw < ML_CHECK_MIN_DIM || rh < ML_CHECK_MIN_DIM || jw < ML_CHECK_MIN_DIM || jh < ML_CHECK_MIN_DIM
+        || full_w < ML_CHECK_MIN_DIM || full_h < ML_CHECK_MIN_DIM {
+        return MakerNoteJpegCheck { reason: "embedded JPEG preview or RAW plane is too small for <= 1 px lens verification" }
+    }
+    if raw_luma.len() < rw.to_u64() * rh.to_u64() || jpg_luma.len() < jw.to_u64() * jh.to_u64() {
+        return MakerNoteJpegCheck { reason: "truncated luma buffer for MakerNote lens verification" }
+    }
+    let ra = full_w.to_f64() / full_h.to_f64()
+    let ja = jw.to_f64() / jh.to_f64()
+    if (ra - ja).abs() / std.f64.max(ra, 1.0e-6) > 0.03 {
+        return MakerNoteJpegCheck { reason: "embedded JPEG preview aspect ratio differs from RAW active area; cannot verify lens table" }
+    }
+    let ew = if rw < jw { rw } else { jw }
+    let eh = if rh < jh { rh } else { jh }
+    let sx_full = full_w.to_f64() / ew.to_f64()
+    let sy_full = full_h.to_f64() / eh.to_f64()
+    if sx_full > ML_CHECK_MAX_SCALE || sy_full > ML_CHECK_MAX_SCALE {
+        return MakerNoteJpegCheck { reason: "embedded JPEG preview resolution is too coarse (> 4x downscale) for <= 1 px lens verification" }
+    }
+
+    let pr = ML_CHECK_PATCH_R
+    let ps = (2i32 * pr + 1i32).to_u64() // 13
+    let pn = ps * ps // 169
+    let sr = ML_CHECK_SEARCH_R
+    let ws_n = (2i32 * (pr + sr) + 1i32).to_u64() // 21
+    let grid_uv: [f64; 5] = [0.16, 0.33, 0.50, 0.67, 0.84]
+    let ewf = ew.to_f64()
+    let ehf = eh.to_f64()
+    let half_diag = std.f64.max(0.5 * std.f64.hypot(full_w.to_f64(), full_h.to_f64()), 1.0)
+    let jpatch: Vec<f64> = Vec.with_capacity(pn)
+    for _ in 0u64..pn { jpatch.push(0.0) }
+    let rwin: Vec<f64> = Vec.with_capacity(ws_n * ws_n)
+    for _ in 0u64..(ws_n * ws_n) { rwin.push(0.0) }
+    let sc_side = (2i32 * sr + 1i32).to_u64() // 9
+    let scores: Vec<f64> = Vec.with_capacity(sc_side * sc_side)
+    for _ in 0u64..(sc_side * sc_side) { scores.push(-2.0) }
+
+    let matched = 0u32
+    let outer = 0u32
+    let failed_textured = 0u32
+    let max_res = 0.0
+    let margin = (pr + sr + 1i32).to_f64()
+
+    for gy in 0u64..5u64 {
+        let cv = grid_uv[gy]
+        let cy_px = cv * ehf
+        if cy_px < margin || cy_px >= ehf - margin { continue }
+        for gx in 0u64..5u64 {
+            let cu = grid_uv[gx]
+            let cx_px = cu * ewf
+            if cx_px < margin || cx_px >= ewf - margin { continue }
+
+            // Sample JPEG template patch & check 2D texture (min eigenvalue of structure tensor).
+            let jsum = 0.0
+            for dy in -pr..=pr {
+                let vv = (cy_px + dy.to_f64()) / ehf
+                let row = (dy + pr).to_u64() * ps
+                for dx in -pr..=pr {
+                    let uu = (cx_px + dx.to_f64()) / ewf
+                    let val = ml_sample_luma_uv(jpg_luma, jw, jh, uu, vv)
+                    jpatch[row + (dx + pr).to_u64()] = val
+                    jsum += val
+                }
+            }
+            let jmean = jsum / pn.to_f64()
+            let jvar = 0.0
+            for k in 0u64..pn {
+                let d = jpatch[k] - jmean
+                jpatch[k] = d
+                jvar += d * d
+            }
+            if jvar < 0.002 * pn.to_f64() { continue }
+            let sxx = 0.0; let syy = 0.0; let sxy = 0.0
+            for py in 1u64..(ps - 1u64) {
+                for px in 1u64..(ps - 1u64) {
+                    let ix = 0.5 * (jpatch[py * ps + px + 1u64] - jpatch[py * ps + px - 1u64])
+                    let iy = 0.5 * (jpatch[(py + 1u64) * ps + px] - jpatch[(py - 1u64) * ps + px])
+                    sxx += ix * ix; syy += iy * iy; sxy += ix * iy
+                }
+            }
+            let tr = sxx + syy
+            let disc = std.f64.sqrt(std.f64.max((sxx - syy) * (sxx - syy) + 4.0 * sxy * sxy, 0.0))
+            let lam_min = 0.5 * (tr - disc)
+            let lam_max = 0.5 * (tr + disc)
+            if lam_min < 0.02 || lam_min < 0.1 * lam_max { continue }
+
+            // Sample backward-warped RAW search window around (cu, cv).
+            let wr = pr + sr
+            let oob = false
+            for dy in -wr..=wr {
+                let vv = (cy_px + dy.to_f64()) / ehf
+                let row = (dy + wr).to_u64() * ws_n
+                for dx in -wr..=wr {
+                    let uu = (cx_px + dx.to_f64()) / ewf
+                    let duv = corr.distort_uv(uu, vv, full_w, full_h)
+                    if duv[0u64] < 0.0 || duv[0u64] > 1.0 || duv[1u64] < 0.0 || duv[1u64] > 1.0 {
+                        oob = true
+                        break
+                    }
+                    rwin[row + (dx + wr).to_u64()] = ml_sample_luma_uv(raw_luma, rw, rh, duv[0u64], duv[1u64])
+                }
+                if oob { break }
+            }
+            if oob { continue }
+
+            // ZNCC over integer shifts (ox, oy) in [-sr, sr]^2.
+            let best_s = -2.0
+            let best_ox = 0i32
+            let best_oy = 0i32
+            for oy in -sr..=sr {
+                for ox in -sr..=sr {
+                    let rsum = 0.0
+                    let rsum2 = 0.0
+                    let dot = 0.0
+                    for py in 0u64..ps {
+                        let rrow = (py + (oy + sr).to_u64()) * ws_n + (ox + sr).to_u64()
+                        let jrow = py * ps
+                        for px in 0u64..ps {
+                            let rv = rwin[rrow + px]
+                            rsum += rv
+                            rsum2 += rv * rv
+                            dot += jpatch[jrow + px] * rv
+                        }
+                    }
+                    let rvar = rsum2 - (rsum * rsum) / pn.to_f64()
+                    let sc = if rvar > 1.0e-9 { dot / std.f64.sqrt(jvar * rvar) } else { -1.0 }
+                    scores[(oy + sr).to_u64() * sc_side + (ox + sr).to_u64()] = sc
+                    if sc > best_s {
+                        best_s = sc; best_ox = ox; best_oy = oy
+                    }
+                }
+            }
+            if best_s < ML_CHECK_MIN_ZNCC || best_ox == -sr || best_ox == sr || best_oy == -sr || best_oy == sr {
+                failed_textured += 1u32
+                continue
+            }
+            let bx = (best_ox + sr).to_u64()
+            let by = (best_oy + sr).to_u64()
+            let fx = best_ox.to_f64() + ml_parabola_peak(scores[by * sc_side + bx - 1u64], best_s, scores[by * sc_side + bx + 1u64])
+            let fy = best_oy.to_f64() + ml_parabola_peak(scores[(by - 1u64) * sc_side + bx], best_s, scores[(by + 1u64) * sc_side + bx])
+            let res_px = std.f64.hypot(fx * sx_full, fy * sy_full)
+            if res_px > max_res { max_res = res_px }
+            matched += 1u32
+            let r_norm = std.f64.hypot((cu - 0.5) * full_w.to_f64(), (cv - 0.5) * full_h.to_f64()) / half_diag
+            if r_norm >= 0.45 { outer += 1u32 }
+        }
+    }
+
+    if matched < ML_CHECK_MIN_PATCHES || outer < ML_CHECK_MIN_OUTER {
+        let why = if failed_textured > 0u32 {
+            "embedded MakerNote lens table did not align with embedded JPEG preview (matched $matched, rejected $failed_textured patches)"
+        } else {
+            "insufficient textured patches in embedded JPEG preview to verify MakerNote lens table (matched $matched, outer $outer)"
+        }
+        return MakerNoteJpegCheck { matched_patches: matched, outer_patches: outer, reason: why }
+    }
+    if failed_textured * 4u32 > matched {
+        return MakerNoteJpegCheck {
+            max_residual_px: max_res, matched_patches: matched, outer_patches: outer,
+            reason: "embedded MakerNote lens table failed alignment on $failed_textured of ${matched + failed_textured} textured patches",
+        }
+    }
+    if verify_makernote_lens_residual(mut corr, max_res, limit_px) {
+        let msg = "verified against embedded JPEG ($matched patches, max residual <= $limit_px px)"
+        corr.note = msg.clone()
+        return MakerNoteJpegCheck { verified: true, max_residual_px: max_res, matched_patches: matched, outer_patches: outer, reason: msg }
+    }
+    MakerNoteJpegCheck {
+        max_residual_px: max_res, matched_patches: matched, outer_patches: outer,
+        reason: "embedded MakerNote lens residual ($max_res px) exceeds $limit_px px limit against embedded JPEG",
+    }
+}
+
+/// Builds a perceptual luma plane from a normalized `F32Image` (averaging `2x2`
+/// Bayer or `3x3` X-Trans cells for single-plane CFA, or RGB luma for linear
+/// RAW), decodes `jpeg_bytes` with bounded IDCT scaling, and runs
+/// `verify_makernote_lens_against_luma`.
+pub fn verify_makernote_lens_against_jpeg(
+    mut corr: LensCorrection,
+    raw_img: F32Image,
+    cfa: CfaPattern,
+    jpeg_bytes: [u8],
+    limit_px: f64 = MAKERNOTE_LENS_MAX_RESIDUAL_PX,
+) -> MakerNoteJpegCheck {
+    if corr.distortion_kind is .None {
+        return MakerNoteJpegCheck { reason: "embedded MakerNote lens entry has no geometric distortion to verify against JPEG" }
+    }
+    if jpeg_bytes.is_empty() || jpeg_bytes.len() > ML_CHECK_MAX_JPEG_BYTES {
+        return MakerNoteJpegCheck { reason: "missing or oversized embedded JPEG preview for MakerNote lens verification" }
+    }
+    let fw = raw_img.width
+    let fh = raw_img.height
+    let pl = raw_img.planes
+    if fw < ML_CHECK_MIN_DIM || fh < ML_CHECK_MIN_DIM || pl == 0u32 {
+        return MakerNoteJpegCheck { reason: "RAW image is too small for <= 1 px MakerNote lens verification" }
+    }
+    let step: u32 = if pl >= 3u32 || (cfa.kind is .Mono) {
+        if fw > 2048u32 || fh > 2048u32 { 2u32 } else { 1u32 }
+    } else if cfa.kind is .XTrans6 {
+        3u32
+    } else {
+        2u32
+    }
+    let rw = fw / step
+    let rh = fh / step
+    if rw < ML_CHECK_MIN_DIM || rh < ML_CHECK_MIN_DIM || rw.to_u64() * rh.to_u64() > ML_CHECK_MAX_JPEG_PIXELS {
+        return MakerNoteJpegCheck { reason: "RAW superpixel dimensions outside MakerNote lens verification bounds" }
+    }
+    let (scale, cap_px) = match jf_peek_jpeg_dims(jpeg_bytes) {
+        .Some((pw, ph)) => {
+            if pw < ML_CHECK_MIN_DIM || ph < ML_CHECK_MIN_DIM {
+                return MakerNoteJpegCheck { reason: "embedded JPEG preview is too small for <= 1 px lens verification" }
+            }
+            let sc = if pw >= rw * 4u32 && ph >= rh * 4u32 { 2u32 }
+                else if pw >= rw * 2u32 && ph >= rh * 2u32 { 4u32 }
+                else { 8u32 }
+            (sc, ML_CHECK_MAX_JPEG_PIXELS)
+        },
+        .None => (8u32, ML_CHECK_MAX_JPEG_PIXELS),
+    }
+    let caps = image.Caps { max_pixels: cap_px, max_chunks: 4096u64 }
+    let rgba: Vec<u8> = []
+    let (jw, jh) = match (try image.decode_jpeg_into(
+        jpeg_bytes, caps, image.JpegOptions { scale, conversion: .Scalar }, mut rgba,
+    )) {
+        .Ok(wh) => wh,
+        .Err(_) => return MakerNoteJpegCheck { reason: "failed to decode embedded JPEG preview for MakerNote lens verification" },
+    }
+    if jw < ML_CHECK_MIN_DIM || jh < ML_CHECK_MIN_DIM || rgba.len() < jw.to_u64() * jh.to_u64() * 4u64 {
+        return MakerNoteJpegCheck { reason: "decoded embedded JPEG preview is too small for <= 1 px lens verification" }
+    }
+    let rv = raw_img.data.view_of()
+    let fw64 = fw.to_u64()
+    let pl64 = pl.to_u64()
+    if rv.len() < fw64 * fh.to_u64() * pl64 {
+        return MakerNoteJpegCheck { reason: "truncated RAW plane for MakerNote lens verification" }
+    }
+    let raw_luma: Vec<f32> = Vec.with_capacity(rw.to_u64() * rh.to_u64())
+    let inv_cnt = 1.0 / (step * step).to_f64()
+    for y in 0u32..rh {
+        let y0 = y * step
+        for x in 0u32..rw {
+            let x0 = x * step
+            let acc = 0.0
+            for dy in 0u32..step {
+                let rb = (y0 + dy).to_u64() * fw64 * pl64
+                for dx in 0u32..step {
+                    let o = rb + (x0 + dx).to_u64() * pl64
+                    let v = if pl >= 3u32 {
+                        0.2126 * rv[o].to_f64() + 0.7152 * rv[o + 1u64].to_f64() + 0.0722 * rv[o + 2u64].to_f64()
+                    } else {
+                        rv[o].to_f64()
+                    }
+                    if std.f64.is_finite(v) && v > 0.0 { acc += v }
+                }
+            }
+            raw_luma.push(std.f64.sqrt(clamp_f64(acc * inv_cnt, 0.0, 4.0)).to_f32())
+        }
+    }
+    let jn = jw.to_u64() * jh.to_u64()
+    let jv = rgba.view_of()
+    let jpg_luma: Vec<f32> = Vec.with_capacity(jn)
+    for i in 0u64..jn {
+        let o = i * 4u64
+        let y = (0.299 * jv[o].to_f64() + 0.587 * jv[o + 1u64].to_f64() + 0.114 * jv[o + 2u64].to_f64()) * (1.0 / 255.0)
+        jpg_luma.push(y.to_f32())
+    }
+    verify_makernote_lens_against_luma(mut corr, raw_luma.view_of(), rw, rh, jpg_luma.view_of(), jw, jh, fw, fh, limit_px)
+}
+/// Validates a `(r_u, r_d)` radial distortion table for bounded count, finite
+/// values, strict monotonicity on both axes, and physical ratio `r_d / r_u`.
+pub fn validate_radial_distortion_table(knots: [RadialKnot]) -> bool {
+    let n = knots.len()
+    if n < 2u64 || n > MAX_MN_LENS_KNOTS + 1u64 { return false }
+    if !std.f64.is_finite(knots[0u64].r) || !std.f64.is_finite(knots[0u64].v) { return false }
+    if knots[0u64].r < 0.0 || knots[0u64].v < 0.0 { return false }
+    for i in 1u64..n {
+        let prev = knots[i - 1u64]
+        let cur = knots[i]
+        if !std.f64.is_finite(cur.r) || !std.f64.is_finite(cur.v) { return false }
+        if cur.r > 2.0 || cur.v > 2.5 { return false }
+        let dr = cur.r - prev.r
+        let dv = cur.v - prev.v
+        if dr <= 1.0e-6 || dv <= 1.0e-6 { return false }
+        let slope = dv / dr
+        if !std.f64.is_finite(slope) || slope < 0.2 || slope > 4.0 { return false }
+        if cur.r > 1.0e-6 {
+            let ratio = cur.v / cur.r
+            if ratio < 0.55 || ratio > 1.65 { return false }
+        }
+    }
+    true
+}
+
+/// Validates that `f(r) = scale * r * (1 + k1*r^2 + k2*r^4 + k3*r^6)` is finite,
+/// bounded, and strictly monotone (`f'(r) > 0.2`) across `r in [0, 1]`.
+pub fn validate_radial_poly_monotone(scale: f64, k1: f64, k2: f64, k3: f64) -> bool {
+    if !std.f64.is_finite(scale) || scale < 0.5 || scale > 2.0 { return false }
+    if !std.f64.is_finite(k1) || k1.abs() > 0.5 { return false }
+    if !std.f64.is_finite(k2) || k2.abs() > 0.5 { return false }
+    if !std.f64.is_finite(k3) || k3.abs() > 0.5 { return false }
+    let prev = -1.0
+    for i in 0u64..=ML_POLY_CHECK_STEPS {
+        let r = i.to_f64() / ML_POLY_CHECK_STEPS.to_f64()
+        let r2 = r * r
+        let r4 = r2 * r2
+        let r6 = r4 * r2
+        let val = scale * r * (1.0 + k1 * r2 + k2 * r4 + k3 * r6)
+        let deriv = scale * (1.0 + 3.0 * k1 * r2 + 5.0 * k2 * r4 + 7.0 * k3 * r6)
+        if !std.f64.is_finite(val) || !std.f64.is_finite(deriv) { return false }
+        if deriv <= 0.2 || deriv > 4.0 { return false }
+        if i > 0u64 && val <= prev + 1.0e-6 { return false }
+        prev = val
+    }
+    prev >= 0.6 && prev <= 1.5
+}
+
+priv fn ml_unsupported(vendor: meta.MakerNoteVendor) -> MakerNoteLensOutcome {
+    let note = match vendor {
+        .Nikon => "Nikon embedded lens tags are unsupported (C-M8: 0x002A/0x002B are settings, not correction tables)",
+        .Canon => "Canon embedded lens tags are unsupported (C-M8: 0x4010/0x4018 are settings, not correction tables)",
+        _ => "embedded MakerNote lens tags are unsupported for this camera vendor (C-M8)",
+    }
+    MakerNoteLensOutcome { vendor, status: .UnsupportedVendor, correction: .None, note: note.clone() }
+}
+
+priv fn ml_reject(vendor: meta.MakerNoteVendor, msg: str) -> MakerNoteLensOutcome {
+    MakerNoteLensOutcome { vendor, status: .RejectedInvalid, correction: .None, note: msg.clone() }
+}
+
+priv fn ml_base_correction(vendor: meta.MakerNoteVendor, note: str) -> LensCorrection {
+    LensCorrection {
+        source: .MakerNote,
+        profile_name: "Embedded (${vendor.tag()})",
+        make: vendor.tag(),
+        embed_policy: .EmbedIfUsed,
+        user_imported: false,
+        local_only: false,
+        requires_jpeg_check: true,
+        note: note.clone(),
+    }
+}
+
+priv fn ml_read_rationals(t: MakerNoteTag, order: tiff_ifd.ByteOrder, max_count: u64) -> Option<Vec<f64>> {
+    // Accept RATIONAL (5) or SRATIONAL (10).
+    let is_signed = match t.raw_type {
+        5u16 => false,
+        10u16 => true,
+        _ => return .None,
+    }
+    if t.count == 0u64 || t.count > max_count { return .None }
+    let need = t.count * 8u64
+    if t.bytes.len() < need { return .None }
+    let b = t.bytes.view_of()
+    let out: Vec<f64> = Vec.with_capacity(t.count)
+    for i in 0u64..t.count {
+        let at = i * 8u64
+        let v = if is_signed {
+            let num = order.load_i32(b, at)
+            let den = order.load_i32(b, at + 4u64)
+            if den == 0i32 { return .None }
+            num.to_f64() / den.to_f64()
+        } else {
+            let num = order.load_u32(b, at)
+            let den = order.load_u32(b, at + 4u64)
+            if den == 0u32 { return .None }
+            num.to_f64() / den.to_f64()
+        }
+        if !std.f64.is_finite(v) { return .None }
+        out.push(v)
+    }
+    .Some(move out)
+}
+
+priv fn ml_read_i16s(t: MakerNoteTag, order: tiff_ifd.ByteOrder, max_count: u64) -> Option<Vec<i16>> {
+    // Accept SHORT (3), SSHORT (8), or UNDEFINED (7, byte-counted).
+    let n = match t.raw_type {
+        3u16 | 8u16 => t.count,
+        7u16 => {
+            if t.bytes.len() % 2u64 != 0u64 { return .None }
+            t.bytes.len() / 2u64
+        },
+        _ => return .None,
+    }
+    if n == 0u64 || n > max_count || t.bytes.len() < n * 2u64 { return .None }
+    let b = t.bytes.view_of()
+    let out: Vec<i16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(order.load_i16(b, i * 2u64))
+    }
+    .Some(move out)
+}
+
+priv fn ml_radii_strictly_increasing(vals: [f64], start: u64, n: u64) -> bool {
+    if start + n > vals.len() || n < 2u64 { return false }
+    let prev = -1.0
+    for i in 0u64..n {
+        let r = vals[start + i]
+        if !std.f64.is_finite(r) || r < 0.0 || r > 1.25 {
+            return false
+        }
+        if i > 0u64 && r <= prev + 1.0e-6 {
+            return false
+        }
+        prev = r
+    }
+    true
+}
+
+priv fn ml_validate_tca_table(knots: [RadialKnot]) -> bool {
+    if knots.len() < 2u64 || knots.len() > MAX_MN_LENS_KNOTS + 1u64 { return false }
+    let prev_r = -1.0
+    let prev_rc = -1.0
+    for i in 0u64..knots.len() {
+        let k = knots[i]
+        if !std.f64.is_finite(k.r) || !std.f64.is_finite(k.v) { return false }
+        if k.r < 0.0 || k.r > 1.5 || k.v < 0.95 || k.v > 1.05 { return false }
+        let rc = k.r * k.v
+        if i > 0u64 && (k.r <= prev_r + 1.0e-6 || rc <= prev_rc + 1.0e-6) { return false }
+        prev_r = k.r
+        prev_rc = rc
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Vendor decoders (strictly Fuji, Panasonic, Olympus/OM, Sony 0x7032/35/37)
+// ---------------------------------------------------------------------------
+
+priv fn ml_decode_fuji(
+    tags: [MakerNoteTag],
+    order: tiff_ifd.ByteOrder,
+    strict: bool,
+) -> MakerNoteLensOutcome {
+    let corr = ml_base_correction(.Fujifilm, "Fujifilm embedded lens table; verify <= 1 px vs embedded JPEG")
+    let saw_any = false
+    let bad_note = ""
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        match t.tag {
+            0xF00Bu16 => {
+                saw_any = true
+                let ok = false
+                if ml_read_rationals(t, order, 1u64 + 2u64 * MAX_MN_LENS_KNOTS) is .Some(vals) {
+                    if vals.len() >= 7u64 && vals.len() % 2u64 == 1u64 {
+                        let n = (vals.len() - 1u64) / 2u64
+                        // vals[0] holds half_diag_px / n in real RAFs (e.g. 233..645) or a small header scalar.
+                        if n >= 3u64 && n <= MAX_MN_LENS_KNOTS && vals[0u64] >= 0.0 && vals[0u64] <= 100_000.0
+                            && ml_radii_strictly_increasing(vals.view_of(), 1u64, n) {
+                            let knots: Vec<RadialKnot> = Vec.with_capacity(n + 1u64)
+                            if vals[1u64] > 1.0e-6 {
+                                knots.push(RadialKnot { r: 0.0, v: 0.0 })
+                            }
+                            let in_range = for k in 0u64..n {
+                                let r = vals[1u64 + k]
+                                let pct = vals[1u64 + n + k]
+                                if pct < -40.0 || pct > 40.0 { break false }
+                                knots.push(RadialKnot { r, v: r * (1.0 + pct * 0.01) })
+                            } else { true }
+                            if in_range && validate_radial_distortion_table(knots.view_of()) {
+                                corr.distortion_kind = .RadialTable
+                                corr.dist_table = move knots
+                                ok = true
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    bad_note = "rejected invalid or non-monotone Fujifilm 0xF00B distortion table"
+                    if strict { return ml_reject(.Fujifilm, bad_note) }
+                }
+            },
+            0xF00Fu16 => {
+                saw_any = true
+                let ok = false
+                if ml_read_rationals(t, order, 2u64 + 3u64 * MAX_MN_LENS_KNOTS) is .Some(vals) {
+                    let rem = vals.len() % 3u64
+                    if vals.len() >= 10u64 && (rem == 1u64 || rem == 2u64) {
+                        let n = (vals.len() - rem) / 3u64
+                        let base = if rem == 2u64 && !ml_radii_strictly_increasing(vals.view_of(), 1u64, n) {
+                            2u64
+                        } else {
+                            1u64
+                        }
+                        if n >= 3u64 && n <= MAX_MN_LENS_KNOTS && base + 3u64 * n <= vals.len()
+                            && ml_radii_strictly_increasing(vals.view_of(), base, n) {
+                            let kr: Vec<RadialKnot> = Vec.with_capacity(n + 1u64)
+                            let kb: Vec<RadialKnot> = Vec.with_capacity(n + 1u64)
+                            if vals[base] > 1.0e-6 {
+                                kr.push(RadialKnot { r: 0.0, v: 1.0 })
+                                kb.push(RadialKnot { r: 0.0, v: 1.0 })
+                            }
+                            let in_range = for k in 0u64..n {
+                                let r = vals[base + k]
+                                let pr = vals[base + n + k]
+                                let pb = vals[base + 2u64 * n + k]
+                                if pr < -5.0 || pr > 5.0 || pb < -5.0 || pb > 5.0 {
+                                    break false
+                                }
+                                kr.push(RadialKnot { r, v: 1.0 + pr * 0.01 })
+                                kb.push(RadialKnot { r, v: 1.0 + pb * 0.01 })
+                            } else { true }
+                            if in_range && ml_validate_tca_table(kr.view_of()) && ml_validate_tca_table(kb.view_of()) {
+                                corr.tca_kind = .RadialTable
+                                corr.tca_r_table = move kr
+                                corr.tca_b_table = move kb
+                                ok = true
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    bad_note = "rejected invalid Fujifilm 0xF00F lateral-CA table"
+                    if strict { return ml_reject(.Fujifilm, bad_note) }
+                }
+            },
+            0xF010u16 => {
+                saw_any = true
+                let ok = false
+                if ml_read_rationals(t, order, 1u64 + 2u64 * MAX_MN_LENS_KNOTS) is .Some(vals) {
+                    if vals.len() >= 7u64 && vals.len() % 2u64 == 1u64 {
+                        let n = (vals.len() - 1u64) / 2u64
+                        if n >= 3u64 && n <= MAX_MN_LENS_KNOTS
+                            && ml_radii_strictly_increasing(vals.view_of(), 1u64, n) {
+                            let knots: Vec<RadialKnot> = Vec.with_capacity(n + 1u64)
+                            if vals[1u64] > 1.0e-6 {
+                                knots.push(RadialKnot { r: 0.0, v: 1.0 })
+                            }
+                            let in_range = for k in 0u64..n {
+                                let r = vals[1u64 + k]
+                                let pct = vals[1u64 + n + k]
+                                if pct < 10.0 || pct > 200.0 { break false }
+                                knots.push(RadialKnot { r, v: 100.0 / pct })
+                            } else { true }
+                            if in_range {
+                                corr.vignette_kind = .RadialTable
+                                corr.vig_table = move knots
+                                ok = true
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    bad_note = "rejected invalid Fujifilm 0xF010 vignetting table"
+                    if strict { return ml_reject(.Fujifilm, bad_note) }
+                }
+            },
+            _ => {},
+        }
+    }
+    if corr.has_any() {
+        let note = corr.note.clone()
+        return MakerNoteLensOutcome { vendor: .Fujifilm, status: .Extracted, correction: .Some(move corr), note: move note }
+    }
+    if saw_any { return ml_reject(.Fujifilm, bad_note) }
+    MakerNoteLensOutcome { vendor: .Fujifilm, status: .NotPresent, correction: .None, note: "no Fujifilm lens-correction tags present" }
+}
+
+priv fn ml_decode_panasonic(tags: [MakerNoteTag], order: tiff_ifd.ByteOrder) -> MakerNoteLensOutcome {
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        if t.tag != 0x0119u16 { continue }
+        let .Some(v) = ml_read_i16s(t, order, 32u64) else {
+            return ml_reject(.Panasonic, "rejected malformed Panasonic 0x0119 DistortionInfo")
+        }
+        if v.len() < 16u64 {
+            return ml_reject(.Panasonic, "rejected truncated Panasonic 0x0119 DistortionInfo (expected >= 16 i16)")
+        }
+        let flag = v[7u64].to_i32() & 0x0Fi32
+        if flag == 0i32 {
+            return MakerNoteLensOutcome {
+                vendor: .Panasonic,
+                status: .Disabled,
+                correction: .None,
+                note: "Panasonic 0x0119 distortion correction is disabled",
+            }
+        }
+        if flag != 1i32 {
+            return ml_reject(.Panasonic, "rejected unknown Panasonic 0x0119 correction flag")
+        }
+        if v[12u64] <= 0i16 {
+            return ml_reject(.Panasonic, "rejected non-positive Panasonic 0x0119 DistortionN")
+        }
+        let denom = 1.0 + v[5u64].to_f64() / 32768.0
+        if !std.f64.is_finite(denom) || denom < 0.5 || denom > 2.0 {
+            return ml_reject(.Panasonic, "rejected out-of-range Panasonic 0x0119 scale")
+        }
+        let scale = 1.0 / denom
+        // Odd-power forward polynomial: R_u = scale * (R_d + a*R_d^3 + b*R_d^5 + c*R_d^7).
+        let a = v[8u64].to_f64() / 32768.0
+        let b = v[4u64].to_f64() / 32768.0
+        let c = v[2u64].to_f64() / 32768.0
+        if !validate_radial_poly_monotone(scale, a, b, c) {
+            return ml_reject(.Panasonic, "rejected non-monotone or out-of-range Panasonic 0x0119 polynomial")
+        }
+        // Invert by storing (r_u, r_d) knots for direct backward-map lookup.
+        let knots: Vec<RadialKnot> = Vec.with_capacity(ML_POLY_KNOTS)
+        for k in 0u64..ML_POLY_KNOTS {
+            let rd = k.to_f64() / (ML_POLY_KNOTS - 1u64).to_f64()
+            let r2 = rd * rd
+            let ru = scale * rd * (1.0 + a * r2 + b * r2 * r2 + c * r2 * r2 * r2)
+            knots.push(RadialKnot { r: ru, v: rd })
+        }
+        if !validate_radial_distortion_table(knots.view_of()) {
+            return ml_reject(.Panasonic, "rejected non-monotone inverted Panasonic 0x0119 table")
+        }
+        let corr = ml_base_correction(.Panasonic, "Panasonic 0x0119 distortion table; verify <= 1 px vs embedded JPEG")
+        corr.distortion_kind = .RadialTable
+        corr.dist_table = move knots
+        corr.auto_scale = scale
+        let note = corr.note.clone()
+        return MakerNoteLensOutcome { vendor: .Panasonic, status: .Extracted, correction: .Some(move corr), note: move note }
+    }
+    MakerNoteLensOutcome { vendor: .Panasonic, status: .NotPresent, correction: .None, note: "no Panasonic 0x0119 tag present" }
+}
+
+priv fn ml_decode_olympus(
+    vendor: meta.MakerNoteVendor,
+    tags: [MakerNoteTag],
+    order: tiff_ifd.ByteOrder,
+    strict: bool,
+) -> MakerNoteLensOutcome {
+    let dist_enabled = true
+    let saw_flag_off = false
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        if t.tag == 0x1011u16 && t.bytes.len() >= 2u64 {
+            let fv = order.load_u16(t.bytes.view_of(), 0u64)
+            if fv == 0u16 {
+                dist_enabled = false
+                saw_flag_off = true
+            } else if fv > 1u16 {
+                return ml_reject(vendor, "rejected unknown Olympus 0x1011 DistortionCorrection2 flag")
+            }
+        }
+    }
+    let corr = ml_base_correction(vendor, "Olympus/OM System 0x2040 lens data; verify <= 1 px vs embedded JPEG")
+    let saw_any = false
+    let bad_note = ""
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        match t.tag {
+            0x0800u16 => {
+                if !dist_enabled { continue }
+                saw_any = true
+                let ok = false
+                // 0x0800 LensDistortionParams: FLOAT[9] (type 11, 36 bytes).
+                if t.raw_type == 11u16 && t.count == 9u64 && t.bytes.len() >= 36u64 {
+                    let b = t.bytes.view_of()
+                    let fs: [f64; 9] = [0.0; 9]
+                    let all_fin = for k in 0u64..9u64 {
+                        let fv = order.load_f32(b, k * 4u64).to_f64()
+                        if !std.f64.is_finite(fv) { break false }
+                        fs[k] = fv
+                    } else { true }
+                    if all_fin {
+                        let k1 = fs[0u64]
+                        let k2 = fs[1u64]
+                        let k3 = fs[2u64]
+                        let scale = if fs[3u64] == 0.0 { 1.0 } else { fs[3u64] }
+                        if validate_radial_poly_monotone(scale, k1, k2, k3) {
+                            let knots: Vec<RadialKnot> = Vec.with_capacity(ML_POLY_KNOTS)
+                            for k in 0u64..ML_POLY_KNOTS {
+                                let ru = k.to_f64() / (ML_POLY_KNOTS - 1u64).to_f64()
+                                let r2 = ru * ru
+                                let rd = scale * ru * (1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2)
+                                knots.push(RadialKnot { r: ru, v: rd })
+                            }
+                            if validate_radial_distortion_table(knots.view_of()) {
+                                corr.distortion_kind = .RadialTable
+                                corr.dist_table = move knots
+                                corr.auto_scale = scale
+                                ok = true
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    bad_note = "rejected invalid or non-monotone Olympus 0x0800 distortion parameters"
+                    if strict { return ml_reject(vendor, bad_note) }
+                }
+            },
+            0x0801u16 => {
+                saw_any = true
+                let ok = false
+                // 0x0801 LensShadingParams: SHORT[16] (type 3, 32 bytes).
+                if t.raw_type == 3u16 && t.count == 16u64 && t.bytes.len() >= 32u64 {
+                    let b = t.bytes.view_of()
+                    let c0 = order.load_u16(b, 0u64)
+                    if c0 > 0u16 {
+                        let base = c0.to_f64()
+                        let knots: Vec<RadialKnot> = Vec.with_capacity(16u64)
+                        let in_range = for k in 0u64..16u64 {
+                            let sv = order.load_u16(b, k * 2u64)
+                            if sv == 0u16 { break false }
+                            let g = sv.to_f64() / base
+                            if !std.f64.is_finite(g) || g < 0.5 || g > 8.0 { break false }
+                            knots.push(RadialKnot { r: k.to_f64() / 15.0, v: g })
+                        } else { true }
+                        if in_range {
+                            corr.vignette_kind = .RadialTable
+                            corr.vig_table = move knots
+                            ok = true
+                        }
+                    }
+                }
+                if !ok {
+                    bad_note = "rejected invalid Olympus 0x0801 shading parameters"
+                    if strict { return ml_reject(vendor, bad_note) }
+                }
+            },
+            _ => {},
+        }
+    }
+    if corr.has_any() {
+        let note = corr.note.clone()
+        return MakerNoteLensOutcome { vendor, status: .Extracted, correction: .Some(move corr), note: move note }
+    }
+    if saw_any { return ml_reject(vendor, bad_note) }
+    if saw_flag_off {
+        return MakerNoteLensOutcome { vendor, status: .Disabled, correction: .None, note: "Olympus 0x1011 distortion correction is disabled" }
+    }
+    MakerNoteLensOutcome { vendor, status: .NotPresent, correction: .None, note: "no Olympus/OM System lens-correction tags present" }
+}
+
+priv fn ml_decode_sony(
+    tags: [MakerNoteTag],
+    order: tiff_ifd.ByteOrder,
+    strict: bool,
+) -> MakerNoteLensOutcome {
+    let corr = ml_base_correction(.Sony, "Sony 0x7032/0x7035/0x7037 lens table; verify <= 1 px vs embedded JPEG")
+    let saw_any = false
+    let bad_note = ""
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        match t.tag {
+            // 0x7032: VignettingCorrParams (SSHORT[17]: N, then N samples, 2^-14 fixed-point).
+            0x7032u16 => {
+                saw_any = true
+                let ok = false
+                if ml_read_i16s(t, order, 1u64 + MAX_MN_LENS_KNOTS) is .Some(v) {
+                    if v.len() >= 3u64 && v[0u64] >= 2i16 {
+                        let n = v[0u64].to_u64()
+                        if n <= 16u64 && 1u64 + n <= v.len() && v[1u64].to_i32().abs() <= 1024i32 {
+                            let knots: Vec<RadialKnot> = Vec.with_capacity(n)
+                            let in_range = true
+                            let denom = (n - 1u64).to_f64()
+                            for k in 0u64..n {
+                                let g = 1.0 + v[1u64 + k].to_f64() / 16384.0
+                                if !std.f64.is_finite(g) || g < 0.5 || g > 8.0 {
+                                    in_range = false
+                                    break
+                                }
+                                knots.push(RadialKnot { r: k.to_f64() / denom, v: g })
+                            }
+                            if in_range {
+                                corr.vignette_kind = .RadialTable
+                                corr.vig_table = move knots
+                                ok = true
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    bad_note = "rejected invalid Sony 0x7032 vignetting table"
+                    if strict { return ml_reject(.Sony, bad_note) }
+                }
+            },
+            // 0x7035: ChromaticAberrationCorrParams (SSHORT[33]: 32 [or N], then N R + N B samples, 2^-21).
+            0x7035u16 => {
+                saw_any = true
+                let ok = false
+                if ml_read_i16s(t, order, 1u64 + 2u64 * MAX_MN_LENS_KNOTS) is .Some(v) {
+                    if v.len() >= 5u64 && v[0u64] >= 2i16 {
+                        let hdr = v[0u64].to_u64()
+                        // Standard ARW SSHORT[33] stores total valid sample count 2*N
+                        // (e.g. 32 = 2*16 on FF, 22 = 2*11 zero-padded on APS-C);
+                        // also accept compact per-channel N when 1 + 2*N fits.
+                        let n = if hdr % 2u64 == 0u64 && hdr >= 4u64 && hdr <= 32u64
+                            && 1u64 + hdr <= v.len()
+                            && (1u64 + hdr == v.len() || v.len() == 33u64 || hdr > 16u64) {
+                            hdr / 2u64
+                        } else if 1u64 + 2u64 * hdr <= v.len() && hdr <= 16u64 {
+                            hdr
+                        } else {
+                            0u64
+                        }
+                        if n >= 2u64 && n <= 16u64 && 1u64 + 2u64 * n <= v.len() {
+                            let kr: Vec<RadialKnot> = Vec.with_capacity(n)
+                            let kb: Vec<RadialKnot> = Vec.with_capacity(n)
+                            let denom = (n - 1u64).to_f64()
+                            let inv_scale = 1.0 / 2_097_152.0
+                            for k in 0u64..n {
+                                let r = k.to_f64() / denom
+                                kr.push(RadialKnot { r, v: 1.0 + v[1u64 + k].to_f64() * inv_scale })
+                                kb.push(RadialKnot { r, v: 1.0 + v[1u64 + n + k].to_f64() * inv_scale })
+                            }
+                            if ml_validate_tca_table(kr.view_of()) && ml_validate_tca_table(kb.view_of()) {
+                                corr.tca_kind = .RadialTable
+                                corr.tca_r_table = move kr
+                                corr.tca_b_table = move kb
+                                ok = true
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    bad_note = "rejected invalid Sony 0x7035 lateral-CA table"
+                    if strict { return ml_reject(.Sony, bad_note) }
+                }
+            },
+            // 0x7037: DistortionCorrParams (SSHORT[17]: N, then N samples, 2^-14 fixed-point).
+            0x7037u16 => {
+                saw_any = true
+                let ok = false
+                if ml_read_i16s(t, order, 1u64 + MAX_MN_LENS_KNOTS) is .Some(v) {
+                    if v.len() >= 3u64 && v[0u64] >= 2i16 {
+                        let n = v[0u64].to_u64()
+                        if n <= 16u64 && 1u64 + n <= v.len() {
+                            let knots: Vec<RadialKnot> = Vec.with_capacity(n)
+                            let in_range = true
+                            let denom = (n - 1u64).to_f64()
+                            for k in 0u64..n {
+                                let delta = v[1u64 + k].to_f64() / 16384.0
+                                if !std.f64.is_finite(delta) || delta < -0.4 || delta > 0.4 {
+                                    in_range = false
+                                    break
+                                }
+                                let r = k.to_f64() / denom
+                                let rd = if k == 0u64 { 0.0 } else { r * (1.0 + delta) }
+                                knots.push(RadialKnot { r, v: rd })
+                            }
+                            if in_range && validate_radial_distortion_table(knots.view_of()) {
+                                corr.distortion_kind = .RadialTable
+                                corr.dist_table = move knots
+                                ok = true
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    bad_note = "rejected invalid or non-monotone Sony 0x7037 distortion table"
+                    if strict { return ml_reject(.Sony, bad_note) }
+                }
+            },
+            _ => {},
+        }
+    }
+    if corr.has_any() {
+        let note = corr.note.clone()
+        return MakerNoteLensOutcome { vendor: .Sony, status: .Extracted, correction: .Some(move corr), note: move note }
+    }
+    if saw_any { return ml_reject(.Sony, bad_note) }
+    MakerNoteLensOutcome { vendor: .Sony, status: .NotPresent, correction: .None, note: "no Sony 0x7032/0x7035/0x7037 tags present" }
+}
+
+/// Extracts and validates embedded lens corrections from pre-located IFD tags.
+/// Immediately rejects Nikon, Canon, and all other non-allowlisted vendors (`C-M8`).
+pub fn extract_makernote_lens_from_tags(
+    vendor: meta.MakerNoteVendor,
+    tags: [MakerNoteTag],
+    order: tiff_ifd.ByteOrder,
+    options: MakerNoteLensOptions = MakerNoteLensOptions.default(),
+) -> MakerNoteLensOutcome {
+    match vendor {
+        .Fujifilm => ml_decode_fuji(tags, order, options.strict),
+        .Panasonic => ml_decode_panasonic(tags, order),
+        .Olympus | .OmSystem => ml_decode_olympus(vendor, tags, order, options.strict),
+        .Sony => ml_decode_sony(tags, order, options.strict),
+        _ => ml_unsupported(vendor),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded raw IFD scanner (for MakerNote bytes and TIFF SubIFDs)
+// ---------------------------------------------------------------------------
+
+priv fn ml_is_wanted_tag(vendor: meta.MakerNoteVendor, tag: u16) -> bool {
+    match vendor {
+        .Fujifilm => tag == 0xF000u16 || tag == 0xF00Bu16 || tag == 0xF00Fu16 || tag == 0xF010u16,
+        .Panasonic => tag == 0x0119u16,
+        .Olympus | .OmSystem => tag == 0x2040u16 || tag == 0x0800u16 || tag == 0x0801u16 || tag == 0x1011u16,
+        .Sony => tag == 0x7032u16 || tag == 0x7035u16 || tag == 0x7037u16,
+        _ => false,
+    }
+}
+
+priv fn ml_scan_classic_ifd(
+    ifd_buf: [u8],
+    ifd_off: u64,
+    val_buf: [u8],
+    min_val_off: u64,
+    allow_ool: bool,
+    order: tiff_ifd.ByteOrder,
+    vendor: meta.MakerNoteVendor,
+    max_entries: u64,
+    mut out: Vec<MakerNoteTag>,
+    mut sub_ifd_off: Option<u64>,
+    sub_tag: u16,
+) -> bool {
+    if ifd_off > ifd_buf.len() || ifd_buf.len() - ifd_off < 2u64 { return false }
+    let cap_ent = if max_entries > 4_096u64 { 4_096u64 } else { max_entries }
+    let count = order.load_u16(ifd_buf, ifd_off).to_u64()
+    if count > cap_ent { return false }
+    if count * 12u64 > ifd_buf.len() - (ifd_off + 2u64) { return false }
+    for i in 0u64..count {
+        let at = ifd_off + 2u64 + i * 12u64
+        let tag = order.load_u16(ifd_buf, at)
+        if !ml_is_wanted_tag(vendor, tag) { continue }
+        let raw_type = order.load_u16(ifd_buf, at + 2u64)
+        let cnt = order.load_u32(ifd_buf, at + 4u64).to_u64()
+        if sub_tag != 0u16 && tag == sub_tag {
+            if (cnt == 1u64 && (raw_type == 4u16 || raw_type == 13u16)) || (sub_tag == 0x2040u16 && raw_type == 7u16 && cnt > 4u64) {
+                let off = order.load_u32(ifd_buf, at + 8u64).to_u64()
+                let sub_lim = if allow_ool { val_buf.len() } else { ifd_buf.len() }
+                if off >= min_val_off && off < sub_lim && off != ifd_off {
+                    sub_ifd_off = .Some(off)
+                }
+            }
+            continue
+        }
+        let esz = tiff_ifd.FieldType.from_u16(raw_type).elem_size()
+        if esz == 0u64 { return false }
+        let .Some(blen) = codec_io.checked_mul_u64(cnt, esz) else { return false }
+        if blen > MAX_MN_LENS_TAG_BYTES { return false }
+        let bytes: Vec<u8> = std.Vec.with_capacity_u8(blen)
+        if blen <= 4u64 {
+            for k in 0u64..blen { bytes.push(ifd_buf[at + 8u64 + k]) }
+        } else {
+            if !allow_ool { return false }
+            let off = order.load_u32(ifd_buf, at + 8u64).to_u64()
+            let .Some(end) = codec_io.checked_add_u64(off, blen) else { return false }
+            if off < min_val_off || end > val_buf.len() { return false }
+            for k in 0u64..blen { bytes.push(val_buf[off + k]) }
+        }
+        out.push(MakerNoteTag { tag, raw_type, count: cnt, bytes: move bytes })
+    }
+    true
+}
+
+/// Extracts and validates embedded lens corrections from a raw EXIF MakerNote
+/// (`0x927C`) slice (plus optional enclosing `tiff_buf` for TIFF-relative notes).
+/// Nikon and Canon (by header OR `make_hint`) are always rejected with `.None`.
+pub fn extract_makernote_lens(
+    raw: [u8],
+    tiff_buf: [u8],
+    enclosing_order: tiff_ifd.ByteOrder,
+    make_hint: str,
+    options: MakerNoteLensOptions = MakerNoteLensOptions.default(),
+) -> MakerNoteLensOutcome {
+    // Explicit C-M8 guard on make_hint even if MakerNote header bytes are spoofed.
+    if ascii_contains_ci(make_hint, "nikon") { return ml_unsupported(.Nikon) }
+    if ascii_contains_ci(make_hint, "canon") { return ml_unsupported(.Canon) }
+    let (vendor, base) = meta.detect_makernote_vendor(raw, make_hint)
+    if !is_supported_makernote_lens_vendor(vendor) {
+        return ml_unsupported(vendor)
+    }
+    if raw.is_empty() {
+        return MakerNoteLensOutcome { vendor, status: .NotPresent, correction: .None, note: "empty MakerNote" }
+    }
+    if raw.len() > options.max_bytes {
+        return ml_reject(vendor, "MakerNote exceeds byte limit")
+    }
+    let tags: Vec<MakerNoteTag> = []
+    let has_tiff = tiff_buf.len() >= 8u64
+    let order = enclosing_order
+    let sub_off: Option<u64> = .None
+    let ok = match vendor {
+        .Fujifilm => {
+            order = .Little
+            if !(base is .SelfRelative) || raw.len() < 14u64 {
+                false
+            } else {
+                let ifd_off = std.bytes.load_u32_le(raw, 8u64).to_u64()
+                if ifd_off < 12u64 || ifd_off >= raw.len() {
+                    false
+                } else {
+                    let s1 = ml_scan_classic_ifd(raw, ifd_off, raw, 12u64, true, .Little, .Fujifilm, options.max_entries, mut tags, mut sub_off, 0xF000u16)
+                    if s1 && sub_off is .Some(so) {
+                        let dummy: Option<u64> = .None
+                        ml_scan_classic_ifd(raw, so, raw, 12u64, true, .Little, .Fujifilm, options.max_entries, mut tags, mut dummy, 0u16)
+                    } else {
+                        s1
+                    }
+                }
+            }
+        },
+        .Panasonic => {
+            order = .Little
+            if (base is .TiffRelative) && raw.len() >= 14u64 {
+                ml_scan_classic_ifd(raw, 12u64, tiff_buf, 8u64, has_tiff, .Little, .Panasonic, options.max_entries, mut tags, mut sub_off, 0u16)
+            } else {
+                false
+            }
+        },
+        .Olympus | .OmSystem => {
+            // Only collect 0x0800/0x0801/0x1011 from the 0x2040 ImageProcessing
+            // sub-IFD; top-level Olympus tag 0x1011 is ColorMatrix, not DistortionCorrection2.
+            let top_ignored: Vec<MakerNoteTag> = []
+            if base is .SelfRelative {
+                let hdr_len = if vendor is .OmSystem { 16u64 } else { 12u64 }
+                let bo_at = if vendor is .OmSystem { 12u64 } else { 8u64 }
+                if raw.len() < hdr_len + 2u64 {
+                    false
+                } else {
+                    order = if raw[bo_at] == 'M' { .Big } else { .Little }
+                    let s1 = ml_scan_classic_ifd(raw, hdr_len, raw, hdr_len, true, order, vendor, options.max_entries, mut top_ignored, mut sub_off, 0x2040u16)
+                    if s1 && sub_off is .Some(so) {
+                        let dummy: Option<u64> = .None
+                        ml_scan_classic_ifd(raw, so, raw, hdr_len, true, order, vendor, options.max_entries, mut tags, mut dummy, 0u16)
+                    } else {
+                        s1
+                    }
+                }
+            } else if (base is .TiffRelative) && raw.len() >= 10u64 {
+                let s1 = ml_scan_classic_ifd(raw, 8u64, tiff_buf, 8u64, has_tiff, order, vendor, options.max_entries, mut top_ignored, mut sub_off, 0x2040u16)
+                if s1 && has_tiff && sub_off is .Some(so) {
+                    let dummy: Option<u64> = .None
+                    ml_scan_classic_ifd(tiff_buf, so, tiff_buf, 8u64, true, order, vendor, options.max_entries, mut tags, mut dummy, 0u16)
+                } else {
+                    s1
+                }
+            } else {
+                false
+            }
+        },
+        .Sony => {
+            let sony_dsc: [u8; 12] = ['S', 'O', 'N', 'Y', ' ', 'D', 'S', 'C', ' ', 0u8, 0u8, 0u8]
+            let sony_cam: [u8; 12] = ['S', 'O', 'N', 'Y', ' ', 'C', 'A', 'M', ' ', 0u8, 0u8, 0u8]
+            let ifd_off = if std.bytes.starts_with(raw, sony_dsc[0u64..12u64])
+                || std.bytes.starts_with(raw, sony_cam[0u64..12u64]) {
+                12u64
+            } else {
+                0u64
+            }
+            ml_scan_classic_ifd(raw, ifd_off, tiff_buf, 8u64, has_tiff, order, .Sony, options.max_entries, mut tags, mut sub_off, 0u16)
+        },
+        _ => false,
+    }
+    if !ok {
+        return ml_reject(vendor, "rejected out-of-bounds or malformed MakerNote IFD")
+    }
+    extract_makernote_lens_from_tags(vendor, tags.view_of(), order, options)
+}
+
+/// Extracts and validates embedded lens corrections from a TIFF/RAW container
+/// (checking Sony `0x7032/0x7035/0x7037` in unencrypted IFDs/SubIFDs, Panasonic
+/// `0x0119` in IFD0, and EXIF `0x927C` MakerNote). Never reads encrypted
+/// `SR2SubIFD`; strictly rejects Nikon and Canon (`C-M8`).
+pub fn extract_makernote_lens_from_tiff(
+    tiff_bytes: [u8],
+    make_hint: str,
+    limits: RawLimits = RawLimits.default(),
+    options: MakerNoteLensOptions = MakerNoteLensOptions.default(),
+) -> MakerNoteLensOutcome {
+    if ascii_contains_ci(make_hint, "nikon") { return ml_unsupported(.Nikon) }
+    if ascii_contains_ci(make_hint, "canon") { return ml_unsupported(.Canon) }
+    // Fujifilm RAF stores 0xF00B/0xF00F/0xF010 in the 0xF000 sub-IFD of its embedded CFA TIFF.
+    if tiff_bytes.len() >= 16u64
+        && vr_eq4(tiff_bytes, 0u64, 'F', 'U', 'J', 'I')
+        && vr_eq4(tiff_bytes, 4u64, 'F', 'I', 'L', 'M')
+        && vr_eq4(tiff_bytes, 8u64, 'C', 'C', 'D', '-')
+        && vr_eq4(tiff_bytes, 12u64, 'R', 'A', 'W', ' ') {
+        let htake = if tiff_bytes.len() < 0x80u64 { tiff_bytes.len() } else { 0x80u64 }
+        let .Ok(rh) = parse_raf_header(tiff_bytes[0u64..htake], tiff_bytes.len()) else {
+            return ml_reject(.Fujifilm, "rejected malformed or truncated RAF header")
+        }
+        if rh.cfa_span.len < 8u64 {
+            return MakerNoteLensOutcome { vendor: .Fujifilm, status: .NotPresent, correction: .None, note: "no Fujifilm embedded CFA TIFF present" }
+        }
+        let cfa = tiff_bytes[rh.cfa_span.offset..rh.cfa_span.offset + rh.cfa_span.len]
+        if !vr_is_std_tiff_head(cfa) {
+            return MakerNoteLensOutcome { vendor: .Fujifilm, status: .NotPresent, correction: .None, note: "no Fujifilm embedded CFA TIFF present" }
+        }
+        let f_ord: tiff_ifd.ByteOrder = if cfa[0u64] == 'M' { .Big } else { .Little }
+        let i0 = f_ord.load_u32(cfa, 4u64).to_u64()
+        if i0 < 8u64 || i0 >= cfa.len() {
+            return ml_reject(.Fujifilm, "rejected out-of-bounds RAF CFA TIFF IFD0 offset")
+        }
+        let f_tags: Vec<MakerNoteTag> = []
+        let f_sub: Option<u64> = .None
+        if !ml_scan_classic_ifd(cfa, i0, cfa, 8u64, true, f_ord, .Fujifilm, options.max_entries, mut f_tags, mut f_sub, 0xF000u16) {
+            return ml_reject(.Fujifilm, "rejected malformed RAF CFA TIFF IFD0")
+        }
+        if f_sub is .Some(so) {
+            let dummy: Option<u64> = .None
+            if !ml_scan_classic_ifd(cfa, so, cfa, 8u64, true, f_ord, .Fujifilm, options.max_entries, mut f_tags, mut dummy, 0u16) {
+                return ml_reject(.Fujifilm, "rejected malformed RAF 0xF000 sub-IFD")
+            }
+        }
+        return extract_makernote_lens_from_tags(.Fujifilm, f_tags.view_of(), f_ord, options)
+    }
+    // Panasonic RW2 uses TIFF-like header "II" + magic 0x0055 with 0x0119 in IFD0.
+    if tiff_bytes.len() >= 8u64 && tiff_bytes[0u64] == 'I' && tiff_bytes[1u64] == 'I'
+        && tiff_bytes[2u64] == 0x55u8 && tiff_bytes[3u64] == 0x00u8 {
+        let ifd0_off = std.bytes.load_u32_le(tiff_bytes, 4u64).to_u64()
+        if ifd0_off < 8u64 || ifd0_off >= tiff_bytes.len() {
+            return ml_reject(.Panasonic, "rejected out-of-bounds RW2 IFD0 offset")
+        }
+        let rw_tags: Vec<MakerNoteTag> = []
+        let dummy: Option<u64> = .None
+        if !ml_scan_classic_ifd(tiff_bytes, ifd0_off, tiff_bytes, 8u64, true, .Little, .Panasonic, options.max_entries, mut rw_tags, mut dummy, 0u16) {
+            return ml_reject(.Panasonic, "rejected malformed RW2 IFD0")
+        }
+        return extract_makernote_lens_from_tags(.Panasonic, rw_tags.view_of(), .Little, options)
+    }
+    // Olympus/OM System ORF uses TIFF-like magic IIRO/IIRS/MMOR; legacy ARW 1.0
+    // stores raw bitstream offsets in SubIFDs, so allow bounded no-SubIFD retry.
+    let is_orf = of_is_orf_head(tiff_bytes)
+    let .Ok((tdoc, _)) = vr_walk_tiff_slice(tiff_bytes, is_orf, !is_orf, limits) else {
+        return MakerNoteLensOutcome { vendor: .Unknown, status: .RejectedInvalid, correction: .None, note: "failed to parse TIFF IFDs" }
+    }
+    let order = tdoc.header.order
+    let make = make_hint.clone()
+    if make.is_empty() && !tdoc.ifds.is_empty() {
+        if tdoc.ifds[0u64].find(TAG_MAKE) is .Some(me) {
+            if read_entry_slice(me, tiff_bytes, 256u64) is .Ok(mb) {
+                make = decode_nul_str(mb.view_of(), 256u64)
+            }
+        }
+    }
+    if ascii_contains_ci(make, "nikon") { return ml_unsupported(.Nikon) }
+    if ascii_contains_ci(make, "canon") { return ml_unsupported(.Canon) }
+
+    // Check unencrypted TIFF IFDs/SubIFDs for Sony 0x7032/0x7035/0x7037 and Panasonic 0x0119.
+    let (hint_vendor, _) = meta.detect_makernote_vendor([], make)
+    if (hint_vendor is .Sony) || (hint_vendor is .Panasonic) {
+        let tags: Vec<MakerNoteTag> = []
+        for i in 0u64..tdoc.ifds.len() {
+            let ifd = tdoc.ifds[i]
+            for j in 0u64..ifd.entries.len() {
+                let e = ifd.entries[j]
+                if !ml_is_wanted_tag(hint_vendor, e.tag) { continue }
+                if e.byte_len > MAX_MN_LENS_TAG_BYTES {
+                    return ml_reject(hint_vendor, "embedded lens tag exceeds byte limit")
+                }
+                let .Ok(bytes) = read_entry_slice(e, tiff_bytes, MAX_MN_LENS_TAG_BYTES) else {
+                    return ml_reject(hint_vendor, "failed to read embedded lens tag bytes")
+                }
+                tags.push(MakerNoteTag { tag: e.tag, raw_type: e.raw_type, count: e.count, bytes: move bytes })
+            }
+        }
+        if !tags.is_empty() {
+            return extract_makernote_lens_from_tags(hint_vendor, tags.view_of(), order, options)
+        }
+    }
+
+    // Check Fujifilm embedded CFA TIFF 0xF000 sub-IFD when passed directly.
+    if (hint_vendor is .Fujifilm) && !tdoc.ifds.is_empty() && !tdoc.header.is_big() {
+        let f_tags: Vec<MakerNoteTag> = []
+        let f_sub: Option<u64> = .None
+        if ml_scan_classic_ifd(tiff_bytes, tdoc.ifds[0u64].offset, tiff_bytes, 8u64, true, order, .Fujifilm, options.max_entries, mut f_tags, mut f_sub, 0xF000u16) {
+            if f_sub is .Some(so) {
+                let dummy: Option<u64> = .None
+                if !ml_scan_classic_ifd(tiff_bytes, so, tiff_bytes, 8u64, true, order, .Fujifilm, options.max_entries, mut f_tags, mut dummy, 0u16) {
+                    return ml_reject(.Fujifilm, "rejected malformed Fujifilm 0xF000 sub-IFD")
+                }
+                if !f_tags.is_empty() {
+                    return extract_makernote_lens_from_tags(.Fujifilm, f_tags.view_of(), order, options)
+                }
+            }
+        }
+    }
+
+    // Check EXIF MakerNote (0x927C).
+    if tdoc.find_ifd_by_kind(.Exif) is .Some(ei) {
+        if tdoc.ifds[ei.to_u64()].find(meta.EXIF_TAG_MAKER_NOTE) is .Some(mne) {
+            if mne.byte_len > options.max_bytes {
+                return ml_reject(hint_vendor, "MakerNote exceeds byte limit")
+            }
+            if read_entry_slice(mne, tiff_bytes, options.max_bytes) is .Ok(mnb) {
+                return extract_makernote_lens(mnb.view_of(), tiff_bytes, order, make, options)
+            }
+        }
+    }
+    if !is_supported_makernote_lens_vendor(hint_vendor) {
+        return ml_unsupported(hint_vendor)
+    }
+    MakerNoteLensOutcome { vendor: hint_vendor, status: .NotPresent, correction: .None, note: "no embedded lens-correction tags found" }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn ml_test_push_srat(mut b: Vec<u8>, num: i32, den: i32) {
+    b.push_u32_le(meta.i32_to_u32_bits(num))
+    b.push_u32_le(meta.i32_to_u32_bits(den))
+}
+
+priv fn ml_test_push_i16(mut b: Vec<u8>, v: i16) {
+    let bits = (meta.i32_to_u32_bits(v.to_i32()) & 0xFFFFu32).to_u16()
+    b.push_u16_le(bits)
+}
+
+test "raw.makernote_lens extracts Fuji, Panasonic, Olympus/OM, and Sony 0x7032/0x7035/0x7037" {
+    // 1. Fujifilm 0xF00B (N=4 -> 9 SRATIONALs), 0xF00F (13), 0xF010 (9).
+    let fb: Vec<u8> = []
+    ml_test_push_srat(mut fb, 1i32, 1i32)
+    for k in 1u64..=4u64 { ml_test_push_srat(mut fb, (k * 25u64).to_i32(), 100i32) }
+    ml_test_push_srat(mut fb, -50i32, 100i32)  // -0.5%
+    ml_test_push_srat(mut fb, -100i32, 100i32) // -1.0%
+    ml_test_push_srat(mut fb, -150i32, 100i32) // -1.5%
+    ml_test_push_srat(mut fb, -200i32, 100i32) // -2.0%
+
+    let fc: Vec<u8> = []
+    ml_test_push_srat(mut fc, 1i32, 1i32)
+    for k in 1u64..=4u64 { ml_test_push_srat(mut fc, (k * 25u64).to_i32(), 100i32) }
+    for _ in 0u64..4u64 { ml_test_push_srat(mut fc, 10i32, 100i32) }  // +0.1% R
+    for _ in 0u64..4u64 { ml_test_push_srat(mut fc, -10i32, 100i32) } // -0.1% B
+
+    let fv: Vec<u8> = []
+    ml_test_push_srat(mut fv, 1i32, 1i32)
+    for k in 1u64..=4u64 { ml_test_push_srat(mut fv, (k * 25u64).to_i32(), 100i32) }
+    ml_test_push_srat(mut fv, 95i32, 1i32)
+    ml_test_push_srat(mut fv, 85i32, 1i32)
+    ml_test_push_srat(mut fv, 70i32, 1i32)
+    ml_test_push_srat(mut fv, 50i32, 1i32) // 50% -> gain 2.0
+
+    let ftags: Vec<MakerNoteTag> = [
+        MakerNoteTag { tag: 0xF00Bu16, raw_type: 10u16, count: 9u64, bytes: move fb },
+        MakerNoteTag { tag: 0xF00Fu16, raw_type: 10u16, count: 13u64, bytes: move fc },
+        MakerNoteTag { tag: 0xF010u16, raw_type: 10u16, count: 9u64, bytes: move fv },
+    ]
+    let fo = extract_makernote_lens_from_tags(.Fujifilm, ftags.view_of(), .Little)
+    assert fo.status is .Extracted
+    let .Some(fcorr) = fo.correction else { assert false; return }
+    assert fcorr.requires_jpeg_check && !fcorr.user_imported && !fcorr.local_only
+    assert (fcorr.vignette_gain(1.0, 1.0, 1000u32, 1000u32) - 2.0).abs() < 1.0e-9
+    let fuv = fcorr.distort_rgb_uv(1.0, 1.0, 1000u32, 1000u32)
+    assert fuv.g[0u64] < 1.0 && fuv.r[0u64] > fuv.g[0u64] && fuv.b[0u64] < fuv.g[0u64]
+    assert !verify_makernote_lens_residual(mut fcorr, 1.5)
+    assert fcorr.requires_jpeg_check
+    assert verify_makernote_lens_residual(mut fcorr, 0.4)
+    assert !fcorr.requires_jpeg_check
+
+    // 2. Panasonic 0x0119 (16 i16s).
+    let pb: Vec<u8> = []
+    let pv: [i16; 16] = [0i16, 0i16, 100i16, 0i16, 200i16, 0i16, 0i16, 1i16, 1638i16, 0i16, 0i16, 0i16, 512i16, 0i16, 0i16, 0i16]
+    for k in 0u64..16u64 { ml_test_push_i16(mut pb, pv[k]) }
+    let ptags: Vec<MakerNoteTag> = [MakerNoteTag { tag: 0x0119u16, raw_type: 8u16, count: 16u64, bytes: move pb }]
+    let po = extract_makernote_lens_from_tags(.Panasonic, ptags.view_of(), .Little)
+    assert po.status is .Extracted
+    let .Some(pcorr) = po.correction else { assert false; return }
+    assert pcorr.distortion_kind is .RadialTable && pcorr.requires_jpeg_check
+    // Positive a in R_u = R_d + a*R_d^3 means R_d < R_u (barrel distortion).
+    assert pcorr.distort_uv(1.0, 1.0, 1000u32, 1000u32)[0u64] < 1.0
+
+    // 3. Olympus / OM System 0x0800 (f32[9]) + 0x0801 (u16[16]) + 0x1011 (1).
+    let od: Vec<u8> = []
+    let ofs: [f32; 9] = [-0.04f32, 0.01f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for k in 0u64..9u64 { od.push_u32_le(ofs[k].to_bits()) }
+    let os: Vec<u8> = []
+    for k in 0u64..16u64 { os.push_u16_le((1000u64 + k * 50u64).to_u16()) }
+    let oflag: Vec<u8> = []
+    oflag.push_u16_le(1u16)
+    let otags: Vec<MakerNoteTag> = [
+        MakerNoteTag { tag: 0x1011u16, raw_type: 3u16, count: 1u64, bytes: move oflag },
+        MakerNoteTag { tag: 0x0800u16, raw_type: 11u16, count: 9u64, bytes: move od },
+        MakerNoteTag { tag: 0x0801u16, raw_type: 3u16, count: 16u64, bytes: move os },
+    ]
+    let oo = extract_makernote_lens_from_tags(.OmSystem, otags.view_of(), .Little)
+    assert oo.status is .Extracted
+    let .Some(ocorr) = oo.correction else { assert false; return }
+    assert (ocorr.vignette_gain(1.0, 1.0, 1000u32, 1000u32) - 1.75).abs() < 1.0e-9
+
+    // 4. Sony 0x7032 (vignetting), 0x7035 (CA, header=32), 0x7037 (distortion).
+    let sv: Vec<u8> = []
+    ml_test_push_i16(mut sv, 16i16)
+    for k in 0u64..16u64 { ml_test_push_i16(mut sv, (k * 512u64).to_i16()) }
+    let sc: Vec<u8> = []
+    ml_test_push_i16(mut sc, 32i16)
+    for k in 0u64..16u64 { ml_test_push_i16(mut sc, (k * 100u64).to_i16()) }
+    for k in 0u64..16u64 { ml_test_push_i16(mut sc, -(k * 100u64).to_i16()) }
+    let sd: Vec<u8> = []
+    ml_test_push_i16(mut sd, 16i16)
+    for k in 0u64..16u64 { ml_test_push_i16(mut sd, -(k * 40u64).to_i16()) }
+    let stags: Vec<MakerNoteTag> = [
+        MakerNoteTag { tag: 0x7032u16, raw_type: 8u16, count: 17u64, bytes: move sv },
+        MakerNoteTag { tag: 0x7035u16, raw_type: 8u16, count: 33u64, bytes: move sc },
+        MakerNoteTag { tag: 0x7037u16, raw_type: 8u16, count: 17u64, bytes: move sd },
+    ]
+    let so = extract_makernote_lens_from_tags(.Sony, stags.view_of(), .Little)
+    assert so.status is .Extracted
+    let .Some(scorr) = so.correction else { assert false; return }
+    assert (scorr.distortion_kind is .RadialTable) && (scorr.tca_kind is .RadialTable) && (scorr.vignette_kind is .RadialTable)
+    assert scorr.vignette_gain(1.0, 1.0, 1000u32, 1000u32) > 1.4
+    assert scorr.distort_uv(1.0, 1.0, 1000u32, 1000u32)[0u64] < 1.0
+
+    // 4b. Sony APS-C 0x7035 padded SSHORT[33] with header=22 (11 R + 11 B + 10 zero pad).
+    let sc_apsc: Vec<u8> = []
+    ml_test_push_i16(mut sc_apsc, 22i16)
+    for k in 0u64..11u64 { ml_test_push_i16(mut sc_apsc, (k * 80u64).to_i16()) }
+    for k in 0u64..11u64 { ml_test_push_i16(mut sc_apsc, -(k * 80u64).to_i16()) }
+    for _ in 0u64..10u64 { ml_test_push_i16(mut sc_apsc, 0i16) }
+    let sa = extract_makernote_lens_from_tags(.Sony, [MakerNoteTag { tag: 0x7035u16, raw_type: 8u16, count: 33u64, bytes: move sc_apsc }], .Little)
+    assert sa.status is .Extracted
+    let .Some(sac) = sa.correction else { assert false; return }
+    assert sac.tca_r_table.len() == 11u64 && sac.tca_b_table.len() == 11u64
+
+    // 4c. Fujifilm 0xF00B with half_diag/n header (> 100) and explicit r[0] = 0.0 knot.
+    let fb0: Vec<u8> = []
+    ml_test_push_srat(mut fb0, 2573i32, 4i32)
+    for k in 0u64..4u64 { ml_test_push_srat(mut fb0, (k * 33u64).to_i32(), 100i32) }
+    for k in 0u64..4u64 { ml_test_push_srat(mut fb0, -(k * 50u64).to_i32(), 100i32) }
+    let fo0 = extract_makernote_lens_from_tags(.Fujifilm, [MakerNoteTag { tag: 0xF00Bu16, raw_type: 10u16, count: 9u64, bytes: move fb0 }], .Little)
+    assert fo0.status is .Extracted
+    let .Some(fc0) = fo0.correction else { assert false; return }
+    assert fc0.dist_table.len() == 4u64 && fc0.dist_table[0u64].r == 0.0
+}
+
+test "raw.makernote_lens strictly rejects Nikon and Canon (C-M8) and corrupt/non-monotone tables" {
+    // Nikon & Canon rejected even with 0x002A/0x002B/0x4010/0x4018 or spoofed valid tags.
+    let spoof: Vec<u8> = []
+    ml_test_push_i16(mut spoof, 4i16)
+    for _ in 0u64..4u64 { ml_test_push_i16(mut spoof, 0i16) }
+    let ntags: Vec<MakerNoteTag> = [
+        MakerNoteTag { tag: 0x002Au16, raw_type: 3u16, count: 1u64, bytes: [1u8, 0u8] },
+        MakerNoteTag { tag: 0x002Bu16, raw_type: 3u16, count: 1u64, bytes: [1u8, 0u8] },
+        MakerNoteTag { tag: 0x7037u16, raw_type: 8u16, count: 5u64, bytes: spoof.clone() },
+    ]
+    let no = extract_makernote_lens_from_tags(.Nikon, ntags.view_of(), .Little)
+    assert (no.status is .UnsupportedVendor) && (no.correction is .None) && no.note.contains("C-M8")
+
+    let ctags: Vec<MakerNoteTag> = [
+        MakerNoteTag { tag: 0x4010u16, raw_type: 3u16, count: 1u64, bytes: [1u8, 0u8] },
+        MakerNoteTag { tag: 0x4018u16, raw_type: 3u16, count: 1u64, bytes: [1u8, 0u8] },
+        MakerNoteTag { tag: 0x7037u16, raw_type: 8u16, count: 5u64, bytes: move spoof },
+    ]
+    let co = extract_makernote_lens_from_tags(.Canon, ctags.view_of(), .Little)
+    assert (co.status is .UnsupportedVendor) && (co.correction is .None) && co.note.contains("C-M8")
+
+    // Raw MakerNote with Nikon/Canon make_hint and spoofed FUJIFILM header is still rejected.
+    let fake_fuji: [u8] = "FUJIFILM\x0c\x00\x00\x00\x00\x00"
+    assert extract_makernote_lens(fake_fuji, [], .Little, "NIKON CORPORATION").correction is .None
+    assert extract_makernote_lens(fake_fuji, [], .Little, "Canon").correction is .None
+    assert !is_supported_makernote_lens_vendor(.Nikon)
+    assert !is_supported_makernote_lens_vendor(.Canon)
+    assert !is_supported_makernote_lens_vendor(.Pentax)
+
+    // Non-monotone Sony 0x7037 (r_d folds back at last knot).
+    let bad_s: Vec<u8> = []
+    ml_test_push_i16(mut bad_s, 4i16)
+    ml_test_push_i16(mut bad_s, 0i16)
+    ml_test_push_i16(mut bad_s, 6000i16)  // +0.366
+    ml_test_push_i16(mut bad_s, 6000i16)  // r=0.667 -> rd=0.91
+    ml_test_push_i16(mut bad_s, -6000i16) // r=1.0 -> rd=0.634 (fold-over!)
+    let bs_out = extract_makernote_lens_from_tags(.Sony, [MakerNoteTag { tag: 0x7037u16, raw_type: 8u16, count: 5u64, bytes: move bad_s }], .Little)
+    assert (bs_out.status is .RejectedInvalid) && (bs_out.correction is .None)
+
+    // Out-of-range Sony 0x7037 count (claims 16 with only 4 entries).
+    let short_s: Vec<u8> = []
+    ml_test_push_i16(mut short_s, 16i16)
+    for _ in 0u64..4u64 { ml_test_push_i16(mut short_s, 0i16) }
+    assert extract_makernote_lens_from_tags(.Sony, [MakerNoteTag { tag: 0x7037u16, raw_type: 8u16, count: 5u64, bytes: move short_s }], .Little).correction is .None
+
+    // Non-monotone Panasonic 0x0119 polynomial (a = -0.4 -> 1 + 3*(-0.4) = -0.2 < 0).
+    let bad_p: Vec<u8> = []
+    let bpv: [i16; 16] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 1i16, -13107i16, 0i16, 0i16, 0i16, 512i16, 0i16, 0i16, 0i16]
+    for k in 0u64..16u64 { ml_test_push_i16(mut bad_p, bpv[k]) }
+    assert extract_makernote_lens_from_tags(.Panasonic, [MakerNoteTag { tag: 0x0119u16, raw_type: 8u16, count: 16u64, bytes: move bad_p }], .Little).status is .RejectedInvalid
+
+    // Disabled Panasonic 0x0119 (flag = 0).
+    let off_p: Vec<u8> = []
+    for _ in 0u64..16u64 { ml_test_push_i16(mut off_p, 0i16) }
+    assert extract_makernote_lens_from_tags(.Panasonic, [MakerNoteTag { tag: 0x0119u16, raw_type: 8u16, count: 16u64, bytes: move off_p }], .Little).status is .Disabled
+
+    // Zero-denominator Fujifilm 0xF00B and NaN Olympus 0x0800 rejected.
+    let bad_f: Vec<u8> = []
+    for _ in 0u64..9u64 { ml_test_push_srat(mut bad_f, 1i32, 0i32) }
+    assert extract_makernote_lens_from_tags(.Fujifilm, [MakerNoteTag { tag: 0xF00Bu16, raw_type: 10u16, count: 9u64, bytes: move bad_f }], .Little).status is .RejectedInvalid
+
+    let bad_o: Vec<u8> = []
+    bad_o.push_u32_le(std.f32.NAN.to_bits())
+    for _ in 1u64..9u64 { bad_o.push_u32_le(0u32) }
+    assert extract_makernote_lens_from_tags(.Olympus, [MakerNoteTag { tag: 0x0800u16, raw_type: 11u16, count: 9u64, bytes: move bad_o }], .Little).status is .RejectedInvalid
+
+    // Raw self-relative FUJIFILM MakerNote IFD carrying 0xF010 (7 SRATIONALs = 56 B).
+    let raw_fuji: Vec<u8> = []
+    raw_fuji.push_str("FUJIFILM")
+    raw_fuji.push_u32_le(12u32)
+    raw_fuji.push_u16_le(1u16)
+    let f_val_off = 12u32 + 2u32 + 12u32 + 4u32
+    raw_fuji.push_u16_le(0xF010u16); raw_fuji.push_u16_le(10u16); raw_fuji.push_u32_le(7u32); raw_fuji.push_u32_le(f_val_off)
+    raw_fuji.push_u32_le(0u32)
+    ml_test_push_srat(mut raw_fuji, 1i32, 1i32)
+    ml_test_push_srat(mut raw_fuji, 33i32, 100i32)
+    ml_test_push_srat(mut raw_fuji, 66i32, 100i32)
+    ml_test_push_srat(mut raw_fuji, 100i32, 100i32)
+    ml_test_push_srat(mut raw_fuji, 90i32, 1i32)
+    ml_test_push_srat(mut raw_fuji, 75i32, 1i32)
+    ml_test_push_srat(mut raw_fuji, 50i32, 1i32)
+    let rfo = extract_makernote_lens(raw_fuji.view_of(), [], .Little, "FUJIFILM")
+    assert rfo.status is .Extracted
+    // Truncated OOB offset rejected.
+    let rfo_bad = extract_makernote_lens(raw_fuji.view_of()[0u64..40u64], [], .Little, "FUJIFILM")
+    assert (rfo_bad.status is .RejectedInvalid) && (rfo_bad.correction is .None)
+
+    // Raw Panasonic RW2 (IIU\0, 0x0055) container with IFD0 0x0119.
+    let rw2: Vec<u8> = []
+    rw2.push('I'); rw2.push('I'); rw2.push_u16_le(0x0055u16); rw2.push_u32_le(8u32)
+    rw2.push_u16_le(1u16)
+    let p_off = 8u32 + 2u32 + 12u32 + 4u32
+    rw2.push_u16_le(0x0119u16); rw2.push_u16_le(8u16); rw2.push_u32_le(16u32); rw2.push_u32_le(p_off)
+    rw2.push_u32_le(0u32)
+    let rpv: [i16; 16] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 1i16, 1024i16, 0i16, 0i16, 0i16, 256i16, 0i16, 0i16, 0i16]
+    for k in 0u64..16u64 { ml_test_push_i16(mut rw2, rpv[k]) }
+    assert extract_makernote_lens_from_tiff(rw2.view_of(), "Panasonic").status is .Extracted
+}
+
+test "raw.makernote_lens: <= 1 px JPEG residual gate accepts matching warp and rejects mismatch/flat/tiny" {
+    let w = 128u32; let h = 128u32
+    let n = (w * h).to_u64()
+    let raw_l: Vec<f32> = Vec.with_capacity(n)
+    // Smooth 2D multi-frequency pattern (strong 2D gradients, zero aliasing).
+    for y in 0u32..h {
+        let v = (y.to_f64() + 0.5) / h.to_f64()
+        for x in 0u32..w {
+            let u = (x.to_f64() + 0.5) / w.to_f64()
+            let p = 0.5 + 0.25 * std.f64.sin(u * 38.0) * std.f64.cos(v * 34.0)
+                + 0.15 * std.f64.sin((u + v) * 23.0)
+            raw_l.push(clamp_f64(p, 0.0, 1.0).to_f32())
+        }
+    }
+    let corr_ok = ml_base_correction(.Fujifilm, "test")
+    corr_ok.distortion_kind = .RadialTable
+    corr_ok.dist_table = [
+        RadialKnot { r: 0.0, v: 0.0 },
+        RadialKnot { r: 0.5, v: 0.48 },
+        RadialKnot { r: 1.0, v: 0.90 },
+    ]
+    // Reference JPEG = raw_l backward-warped by corr_ok (plus affine brightness/contrast).
+    let jpg_l: Vec<f32> = Vec.with_capacity(n)
+    for y in 0u32..h {
+        let v = (y.to_f64() + 0.5) / h.to_f64()
+        for x in 0u32..w {
+            let u = (x.to_f64() + 0.5) / w.to_f64()
+            let duv = corr_ok.distort_uv(u, v, w, h)
+            let sv = ml_sample_luma_uv(raw_l.view_of(), w, h, duv[0u64], duv[1u64])
+            jpg_l.push(clamp_f64(0.08 + 0.85 * sv, 0.0, 1.0).to_f32())
+        }
+    }
+    assert corr_ok.requires_jpeg_check
+    let chk_ok = verify_makernote_lens_against_luma(mut corr_ok, raw_l.view_of(), w, h, jpg_l.view_of(), w, h, w, h)
+    assert chk_ok.verified && !corr_ok.requires_jpeg_check && chk_ok.max_residual_px <= 1.0
+
+    // Wrong (opposite) radial table must stay disabled.
+    let corr_bad = ml_base_correction(.Fujifilm, "bad")
+    corr_bad.distortion_kind = .RadialTable
+    corr_bad.dist_table = [
+        RadialKnot { r: 0.0, v: 0.0 },
+        RadialKnot { r: 0.5, v: 0.52 },
+        RadialKnot { r: 1.0, v: 1.08 },
+    ]
+    let chk_bad = verify_makernote_lens_against_luma(mut corr_bad, raw_l.view_of(), w, h, jpg_l.view_of(), w, h, w, h)
+    assert !chk_bad.verified && corr_bad.requires_jpeg_check && !chk_bad.reason.is_empty()
+
+    // Flat image must stay disabled (insufficient textured patches).
+    let flat: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0u64..n { flat.push(0.5f32) }
+    let corr_flat = ml_base_correction(.Sony, "flat")
+    corr_flat.distortion_kind = .RadialTable
+    corr_flat.dist_table = corr_ok.dist_table.clone()
+    let chk_flat = verify_makernote_lens_against_luma(mut corr_flat, flat.view_of(), w, h, flat.view_of(), w, h, w, h)
+    assert !chk_flat.verified && corr_flat.requires_jpeg_check
+
+    // Coarse thumbnail (> 4x downscale) must stay disabled.
+    let corr_tiny = ml_base_correction(.Panasonic, "tiny")
+    corr_tiny.distortion_kind = .RadialTable
+    corr_tiny.dist_table = corr_ok.dist_table.clone()
+    let chk_tiny = verify_makernote_lens_against_luma(mut corr_tiny, raw_l.view_of(), w, h, jpg_l.view_of(), w, h, 1024u32, 1024u32)
+    assert !chk_tiny.verified && corr_tiny.requires_jpeg_check
+}

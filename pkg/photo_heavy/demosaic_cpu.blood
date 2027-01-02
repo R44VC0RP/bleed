@@ -1,0 +1,1188 @@
+/// Deterministic, clean-room CPU implementation of all 7 canonical
+/// `doc.DemosaicMode`s (`Half`, `Fast`, `Balanced`, `Detail`, `LowNoise`,
+/// `XTransFast`, `XTransDetail`), matching `pkg/develop/shaders_wgsl.blood`
+/// and `pkg/develop/demosaic_wgsl.blood` 1:1 (including 6x6 X-Trans modulo-6
+/// phase, border handling, and zero `NaN`/`Inf`).
+///
+/// Lives strictly in Layer 4 `pkg/photo_heavy` (never linked into `apps/editor`).
+namespace photo_heavy
+
+@derive(Copy, Eq, Show)
+pub enum DemosaicError {
+    EmptyDimensions
+    BufferTooSmall
+    DimensionOverflow
+}
+
+/// Options for `demosaic_cfa` / `demosaic_cfa_tiled` (32 B, `Copy`-safe).
+@derive(Copy, Eq, Show)
+pub struct DemosaicOptions {
+    pub mode: doc.DemosaicMode = .Balanced
+    /// Bayer 2x2 pattern (`0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR`).
+    pub cfa_pattern: u32 = 0u32
+    /// CFA phase origin X (`% 2` for Bayer, `% 6` for X-Trans).
+    pub cfa_ox: u32 = 0u32
+    /// CFA phase origin Y (`% 2` for Bayer, `% 6` for X-Trans).
+    pub cfa_oy: u32 = 0u32
+    pub is_mono: bool = false
+    pub is_xtrans: bool = false
+    /// Estimated linear-CFA noise variance (used by `LowNoise` LMMSE).
+    pub noise_var: f32 = 0.0f32
+    pub min_val: f32 = -0.1f32
+    pub max_val: f32 = 65504.0f32
+    pub eps: f32 = 1.0e-5f32
+}
+
+/// Demosaiced interleaved `RGBA` `f32` image (`rgba.len() == w * h * 4`, `a = 1.0`).
+@derive(Eq, Show)
+pub struct DemosaicImage {
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub effective_mode: doc.DemosaicMode = .Balanced
+    pub rgba: Vec<f32> = []
+}
+
+@inline
+pub fn bayer_phase_at(x: u32, y: u32, pat: u32, ox: u32, oy: u32) -> (u32, u32) {
+    let px = (x.wrapping_add(ox).wrapping_add(pat & 1u32)) & 1u32
+    let py = (y.wrapping_add(oy).wrapping_add((pat >> 1u32) & 1u32)) & 1u32
+    (px, py)
+}
+
+/// Bayer 2x2 color index: `0=R, 1=G, 2=B`.
+@inline
+pub fn bayer_color_at(x: u32, y: u32, pat: u32, ox: u32, oy: u32) -> u32 {
+    let (px, py) = bayer_phase_at(x, y, pat, ox, oy)
+    if px == 0u32 && py == 0u32 { return 0u32 }
+    if px == 1u32 && py == 1u32 { return 2u32 }
+    1u32
+}
+
+/// Standard 6x6 X-Trans periodic CFA color index: `0=R, 1=G, 2=B` (mod-6 phase).
+@inline
+pub fn xtrans_color_at(x: u32, y: u32, ox: u32, oy: u32) -> u32 {
+    let rx = (x % 6u32 + ox % 6u32) % 6u32
+    let ry = (y % 6u32 + oy % 6u32) % 6u32
+    let bx = rx % 3u32
+    let by = ry % 3u32
+    if bx == by || (bx + by) == 2u32 { return 1u32 }
+    let q = ((rx / 3u32) + (ry / 3u32)) & 1u32
+    if by == 1u32 {
+        if q == 1u32 { 2u32 } else { 0u32 }
+    } else {
+        if q == 1u32 { 0u32 } else { 2u32 }
+    }
+}
+
+@inline
+priv fn dc_cfa_kind(is_xtrans: bool, is_mono: bool) -> develop.SensorCfaKind {
+    if is_mono { .Mono } else if is_xtrans { .XTrans } else { .Bayer }
+}
+
+/// Returns the output `(w, h)` produced by `demosaic_cfa`.
+pub fn demosaic_output_dims(w: u32, h: u32, options: DemosaicOptions) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 { return (0u32, 0u32) }
+    let (eff, _sub) = develop.resolve_demosaic(options.mode, dc_cfa_kind(options.is_xtrans, options.is_mono))
+    if eff is .Half && !options.is_mono {
+        develop.coarse_dims(w, h, if options.is_xtrans { 3u32 } else { 2u32 })
+    } else {
+        (w, h)
+    }
+}
+
+/// Exact CPU tile halo guaranteeing bit-identical tiled-vs-untiled output.
+@inline
+pub fn demosaic_exact_halo(mode: doc.DemosaicMode) -> u32 {
+    match mode {
+        .Half => 0u32,
+        .Fast => 2u32,
+        // GBTF touches r=2 (dir) + r=5 (green) + r=3 (color) = 10 px.
+        .Balanced => 10u32,
+        .Detail => 10u32,
+        .LowNoise => 6u32,
+        .XTransFast => 3u32,
+        .XTransDetail => 12u32,
+    }
+}
+
+@inline
+priv fn dc_clamp_i(i: i64, n: u32) -> u64 {
+    if i <= 0i64 || n <= 1u32 { return 0u64 }
+    let hi = (n - 1u32).to_i64()
+    if i >= hi { hi.to_u64() } else { i.to_u64() }
+}
+
+/// Parity-preserving reflection (matches `mirror_idx` in `demosaic_wgsl.blood`).
+@inline
+priv fn dc_mirror_i(i_in: i64, n: u32) -> u64 {
+    if n <= 1u32 { return 0u64 }
+    let ni = n.to_i64()
+    let i = if i_in < 0i64 { -i_in } else { i_in }
+    let period = 2i64 * (ni - 1i64)
+    let m = i % period
+    let r = if m >= ni { period - m } else { m }
+    r.to_u64()
+}
+
+@inline
+priv fn dc_in_bounds(x: i64, y: i64, w: u32, h: u32) -> bool {
+    x >= 0i64 && y >= 0i64 && x < w.to_i64() && y < h.to_i64()
+}
+
+@inline
+priv fn dc_cfa_c(cfa: [f32], w: u32, h: u32, x: i64, y: i64) -> f32 {
+    develop.sanitize_f32(cfa[dc_clamp_i(y, h) * w.to_u64() + dc_clamp_i(x, w)])
+}
+
+@inline
+priv fn dc_cfa_m(cfa: [f32], w: u32, h: u32, x: i64, y: i64) -> f32 {
+    develop.sanitize_f32(cfa[dc_mirror_i(y, h) * w.to_u64() + dc_mirror_i(x, w)])
+}
+
+@inline
+priv fn dc_v4_c(buf: [f32], w: u32, h: u32, x: i64, y: i64) -> [f32; 4] {
+    let o = (dc_clamp_i(y, h) * w.to_u64() + dc_clamp_i(x, w)) * 4u64
+    [buf[o], buf[o + 1u64], buf[o + 2u64], buf[o + 3u64]]
+}
+
+@inline
+priv fn dc_v4_m(buf: [f32], w: u32, h: u32, x: i64, y: i64) -> [f32; 4] {
+    let o = (dc_mirror_i(y, h) * w.to_u64() + dc_mirror_i(x, w)) * 4u64
+    [buf[o], buf[o + 1u64], buf[o + 2u64], buf[o + 3u64]]
+}
+
+@inline
+priv fn dc_push_v4(mut out: Vec<f32>, x: f32, y: f32, z: f32, w: f32) {
+    out.push(develop.sanitize_f16_range(x))
+    out.push(develop.sanitize_f16_range(y))
+    out.push(develop.sanitize_f16_range(z))
+    out.push(develop.sanitize_f16_range(w))
+}
+
+@inline
+priv fn dc_push_rgb(mut out: Vec<f32>, r: f32, g: f32, b: f32, lo: f32, hi: f32) {
+    out.push(develop.sanitize_f16_range(develop.clamp_f32_safe(r, lo, hi)))
+    out.push(develop.sanitize_f16_range(develop.clamp_f32_safe(g, lo, hi)))
+    out.push(develop.sanitize_f16_range(develop.clamp_f32_safe(b, lo, hi)))
+    out.push(1.0f32)
+}
+
+priv fn dc_mono(cfa: [f32], w: u32, h: u32) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for i in 0u64..n {
+        let v = develop.sanitize_f16_range(cfa[i])
+        out.push(v); out.push(v); out.push(v); out.push(1.0f32)
+    }
+    out
+}
+
+// 1. Half (matches WGSL_DEMOSAIC_HALF)
+priv fn dc_half(cfa: [f32], w: u32, h: u32, dw: u32, dh: u32, options: DemosaicOptions) -> Vec<f32> {
+    let step_n = if options.is_xtrans { 3u32 } else { 2u32 }
+    let pat = options.cfa_pattern & 3u32
+    let out: Vec<f32> = Vec.with_capacity(dw.to_u64() * dh.to_u64() * 4u64)
+    for dy in 0u32..dh {
+        let y0 = dy * step_n
+        for dx in 0u32..dw {
+            let x0 = dx * step_n
+            let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32
+            let cr = 0.0f32; let cg = 0.0f32; let cb = 0.0f32
+            for j in 0u32..step_n {
+                for i in 0u32..step_n {
+                    let sx = x0 + i; let sy = y0 + j
+                    let col = if options.is_xtrans {
+                        xtrans_color_at(sx, sy, options.cfa_ox, options.cfa_oy)
+                    } else {
+                        bayer_color_at(sx, sy, pat, options.cfa_ox, options.cfa_oy)
+                    }
+                    let v = dc_cfa_c(cfa, w, h, sx.to_i64(), sy.to_i64())
+                    if col == 0u32 { sr += v; cr += 1.0f32 }
+                    else if col == 1u32 { sg += v; cg += 1.0f32 }
+                    else { sb += v; cb += 1.0f32 }
+                }
+            }
+            dc_push_v4(mut out,
+                sr / std.f32.max(cr, 1.0f32),
+                sg / std.f32.max(cg, 1.0f32),
+                sb / std.f32.max(cb, 1.0f32),
+                1.0f32)
+        }
+    }
+    out
+}
+
+// 2. Fast — Malvar, He & Cutler (IEEE ICASSP 2004; matches WGSL_DEMOSAIC_MALVAR)
+priv fn dc_malvar(cfa: [f32], w: u32, h: u32, options: DemosaicOptions, lo: f32, hi: f32) -> Vec<f32> {
+    let pat = options.cfa_pattern & 3u32
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_c(cfa, w, h, xi, yi)
+            let n = dc_cfa_c(cfa, w, h, xi, yi - 1i64)
+            let s = dc_cfa_c(cfa, w, h, xi, yi + 1i64)
+            let wl = dc_cfa_c(cfa, w, h, xi - 1i64, yi)
+            let e = dc_cfa_c(cfa, w, h, xi + 1i64, yi)
+            let n2 = dc_cfa_c(cfa, w, h, xi, yi - 2i64)
+            let s2 = dc_cfa_c(cfa, w, h, xi, yi + 2i64)
+            let w2 = dc_cfa_c(cfa, w, h, xi - 2i64, yi)
+            let e2 = dc_cfa_c(cfa, w, h, xi + 2i64, yi)
+            let diag = dc_cfa_c(cfa, w, h, xi - 1i64, yi - 1i64)
+                + dc_cfa_c(cfa, w, h, xi + 1i64, yi - 1i64)
+                + dc_cfa_c(cfa, w, h, xi - 1i64, yi + 1i64)
+                + dc_cfa_c(cfa, w, h, xi + 1i64, yi + 1i64)
+            let (px, py) = bayer_phase_at(x, y, pat, options.cfa_ox, options.cfa_oy)
+            if px == 0u32 && py == 0u32 {
+                let g = (4.0f32 * c + 2.0f32 * (n + s + e + wl) - (n2 + s2 + e2 + w2)) * 0.125f32
+                let b = (6.0f32 * c + 2.0f32 * diag - 1.5f32 * (n2 + s2 + e2 + w2)) * 0.125f32
+                dc_push_rgb(mut out, c, g, b, lo, hi)
+            } else if px == 1u32 && py == 1u32 {
+                let g = (4.0f32 * c + 2.0f32 * (n + s + e + wl) - (n2 + s2 + e2 + w2)) * 0.125f32
+                let r = (6.0f32 * c + 2.0f32 * diag - 1.5f32 * (n2 + s2 + e2 + w2)) * 0.125f32
+                dc_push_rgb(mut out, r, g, c, lo, hi)
+            } else if py == 0u32 {
+                let r = (5.0f32 * c + 4.0f32 * (e + wl) - diag - (e2 + w2) + 0.5f32 * (n2 + s2)) * 0.125f32
+                let b = (5.0f32 * c + 4.0f32 * (n + s) - diag - (n2 + s2) + 0.5f32 * (e2 + w2)) * 0.125f32
+                dc_push_rgb(mut out, r, c, b, lo, hi)
+            } else {
+                let r = (5.0f32 * c + 4.0f32 * (n + s) - diag - (n2 + s2) + 0.5f32 * (e2 + w2)) * 0.125f32
+                let b = (5.0f32 * c + 4.0f32 * (e + wl) - diag - (e2 + w2) + 0.5f32 * (n2 + s2)) * 0.125f32
+                dc_push_rgb(mut out, r, c, b, lo, hi)
+            }
+        }
+    }
+    out
+}
+
+// 3. Balanced — GBTF (matches WGSL_DEMOSAIC_GBTF_{DIR,GREEN,COLOR})
+priv fn dc_gbtf_diag(gd: [f32], w: u32, h: u32, xi: i64, yi: i64, eps: f32) -> f32 {
+    let nw = dc_v4_c(gd, w, h, xi - 1i64, yi - 1i64)
+    let ne = dc_v4_c(gd, w, h, xi + 1i64, yi - 1i64)
+    let sw = dc_v4_c(gd, w, h, xi - 1i64, yi + 1i64)
+    let se = dc_v4_c(gd, w, h, xi + 1i64, yi + 1i64)
+    let g0 = dc_v4_c(gd, w, h, xi, yi)[0]
+    let d1 = std.f32.abs(nw[1] - se[1]) + std.f32.abs(nw[0] - g0) + std.f32.abs(se[0] - g0)
+    let d2 = std.f32.abs(ne[1] - sw[1]) + std.f32.abs(ne[0] - g0) + std.f32.abs(sw[0] - g0)
+    let w1 = 1.0f32 / (d1 * d1 + eps)
+    let w2 = 1.0f32 / (d2 * d2 + eps)
+    (w1 * 0.5f32 * (nw[1] + se[1]) + w2 * 0.5f32 * (ne[1] + sw[1])) / std.f32.max(w1 + w2, eps)
+}
+
+priv fn dc_gbtf_axis(gd: [f32], w: u32, h: u32, xi: i64, yi: i64, sx: i64, sy: i64, eps: f32) -> f32 {
+    let a = dc_v4_c(gd, w, h, xi - sx, yi - sy)
+    let b = dc_v4_c(gd, w, h, xi + sx, yi + sy)
+    let a2 = dc_v4_c(gd, w, h, xi - sx * 3i64, yi - sy * 3i64)
+    let b2 = dc_v4_c(gd, w, h, xi + sx * 3i64, yi + sy * 3i64)
+    let g0 = dc_v4_c(gd, w, h, xi, yi)[0]
+    let ga = std.f32.abs(a[1] - a2[1]) + std.f32.abs(a[0] - g0)
+    let gb = std.f32.abs(b[1] - b2[1]) + std.f32.abs(b[0] - g0)
+    let wa = 1.0f32 / (ga * ga + eps)
+    let wb = 1.0f32 / (gb * gb + eps)
+    (wa * a[1] + wb * b[1]) / std.f32.max(wa + wb, eps)
+}
+
+priv fn dc_gbtf(cfa: [f32], w: u32, h: u32, options: DemosaicOptions, lo: f32, hi: f32, eps: f32) -> Vec<f32> {
+    let pat = options.cfa_pattern & 3u32
+    let n = w.to_u64() * h.to_u64()
+    // Pass 1: directional H/V color-diff.
+    let dir: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_c(cfa, w, h, xi, yi)
+            let ih = 0.5f32 * (dc_cfa_c(cfa, w, h, xi - 1i64, yi) + dc_cfa_c(cfa, w, h, xi + 1i64, yi))
+                + 0.25f32 * (2.0f32 * c - dc_cfa_c(cfa, w, h, xi - 2i64, yi) - dc_cfa_c(cfa, w, h, xi + 2i64, yi))
+            let iv = 0.5f32 * (dc_cfa_c(cfa, w, h, xi, yi - 1i64) + dc_cfa_c(cfa, w, h, xi, yi + 1i64))
+                + 0.25f32 * (2.0f32 * c - dc_cfa_c(cfa, w, h, xi, yi - 2i64) - dc_cfa_c(cfa, w, h, xi, yi + 2i64))
+            let col = bayer_color_at(x, y, pat, options.cfa_ox, options.cfa_oy)
+            let dh = if col == 1u32 { c - ih } else { ih - c }
+            let dv = if col == 1u32 { c - iv } else { iv - c }
+            dc_push_v4(mut dir, dh, dv, c, 1.0f32)
+        }
+    }
+    // Pass 2: green fusion.
+    let dv_s = dir.view_of()
+    let gd: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_c(cfa, w, h, xi, yi)
+            if bayer_color_at(x, y, pat, options.cfa_ox, options.cfa_oy) == 1u32 {
+                dc_push_v4(mut gd, c, 0.0f32, c, 1.0f32)
+                continue
+            }
+            let d0 = dc_v4_c(dv_s, w, h, xi, yi)
+            let gn = 0.0f32; let gs = 0.0f32; let gw = 0.0f32; let ge = 0.0f32
+            for k in -1i64..=1i64 {
+                let wk = if k == 0i64 { 2.0f32 } else { 1.0f32 }
+                for s in 0i64..4i64 {
+                    gn += wk * std.f32.abs(dc_v4_c(dv_s, w, h, xi + k, yi - s)[1] - dc_v4_c(dv_s, w, h, xi + k, yi - s - 2i64)[1])
+                    gs += wk * std.f32.abs(dc_v4_c(dv_s, w, h, xi + k, yi + s)[1] - dc_v4_c(dv_s, w, h, xi + k, yi + s + 2i64)[1])
+                    gw += wk * std.f32.abs(dc_v4_c(dv_s, w, h, xi - s, yi + k)[0] - dc_v4_c(dv_s, w, h, xi - s - 2i64, yi + k)[0])
+                    ge += wk * std.f32.abs(dc_v4_c(dv_s, w, h, xi + s, yi + k)[0] - dc_v4_c(dv_s, w, h, xi + s + 2i64, yi + k)[0])
+                }
+            }
+            let wn = 1.0f32 / (gn * gn + eps)
+            let ws = 1.0f32 / (gs * gs + eps)
+            let ww = 1.0f32 / (gw * gw + eps)
+            let we = 1.0f32 / (ge * ge + eps)
+            let dn = 0.56f32 * d0[1] + 0.35f32 * dc_v4_c(dv_s, w, h, xi, yi - 2i64)[1] + 0.09f32 * dc_v4_c(dv_s, w, h, xi, yi - 4i64)[1]
+            let ds = 0.56f32 * d0[1] + 0.35f32 * dc_v4_c(dv_s, w, h, xi, yi + 2i64)[1] + 0.09f32 * dc_v4_c(dv_s, w, h, xi, yi + 4i64)[1]
+            let dw = 0.56f32 * d0[0] + 0.35f32 * dc_v4_c(dv_s, w, h, xi - 2i64, yi)[0] + 0.09f32 * dc_v4_c(dv_s, w, h, xi - 4i64, yi)[0]
+            let de = 0.56f32 * d0[0] + 0.35f32 * dc_v4_c(dv_s, w, h, xi + 2i64, yi)[0] + 0.09f32 * dc_v4_c(dv_s, w, h, xi + 4i64, yi)[0]
+            let dg = (wn * dn + ws * ds + ww * dw + we * de) / std.f32.max(wn + ws + ww + we, eps)
+            let g = develop.clamp_f32_safe(c + dg, lo, hi)
+            dc_push_v4(mut gd, g, g - c, c, 1.0f32)
+        }
+    }
+    // Pass 3: R/B color-diff.
+    let gds = gd.view_of()
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_c(cfa, w, h, xi, yi)
+            let g0 = dc_v4_c(gds, w, h, xi, yi)[0]
+            let (px, py) = bayer_phase_at(x, y, pat, options.cfa_ox, options.cfa_oy)
+            if px == 0u32 && py == 0u32 {
+                dc_push_rgb(mut out, c, g0, g0 - dc_gbtf_diag(gds, w, h, xi, yi, eps), lo, hi)
+            } else if px == 1u32 && py == 1u32 {
+                dc_push_rgb(mut out, g0 - dc_gbtf_diag(gds, w, h, xi, yi, eps), g0, c, lo, hi)
+            } else if py == 0u32 {
+                dc_push_rgb(mut out,
+                    c - dc_gbtf_axis(gds, w, h, xi, yi, 1i64, 0i64, eps), c,
+                    c - dc_gbtf_axis(gds, w, h, xi, yi, 0i64, 1i64, eps), lo, hi)
+            } else {
+                dc_push_rgb(mut out,
+                    c - dc_gbtf_axis(gds, w, h, xi, yi, 0i64, 1i64, eps), c,
+                    c - dc_gbtf_axis(gds, w, h, xi, yi, 1i64, 0i64, eps), lo, hi)
+            }
+        }
+    }
+    out
+}
+
+// Shared AHD helpers (exact match to WGSL_DM_AHD)
+@inline
+priv fn dc_lab_f(t_in: f32) -> f32 {
+    let t = std.f32.max(t_in, 0.0f32)
+    if t > 0.008856451679f32 { std.f32.pow(t, 1.0f32 / 3.0f32) }
+    else { 7.787037037f32 * t + 0.1379310345f32 }
+}
+
+@inline
+priv fn dc_rgb_to_lab(r_in: f32, g_in: f32, b_in: f32) -> [f32; 3] {
+    let r = std.f32.max(develop.sanitize_f32(r_in), 0.0f32)
+    let g = std.f32.max(develop.sanitize_f32(g_in), 0.0f32)
+    let b = std.f32.max(develop.sanitize_f32(b_in), 0.0f32)
+    let x = (0.7976749f32 * r + 0.1351917f32 * g + 0.0313434f32 * b) / 0.9642029f32
+    let y = 0.2880402f32 * r + 0.7118741f32 * g + 0.0000857f32 * b
+    let z = (0.8252100f32 * b) / 0.8249054f32
+    let fx = dc_lab_f(x); let fy = dc_lab_f(y); let fz = dc_lab_f(z)
+    [116.0f32 * fy - 16.0f32, 500.0f32 * (fx - fy), 200.0f32 * (fy - fz)]
+}
+
+@inline
+priv fn dc_lab_at(buf: [f32], w: u32, h: u32, x: i64, y: i64) -> [f32; 3] {
+    let v = dc_v4_c(buf, w, h, x, y)
+    dc_rgb_to_lab(v[0], v[1], v[2])
+}
+
+@inline
+priv fn dc_lab_dist(a: [f32; 3], b: [f32; 3]) -> (f32, f32) {
+    let dl = std.f32.abs(a[0] - b[0])
+    let da = a[1] - b[1]
+    let db = a[2] - b[2]
+    (dl, std.f32.sqrt(da * da + db * db))
+}
+
+@inline
+priv fn dc_in_ball(d: (f32, f32), el: f32, ec: f32) -> f32 {
+    let wl = 1.0 - develop.smoothstep_f64(el.to_f64(), (el + 1.0f32).to_f64(), d.0.to_f64())
+    let wc = 1.0 - develop.smoothstep_f64(ec.to_f64(), (ec + 1.0f32).to_f64(), d.1.to_f64())
+    (wl * wc).to_f32()
+}
+
+@inline
+priv fn dc_max2(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    (std.f32.max(a.0, b.0), std.f32.max(a.1, b.1))
+}
+
+@inline
+priv fn dc_min2(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    (std.f32.min(a.0, b.0), std.f32.min(a.1, b.1))
+}
+
+priv fn dc_ahd_vote(
+    ta: [f32], tb: [f32], w: u32, h: u32,
+    is_diag: bool, is_iso: bool, lo: f32, hi: f32,
+) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    let hom: Vec<f32> = Vec.with_capacity(n * 4u64)
+    let tol = 0.05f32
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let la0 = dc_lab_at(ta, w, h, xi, yi)
+            let lb0 = dc_lab_at(tb, w, h, xi, yi)
+            if is_iso {
+                let aw = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi - 1i64, yi))
+                let ae = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi + 1i64, yi))
+                let an = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi, yi - 1i64))
+                let as_ = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi, yi + 1i64))
+                let anw = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi - 1i64, yi - 1i64))
+                let ase = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi + 1i64, yi + 1i64))
+                let ane = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi + 1i64, yi - 1i64))
+                let asw = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi - 1i64, yi + 1i64))
+
+                let bw = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi - 1i64, yi))
+                let be = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi + 1i64, yi))
+                let bn = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi, yi - 1i64))
+                let bs = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi, yi + 1i64))
+                let bnw = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi - 1i64, yi - 1i64))
+                let bse = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi + 1i64, yi + 1i64))
+                let bne = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi + 1i64, yi - 1i64))
+                let bsw = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi - 1i64, yi + 1i64))
+
+                let ea = dc_min2(dc_max2(aw, ae), dc_max2(an, as_))
+                let eb = dc_min2(dc_max2(bnw, bse), dc_max2(bne, bsw))
+                let el = std.f32.min(ea.0, eb.0) + tol
+                let ec = std.f32.min(ea.1, eb.1) + tol
+                let ca = dc_in_ball(aw, el, ec) + dc_in_ball(ae, el, ec) + dc_in_ball(an, el, ec) + dc_in_ball(as_, el, ec)
+                    + dc_in_ball(anw, el, ec) + dc_in_ball(ase, el, ec) + dc_in_ball(ane, el, ec) + dc_in_ball(asw, el, ec)
+                let cb = dc_in_ball(bw, el, ec) + dc_in_ball(be, el, ec) + dc_in_ball(bn, el, ec) + dc_in_ball(bs, el, ec)
+                    + dc_in_ball(bnw, el, ec) + dc_in_ball(bse, el, ec) + dc_in_ball(bne, el, ec) + dc_in_ball(bsw, el, ec)
+                dc_push_v4(mut hom, ca, cb, 0.0f32, 1.0f32)
+            } else {
+                let (o0x, o0y) = if is_diag { (-1i64, -1i64) } else { (-1i64, 0i64) }
+                let (o1x, o1y) = if is_diag { (1i64, 1i64) } else { (1i64, 0i64) }
+                let (o2x, o2y) = if is_diag { (1i64, -1i64) } else { (0i64, -1i64) }
+                let (o3x, o3y) = if is_diag { (-1i64, 1i64) } else { (0i64, 1i64) }
+                let a0 = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi + o0x, yi + o0y))
+                let a1 = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi + o1x, yi + o1y))
+                let a2 = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi + o2x, yi + o2y))
+                let a3 = dc_lab_dist(la0, dc_lab_at(ta, w, h, xi + o3x, yi + o3y))
+                let b0 = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi + o0x, yi + o0y))
+                let b1 = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi + o1x, yi + o1y))
+                let b2 = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi + o2x, yi + o2y))
+                let b3 = dc_lab_dist(lb0, dc_lab_at(tb, w, h, xi + o3x, yi + o3y))
+                let ea = dc_max2(a0, a1)
+                let eb = dc_max2(b2, b3)
+                let el = std.f32.min(ea.0, eb.0) + tol
+                let ec = std.f32.min(ea.1, eb.1) + tol
+                let ca = dc_in_ball(a0, el, ec) + dc_in_ball(a1, el, ec) + dc_in_ball(a2, el, ec) + dc_in_ball(a3, el, ec)
+                let cb = dc_in_ball(b0, el, ec) + dc_in_ball(b1, el, ec) + dc_in_ball(b2, el, ec) + dc_in_ball(b3, el, ec)
+                dc_push_v4(mut hom, ca, cb, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    let hs = hom.view_of()
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let sa = 0.0f32; let sb = 0.0f32
+            for dy in -1i64..=1i64 {
+                for dx in -1i64..=1i64 {
+                    let hv = dc_v4_c(hs, w, h, xi + dx, yi + dy)
+                    sa += hv[0]; sb += hv[1]
+                }
+            }
+            let ra = dc_v4_c(ta, w, h, xi, yi)
+            let rb = dc_v4_c(tb, w, h, xi, yi)
+            let wa = develop.smoothstep_f64(-2.0, 2.0, (sa - sb).to_f64()).to_f32()
+            let wb = 1.0f32 - wa
+            dc_push_rgb(mut out, rb[0] * wb + ra[0] * wa, rb[1] * wb + ra[1] * wa, rb[2] * wb + ra[2] * wa, lo, hi)
+        }
+    }
+    out
+}
+
+@inline
+priv fn dc_sort2(mut v: [f32; 9], i: u64, j: u64) {
+    if v[i] > v[j] {
+        let t = v[i]; v[i] = v[j]; v[j] = t
+    }
+}
+
+priv fn dc_median9(v_in: [f32; 9]) -> f32 {
+    let v = v_in
+    dc_sort2(mut v, 1u64, 2u64); dc_sort2(mut v, 4u64, 5u64); dc_sort2(mut v, 7u64, 8u64)
+    dc_sort2(mut v, 0u64, 1u64); dc_sort2(mut v, 3u64, 4u64); dc_sort2(mut v, 6u64, 7u64)
+    dc_sort2(mut v, 1u64, 2u64); dc_sort2(mut v, 4u64, 5u64); dc_sort2(mut v, 7u64, 8u64)
+    dc_sort2(mut v, 0u64, 3u64); dc_sort2(mut v, 5u64, 8u64); dc_sort2(mut v, 4u64, 7u64)
+    dc_sort2(mut v, 3u64, 6u64); dc_sort2(mut v, 1u64, 4u64); dc_sort2(mut v, 2u64, 5u64)
+    dc_sort2(mut v, 4u64, 7u64); dc_sort2(mut v, 4u64, 2u64); dc_sort2(mut v, 6u64, 4u64)
+    dc_sort2(mut v, 4u64, 2u64)
+    v[4u64]
+}
+
+priv fn dc_median_cd(src: [f32], w: u32, h: u32, lo: f32, hi: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let rg: [f32; 9] = [0.0f32; 9]
+            let bg: [f32; 9] = [0.0f32; 9]
+            let idx = 0u64
+            for dy in -1i64..=1i64 {
+                for dx in -1i64..=1i64 {
+                    let q = dc_v4_c(src, w, h, xi + dx, yi + dy)
+                    rg[idx] = q[0] - q[1]
+                    bg[idx] = q[2] - q[1]
+                    idx += 1u64
+                }
+            }
+            let c0 = dc_v4_c(src, w, h, xi, yi)
+            let m_rg = dc_median9(rg)
+            let m_bg = dc_median9(bg)
+            dc_push_rgb(mut out, c0[1] + m_rg, 0.5f32 * (c0[0] + c0[2] - m_rg - m_bg), c0[1] + m_bg, lo, hi)
+        }
+    }
+    out
+}
+
+// 4. Detail — MLRI/ARI + AHD (matches WGSL_DM_DETAIL_* + WGSL_DM_AHD)
+priv fn dc_ari_green(cfa: [f32], init: [f32], w: u32, h: u32, xi: i64, yi: i64, c: f32, is_v: bool, eps: f32) -> f32 {
+    let sw = 0.0f32; let si = 0.0f32; let sp = 0.0f32
+    let sii = 0.0f32; let sip = 0.0f32; let slii = 0.0f32; let slip = 0.0f32
+    let gi = if is_v { 2u64 } else { 0u64 }
+    let ci = if is_v { 3u64 } else { 1u64 }
+    let (sx, sy) = if is_v { (0i64, 1i64) } else { (1i64, 0i64) }
+    for ky in -1i64..=1i64 {
+        let wy = if ky == 0i64 { 2.0f32 } else { 1.0f32 }
+        let perp = ky * 2i64
+        for kx in -2i64..=2i64 {
+            let (qx, qy) = if is_v { (xi + perp, yi + kx) } else { (xi + kx, yi + perp) }
+            let v0 = dc_v4_m(init, w, h, qx, qy)
+            let vm = dc_v4_m(init, w, h, qx - sx, qy - sy)
+            let vp = dc_v4_m(init, w, h, qx + sx, qy + sy)
+            let pv = v0[gi]; let iv = v0[ci]
+            let di = vm[ci] - 2.0f32 * iv + vp[ci]
+            let dp = vm[gi] - 2.0f32 * pv + vp[gi]
+            sw += wy; si += wy * iv; sp += wy * pv
+            sii += wy * iv * iv; sip += wy * iv * pv
+            slii += wy * di * di; slip += wy * di * dp
+        }
+    }
+    let inv_w = 1.0f32 / std.f32.max(sw, 1.0f32)
+    let mi = si * inv_w; let mp = sp * inv_w
+    let var_i = std.f32.max(sii * inv_w - mi * mi, 0.0f32)
+    let cov_ip = sip * inv_w - mi * mp
+    let a_ri = develop.clamp_f32_safe(cov_ip / (var_i + eps), 0.0f32, 2.0f32)
+    let a_mlri = develop.clamp_f32_safe((slip * inv_w) / (slii * inv_w + eps), 0.0f32, 2.0f32)
+
+    let gm = dc_cfa_m(cfa, w, h, xi - sx, yi - sy)
+    let gp = dc_cfa_m(cfa, w, h, xi + sx, yi + sy)
+    let im = dc_v4_m(init, w, h, xi - sx, yi - sy)[ci]
+    let ip = dc_v4_m(init, w, h, xi + sx, yi + sy)[ci]
+    let dg = gp - gm; let di_nb = ip - im
+    let er_m = dg - a_mlri * di_nb
+    let er_r = dg - a_ri * di_nb
+    let wm = 1.0f32 / (er_m * er_m + eps)
+    let wr = 1.0f32 / (er_r * er_r + eps)
+    let a = (wm * a_mlri + wr * a_ri) / std.f32.max(wm + wr, eps)
+    0.5f32 * (gm + gp) + a * (c - 0.5f32 * (im + ip))
+}
+
+priv fn dc_detail_hyp(
+    cfa: [f32], ghv: [f32], w: u32, h: u32,
+    options: DemosaicOptions, is_v: bool, lo: f32, hi: f32, eps: f32,
+) -> Vec<f32> {
+    let pat = options.cfa_pattern & 3u32
+    let gi = if is_v { 1u64 } else { 0u64 }
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_m(cfa, w, h, xi, yi)
+            let g = dc_v4_m(ghv, w, h, xi, yi)[gi]
+            let (px, py) = bayer_phase_at(x, y, pat, options.cfa_ox, options.cfa_oy)
+            if (px == 0u32 && py == 0u32) || (px == 1u32 && py == 1u32) {
+                let g_nw = dc_v4_m(ghv, w, h, xi - 1i64, yi - 1i64)[gi]
+                let g_se = dc_v4_m(ghv, w, h, xi + 1i64, yi + 1i64)[gi]
+                let g_ne = dc_v4_m(ghv, w, h, xi + 1i64, yi - 1i64)[gi]
+                let g_sw = dc_v4_m(ghv, w, h, xi - 1i64, yi + 1i64)[gi]
+                let d_nw = dc_cfa_m(cfa, w, h, xi - 1i64, yi - 1i64) - g_nw
+                let d_se = dc_cfa_m(cfa, w, h, xi + 1i64, yi + 1i64) - g_se
+                let d_ne = dc_cfa_m(cfa, w, h, xi + 1i64, yi - 1i64) - g_ne
+                let d_sw = dc_cfa_m(cfa, w, h, xi - 1i64, yi + 1i64) - g_sw
+                let k1 = std.f32.abs(d_nw - d_se) + std.f32.abs(g_nw - g) + std.f32.abs(g_se - g)
+                let k2 = std.f32.abs(d_ne - d_sw) + std.f32.abs(g_ne - g) + std.f32.abs(g_sw - g)
+                let w1 = 1.0f32 / (k1 * k1 + eps)
+                let w2 = 1.0f32 / (k2 * k2 + eps)
+                let dd = (w1 * 0.5f32 * (d_nw + d_se) + w2 * 0.5f32 * (d_ne + d_sw)) / std.f32.max(w1 + w2, eps)
+                if px == 0u32 { dc_push_rgb(mut out, c, g, g + dd, lo, hi) }
+                else { dc_push_rgb(mut out, g + dd, g, c, lo, hi) }
+            } else {
+                let dh = 0.5f32 * ((dc_cfa_m(cfa, w, h, xi - 1i64, yi) - dc_v4_m(ghv, w, h, xi - 1i64, yi)[gi])
+                    + (dc_cfa_m(cfa, w, h, xi + 1i64, yi) - dc_v4_m(ghv, w, h, xi + 1i64, yi)[gi]))
+                let dv = 0.5f32 * ((dc_cfa_m(cfa, w, h, xi, yi - 1i64) - dc_v4_m(ghv, w, h, xi, yi - 1i64)[gi])
+                    + (dc_cfa_m(cfa, w, h, xi, yi + 1i64) - dc_v4_m(ghv, w, h, xi, yi + 1i64)[gi]))
+                if py == 0u32 { dc_push_rgb(mut out, c + dh, c, c + dv, lo, hi) }
+                else { dc_push_rgb(mut out, c + dv, c, c + dh, lo, hi) }
+            }
+        }
+    }
+    out
+}
+
+priv fn dc_detail(cfa: [f32], w: u32, h: u32, options: DemosaicOptions, lo: f32, hi: f32, eps: f32) -> Vec<f32> {
+    let pat = options.cfa_pattern & 3u32
+    let n = w.to_u64() * h.to_u64()
+    let init: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_m(cfa, w, h, xi, yi)
+            let ih = 0.5f32 * (dc_cfa_m(cfa, w, h, xi - 1i64, yi) + dc_cfa_m(cfa, w, h, xi + 1i64, yi))
+                + 0.25f32 * (2.0f32 * c - dc_cfa_m(cfa, w, h, xi - 2i64, yi) - dc_cfa_m(cfa, w, h, xi + 2i64, yi))
+            let iv = 0.5f32 * (dc_cfa_m(cfa, w, h, xi, yi - 1i64) + dc_cfa_m(cfa, w, h, xi, yi + 1i64))
+                + 0.25f32 * (2.0f32 * c - dc_cfa_m(cfa, w, h, xi, yi - 2i64) - dc_cfa_m(cfa, w, h, xi, yi + 2i64))
+            if bayer_color_at(x, y, pat, options.cfa_ox, options.cfa_oy) == 1u32 {
+                dc_push_v4(mut init, c, ih, c, iv)
+            } else {
+                dc_push_v4(mut init, ih, c, iv, c)
+            }
+        }
+    }
+    let ins = init.view_of()
+    let eps_m = std.f32.max(eps, 1.0e-5f32)
+    let ghv: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_m(cfa, w, h, xi, yi)
+            if bayer_color_at(x, y, pat, options.cfa_ox, options.cfa_oy) == 1u32 {
+                dc_push_v4(mut ghv, c, c, c, 1.0f32)
+            } else {
+                let gh = develop.clamp_f32_safe(dc_ari_green(cfa, ins, w, h, xi, yi, c, false, eps_m), lo, hi)
+                let gv = develop.clamp_f32_safe(dc_ari_green(cfa, ins, w, h, xi, yi, c, true, eps_m), lo, hi)
+                dc_push_v4(mut ghv, gh, gv, c, 1.0f32)
+            }
+        }
+    }
+    let rgb_h = dc_detail_hyp(cfa, ghv.view_of(), w, h, options, false, lo, hi, eps)
+    let rgb_v = dc_detail_hyp(cfa, ghv.view_of(), w, h, options, true, lo, hi, eps)
+    let sel = dc_ahd_vote(rgb_h.view_of(), rgb_v.view_of(), w, h, false, false, lo, hi)
+    dc_median_cd(sel.view_of(), w, h, lo, hi)
+}
+
+// 5. LowNoise — LMMSE (Zhang & Wu, IEEE TIP 2005; matches WGSL_DM_LMMSE)
+priv fn dc_lmmse(cfa: [f32], w: u32, h: u32, options: DemosaicOptions, lo: f32, hi: f32, eps: f32) -> Vec<f32> {
+    let pat = options.cfa_pattern & 3u32
+    let n = w.to_u64() * h.to_u64()
+    let nv_in = std.f32.max(develop.sanitize_f32(options.noise_var), 0.0f32)
+    let dir: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_m(cfa, w, h, xi, yi)
+            let ih = 0.5f32 * (dc_cfa_m(cfa, w, h, xi - 1i64, yi) + dc_cfa_m(cfa, w, h, xi + 1i64, yi))
+                + 0.25f32 * (2.0f32 * c - dc_cfa_m(cfa, w, h, xi - 2i64, yi) - dc_cfa_m(cfa, w, h, xi + 2i64, yi))
+            let iv = 0.5f32 * (dc_cfa_m(cfa, w, h, xi, yi - 1i64) + dc_cfa_m(cfa, w, h, xi, yi + 1i64))
+                + 0.25f32 * (2.0f32 * c - dc_cfa_m(cfa, w, h, xi, yi - 2i64) - dc_cfa_m(cfa, w, h, xi, yi + 2i64))
+            let col = bayer_color_at(x, y, pat, options.cfa_ox, options.cfa_oy)
+            dc_push_v4(mut dir, if col == 1u32 { c - ih } else { ih - c }, if col == 1u32 { c - iv } else { iv - c }, c, 1.0f32)
+        }
+    }
+    let ds = dir.view_of()
+    let sm: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let d0 = dc_v4_m(ds, w, h, xi, yi)
+            let mh = 0.25f32 * dc_v4_m(ds, w, h, xi - 1i64, yi)[0] + 0.5f32 * d0[0] + 0.25f32 * dc_v4_m(ds, w, h, xi + 1i64, yi)[0]
+            let mv = 0.25f32 * dc_v4_m(ds, w, h, xi, yi - 1i64)[1] + 0.5f32 * d0[1] + 0.25f32 * dc_v4_m(ds, w, h, xi, yi + 1i64)[1]
+            dc_push_v4(mut sm, d0[0], d0[1], mh, mv)
+        }
+    }
+    let sms = sm.view_of()
+    let gd: Vec<f32> = Vec.with_capacity(n * 4u64)
+    let nvar = nv_in + eps
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_m(cfa, w, h, xi, yi)
+            if bayer_color_at(x, y, pat, options.cfa_ox, options.cfa_oy) == 1u32 {
+                dc_push_v4(mut gd, c, 0.0f32, c, 1.0f32)
+                continue
+            }
+            let smh = 0.0f32; let smv = 0.0f32
+            for k in -2i64..=2i64 {
+                smh += dc_v4_m(sms, w, h, xi + k, yi)[2]
+                smv += dc_v4_m(sms, w, h, xi, yi + k)[3]
+            }
+            let mu_h = smh * 0.2f32; let mu_v = smv * 0.2f32
+            let ph = 0.0f32; let rh = 0.0f32; let pv = 0.0f32; let rv = 0.0f32
+            for k in -2i64..=2i64 {
+                let vh = dc_v4_m(sms, w, h, xi + k, yi)
+                let vv = dc_v4_m(sms, w, h, xi, yi + k)
+                let dmh = vh[2] - mu_h; let dnh = vh[0] - vh[2]
+                let dmv = vv[3] - mu_v; let dnv = vv[1] - vv[3]
+                ph += dmh * dmh; rh += dnh * dnh
+                pv += dmv * dmv; rv += dnv * dnv
+            }
+            ph *= 0.2f32; rh = rh * 0.2f32 + nvar
+            pv *= 0.2f32; rv = rv * 0.2f32 + nvar
+            let d0 = dc_v4_m(sms, w, h, xi, yi)
+            let xh = mu_h + (ph / (ph + rh)) * (d0[0] - mu_h)
+            let xv = mu_v + (pv / (pv + rv)) * (d0[1] - mu_v)
+            let eh = (ph * rh) / (ph + rh) + 0.2f32 * rh + eps
+            let ev = (pv * rv) / (pv + rv) + 0.2f32 * rv + eps
+            let wh = ev / std.f32.max(eh + ev, eps)
+            let g = develop.clamp_f32_safe(c + wh * xh + (1.0f32 - wh) * xv, lo, hi)
+            dc_push_v4(mut gd, g, g - c, c, 1.0f32)
+        }
+    }
+    let gds = gd.view_of()
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_m(cfa, w, h, xi, yi)
+            let gd0 = dc_v4_m(gds, w, h, xi, yi)
+            let (px, py) = bayer_phase_at(x, y, pat, options.cfa_ox, options.cfa_oy)
+            if (px == 0u32 && py == 0u32) || (px == 1u32 && py == 1u32) {
+                let nw = dc_v4_m(gds, w, h, xi - 1i64, yi - 1i64)
+                let ne = dc_v4_m(gds, w, h, xi + 1i64, yi - 1i64)
+                let sw = dc_v4_m(gds, w, h, xi - 1i64, yi + 1i64)
+                let se = dc_v4_m(gds, w, h, xi + 1i64, yi + 1i64)
+                let g1 = std.f32.abs(nw[1] - se[1]) + std.f32.abs(nw[0] - gd0[0]) + std.f32.abs(se[0] - gd0[0])
+                let g2 = std.f32.abs(ne[1] - sw[1]) + std.f32.abs(ne[0] - gd0[0]) + std.f32.abs(sw[0] - gd0[0])
+                let w1 = 1.0f32 / (g1 * g1 + nvar)
+                let w2 = 1.0f32 / (g2 * g2 + nvar)
+                let dd = (w1 * 0.5f32 * (nw[1] + se[1]) + w2 * 0.5f32 * (ne[1] + sw[1])) / std.f32.max(w1 + w2, eps)
+                let other = gd0[0] - dd
+                if px == 0u32 { dc_push_rgb(mut out, c, gd0[0], other, lo, hi) }
+                else { dc_push_rgb(mut out, other, gd0[0], c, lo, hi) }
+            } else {
+                let ch_h = c - 0.5f32 * (dc_v4_m(gds, w, h, xi - 1i64, yi)[1] + dc_v4_m(gds, w, h, xi + 1i64, yi)[1])
+                let ch_v = c - 0.5f32 * (dc_v4_m(gds, w, h, xi, yi - 1i64)[1] + dc_v4_m(gds, w, h, xi, yi + 1i64)[1])
+                if py == 0u32 { dc_push_rgb(mut out, ch_h, c, ch_v, lo, hi) }
+                else { dc_push_rgb(mut out, ch_v, c, ch_h, lo, hi) }
+            }
+        }
+    }
+    out
+}
+
+// 6. XTransFast (matches WGSL_DM_XTRANS_FAST)
+priv fn dc_xtrans_fast(cfa: [f32], w: u32, h: u32, options: DemosaicOptions, lo: f32, hi: f32, eps_in: f32) -> Vec<f32> {
+    let ox = options.cfa_ox % 6u32
+    let oy = options.cfa_oy % 6u32
+    let eps = std.f32.max(eps_in, 1.0e-5f32)
+    let n = w.to_u64() * h.to_u64()
+    let dirs: [(i64, i64); 4] = [(1i64, 0i64), (0i64, 1i64), (1i64, 1i64), (1i64, -1i64)]
+    let gd: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let c = dc_cfa_c(cfa, w, h, xi, yi)
+            if xtrans_color_at(x, y, ox, oy) == 1u32 {
+                dc_push_v4(mut gd, c, 0.0f32, c, 1.0f32)
+                continue
+            }
+            let acc = 0.0f32; let ws = 0.0f32
+            for d in 0u64..4u64 {
+                let (dx, dy) = dirs[d]
+                let pmx = xi - dx; let pmy = yi - dy
+                let ppx = xi + dx; let ppy = yi + dy
+                let ok_m = dc_in_bounds(pmx, pmy, w, h) && xtrans_color_at(pmx.to_u32(), pmy.to_u32(), ox, oy) == 1u32
+                let ok_p = dc_in_bounds(ppx, ppy, w, h) && xtrans_color_at(ppx.to_u32(), ppy.to_u32(), ox, oy) == 1u32
+                let bw = if d < 2u64 { 2.0f32 } else { 0.5f32 }
+                if ok_m && ok_p {
+                    let gm = dc_cfa_c(cfa, w, h, pmx, pmy)
+                    let gp = dc_cfa_c(cfa, w, h, ppx, ppy)
+                    let diff = std.f32.abs(gp - gm)
+                    let wt = bw / (diff * diff + 0.002f32 + eps)
+                    acc += wt * 0.5f32 * (gm + gp); ws += wt
+                } else if ok_m {
+                    let wt = bw * 0.5f32
+                    acc += wt * dc_cfa_c(cfa, w, h, pmx, pmy); ws += wt
+                } else if ok_p {
+                    let wt = bw * 0.5f32
+                    acc += wt * dc_cfa_c(cfa, w, h, ppx, ppy); ws += wt
+                }
+            }
+            let g = if ws > 1.0e-6f32 { develop.clamp_f32_safe(acc / ws, lo, hi) } else { c }
+            dc_push_v4(mut gd, g, c - g, c, 1.0f32)
+        }
+    }
+    let gds = gd.view_of()
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let col = xtrans_color_at(x, y, ox, oy)
+            let c = dc_cfa_c(cfa, w, h, xi, yi)
+            let g0 = dc_v4_c(gds, w, h, xi, yi)[0]
+            let ar = 0.0f32; let wr = 0.0f32; let ab = 0.0f32; let wb = 0.0f32
+            for dy in -2i64..=2i64 {
+                for dx in -2i64..=2i64 {
+                    if dx == 0i64 && dy == 0i64 { continue }
+                    let qx = xi + dx; let qy = yi + dy
+                    if !dc_in_bounds(qx, qy, w, h) { continue }
+                    let qc = xtrans_color_at(qx.to_u32(), qy.to_u32(), ox, oy)
+                    if qc == 1u32 { continue }
+                    let qv = dc_v4_c(gds, w, h, qx, qy)
+                    let d2 = (dx * dx + dy * dy).to_f32()
+                    let wt = (1.0f32 / d2) / (1.0f32 + std.f32.abs(qv[0] - g0) * 8.0f32)
+                    if qc == 0u32 { ar += wt * qv[1]; wr += wt }
+                    else { ab += wt * qv[1]; wb += wt }
+                }
+            }
+            let r = if col == 0u32 { c } else { g0 + (if wr > 1.0e-6f32 { ar / wr } else { 0.0f32 }) }
+            let g = if col == 1u32 { c } else { g0 }
+            let b = if col == 2u32 { c } else { g0 + (if wb > 1.0e-6f32 { ab / wb } else { 0.0f32 }) }
+            dc_push_rgb(mut out, r, g, b, lo, hi)
+        }
+    }
+    out
+}
+
+// 7. XTransDetail (matches WGSL_DM_XTRANS_{GREEN,HYP} + WGSL_DM_AHD)
+priv fn dc_xt_dir_green(cfa: [f32], w: u32, h: u32, xi: i64, yi: i64, dx: i64, dy: i64, c: f32, col: u32, ox: u32, oy: u32) -> f32 {
+    let m1x = xi - dx; let m1y = yi - dy
+    let p1x = xi + dx; let p1y = yi + dy
+    let m2x = xi - dx * 2i64; let m2y = yi - dy * 2i64
+    let p2x = xi + dx * 2i64; let p2y = yi + dy * 2i64
+    let gm1 = dc_in_bounds(m1x, m1y, w, h) && xtrans_color_at(m1x.to_u32(), m1y.to_u32(), ox, oy) == 1u32
+    let gp1 = dc_in_bounds(p1x, p1y, w, h) && xtrans_color_at(p1x.to_u32(), p1y.to_u32(), ox, oy) == 1u32
+    if gm1 && gp1 {
+        let g = 0.5f32 * (dc_cfa_c(cfa, w, h, m1x, m1y) + dc_cfa_c(cfa, w, h, p1x, p1y))
+        let cm2 = dc_in_bounds(m2x, m2y, w, h) && xtrans_color_at(m2x.to_u32(), m2y.to_u32(), ox, oy) == col
+        let cp2 = dc_in_bounds(p2x, p2y, w, h) && xtrans_color_at(p2x.to_u32(), p2y.to_u32(), ox, oy) == col
+        if cm2 && cp2 {
+            g += 0.25f32 * (2.0f32 * c - dc_cfa_c(cfa, w, h, m2x, m2y) - dc_cfa_c(cfa, w, h, p2x, p2y))
+        }
+        return g
+    }
+    let acc = 0.0f32; let ws = 0.0f32
+    if gm1 { acc += 2.0f32 * dc_cfa_c(cfa, w, h, m1x, m1y); ws += 2.0f32 }
+    if gp1 { acc += 2.0f32 * dc_cfa_c(cfa, w, h, p1x, p1y); ws += 2.0f32 }
+    if dc_in_bounds(m2x, m2y, w, h) && xtrans_color_at(m2x.to_u32(), m2y.to_u32(), ox, oy) == 1u32 {
+        acc += dc_cfa_c(cfa, w, h, m2x, m2y); ws += 1.0f32
+    }
+    if dc_in_bounds(p2x, p2y, w, h) && xtrans_color_at(p2x.to_u32(), p2y.to_u32(), ox, oy) == 1u32 {
+        acc += dc_cfa_c(cfa, w, h, p2x, p2y); ws += 1.0f32
+    }
+    if ws > 0.0f32 { return acc / ws }
+    for ky in -1i64..=1i64 {
+        for kx in -1i64..=1i64 {
+            let qx = xi + kx; let qy = yi + ky
+            if dc_in_bounds(qx, qy, w, h) && xtrans_color_at(qx.to_u32(), qy.to_u32(), ox, oy) == 1u32 {
+                acc += dc_cfa_c(cfa, w, h, qx, qy); ws += 1.0f32
+            }
+        }
+    }
+    if ws > 0.0f32 { acc / ws } else { c }
+}
+
+priv fn dc_xt_hyp(cfa: [f32], g4: [f32], w: u32, h: u32, dir_i: u64, ox: u32, oy: u32, lo: f32, hi: f32) -> Vec<f32> {
+    let (ax, ay) = match dir_i {
+        1u64 => (0.0f32, 1.0f32),
+        2u64 => (0.70710678f32, 0.70710678f32),
+        3u64 => (0.70710678f32, -0.70710678f32),
+        _ => (1.0f32, 0.0f32),
+    }
+    let px = -ay; let py = ax
+    let out: Vec<f32> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let col = xtrans_color_at(x, y, ox, oy)
+            let c = dc_cfa_c(cfa, w, h, xi, yi)
+            let g0 = dc_v4_c(g4, w, h, xi, yi)[dir_i]
+            let ar = 0.0f32; let wr = 0.0f32; let ab = 0.0f32; let wb = 0.0f32
+            for dy in -2i64..=2i64 {
+                for dx in -2i64..=2i64 {
+                    if dx == 0i64 && dy == 0i64 { continue }
+                    let qx = xi + dx; let qy = yi + dy
+                    if !dc_in_bounds(qx, qy, w, h) { continue }
+                    let qc = xtrans_color_at(qx.to_u32(), qy.to_u32(), ox, oy)
+                    if qc == 1u32 { continue }
+                    let qg = dc_v4_c(g4, w, h, qx, qy)[dir_i]
+                    let qval = dc_cfa_c(cfa, w, h, qx, qy)
+                    let fx = dx.to_f32(); let fy = dy.to_f32()
+                    let da = fx * ax + fy * ay
+                    let dp = fx * px + fy * py
+                    let wt = (1.0f32 / (0.25f32 + 0.5f32 * da * da + 4.0f32 * dp * dp))
+                        / (1.0f32 + std.f32.abs(qg - g0) * 4.0f32)
+                    let cd = qval - qg
+                    if qc == 0u32 { ar += wt * cd; wr += wt }
+                    else { ab += wt * cd; wb += wt }
+                }
+            }
+            let r = if col == 0u32 { c } else { g0 + (if wr > 1.0e-6f32 { ar / wr } else { 0.0f32 }) }
+            let g = if col == 1u32 { c } else { g0 }
+            let b = if col == 2u32 { c } else { g0 + (if wb > 1.0e-6f32 { ab / wb } else { 0.0f32 }) }
+            dc_push_rgb(mut out, r, g, b, lo, hi)
+        }
+    }
+    out
+}
+
+priv fn dc_xtrans_detail(cfa: [f32], w: u32, h: u32, options: DemosaicOptions, lo: f32, hi: f32) -> Vec<f32> {
+    let ox = options.cfa_ox % 6u32
+    let oy = options.cfa_oy % 6u32
+    let n = w.to_u64() * h.to_u64()
+    let g4: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for y in 0u32..h {
+        let yi = y.to_i64()
+        for x in 0u32..w {
+            let xi = x.to_i64()
+            let col = xtrans_color_at(x, y, ox, oy)
+            let c = dc_cfa_c(cfa, w, h, xi, yi)
+            if col == 1u32 {
+                dc_push_v4(mut g4, c, c, c, c)
+            } else {
+                let gh = develop.clamp_f32_safe(dc_xt_dir_green(cfa, w, h, xi, yi, 1i64, 0i64, c, col, ox, oy), lo, hi)
+                let gv = develop.clamp_f32_safe(dc_xt_dir_green(cfa, w, h, xi, yi, 0i64, 1i64, c, col, ox, oy), lo, hi)
+                let gd1 = develop.clamp_f32_safe(dc_xt_dir_green(cfa, w, h, xi, yi, 1i64, 1i64, c, col, ox, oy), lo, hi)
+                let gd2 = develop.clamp_f32_safe(dc_xt_dir_green(cfa, w, h, xi, yi, 1i64, -1i64, c, col, ox, oy), lo, hi)
+                dc_push_v4(mut g4, gh, gv, gd1, gd2)
+            }
+        }
+    }
+    let g4s = g4.view_of()
+    let rh = dc_xt_hyp(cfa, g4s, w, h, 0u64, ox, oy, lo, hi)
+    let rv = dc_xt_hyp(cfa, g4s, w, h, 1u64, ox, oy, lo, hi)
+    let hv = dc_ahd_vote(rh.view_of(), rv.view_of(), w, h, false, false, lo, hi)
+    let rd1 = dc_xt_hyp(cfa, g4s, w, h, 2u64, ox, oy, lo, hi)
+    let rd2 = dc_xt_hyp(cfa, g4s, w, h, 3u64, ox, oy, lo, hi)
+    let dd = dc_ahd_vote(rd1.view_of(), rd2.view_of(), w, h, true, false, lo, hi)
+    let best = dc_ahd_vote(hv.view_of(), dd.view_of(), w, h, false, true, lo, hi)
+    let m1 = dc_median_cd(best.view_of(), w, h, lo, hi)
+    dc_median_cd(m1.view_of(), w, h, lo, hi)
+}
+
+/// Demosaics a single-plane linear CFA buffer (`w * h`) using any of the 7
+/// canonical `doc.DemosaicMode`s, returning finite `RGBA` `f32` (`a = 1.0`).
+pub fn demosaic_cfa(
+    cfa: [f32],
+    w: u32,
+    h: u32,
+    options: DemosaicOptions = DemosaicOptions {},
+) -> Result<DemosaicImage, DemosaicError> {
+    if w == 0u32 || h == 0u32 { return .Err(.EmptyDimensions) }
+    let n = w.to_u64() * h.to_u64()
+    if n > (1u64 << 28u64) { return .Err(.DimensionOverflow) }
+    if cfa.len() < n { return .Err(.BufferTooSmall) }
+
+    let (eff, _sub) = develop.resolve_demosaic(options.mode, dc_cfa_kind(options.is_xtrans, options.is_mono))
+    let (dw, dh) = demosaic_output_dims(w, h, options)
+    let lo = develop.clamp_f32_safe(develop.sanitize_f32_or(options.min_val, -0.1f32), -develop.F16_MAX_FINITE, develop.F16_MAX_FINITE)
+    let hi = std.f32.max(lo, develop.clamp_f32_safe(develop.sanitize_f32_or(options.max_val, develop.F16_MAX_FINITE), -develop.F16_MAX_FINITE, develop.F16_MAX_FINITE))
+    let eps = std.f32.max(develop.sanitize_f32_or(options.eps, 1.0e-5f32), 1.0e-6f32)
+
+    let rgba = if options.is_mono {
+        dc_mono(cfa, w, h)
+    } else {
+        match eff {
+            .Half => dc_half(cfa, w, h, dw, dh, options),
+            .Fast => dc_malvar(cfa, w, h, options, lo, hi),
+            .Balanced => dc_gbtf(cfa, w, h, options, lo, hi, eps),
+            .Detail => dc_detail(cfa, w, h, options, lo, hi, eps),
+            .LowNoise => dc_lmmse(cfa, w, h, options, lo, hi, eps),
+            .XTransFast => dc_xtrans_fast(cfa, w, h, options, lo, hi, eps),
+            .XTransDetail => dc_xtrans_detail(cfa, w, h, options, lo, hi),
+        }
+    }
+    .Ok(DemosaicImage { w: dw, h: dh, effective_mode: eff, rgba: move rgba })
+}
+
+/// Tiled, haloed CPU demosaic with exact mod-2 (Bayer) / mod-6 (X-Trans) phase
+/// tracking, matching `demosaic_cfa` seamlessly across tile boundaries.
+pub fn demosaic_cfa_tiled(
+    cfa: [f32],
+    w: u32,
+    h: u32,
+    options: DemosaicOptions = DemosaicOptions {},
+    core: u32 = 512u32,
+) -> Result<DemosaicImage, DemosaicError> {
+    if w == 0u32 || h == 0u32 { return .Err(.EmptyDimensions) }
+    let n = w.to_u64() * h.to_u64()
+    if n > (1u64 << 28u64) { return .Err(.DimensionOverflow) }
+    if cfa.len() < n { return .Err(.BufferTooSmall) }
+    let (eff, _sub) = develop.resolve_demosaic(options.mode, dc_cfa_kind(options.is_xtrans, options.is_mono))
+    if eff is .Half || options.is_mono || (w <= core && h <= core) {
+        return demosaic_cfa(cfa, w, h, options)
+    }
+    let period = if options.is_xtrans { 6u32 } else { 2u32 }
+    let c_sz = std.num.max(period, (std.num.max(core, period) / period) * period)
+    let halo = demosaic_exact_halo(eff)
+    let tiles = develop.plan_tiles(w, h, c_sz, halo, period, period)
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for _i in 0u64..(n * 4u64) { out.push(0.0f32) }
+    for ti in 0u64..tiles.len() {
+        let t = tiles[ti].clone()
+        let pw = t.padded.w; let ph = t.padded.h
+        let sub: Vec<f32> = Vec.with_capacity(pw.to_u64() * ph.to_u64())
+        for y in 0u32..ph {
+            let sy = (t.padded.y + y).to_u64() * w.to_u64()
+            for x in 0u32..pw {
+                sub.push(cfa[sy + (t.padded.x + x).to_u64()])
+            }
+        }
+        let topt = DemosaicOptions {
+            mode: eff,
+            cfa_pattern: options.cfa_pattern,
+            cfa_ox: (options.cfa_ox + t.padded.x) % period,
+            cfa_oy: (options.cfa_oy + t.padded.y) % period,
+            is_mono: false,
+            is_xtrans: options.is_xtrans,
+            noise_var: options.noise_var,
+            min_val: options.min_val,
+            max_val: options.max_val,
+            eps: options.eps,
+        }
+        let img = demosaic_cfa(sub.view_of(), pw, ph, topt)?
+        for y in 0u32..t.core.h {
+            let sy = (t.core_in_padded_y + y).to_u64() * pw.to_u64()
+            let dy = (t.core.y + y).to_u64() * w.to_u64()
+            for x in 0u32..t.core.w {
+                let so = (sy + (t.core_in_padded_x + x).to_u64()) * 4u64
+                let doff = (dy + (t.core.x + x).to_u64()) * 4u64
+                out[doff] = img.rgba[so]
+                out[doff + 1u64] = img.rgba[so + 1u64]
+                out[doff + 2u64] = img.rgba[so + 2u64]
+                out[doff + 3u64] = img.rgba[so + 3u64]
+            }
+        }
+    }
+    .Ok(DemosaicImage { w, h, effective_mode: eff, rgba: move out })
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "photo_heavy.demosaic all 7 modes flat-field exactness, 6x6 X-Trans phase, NaN safety, and tiled parity" {
+    let target: [f32; 3] = [0.72f32, 0.41f32, 0.19f32]
+    let bw = 32u32; let bh = 32u32
+    let bayer_modes: [doc.DemosaicMode; 5] = [.Half, .Fast, .Balanced, .Detail, .LowNoise]
+
+    // All 4 Bayer patterns x 5 Bayer modes on colored flat field.
+    for pat in 0u32..4u32 {
+        let cfa: Vec<f32> = Vec.with_capacity((bw * bh).to_u64())
+        for y in 0u32..bh {
+            for x in 0u32..bw {
+                cfa.push(target[bayer_color_at(x, y, pat, 0u32, 0u32).to_u64()])
+            }
+        }
+        for mi in 0u64..5u64 {
+            let m = bayer_modes[mi]
+            let .Ok(img) = demosaic_cfa(cfa.view_of(), bw, bh, DemosaicOptions { mode: m, cfa_pattern: pat }) else {
+                assert false; return
+            }
+            // Detail & LowNoise use parity-preserving mirror (exact even on border!);
+            // Fast & Balanced use WGSL clamp_coord (exact inside halo).
+            let pad = match m {
+                .Half | .Detail | .LowNoise => 0u32,
+                .Fast => 2u32,
+                _ => 10u32,
+            }
+            for y in pad..(img.h - pad) {
+                for x in pad..(img.w - pad) {
+                    let o = (y * img.w + x).to_u64() * 4u64
+                    assert std.f32.abs(img.rgba[o] - target[0]) < 1.0e-4f32
+                    assert std.f32.abs(img.rgba[o + 1u64] - target[1]) < 1.0e-4f32
+                    assert std.f32.abs(img.rgba[o + 2u64] - target[2]) < 1.0e-4f32
+                    assert img.rgba[o + 3u64] == 1.0f32
+                }
+            }
+        }
+    }
+
+    // X-Trans 6x6 flat-field exactness across non-zero mod-6 phases (including borders!).
+    let xw = 24u32; let xh = 24u32
+    let phases: [(u32, u32); 4] = [(0u32, 0u32), (1u32, 4u32), (3u32, 2u32), (5u32, 5u32)]
+    let xt_modes: [doc.DemosaicMode; 3] = [.Half, .XTransFast, .XTransDetail]
+    for pi in 0u64..4u64 {
+        let (ox, oy) = phases[pi]
+        let cfa: Vec<f32> = Vec.with_capacity((xw * xh).to_u64())
+        for y in 0u32..xh {
+            for x in 0u32..xw {
+                cfa.push(target[xtrans_color_at(x, y, ox, oy).to_u64()])
+            }
+        }
+        for mi in 0u64..3u64 {
+            let m = xt_modes[mi]
+            // Half 3x3 covers all 3 colors on every 3x3 aligned block (and every X-Trans 3x3 block!).
+            let .Ok(img) = demosaic_cfa(cfa.view_of(), xw, xh, DemosaicOptions {
+                mode: m, cfa_ox: ox, cfa_oy: oy, is_xtrans: true,
+            }) else { assert false; return }
+            for i in 0u64..(img.w * img.h).to_u64() {
+                let o = i * 4u64
+                assert std.f32.abs(img.rgba[o] - target[0]) < 1.0e-4f32
+                assert std.f32.abs(img.rgba[o + 1u64] - target[1]) < 1.0e-4f32
+                assert std.f32.abs(img.rgba[o + 2u64] - target[2]) < 1.0e-4f32
+            }
+        }
+    }
+
+    // Sharp-edge + NaN/Inf resilience + tiled-vs-untiled exactness (Bayer & X-Trans).
+    let tw = 48u32; let th = 48u32
+    let bcfa: Vec<f32> = Vec.with_capacity((tw * th).to_u64())
+    let xcfa: Vec<f32> = Vec.with_capacity((tw * th).to_u64())
+    for y in 0u32..th {
+        for x in 0u32..tw {
+            let edge = if x < 24u32 { 0.15f32 } else { 0.85f32 }
+            let ramp = (y.to_f32() / 48.0f32) * 0.3f32
+            let rgb: [f32; 3] = [edge, 0.5f32 * edge + ramp, 0.9f32 - 0.5f32 * edge]
+            bcfa.push(rgb[bayer_color_at(x, y, 0u32, 0u32, 0u32).to_u64()])
+            xcfa.push(rgb[xtrans_color_at(x, y, 2u32, 5u32).to_u64()])
+        }
+    }
+    for mi in 1u64..5u64 {
+        let opt = DemosaicOptions { mode: bayer_modes[mi], noise_var: 0.001f32 }
+        let .Ok(u_img) = demosaic_cfa(bcfa.view_of(), tw, th, opt) else { assert false; return }
+        let .Ok(t_img) = demosaic_cfa_tiled(bcfa.view_of(), tw, th, opt, 16u32) else { assert false; return }
+        for i in 0u64..u_img.rgba.len() {
+            assert std.f32.is_finite(u_img.rgba[i])
+            assert std.f32.abs(u_img.rgba[i] - t_img.rgba[i]) < 1.0e-5f32
+        }
+    }
+    for mi in 1u64..3u64 {
+        let opt = DemosaicOptions { mode: xt_modes[mi], cfa_ox: 2u32, cfa_oy: 5u32, is_xtrans: true }
+        let .Ok(u_img) = demosaic_cfa(xcfa.view_of(), tw, th, opt) else { assert false; return }
+        let .Ok(t_img) = demosaic_cfa_tiled(xcfa.view_of(), tw, th, opt, 18u32) else { assert false; return }
+        for i in 0u64..u_img.rgba.len() {
+            assert std.f32.is_finite(u_img.rgba[i])
+            assert std.f32.abs(u_img.rgba[i] - t_img.rgba[i]) < 1.0e-5f32
+        }
+    }
+
+    // NaN/Inf injection produces zero non-finite outputs across all 7 modes.
+    let bad = bcfa.clone()
+    bad[0u64] = std.f32.from_bits(0x7fc0_0001u32)
+    bad[100u64] = std.f32.from_bits(0x7f80_0000u32)
+    bad[200u64] = std.f32.from_bits(0xff80_0000u32)
+    for mi in 0u64..5u64 {
+        let .Ok(im) = demosaic_cfa(bad.view_of(), tw, th, DemosaicOptions { mode: bayer_modes[mi] }) else { assert false; return }
+        for i in 0u64..im.rgba.len() { assert std.f32.is_finite(im.rgba[i]) }
+    }
+    for mi in 1u64..3u64 {
+        let .Ok(im) = demosaic_cfa(bad.view_of(), tw, th, DemosaicOptions { mode: xt_modes[mi], is_xtrans: true }) else { assert false; return }
+        for i in 0u64..im.rgba.len() { assert std.f32.is_finite(im.rgba[i]) }
+    }
+}

@@ -1,0 +1,804 @@
+/// Clean-room Fujifilm RAF decoder and 6x6 X-Trans modulo-6 crop / CFA phase
+/// alignment helpers.
+///
+/// Provenance (see `pkg/raw/PROVENANCE.md`, C-M1):
+/// - Factual `FUJIFILMCCD-RAW ` 16-byte header, camera model string at
+///   `0x1C..0x3C`, and big-endian offset table at `0x54..0x6B` (JPEG preview,
+///   CFA metadata TLV block, CFA data block), matching `pkg/raw/probe.blood`
+///   and `drewnoakes/metadata-extractor` (`FileTypeDetector.java`,
+///   `RafMetadataReader.java`, Apache-2.0).
+/// - TIFF 6.0 for embedded TIFF CFA containers (`II*\0` / `MM\0*` at `cfa_off`)
+///   and EXIF `APP1` inside the embedded JPEG preview.
+/// - Factual RAF CFA metadata TLV tags: `0x0100` (raw height/width), `0x0110`
+///   (crop top/left), `0x0111` (crop height/width), `0x0121` (raw image size),
+///   `0x0130` (Fuji layout / 2-frame indicator), `0x0131` (CFA pattern: 4 B
+///   Bayer or 36 B 6x6 X-Trans).
+/// - **Uncompressed** 12/14/16-bit Bayer and 6x6 X-Trans (16-bit aligned and
+///   MSB-first packed, bare payload or embedded TIFF) are decoded via
+///   `unpack.blood`, with strict **modulo-6 crop/phase alignment** for X-Trans.
+/// - **Compressed RAF** (lossless & lossy) returns `PreviewOnly`
+///   (`NoCleanRoomSpec`) per C-M1 (no non-copyleft public bitstream spec;
+///   zero code copied from GPL/LGPL decoders).
+/// - **2-frame / SuperCCD** RAF variants return `PreviewOnly`
+///   (`UnsupportedVariant`) with an honest note.
+///
+/// Strictly read-only, zero recursion, checked `u64` arithmetic, `caps: []`.
+namespace raw
+
+priv const RF_HEADER_LEN: u64 = 0x6Cu64
+priv const RF_MAX_META_BYTES: u64 = 65_536u64
+priv const RF_MAX_META_TAGS: u32 = 256u32
+
+/// Parsed Fujifilm RAF fixed header (`0x00..0x6C`).
+@derive(Eq, Show)
+pub struct RafHeader {
+    pub format_version: str
+    pub camera_model: str
+    pub jpeg_span: ByteRange
+    pub meta_span: ByteRange
+    pub cfa_span: ByteRange
+    pub has_second_frame: bool = false
+}
+
+/// Shifts a periodic `CfaPattern` (e.g. 2x2 Bayer or 6x6 X-Trans) so that cell
+/// `(0, 0)` of the returned pattern matches `cfa.at(row_offset, col_offset)`.
+/// Non-mosaic patterns (`None`, `Linear3`, `Linear4`, `Mono`) are unchanged.
+pub fn shift_cfa_pattern(cfa: CfaPattern, row_offset: u32, col_offset: u32) -> CfaPattern {
+    if cfa.w <= 1u8 && cfa.h <= 1u8 { return cfa }
+    if cfa.w == 0u8 || cfa.h == 0u8 || cfa.w > 6u8 || cfa.h > 6u8 { return cfa }
+    let w = cfa.w.to_u32()
+    let h = cfa.h.to_u32()
+    let dr = row_offset % h
+    let dc = col_offset % w
+    if dr == 0u32 && dc == 0u32 { return cfa }
+    let cells: [u8; 36] = [0u8; 36]
+    for r in 0u32..h {
+        let sr = ((r + dr) % h).to_u64()
+        for c in 0u32..w {
+            let sc = ((c + dc) % w).to_u64()
+            cells[(r * w + c).to_u64()] = cfa.cells[sr * w.to_u64() + sc]
+        }
+    }
+    CfaPattern { kind: cfa.kind, w: cfa.w, h: cfa.h, cells, layout: cfa.layout }
+}
+
+/// Aligns a `[top, left, bottom, right]` active-area rectangle **inward** to
+/// strict modulo-6 boundaries for a 6x6 X-Trans sensor:
+/// - `top` and `left` round **up** to a multiple of 6,
+/// - `bottom` and `right` round **down** to a multiple of 6,
+/// so `top % 6 == 0`, `left % 6 == 0`, `(bottom - top) % 6 == 0`, and
+/// `(right - left) % 6 == 0`, preserving the exact `(0, 0)` X-Trans phase
+/// without ever reading outside the requested crop or sensor bounds.
+pub fn align_xtrans_crop_mod6(
+    area: [u32; 4],
+    full_w: u32,
+    full_h: u32,
+) -> Result<[u32; 4], Error> {
+    let t = area[0u64].to_u64()
+    let l = area[1u64].to_u64()
+    let b = area[2u64].to_u64()
+    let r = area[3u64].to_u64()
+    if t >= b || l >= r || b > full_h.to_u64() || r > full_w.to_u64() {
+        return .Err(raw_err(.Malformed, 0u64, "X-Trans crop rectangle out of image bounds"))
+    }
+    let at = ((t + 5u64) / 6u64) * 6u64
+    let al = ((l + 5u64) / 6u64) * 6u64
+    let ab = (b / 6u64) * 6u64
+    let ar = (r / 6u64) * 6u64
+    if at >= ab || al >= ar {
+        return .Err(raw_err(.Malformed, 0u64, "X-Trans crop area is smaller than one aligned 6x6 cell"))
+    }
+    .Ok([at.to_u32(), al.to_u32(), ab.to_u32(), ar.to_u32()])
+}
+
+/// Crops a chunky little-endian `U16` `RawBuffer` to `area = [top, left, bottom, right]`.
+pub fn crop_raw_u16_active(
+    src: RawBuffer,
+    area: [u32; 4],
+    limits: RawLimits = RawLimits.default(),
+) -> Result<RawBuffer, Error> {
+    if src.sample_fmt != .U16 {
+        return .Err(raw_err(.InvalidInput, 0u64, "crop_raw_u16_active requires U16 buffer"))
+    }
+    let t = area[0u64]; let l = area[1u64]; let b = area[2u64]; let r = area[3u64]
+    if t >= b || l >= r || b > src.height || r > src.width {
+        return .Err(raw_err(.Malformed, 0u64, "crop rectangle out of buffer bounds"))
+    }
+    let cw = r - l
+    let ch = b - t
+    let (_samples, out_b) = vr_check_image_budget(cw, ch, src.planes, limits)?
+    let need_src = checked_mul4(src.width.to_u64(), src.height.to_u64(), src.planes.to_u64(), 2u64)?
+    let sv = src.data.view_of()
+    if sv.len() < need_src {
+        return .Err(raw_err(.Truncated, sv.len(), "source buffer shorter than declared dimensions"))
+    }
+    let px_b = src.planes.to_u64() * 2u64
+    let s_stride = src.width.to_u64() * px_b
+    let row_b = cw.to_u64() * px_b
+    let out = std.Vec.with_capacity_u8(out_b)
+    for y in 0u64..ch.to_u64() {
+        let so = (t.to_u64() + y) * s_stride + l.to_u64() * px_b
+        for k in 0u64..row_b { out.push_byte(sv[so + k]) }
+    }
+    .Ok(RawBuffer { width: cw, height: ch, planes: src.planes, bits: src.bits, sample_fmt: .U16, data: move out })
+}
+
+/// Parses and bounds-checks a Fujifilm RAF header (`>= 0x6C` bytes).
+pub fn parse_raf_header(head: [u8], file_len: u64) -> Result<RafHeader, Error> {
+    if head.len() < RF_HEADER_LEN || file_len < RF_HEADER_LEN {
+        return .Err(raw_err(.Truncated, 0u64, "truncated RAF header"))
+    }
+    if !(vr_eq4(head, 0u64, 'F', 'U', 'J', 'I')
+        && vr_eq4(head, 4u64, 'F', 'I', 'L', 'M')
+        && vr_eq4(head, 8u64, 'C', 'C', 'D', '-')
+        && vr_eq4(head, 12u64, 'R', 'A', 'W', ' '))
+    {
+        return .Err(raw_err(.UnsupportedFormat, 0u64, "missing 'FUJIFILMCCD-RAW ' signature"))
+    }
+    let ver = decode_nul_str(head[0x10u64..0x14u64], 4u64)
+    let model = decode_nul_str(head[0x1Cu64..0x3Cu64], 32u64)
+    let jpg_off = std.bytes.load_u32_be(head, 0x54u64).to_u64()
+    let jpg_len = std.bytes.load_u32_be(head, 0x58u64).to_u64()
+    let meta_off = std.bytes.load_u32_be(head, 0x5Cu64).to_u64()
+    let meta_len = std.bytes.load_u32_be(head, 0x60u64).to_u64()
+    let cfa_off = std.bytes.load_u32_be(head, 0x64u64).to_u64()
+    let cfa_len = std.bytes.load_u32_be(head, 0x68u64).to_u64()
+
+    if jpg_len > 0u64 {
+        let _ = vr_check_span(jpg_off, jpg_len, file_len, "RAF embedded JPEG extends past EOF")?
+    }
+    if meta_len > 0u64 {
+        if meta_len > RF_MAX_META_BYTES {
+            return .Err(raw_err(.LimitExceeded, meta_off, "RAF CFA metadata block exceeds limit"))
+        }
+        let _ = vr_check_span(meta_off, meta_len, file_len, "RAF CFA metadata extends past EOF")?
+    }
+    if cfa_len > 0u64 {
+        let _ = vr_check_span(cfa_off, cfa_len, file_len, "RAF CFA payload extends past EOF")?
+    } else if cfa_off > file_len {
+        return .Err(raw_err(.Truncated, cfa_off, "RAF CFA offset past EOF"))
+    }
+    // Some SuperCCD SR/EXR 2-frame RAFs place a second non-zero (meta2, cfa2)
+    // offset pair at 0x78..0x80 (with version bytes at 0x6C..0x78) when the
+    // first payload starts at or after 0x80.
+    let has_second = false
+    let first_payload = file_len
+    if jpg_off > 0u64 && jpg_off < first_payload { first_payload = jpg_off }
+    if meta_off > 0u64 && meta_off < first_payload { first_payload = meta_off }
+    if cfa_off > 0u64 && cfa_off < first_payload { first_payload = cfa_off }
+    if head.len() >= 0x80u64 && first_payload >= 0x80u64 {
+        let cfa2_off = std.bytes.load_u32_be(head, 0x78u64).to_u64()
+        let cfa2_len = std.bytes.load_u32_be(head, 0x7Cu64).to_u64()
+        if cfa2_off > 0u64 && cfa2_len > 0u64 && cfa2_off <= file_len && cfa2_len <= file_len - cfa2_off {
+            has_second = true
+        }
+    }
+    .Ok(RafHeader {
+        format_version: move ver,
+        camera_model: move model,
+        jpeg_span: ByteRange { offset: jpg_off, len: jpg_len },
+        meta_span: ByteRange { offset: meta_off, len: meta_len },
+        cfa_span: ByteRange { offset: cfa_off, len: cfa_len },
+        has_second_frame: has_second,
+    })
+}
+
+priv struct RfCfaMeta {
+    width: u32 = 0u32
+    height: u32 = 0u32
+    raw_w: u32 = 0u32
+    raw_h: u32 = 0u32
+    has_crop_tl: bool = false
+    crop_top: u32 = 0u32
+    crop_left: u32 = 0u32
+    has_crop_hw: bool = false
+    crop_h: u32 = 0u32
+    crop_w: u32 = 0u32
+    has_layout: bool = false
+    layout_b0: u8 = 0u8
+    layout_b1: u8 = 0u8
+    has_cfa: bool = false
+    cfa: CfaPattern = CfaPattern {}
+}
+
+priv fn rf_parse_cfa_meta(mv: [u8]) -> Result<RfCfaMeta, Error> {
+    let rm = RfCfaMeta {}
+    if mv.len() == 0u64 { return .Ok(move rm) }
+    if mv.len() < 4u64 {
+        return .Err(raw_err(.Truncated, 0u64, "truncated RAF CFA metadata header"))
+    }
+    let cnt = std.bytes.load_u32_be(mv, 0u64)
+    if cnt > RF_MAX_META_TAGS {
+        return .Err(raw_err(.LimitExceeded, 0u64, "RAF CFA metadata tag count exceeds limit"))
+    }
+    let p: u64 = 4u64
+    let seen: u32 = 0u32
+    while seen < cnt {
+        if mv.len() - p < 4u64 {
+            return .Err(raw_err(.Truncated, p, "truncated RAF CFA metadata record"))
+        }
+        let tag = std.bytes.load_u16_be(mv, p)
+        let tlen = std.bytes.load_u16_be(mv, p + 2u64).to_u64()
+        let vstart = p + 4u64
+        let vend = vr_check_span(vstart, tlen, mv.len(), "RAF CFA metadata value extends past block")?
+        match tag {
+            0x0100u16 => {
+                if tlen >= 4u64 {
+                    rm.height = std.bytes.load_u16_be(mv, vstart).to_u32()
+                    rm.width = std.bytes.load_u16_be(mv, vstart + 2u64).to_u32()
+                }
+            }
+            0x0110u16 => {
+                if tlen >= 4u64 {
+                    rm.crop_top = std.bytes.load_u16_be(mv, vstart).to_u32()
+                    rm.crop_left = std.bytes.load_u16_be(mv, vstart + 2u64).to_u32()
+                    rm.has_crop_tl = true
+                }
+            }
+            0x0111u16 => {
+                if tlen >= 4u64 {
+                    rm.crop_h = std.bytes.load_u16_be(mv, vstart).to_u32()
+                    rm.crop_w = std.bytes.load_u16_be(mv, vstart + 2u64).to_u32()
+                    rm.has_crop_hw = true
+                }
+            }
+            0x0121u16 => {
+                if tlen >= 4u64 {
+                    rm.raw_h = std.bytes.load_u16_be(mv, vstart).to_u32()
+                    rm.raw_w = std.bytes.load_u16_be(mv, vstart + 2u64).to_u32()
+                }
+            }
+            0x0130u16 => {
+                if tlen >= 4u64 {
+                    rm.has_layout = true
+                    rm.layout_b0 = mv[vstart]
+                    rm.layout_b1 = mv[vstart + 1u64]
+                }
+            }
+            0x0131u16 => {
+                if tlen == 36u64 {
+                    if !vr_validate_cfa_cells(mv[vstart..vend], 36u64) {
+                        return .Err(raw_err(.Malformed, vstart, "invalid RAF 6x6 X-Trans CFA color code"))
+                    }
+                    // RAF 0x0131 stores the 6x6 X-Trans cell table in reverse order
+                    // (bottom-right to top-left) relative to raw pixel (0, 0).
+                    let rev: [u8; 36] = [0u8; 36]
+                    for ci in 0u64..36u64 { rev[ci] = mv[vstart + (35u64 - ci)] }
+                    rm.cfa = build_cfa_pattern(6u64, 6u64, rev[0u64..36u64], 1u8)
+                    rm.has_cfa = true
+                } else if tlen == 4u64 {
+                    if !vr_validate_cfa_cells(mv[vstart..vend], 4u64) {
+                        return .Err(raw_err(.Malformed, vstart, "invalid RAF 2x2 Bayer CFA color code"))
+                    }
+                    rm.cfa = build_cfa_pattern(2u64, 2u64, mv[vstart..vend], 1u8)
+                    rm.has_cfa = true
+                }
+            }
+            _ => {}
+        }
+        p = vend
+        seen += 1u32
+    }
+    .Ok(move rm)
+}
+
+priv fn rf_apply_crop(mut meta: RawMeta, rm: RfCfaMeta, w: u32, h: u32) -> Result<(), Error> {
+    meta.active_area = [0u32, 0u32, h, w]
+    if rm.has_crop_tl && rm.has_crop_hw && rm.crop_w > 0u32 && rm.crop_h > 0u32 {
+        let b = checked_add(rm.crop_top.to_u64(), rm.crop_h.to_u64())?
+        let r = checked_add(rm.crop_left.to_u64(), rm.crop_w.to_u64())?
+        if b <= h.to_u64() && r <= w.to_u64() {
+            meta.active_area = [rm.crop_top, rm.crop_left, b.to_u32(), r.to_u32()]
+        } else {
+            return .Err(raw_err(.Malformed, 0u64, "RAF crop tags (0x0110/0x0111) exceed sensor dimensions"))
+        }
+    }
+    let aw = (meta.active_area[3u64] - meta.active_area[1u64]).to_f64()
+    let ah = (meta.active_area[2u64] - meta.active_area[0u64]).to_f64()
+    meta.default_crop = [0.0, 0.0, aw, ah]
+    .Ok(())
+}
+
+priv const RF_TAG_RAW_INFO_IFD: u16 = 0xF000u16
+priv const RF_MAX_F000_HEAD: u64 = 8_192u64
+
+priv struct RfRawInfo {
+    width: u64 = 0u64
+    height: u64 = 0u64
+    bps: u64 = 0u64
+    has_strip: bool = false
+    strip_off: u64 = 0u64
+    strip_len: u64 = 0u64
+    black: Vec<f32> = []
+}
+
+priv fn rf_find_f000_off(tdoc: tiff_ifd.TiffDoc) -> Option<u64> {
+    if tdoc.ifds.is_empty() { return .None }
+    let ifd0 = tdoc.ifds[0u64]
+    if ifd0.has(TAG_STRIP_OFFSETS) || ifd0.has(TAG_TILE_OFFSETS) { return .None }
+    let .Some(e) = ifd0.find(RF_TAG_RAW_INFO_IFD) else { return .None }
+    if e.count != 1u64 || (e.raw_type != 4u16 && e.raw_type != 13u16) { return .None }
+    match e.span() {
+        .Inline { len, bytes } => {
+            if len < 4u8 { return .None }
+            .Some(tdoc.header.order.load_u32(bytes[0u64..4u64], 0u64).to_u64())
+        }
+        _ => .None,
+    }
+}
+
+/// Parses Fujifilm's embedded CFA-TIFF `0xF000` sub-IFD from a bounded prefix
+/// of the CFA TIFF (`0xF001` w, `0xF002` h, `0xF003` bps, `0xF007` strip offset,
+/// `0xF008` strip byte count, `0xF00A` black level).
+priv fn rf_parse_f000(cfa_head: [u8], sub_off: u64, ord: tiff_ifd.ByteOrder) -> Option<RfRawInfo> {
+    if sub_off < 8u64 || sub_off > cfa_head.len() || cfa_head.len() - sub_off < 2u64 { return .None }
+    let cnt = ord.load_u16(cfa_head, sub_off).to_u64()
+    if cnt == 0u64 || cnt > 128u64 || cnt * 12u64 > cfa_head.len() - (sub_off + 2u64) { return .None }
+    let ri = RfRawInfo {}
+    let saw_off = false
+    let saw_len = false
+    for i in 0u64..cnt {
+        let at = sub_off + 2u64 + i * 12u64
+        let tag = ord.load_u16(cfa_head, at)
+        let ty = ord.load_u16(cfa_head, at + 2u64)
+        let ec = ord.load_u32(cfa_head, at + 4u64).to_u64()
+        let v32: Option<u64> = if ec == 1u64 && ty == 3u16 {
+            .Some(ord.load_u16(cfa_head, at + 8u64).to_u64())
+        } else if ec == 1u64 && ty == 4u16 {
+            .Some(ord.load_u32(cfa_head, at + 8u64).to_u64())
+        } else {
+            .None
+        }
+        match tag {
+            0xF001u16 => { if v32 is .Some(v) { ri.width = v } }
+            0xF002u16 => { if v32 is .Some(v) { ri.height = v } }
+            0xF003u16 => { if v32 is .Some(v) { ri.bps = v } }
+            0xF007u16 => { if v32 is .Some(v) { ri.strip_off = v; saw_off = true } }
+            0xF008u16 => { if v32 is .Some(v) { ri.strip_len = v; saw_len = true } }
+            0xF00Au16 => {
+                if ty == 4u16 && (ec == 4u64 || ec == 36u64) {
+                    let vo = ord.load_u32(cfa_head, at + 8u64).to_u64()
+                    let blen = ec * 4u64
+                    if vo >= 8u64 && vo <= cfa_head.len() && blen <= cfa_head.len() - vo {
+                        let bl: Vec<f32> = std.Vec.with_capacity<f32>(ec)
+                        for k in 0u64..ec {
+                            bl.push(ord.load_u32(cfa_head, vo + k * 4u64).to_f32())
+                        }
+                        ri.black = move bl
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ri.has_strip = saw_off && saw_len
+    .Some(move ri)
+}
+
+priv fn rf_is_superccd_or_2frame(hdr: RafHeader, rm: RfCfaMeta) -> bool {
+    if hdr.has_second_frame { return true }
+    // In RAF 0x0130, orthogonal Bayer (0x0A, e.g. X100/GFX) and X-Trans (0x0C,
+    // e.g. X-T4/X-T5/X-T6/X100VI) sensors carry low-nibble codes; 0x00 and
+    // 0x80-flagged entries are also orthogonal. Other non-zero values or
+    // layout_b1 bit 7 indicate rotated/dual-frame SuperCCD layouts.
+    if rm.has_layout && (rm.layout_b0 & 0x80u8) == 0u8
+        && rm.layout_b0 != 0u8 && rm.layout_b0 != 0x0Au8 && rm.layout_b0 != 0x0Cu8 {
+        return true
+    }
+    if rm.has_layout && (rm.layout_b1 & 0x80u8) != 0u8 {
+        return true
+    }
+    false
+}
+
+priv fn rf_plan_embedded_tiff(
+    tdoc: tiff_ifd.TiffDoc,
+    bag: VrTagBag,
+    hdr: RafHeader,
+    rm: RfCfaMeta,
+    raw_info: Option<RfRawInfo>,
+    file_len: u64,
+    move meta: RawMeta,
+    move previews: Vec<PreviewSpan>,
+    options: DecodeOptions,
+) -> Result<VrPlan, Error> {
+    let ord = tdoc.header.order
+    let raw_idx = vr_pick_raw_ifd(tdoc, bag, 0u64, false)
+    let warns: Vec<str> = []
+    let ri_w = match raw_info { .Some(ri) => ri.width, .None => 0u64 }
+    let ri_h = match raw_info { .Some(ri) => ri.height, .None => 0u64 }
+    let ri_bps = match raw_info { .Some(ri) => ri.bps, .None => 0u64 }
+    let w64 = vr_bag_u64_first(bag, ord, raw_idx, TAG_IMAGE_WIDTH)
+        ?? (if ri_w > 0u64 { ri_w } else { rm.width.to_u64() })
+    let h64 = vr_bag_u64_first(bag, ord, raw_idx, TAG_IMAGE_LENGTH)
+        ?? (if ri_h > 0u64 { ri_h } else { rm.height.to_u64() })
+    let bps64 = vr_bag_u64_first(bag, ord, raw_idx, TAG_BITS_PER_SAMPLE)
+        ?? (if ri_bps > 0u64 { ri_bps } else { 16u64 })
+    let spp64 = vr_bag_u64_first(bag, ord, raw_idx, TAG_SAMPLES_PER_PIXEL) ?? 1u64
+    let comp = (vr_bag_u64_first(bag, ord, raw_idx, TAG_COMPRESSION) ?? 1u64).to_u32()
+    let fill = vr_bag_u64_first(bag, ord, raw_idx, VR_TAG_FILL_ORDER) ?? 1u64
+    if w64 == 0u64 || h64 == 0u64 {
+        return .Err(raw_err(.Malformed, hdr.cfa_span.offset, "RAF embedded TIFF missing dimensions"))
+    }
+    if w64 > options.limits.max_dim.to_u64() || h64 > options.limits.max_dim.to_u64() {
+        return .Err(raw_err(.LimitExceeded, hdr.cfa_span.offset, "RAF dimensions exceed max_dim"))
+    }
+    let px = checked_mul(w64, h64)?
+    if px > options.limits.max_pixels {
+        return .Err(raw_err(.LimitExceeded, hdr.cfa_span.offset, "RAF exceeds max_pixels"))
+    }
+    let w = w64.to_u32(); let h = h64.to_u32()
+    if spp64 != 1u64 || bps64 == 0u64 || bps64 > 16u64 {
+        return .Err(raw_err(.Malformed, hdr.cfa_span.offset, "RAF embedded TIFF invalid bit depth or planes"))
+    }
+    let bps = bps64.to_u8()
+    let def_cfa = if rm.has_cfa { rm.cfa } else { CfaPattern.rggb() }
+    meta.compression = comp
+    meta.photometric = PHOTO_CFA
+    vr_fill_common_meta(mut meta, tdoc, bag, raw_idx, def_cfa, w, h, bps, 1u8)?
+    if rm.has_cfa { meta.cfa = rm.cfa }
+    if !tdoc.ifds[raw_idx.to_u64()].has(TAG_ACTIVE_AREA) {
+        rf_apply_crop(mut meta, rm, w, h)?
+    }
+    if raw_info is .Some(ri) && ri.has_strip {
+        if !meta.has_black_level && (ri.black.len() == 4u64 || ri.black.len() == 36u64) {
+            let wl0 = meta.white_level[0u64]
+            let bl_ok = for k in 0u64..ri.black.len() {
+                if ri.black[k] < 0.0f32 || ri.black[k] >= wl0 { break false }
+            } else { true }
+            if bl_ok {
+                meta.black_dim = if ri.black.len() == 36u64 { [6u8, 6u8] } else { [2u8, 2u8] }
+                meta.black_level = ri.black.clone()
+                meta.has_black_level = true
+            }
+        }
+        let _ = vr_check_span(ri.strip_off, ri.strip_len, hdr.cfa_span.len, "RAF 0xF000 strip extends past CFA block")?
+        if bps != 12u8 && bps != 14u8 && bps != 16u8 {
+            return .Ok(.Preview(vr_preview_only(.Raf, .UnsupportedVariant, comp,
+                "Unsupported Fujifilm RAF bit depth; showing embedded JPEG preview.",
+                move meta, move previews, move warns)))
+        }
+        let need16 = checked_mul(px, 2u64)?
+        let need_pk = checked_mul(packed_row_bytes(w, 1u8, bps)?, h64)?
+        let abs_off = checked_add(hdr.cfa_span.offset, ri.strip_off)?
+        if ri.strip_len == need16 {
+            let lay = vr_single_chunk_layout(w, h, 1u8, abs_off, ri.strip_len, file_len, options.limits)?
+            meta.tile_w = w; meta.tile_h = h; meta.tile_count = 1u32
+            return .Ok(.Uncomp { format: .Raf, meta: move meta, previews: move previews, warnings: move warns,
+                layout: move lay, bits: bps, order: ord, mode: .AlignedU16 })
+        }
+        if ri.strip_len == need_pk && bps < 16u8 {
+            let lay = vr_single_chunk_layout(w, h, 1u8, abs_off, ri.strip_len, file_len, options.limits)?
+            let pmode: VrUncompMode = if (ord is .Little) && bps == 12u8 { .PackedLsb } else { .PackedMsb }
+            meta.tile_w = w; meta.tile_h = h; meta.tile_count = 1u32
+            return .Ok(.Uncomp { format: .Raf, meta: move meta, previews: move previews, warnings: move warns,
+                layout: move lay, bits: bps, order: ord, mode: pmode })
+        }
+        if ri.strip_len < need_pk {
+            return .Ok(.Preview(vr_preview_only(.Raf, .NoCleanRoomSpec, 0u32,
+                "Compressed Fujifilm RAF lacks a non-copyleft public specification (C-M1); showing embedded JPEG preview. Convert to uncompressed .raf or .dng for raw editing.",
+                move meta, move previews, move warns)))
+        }
+        return .Ok(.Preview(vr_preview_only(.Raf, .UnsupportedVariant, 0u32,
+            "Unrecognized Fujifilm RAF 0xF000 payload size; showing embedded JPEG preview.",
+            move meta, move previews, move warns)))
+    }
+    if comp != COMP_UNCOMPRESSED {
+        return .Ok(.Preview(vr_preview_only(.Raf, .NoCleanRoomSpec, comp,
+            "Compressed Fujifilm RAF lacks a non-copyleft public specification (C-M1); showing embedded JPEG preview. Convert to uncompressed .raf or .dng for raw editing.",
+            move meta, move previews, move warns)))
+    }
+    let lay = vr_extract_layout(bag, ord, raw_idx, w, h, 1u8, hdr.cfa_span.offset, hdr.cfa_span.len, options.limits)?
+    let mode = vr_detect_uncomp_mode(lay, bps, fill)?
+    meta.tile_w = lay.tile_w; meta.tile_h = lay.tile_h; meta.tile_count = lay.offsets.len().to_u32()
+    .Ok(.Uncomp { format: .Raf, meta: move meta, previews: move previews, warnings: move warns,
+        layout: move lay, bits: bps, order: ord, mode })
+}
+
+priv fn rf_plan_bare(
+    hdr: RafHeader,
+    rm: RfCfaMeta,
+    file_len: u64,
+    move meta: RawMeta,
+    move previews: Vec<PreviewSpan>,
+    options: DecodeOptions,
+) -> Result<VrPlan, Error> {
+    let warns: Vec<str> = []
+    let w = if rm.width > 0u32 { rm.width } else { rm.raw_w }
+    let h = if rm.height > 0u32 { rm.height } else { rm.raw_h }
+    if w == 0u32 || h == 0u32 {
+        return .Err(raw_err(.Malformed, hdr.meta_span.offset, "RAF missing sensor dimensions (tag 0x0100)"))
+    }
+    let _ = vr_check_image_budget(w, h, 1u8, options.limits)?
+    meta.full_w = w; meta.full_h = h; meta.planes = 1u8; meta.photometric = PHOTO_CFA
+    meta.cfa = if rm.has_cfa { rm.cfa } else { CfaPattern.rggb() }
+    rf_apply_crop(mut meta, rm, w, h)?
+
+    let clen = hdr.cfa_span.len
+    if clen == 0u64 {
+        return .Err(raw_err(.Malformed, 0x64u64, "RAF CFA payload length is zero"))
+    }
+    let need16 = checked_mul3(w.to_u64(), h.to_u64(), 2u64)?
+    let need14 = checked_mul(packed_row_bytes(w, 1u8, 14u8)?, h.to_u64())?
+    let need12 = checked_mul(packed_row_bytes(w, 1u8, 12u8)?, h.to_u64())?
+    let need_dual = checked_mul(need16, 2u64)?
+
+    if clen == need_dual {
+        return .Ok(.Preview(vr_preview_only(.Raf, .UnsupportedVariant, 1u32,
+            "Dual-frame / SuperCCD Fujifilm RAF is not yet decoded; showing embedded JPEG preview.",
+            move meta, move previews, move warns)))
+    }
+    if clen == need16 {
+        let lay = vr_single_chunk_layout(w, h, 1u8, hdr.cfa_span.offset, clen, file_len, options.limits)?
+        meta.bits = 16u8; meta.white_level = [65535.0f32; 4]
+        meta.tile_w = w; meta.tile_h = h; meta.tile_count = 1u32
+        return .Ok(.Uncomp { format: .Raf, meta: move meta, previews: move previews, warnings: move warns,
+            layout: move lay, bits: 16u8, order: .Little, mode: .AlignedU16 })
+    }
+    if clen == need14 {
+        let lay = vr_single_chunk_layout(w, h, 1u8, hdr.cfa_span.offset, clen, file_len, options.limits)?
+        let wl = vr_default_white(14u8)
+        meta.bits = 14u8; meta.white_level = [wl, wl, wl, wl]
+        meta.tile_w = w; meta.tile_h = h; meta.tile_count = 1u32
+        return .Ok(.Uncomp { format: .Raf, meta: move meta, previews: move previews, warnings: move warns,
+            layout: move lay, bits: 14u8, order: .Big, mode: .PackedMsb })
+    }
+    if clen == need12 {
+        let lay = vr_single_chunk_layout(w, h, 1u8, hdr.cfa_span.offset, clen, file_len, options.limits)?
+        let wl = vr_default_white(12u8)
+        meta.bits = 12u8; meta.white_level = [wl, wl, wl, wl]
+        meta.tile_w = w; meta.tile_h = h; meta.tile_count = 1u32
+        return .Ok(.Uncomp { format: .Raf, meta: move meta, previews: move previews, warnings: move warns,
+            layout: move lay, bits: 12u8, order: .Big, mode: .PackedMsb })
+    }
+    // Smaller in-bounds payload: compressed RAF (lossless/lossy) -> PreviewOnly (C-M1).
+    if clen < need12 {
+        meta.bits = 14u8
+        return .Ok(.Preview(vr_preview_only(.Raf, .NoCleanRoomSpec, 0u32,
+            "Compressed Fujifilm RAF lacks a non-copyleft public specification (C-M1); showing embedded JPEG preview. Convert to uncompressed .raf or .dng for raw editing.",
+            move meta, move previews, move warns)))
+    }
+    .Ok(.Preview(vr_preview_only(.Raf, .UnsupportedVariant, 0u32,
+        "Unrecognized Fujifilm RAF CFA payload layout (possibly padded, compressed, or SuperCCD); showing embedded JPEG preview.",
+        move meta, move previews, move warns)))
+}
+
+priv fn rf_init_meta(hdr: RafHeader, file_len: u64) -> (RawMeta, Vec<PreviewSpan>) {
+    let meta = RawMeta.empty()
+    meta.format = .Raf
+    meta.make = "FUJIFILM"
+    meta.model = hdr.camera_model.clone()
+    meta.planes = 1u8
+    meta.cfa = CfaPattern.rggb()
+    let previews: Vec<PreviewSpan> = []
+    if hdr.jpeg_span.offset > 0u64 && hdr.jpeg_span.len >= 2u64 {
+        push_preview_unique(mut previews, PreviewSpan {
+            offset: hdr.jpeg_span.offset, len: hdr.jpeg_span.len,
+            width: 0u32, height: 0u32, kind: .Jpeg, orientation: 1u8,
+        }, file_len)
+    }
+    (move meta, move previews)
+}
+
+/// Decodes a Fujifilm RAF file from an in-memory `[u8]` slice.
+pub fn decode_raf_slice(
+    data: [u8],
+    options: DecodeOptions = DecodeOptions.default(),
+) -> Result<VendorRawResult, Error> {
+    let htake = if data.len() < 0x80u64 { data.len() } else { 0x80u64 }
+    let hdr = parse_raf_header(data[0u64..htake], data.len())?
+    let rm = if hdr.meta_span.len > 0u64 {
+        rf_parse_cfa_meta(data[hdr.meta_span.offset..hdr.meta_span.offset + hdr.meta_span.len])?
+    } else {
+        RfCfaMeta {}
+    }
+    let (meta, previews) = rf_init_meta(hdr, data.len())
+    vr_enrich_previews_slice(data, mut previews, mut meta, true, options.limits)
+    if rf_is_superccd_or_2frame(hdr, rm) {
+        meta.full_w = rm.width; meta.full_h = rm.height
+        if rm.has_cfa { meta.cfa = rm.cfa }
+        let warns: Vec<str> = []
+        return .Ok(vr_preview_only(.Raf, .UnsupportedVariant, 0u32,
+            "Fujifilm 2-frame / SuperCCD RAF layout is not decoded; showing embedded JPEG preview.",
+            move meta, move previews, move warns))
+    }
+    if hdr.cfa_span.len == 0u64 {
+        return .Err(raw_err(.Malformed, 0x64u64, "RAF CFA payload length is zero"))
+    }
+    let cfa_slice = data[hdr.cfa_span.offset..hdr.cfa_span.offset + hdr.cfa_span.len]
+    let plan = if vr_is_std_tiff_head(cfa_slice) {
+        let (tdoc, _) = vr_walk_tiff_slice(cfa_slice, false, false, options.limits)?
+        let bag = vr_collect_bag_slice(tdoc, cfa_slice, options.limits)?
+        let ri: Option<RfRawInfo> = match rf_find_f000_off(tdoc) {
+            .Some(so) => {
+                let hcap = if cfa_slice.len() < RF_MAX_F000_HEAD { cfa_slice.len() } else { RF_MAX_F000_HEAD }
+                rf_parse_f000(cfa_slice[0u64..hcap], so, tdoc.header.order)
+            }
+            .None => .None,
+        }
+        rf_plan_embedded_tiff(tdoc, bag, hdr, rm, ri, data.len(), move meta, move previews, options)?
+    } else {
+        rf_plan_bare(hdr, rm, data.len(), move meta, move previews, options)?
+    }
+    vr_run_plan_slice(data, move plan, options)
+}
+
+/// Decodes a Fujifilm RAF file through `worker_proto.ByteStore`.
+pub fn decode_raf_store(
+    file_id: u32,
+    options: DecodeOptions = DecodeOptions.default(),
+) -> Result<VendorRawResult, Error> needs { worker_proto.ByteStore } {
+    let file_len = vr_store_size(file_id)?
+    if file_len < RF_HEADER_LEN { return .Err(raw_err(.Truncated, 0u64, "truncated RAF header")) }
+    let htake = if file_len < 0x80u64 { file_len } else { 0x80u64 }
+    let hb = vr_read_store_vec(file_id, file_len, 0u64, htake, 0x80u64, "RAF header")?
+    let hdr = parse_raf_header(hb.view_of(), file_len)?
+    let rm = if hdr.meta_span.len > 0u64 {
+        let mb = vr_read_store_vec(file_id, file_len, hdr.meta_span.offset, hdr.meta_span.len, RF_MAX_META_BYTES, "RAF CFA meta")?
+        rf_parse_cfa_meta(mb.view_of())?
+    } else {
+        RfCfaMeta {}
+    }
+    let (meta, previews) = rf_init_meta(hdr, file_len)
+    vr_enrich_previews_store(file_id, file_len, mut previews, mut meta, true, options.limits)
+    if rf_is_superccd_or_2frame(hdr, rm) {
+        meta.full_w = rm.width; meta.full_h = rm.height
+        if rm.has_cfa { meta.cfa = rm.cfa }
+        let warns: Vec<str> = []
+        return .Ok(vr_preview_only(.Raf, .UnsupportedVariant, 0u32,
+            "Fujifilm 2-frame / SuperCCD RAF layout is not decoded; showing embedded JPEG preview.",
+            move meta, move previews, move warns))
+    }
+    if hdr.cfa_span.len == 0u64 {
+        return .Err(raw_err(.Malformed, 0x64u64, "RAF CFA payload length is zero"))
+    }
+    let is_tiff = if hdr.cfa_span.len >= 8u64 {
+        let ch = vr_read_store_vec(file_id, file_len, hdr.cfa_span.offset, 8u64, 8u64, "RAF CFA head")?
+        vr_is_std_tiff_head(ch.view_of())
+    } else {
+        false
+    }
+    let plan = if is_tiff {
+        let (tdoc, _) = vr_walk_tiff_store(file_id, hdr.cfa_span.offset, hdr.cfa_span.len, false, false, options.limits)?
+        let bag = vr_collect_bag_store(tdoc, file_id, hdr.cfa_span.offset, hdr.cfa_span.len, options.limits)?
+        let ri: Option<RfRawInfo> = match rf_find_f000_off(tdoc) {
+            .Some(so) => {
+                let h1 = if hdr.cfa_span.len < 2_048u64 { hdr.cfa_span.len } else { 2_048u64 }
+                let first: Option<RfRawInfo> = if so < h1 {
+                    let fh1 = vr_read_store_vec(file_id, file_len, hdr.cfa_span.offset, h1, RF_MAX_F000_HEAD, "RAF 0xF000 sub-IFD")?
+                    rf_parse_f000(fh1.view_of(), so, tdoc.header.order)
+                } else {
+                    .None
+                }
+                if (first is .Some(_)) || hdr.cfa_span.len <= h1 {
+                    first
+                } else {
+                    let hcap = if hdr.cfa_span.len < RF_MAX_F000_HEAD { hdr.cfa_span.len } else { RF_MAX_F000_HEAD }
+                    let fh = vr_read_store_vec(file_id, file_len, hdr.cfa_span.offset, hcap, RF_MAX_F000_HEAD, "RAF 0xF000 sub-IFD")?
+                    rf_parse_f000(fh.view_of(), so, tdoc.header.order)
+                }
+            }
+            .None => .None,
+        }
+        rf_plan_embedded_tiff(tdoc, bag, hdr, rm, ri, file_len, move meta, move previews, options)?
+    } else {
+        rf_plan_bare(hdr, rm, file_len, move meta, move previews, options)?
+    }
+    vr_run_plan_store(file_id, file_len, move plan, options)
+}
+
+priv fn rf_test_build(
+    w: u16,
+    h: u16,
+    crop: Option<[u16; 4]>,
+    cfa_bytes: [u8],
+    layout_b0: u8,
+    cfa_payload: [u8],
+    jpg: [u8],
+) -> Vec<u8> {
+    let mb: Vec<u8> = []
+    let cnt: u32 = 2u32 + (if crop is .Some(_) { 2u32 } else { 0u32 }) + (if layout_b0 != 0u8 { 1u32 } else { 0u32 })
+    mb.push_u32_be(cnt)
+    mb.push_u16_be(0x0100u16); mb.push_u16_be(4u16); mb.push_u16_be(h); mb.push_u16_be(w)
+    if crop is .Some(cr) {
+        mb.push_u16_be(0x0110u16); mb.push_u16_be(4u16); mb.push_u16_be(cr[0u64]); mb.push_u16_be(cr[1u64])
+        mb.push_u16_be(0x0111u16); mb.push_u16_be(4u16); mb.push_u16_be(cr[2u64]); mb.push_u16_be(cr[3u64])
+    }
+    if layout_b0 != 0u8 {
+        mb.push_u16_be(0x0130u16); mb.push_u16_be(4u16)
+        mb.push_byte(layout_b0); mb.push_byte(0u8); mb.push_byte(0u8); mb.push_byte(0u8)
+    }
+    mb.push_u16_be(0x0131u16); mb.push_u16_be(cfa_bytes.len().to_u16())
+    for i in 0u64..cfa_bytes.len() { mb.push_byte(cfa_bytes[i]) }
+
+    let out = zeroed_u8(RF_HEADER_LEN)
+    let magic = "FUJIFILMCCD-RAW 0201"
+    for i in 0u64..20u64 { out[i] = std.text.byte(magic, i) }
+    let model = "X-T5"
+    for i in 0u64..4u64 { out[0x1Cu64 + i] = std.text.byte(model, i) }
+
+    let jpg_off = out.len().to_u32()
+    for i in 0u64..jpg.len() { out.push_byte(jpg[i]) }
+    let meta_off = out.len().to_u32()
+    for i in 0u64..mb.len() { out.push_byte(mb[i]) }
+    let cfa_off = out.len().to_u32()
+    for i in 0u64..cfa_payload.len() { out.push_byte(cfa_payload[i]) }
+
+    vr_test_patch_u32(mut out, 0x54u64, jpg_off, true)
+    vr_test_patch_u32(mut out, 0x58u64, jpg.len().to_u32(), true)
+    vr_test_patch_u32(mut out, 0x5Cu64, meta_off, true)
+    vr_test_patch_u32(mut out, 0x60u64, mb.len().to_u32(), true)
+    vr_test_patch_u32(mut out, 0x64u64, cfa_off, true)
+    vr_test_patch_u32(mut out, 0x68u64, cfa_payload.len().to_u32(), true)
+    out
+}
+
+test "raw.raf 6x6 X-Trans mod-6 crop & phase shift, embedded TIFF, compressed & SuperCCD preview-only" {
+    let xtrans: [u8; 36] = [
+        1u8, 2u8, 1u8, 1u8, 0u8, 1u8,
+        0u8, 1u8, 0u8, 2u8, 1u8, 2u8,
+        1u8, 2u8, 1u8, 1u8, 0u8, 1u8,
+        1u8, 0u8, 1u8, 1u8, 2u8, 1u8,
+        2u8, 1u8, 2u8, 0u8, 1u8, 0u8,
+        1u8, 0u8, 1u8, 1u8, 2u8, 1u8,
+    ]
+    let jpg = pr_test_min_jpeg(320u16, 240u16)
+    // 1. 18x18 16-bit uncompressed X-Trans with unaligned crop top=2, left=3, h=14 (b=16), w=13 (r=16).
+    //    Inward mod-6 alignment must yield [6, 6, 12, 12] (6x6, phase [0, 0])!
+    let px: Vec<u8> = []
+    for y in 0u64..18u64 {
+        for x in 0u64..18u64 { px.push_u16_le((y * 100u64 + x).to_u16()) }
+    }
+    let raf = rf_test_build(18u16, 18u16, .Some([2u16, 3u16, 14u16, 13u16]), xtrans, 0x80u8, px.view_of(), jpg.view_of())
+    let .Ok(.Decoded(d)) = decode_raf_slice(raf.view_of()) else { assert false; return }
+    assert d.format == .Raf && d.meta.model == "X-T5" && d.cfa.kind == .XTrans6 && d.cfa.w == 6u8 && d.cfa.h == 6u8
+    assert d.active_area == [6u32, 6u32, 12u32, 12u32]
+    assert d.cfa_origin == [0u8, 0u8]
+    assert d.active_cfa() == d.cfa
+
+    // 2. With align_xtrans_mod6 = false and crop_to_active_area = true -> exact phase shift (2, 3)!
+    let opt_shift = DecodeOptions { align_xtrans_mod6: false, crop_to_active_area: true }
+    let .Ok(.Decoded(ds)) = decode_raf_slice(raf.view_of(), opt_shift) else { assert false; return }
+    assert ds.width == 13u32 && ds.height == 14u32 && ds.active_area == [0u32, 0u32, 14u32, 13u32]
+    assert ds.sample_u16(0u64) == 203u16 // (y=2, x=3)
+    let base_cfa = build_cfa_pattern(6u64, 6u64, xtrans, 1u8)
+    for r in 0u32..6u32 {
+        for c in 0u32..6u32 { assert ds.cfa.at(r, c) == base_cfa.at(r + 2u32, c + 3u32) }
+    }
+    // With default align_xtrans_mod6 = true and crop_to_active_area = true -> 6x6 at (6, 6), phase preserved.
+    let opt_mod6 = DecodeOptions { align_xtrans_mod6: true, crop_to_active_area: true }
+    let .Ok(.Decoded(dm)) = decode_raf_slice(raf.view_of(), opt_mod6) else { assert false; return }
+    assert dm.width == 6u32 && dm.height == 6u32 && dm.sample_u16(0u64) == 606u16 && dm.cfa == base_cfa
+    // Crop smaller than one aligned 6x6 cell -> Err.
+    assert align_xtrans_crop_mod6([1u32, 1u32, 11u32, 11u32], 18u32, 18u32) is .Err(_)
+
+    // 3. Embedded 14-bit TIFF inside RAF CFA section (Bayer 4x2) + ByteStore.
+    let bayer: [u8; 4] = [0u8, 1u8, 1u8, 2u8]
+    let px4: Vec<u8> = []
+    for i in 0u64..8u64 { px4.push_u16_le((300u64 + i).to_u16()) }
+    let etiff = vr_test_simple_raw_tiff(0x002Au16, false, "FUJIFILM", 4u32, 2u32, 14u16, 1u16, 1u16, PHOTO_CFA, px4.view_of(), [])
+    let raf_t = rf_test_build(4u16, 2u16, .None, bayer, 0u8, etiff.view_of(), jpg.view_of())
+    let store = worker_proto.MemByteStore.new()
+    assert store.put_ro(1u32, raf_t.view_of()) is .Ok(())
+    let sr = provide { worker_proto.MemByteStoreLayer(store) } { decode_raf_store(1u32) }
+    let .Ok(.Decoded(dt)) = sr else { assert false; return }
+    assert dt.width == 4u32 && dt.height == 2u32 && dt.bps == 14u8 && dt.sample_u16(5u64) == 305u16
+    let _ = store.close()
+
+    // 4. Compressed RAF (payload smaller than 12-bit packed) -> PreviewOnly(.NoCleanRoomSpec).
+    let comp_pay = zeroed_u8(32u64)
+    let raf_c = rf_test_build(18u16, 18u16, .None, xtrans, 0x80u8, comp_pay.view_of(), jpg.view_of())
+    let .Ok(.PreviewOnly(poc)) = decode_raf_slice(raf_c.view_of()) else { assert false; return }
+    assert poc.reason == .NoCleanRoomSpec && poc.preview is .Some(_)
+
+    // 5. SuperCCD layout flag (0x01) -> PreviewOnly(.UnsupportedVariant).
+    let raf_s = rf_test_build(4u16, 2u16, .None, bayer, 0x01u8, px4.view_of(), jpg.view_of())
+    let .Ok(.PreviewOnly(pos)) = decode_raf_slice(raf_s.view_of()) else { assert false; return }
+    assert pos.reason == .UnsupportedVariant
+
+    // 6. Truncated & overflow offsets -> Err.
+    assert decode_raf_slice(raf.view_of()[0u64..raf.len() - 1u64]) is .Err(_)
+    let bad = raf.clone()
+    vr_test_patch_u32(mut bad, 0x64u64, 0xFFFF_FFF0u32, true)
+    assert decode_raf_slice(bad.view_of()) is .Err(_)
+}

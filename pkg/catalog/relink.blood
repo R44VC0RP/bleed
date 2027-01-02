@@ -1,0 +1,1169 @@
+/// Missing-file/folder detection and deterministic relink planner/applier.
+///
+/// - Validates every candidate relative path through `path_safe` (rejects
+///   traversal `..`, absolute paths, backslashes, NUL/control/bidi, reserved
+///   names, `.git` segments, and `rules.json` [`RED-18`]).
+/// - Scores candidates by `(sha256, filename, fileSize [unknown = wildcard!],
+///   rel_path / prefix-shift, capture_time)` with deterministic tie-breaking
+///   and 1-to-1 assignment (never assigns one disk file to two catalog files).
+/// - Supports single-file relink, automatic prefix-shift detection, explicit
+///   folder-prefix remap, dry-run preview (zero DB writes), and atomic apply
+///   inside a single transaction (rolling back cleanly on any error and
+///   preserving all edits, edit copies, ratings, keywords, albums, and stacks).
+/// - Never reads or writes original image contents; directory scanning is
+///   strictly iterative and skips symlinks (`lstat`).
+namespace catalog
+
+@derive(Eq, Show)
+pub struct ScannedFile {
+    pub rel_path: str = ""
+    /// `None` = unknown size (wildcard).
+    pub size_bytes: Option<u64> = .None
+    pub mtime_ms: i64 = 0i64
+    pub sha256: Option<Vec<u8>> = .None
+    pub capture_ms: Option<i64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum RelinkConfidence {
+    ExactHash
+    PathAndSize
+    NameSizeAndTime
+    NameAndSize
+    NameOnly
+}
+
+@derive(Eq, Show)
+pub struct RelinkMatch {
+    pub file_id: i64 = 0i64
+    pub old_folder_id: i64 = 0i64
+    pub old_rel_path: str = ""
+    pub new_rel_path: str = ""
+    pub new_folder_rel: str = ""
+    pub new_filename: str = ""
+    pub score: i32 = 0i32
+    pub confidence: RelinkConfidence = .NameOnly
+    pub size_bytes: Option<u64> = .None
+    pub mtime_ms: i64 = 0i64
+    pub sha256: Option<Vec<u8>> = .None
+    pub ambiguous: bool = false
+}
+
+@derive(Eq, Show)
+pub struct RelinkRefusal {
+    pub rel_path: str = ""
+    pub reason: str = ""
+}
+
+@derive(Eq, Show)
+pub struct RelinkOptions {
+    pub new_handle_key: str = ""
+    pub allow_name_only: bool = true
+    pub allow_ambiguous: bool = false
+    pub min_score: i32 = 40i32
+    pub capture_tolerance_ms: i64 = 2_000i64
+    pub now_ms: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct RelinkPlan {
+    pub root_id: i64 = 0i64
+    pub new_handle_key: str = ""
+    pub detected_old_prefix: str = ""
+    pub detected_new_prefix: str = ""
+    pub matches: Vec<RelinkMatch> = []
+    pub unmatched_file_ids: Vec<i64> = []
+    pub ambiguous_file_ids: Vec<i64> = []
+    pub refused: Vec<RelinkRefusal> = []
+    pub total_offline: u64 = 0u64
+    pub issues: Vec<doc.ImportIssue> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct RelinkApplyResult {
+    pub relinked_files: u64 = 0u64
+    pub relinked_photos: u64 = 0u64
+    pub skipped_ambiguous: u64 = 0u64
+    pub created_folders: u64 = 0u64
+    pub dry_run: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Path validation (`path_safe` + `rules.json` + `.git` refusal)
+// ---------------------------------------------------------------------------
+
+/// Validates a candidate relative file path and returns `(clean_rel, parent_rel, leaf)`.
+pub fn validate_relink_rel_path(raw: str) -> Result<(str, str, str), CatError> {
+    if raw.is_empty() {
+        return .Err(cat_err(.PathRefused, "empty relative path"))
+    }
+    if path_safe.validate_rel_path(raw) is .Err(e) {
+        return .Err(cat_err_path(e, "relink path"))
+    }
+    let (parent, leaf) = match path_safe.split_rel_parent_leaf(raw) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(cat_err_path(e, "relink split")),
+    }
+    if path_safe.validate_leaf(leaf) is .Err(e) {
+        return .Err(cat_err_path(e, "relink leaf"))
+    }
+    if is_rules_json_name(leaf) {
+        return .Err(cat_err(.PathRefused, "rules.json is refused"))
+    }
+    // Check every segment for `.git` and `rules.json`.
+    let b: [u8] = raw
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == '/' {
+            let seg = std.text.from_utf8_lossy(b[start..i])
+            if path_safe.is_git_segment(seg) {
+                return .Err(cat_err(.PathRefused, ".git segment is refused"))
+            }
+            if is_rules_json_name(seg) {
+                return .Err(cat_err(.PathRefused, "rules.json segment is refused"))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok((raw.clone(), move parent, move leaf))
+}
+
+priv fn validate_prefix_opt(raw: str) -> Result<str, CatError> {
+    let t = meta.ascii_trim(raw)
+    if t.is_empty() { return .Ok("") }
+    let b: [u8] = t
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == '/' { end -= 1u64 }
+    if end == 0u64 { return .Err(cat_err(.PathRefused, "absolute prefix is refused")) }
+    let clean = std.text.from_utf8_lossy(b[0u64..end])
+    if path_safe.validate_rel_path(clean) is .Err(e) {
+        return .Err(cat_err_path(e, "relink prefix"))
+    }
+    .Ok(move clean)
+}
+
+priv fn join_rel(parent: str, leaf: str) -> str {
+    if parent.is_empty() { leaf.clone() } else { "${parent}/${leaf}" }
+}
+
+priv fn remap_prefix(rel_dir: str, old_pref: str, new_pref: str) -> Option<str> {
+    if old_pref.is_empty() {
+        return .Some(if rel_dir.is_empty() { new_pref.clone() } else if new_pref.is_empty() { rel_dir.clone() } else { "${new_pref}/${rel_dir}" })
+    }
+    let dl = std.text.ascii_lower_str(rel_dir)
+    let ol = std.text.ascii_lower_str(old_pref)
+    if dl == ol {
+        return .Some(new_pref.clone())
+    }
+    let ol_slash = "${ol}/"
+    if dl.starts_with(ol_slash) {
+        let rb: [u8] = rel_dir
+        let tail = std.text.from_utf8_lossy(rb[ol_slash.len()..rb.len()])
+        return .Some(if new_pref.is_empty() { tail } else { "${new_pref}/${tail}" })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Iterative, symlink-skipping directory scanner (read-only)
+// ---------------------------------------------------------------------------
+
+/// Iteratively lists regular files under `root_dir` without following symlinks,
+/// skipping hidden entries, `.git`, and `rules.json`.
+pub fn scan_dir_nofollow(root_dir: str, max_files: u64 = 500_000u64) -> Result<Vec<ScannedFile>, CatError> needs { std.sys.Fs } {
+    let cap = if max_files > MAX_RELINK_SCAN { MAX_RELINK_SCAN } else { max_files }
+    let rst = match (try std.sys.Fs.stat(root_dir)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cat_err_io(e, "stat scan root")),
+    }
+    if rst.kind is .Symlink {
+        return .Err(cat_err(.PathRefused, "scan root cannot be a symlink"))
+    }
+    if !(rst.kind is .Dir) {
+        return .Err(cat_err(.InvalidInput, "scan root is not a directory"))
+    }
+    let out: Vec<ScannedFile> = []
+    let stack: Vec<(str, str, u32)> = [(root_dir.clone(), "", 0u32)]
+    while !stack.is_empty() {
+        let .Ok(cur) = (try stack.pop()) else { break }
+        let abs_dir = cur.0
+        let rel_dir = cur.1
+        let depth = cur.2
+        if depth > MAX_HIERARCHY_DEPTH { continue }
+        let entries = match (try std.sys.Fs.list(abs_dir)) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(cat_err_io(e, "list dir")),
+        }
+        for i in 0u64..entries.len() {
+            let ent = entries[i]
+            if ent.hidden || ent.name.is_empty() || ent.name.starts_with(".") { continue }
+            if path_safe.is_git_segment(ent.name) || is_rules_json_name(ent.name) { continue }
+            if path_safe.validate_leaf(ent.name) is .Err(_) { continue }
+            let child_abs = join_dir_leaf(abs_dir, ent.name)
+            let child_rel = join_rel(rel_dir, ent.name)
+            let st = match (try std.sys.Fs.stat(child_abs)) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            if st.kind is .Symlink { continue }
+            if st.kind is .Dir {
+                stack.push((move child_abs, move child_rel, depth + 1u32))
+            } else if st.kind is .File {
+                if out.len() >= cap {
+                    return .Err(cat_err(.LimitExceeded, "directory scan exceeded ${cap} files"))
+                }
+                let mtime_ms = st.modified.ns / 1_000_000i64
+                out.push(ScannedFile {
+                    rel_path: move child_rel,
+                    size_bytes: .Some(st.len),
+                    mtime_ms,
+                })
+            }
+        }
+    }
+    if out.len() > 1u64 {
+        out.sort_by(|a: ScannedFile, b: ScannedFile| cmp_str_bytes(a.rel_path, b.rel_path))
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Missing-file detection
+// ---------------------------------------------------------------------------
+
+/// Returns IDs of files under `root_id` whose relative path is absent from
+/// `present_rel_paths` (ASCII case-insensitive).
+pub fn detect_missing_files(
+    mut c: Catalog,
+    root_id: i64,
+    present_rel_paths: [str],
+) -> Result<Vec<i64>, CatError> needs { std.sys.Fs } {
+    let present: Set<str> = Set.with_capacity(present_rel_paths.len())
+    for i in 0u64..present_rel_paths.len() {
+        if validate_relink_rel_path(present_rel_paths[i]) is .Ok(triple) {
+            let _ = present.insert(std.text.ascii_lower_str(triple.0))
+        }
+    }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(root_id)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT f.id, d.rel_path, f.lc_filename
+         FROM files f JOIN folders d ON d.id = f.folder_id
+         WHERE d.root_id = ? ORDER BY f.id",
+        p.view_of(),
+        "detect missing files",
+    )?
+    let missing: Vec<i64> = []
+    for i in 0u64..rs.len() {
+        let fid = cell_i64(rs, i, 0u64, 0i64)
+        let drel = std.text.ascii_lower_str(cell_str(rs, i, 1u64))
+        let lcf = cell_str(rs, i, 2u64)
+        let full = join_rel(drel, lcf)
+        if !present.contains_str(full) {
+            missing.push(fid)
+        }
+    }
+    .Ok(move missing)
+}
+
+/// Marks missing files (and their photos) offline, returning the count marked.
+pub fn mark_missing_files(
+    mut c: Catalog,
+    root_id: i64,
+    present_rel_paths: [str],
+) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let missing = detect_missing_files(mut c, root_id, present_rel_paths)?
+    for i in 0u64..missing.len() {
+        c.set_file_offline(missing[i], true)?
+    }
+    .Ok(missing.len())
+}
+
+// ---------------------------------------------------------------------------
+// Candidate scoring & prefix-shift detection
+// ---------------------------------------------------------------------------
+
+priv struct OfflineTarget {
+    file_id: i64
+    folder_id: i64
+    folder_rel: str
+    lc_folder_rel: str
+    lc_filename: str
+    old_rel_path: str
+    size_bytes: Option<u64>
+    sha256: Option<Vec<u8>>
+    capture_ms: Option<i64>
+}
+
+priv struct ValidCand {
+    idx: u64
+    rel_path: str
+    folder_rel: str
+    lc_folder_rel: str
+    filename: str
+    lc_filename: str
+    size_bytes: Option<u64>
+    mtime_ms: i64
+    sha256: Option<Vec<u8>>
+    capture_ms: Option<i64>
+}
+
+/// Scores a single `(target, candidate)` pair.
+/// - `sha256` match -> `+1000` (`ExactHash`); mismatch -> hard reject (`None`).
+/// - `size_bytes`: both known and equal -> `+40`; both known and unequal ->
+///   hard reject (`None`); either `None` -> wildcard (`+0`).
+/// - `filename` (lowercase) match -> `+50` (required unless `sha256` matched).
+/// - `path_matches` (exact or after prefix remap) -> `+30`.
+/// - `capture_ms` (both known and `> 0`): within tolerance -> `+25`, else `-15`.
+pub fn score_relink_candidate(
+    target_lc_name: str,
+    target_size: Option<u64>,
+    target_sha: Option<Vec<u8>>,
+    target_cap_ms: Option<i64>,
+    cand_lc_name: str,
+    cand_size: Option<u64>,
+    cand_sha: Option<Vec<u8>>,
+    cand_cap_ms: Option<i64>,
+    path_matches: bool,
+    capture_tolerance_ms: i64 = 2_000i64,
+) -> Option<(i32, RelinkConfidence)> {
+    let hash_match = false
+    if target_sha is .Some(ts) && cand_sha is .Some(cs) {
+        if ts.len() == 32u64 && cs.len() == 32u64 {
+            if ts.view_of().eq(cs.view_of()) {
+                hash_match = true
+            } else {
+                return .None
+            }
+        }
+    }
+    let size_match = false
+    if target_size is .Some(tsz) && cand_size is .Some(csz) {
+        if tsz == csz {
+            size_match = true
+        } else {
+            return .None
+        }
+    }
+    let name_match = target_lc_name == cand_lc_name
+    if !hash_match && !name_match {
+        return .None
+    }
+    let score: i32 = 0i32
+    if hash_match { score += 1000i32 }
+    if name_match { score += 50i32 }
+    if size_match { score += 40i32 }
+    if path_matches { score += 30i32 }
+    let time_match = false
+    if target_cap_ms is .Some(tc) && cand_cap_ms is .Some(cc) {
+        if tc > 0i64 && cc > 0i64 {
+            let diff = if tc >= cc { tc - cc } else { cc - tc }
+            let tol = if capture_tolerance_ms < 0i64 { 0i64 } else { capture_tolerance_ms }
+            if diff <= tol {
+                score += 25i32
+                time_match = true
+            } else {
+                score -= 15i32
+            }
+        }
+    }
+    let conf: RelinkConfidence = if hash_match {
+        .ExactHash
+    } else if path_matches && (size_match || target_size is .None || cand_size is .None) {
+        .PathAndSize
+    } else if size_match && time_match {
+        .NameSizeAndTime
+    } else if size_match {
+        .NameAndSize
+    } else {
+        .NameOnly
+    }
+    .Some((score, conf))
+}
+
+priv fn strip_common_dir_suffix(old_dir: str, new_dir: str) -> (str, str) {
+    let ob: [u8] = old_dir
+    let nb: [u8] = new_dir
+    let oe = ob.len()
+    let ne = nb.len()
+    loop {
+        if oe == 0u64 || ne == 0u64 { break }
+        let os = oe
+        while os > 0u64 && ob[os - 1u64] != '/' { os -= 1u64 }
+        let ns = ne
+        while ns > 0u64 && nb[ns - 1u64] != '/' { ns -= 1u64 }
+        let oseg = std.text.from_utf8_lossy(ob[os..oe])
+        let nseg = std.text.from_utf8_lossy(nb[ns..ne])
+        if !std.text.eq_ignore_ascii_case(oseg, nseg) { break }
+        oe = if os > 0u64 { os - 1u64 } else { 0u64 }
+        ne = if ns > 0u64 { ns - 1u64 } else { 0u64 }
+    }
+    (std.text.from_utf8_lossy(ob[0u64..oe]), std.text.from_utf8_lossy(nb[0u64..ne]))
+}
+
+/// Detects the highest-coverage `(old_prefix, new_prefix, votes)` folder-prefix
+/// shift between offline targets and scanned candidates (deterministic tie-break).
+priv fn detect_best_prefix_shift(targets: [OfflineTarget], cands: [ValidCand], by_name: Map<str, Vec<u64>>) -> (str, str, u64) {
+    let votes: Map<str, u64> = Map.new()
+    let pairs: Map<str, (str, str)> = Map.new()
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        let .Some(idxs) = by_name.get_view_str(t.lc_filename) else { continue }
+        if idxs.len() > 8u64 { continue }
+        for j in 0u64..idxs.len() {
+            let c = cands[idxs[j]]
+            if t.size_bytes is .Some(ts) && c.size_bytes is .Some(cs) && ts != cs { continue }
+            let (op, np) = strip_common_dir_suffix(t.folder_rel, c.folder_rel)
+            let key = "${std.text.ascii_lower_str(op)}\t${std.text.ascii_lower_str(np)}"
+            let prev = votes.lookup_str(key) ?? 0u64
+            votes.insert(key.clone(), prev + 1u64)
+            if prev == 0u64 {
+                pairs.insert(move key, (move op, move np))
+            }
+        }
+    }
+    let ks = votes.keys_view()
+    let vs = votes.values_view()
+    let best_votes: u64 = 0u64
+    let best_key = ""
+    for i in 0u64..ks.len() {
+        if vs[i] > best_votes || (vs[i] == best_votes && vs[i] > 0u64 && cmp_str_bytes(ks[i], best_key) is .Less) {
+            best_votes = vs[i]
+            best_key = ks[i].clone()
+        }
+    }
+    if best_votes == 0u64 { return ("", "", 0u64) }
+    match pairs.get_cloned_str(best_key) {
+        .Some(p) => (p.0, p.1, best_votes),
+        .None => ("", "", 0u64),
+    }
+}
+
+priv fn relink_in_folder_scope(folder_rel: str, scope: Option<str>) -> bool {
+    let .Some(pref) = scope else { return true }
+    if pref.is_empty() { return true }
+    if folder_rel == pref { return true }
+    folder_rel.starts_with("${pref}/")
+}
+
+priv fn load_offline_targets(
+    mut c: Catalog,
+    root_id: i64,
+    extra_offline: Set<i64> = Set.new(),
+    folder_scope: Option<str> = .None,
+    only_files: Option<Set<i64>> = .None,
+    allowed_folders: Option<Set<i64>> = .None,
+) -> Result<Vec<OfflineTarget>, CatError> needs { std.sys.Fs } {
+    // When the entire root is offline (e.g. a freshly imported .bleedcat whose
+    // folder handle is absent on this device), every file under it needs relinking
+    // even if `files.offline` was still 0 in the exported snapshot.
+    let root_off: i64 = match c.get_root(root_id)? {
+        .Some(rt) => if rt.status is .Offline { 1i64 } else { 0i64 },
+        .None => 0i64,
+    }
+    let scan_all: i64 = if root_off == 1i64 || !extra_offline.is_empty() { 1i64 } else { 0i64 }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(root_id), .Int(scan_all)]
+    let rs = db_query_params(
+        mut c.db,
+        "SELECT f.id, f.folder_id, d.rel_path, f.filename, f.lc_filename, f.size_bytes, f.sha256,
+                MIN(p.capture_ms), f.offline
+         FROM files f
+         JOIN folders d ON d.id = f.folder_id
+         LEFT JOIN photos p ON p.file_id = f.id AND p.master_id IS NULL
+         WHERE d.root_id = ? AND (f.offline = 1 OR ? = 1)
+         GROUP BY f.id, f.folder_id, d.rel_path, f.filename, f.lc_filename, f.size_bytes, f.sha256, f.offline
+         ORDER BY f.id",
+        p.view_of(),
+        "load offline relink targets",
+    )?
+    let out: Vec<OfflineTarget> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        let fid = cell_i64(rs, i, 0u64, 0i64)
+        let fld_id = cell_i64(rs, i, 1u64, 0i64)
+        let is_off = cell_i64(rs, i, 8u64, 0i64) != 0i64 || root_off == 1i64 || extra_offline.contains(fid)
+        if !is_off { continue }
+        if only_files is .Some(ofs) && !ofs.contains(fid) { continue }
+        if allowed_folders is .Some(afs) && !afs.contains(fld_id) { continue }
+        let frel = cell_str(rs, i, 2u64)
+        if !relink_in_folder_scope(frel, folder_scope) { continue }
+        let fname = cell_str(rs, i, 3u64)
+        let sz: Option<u64> = match cell_opt_i64(rs, i, 5u64) {
+            .Some(v) => if v >= 0i64 { .Some(v.to_u64()) } else { .None },
+            .None => .None,
+        }
+        let cap: Option<i64> = match cell_opt_i64(rs, i, 7u64) {
+            .Some(v) => if v > 0i64 { .Some(v) } else { .None },
+            .None => .None,
+        }
+        out.push(OfflineTarget {
+            file_id: fid,
+            folder_id: fld_id,
+            lc_folder_rel: std.text.ascii_lower_str(frel),
+            old_rel_path: join_rel(frel, fname),
+            folder_rel: move frel,
+            lc_filename: cell_str(rs, i, 4u64),
+            size_bytes: sz,
+            sha256: cell_opt_blob(rs, i, 6u64),
+            capture_ms: cap,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn build_valid_cands(
+    scanned: [ScannedFile],
+    mut refused: Vec<RelinkRefusal>,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<Vec<ValidCand>, CatError> {
+    if scanned.len() > MAX_RELINK_SCAN {
+        return .Err(cat_err(.LimitExceeded, "scanned file list exceeds ${MAX_RELINK_SCAN}"))
+    }
+    let out: Vec<ValidCand> = Vec.with_capacity(scanned.len())
+    for i in 0u64..scanned.len() {
+        let s = scanned[i]
+        match validate_relink_rel_path(s.rel_path) {
+            .Err(e) => {
+                refused.push(RelinkRefusal { rel_path: s.rel_path.clone(), reason: e.message.clone() })
+                push_import_issue(mut issues, MAX_IMPORT_ISSUES, .Warning, ISSUE_RELINK_REFUSED, s.rel_path, e.message)
+            },
+            .Ok(triple) => {
+                let (clean, parent, leaf) = triple
+                let idx = out.len()
+                out.push(ValidCand {
+                    idx,
+                    rel_path: move clean,
+                    lc_folder_rel: std.text.ascii_lower_str(parent),
+                    folder_rel: move parent,
+                    lc_filename: std.text.ascii_lower_str(leaf),
+                    filename: move leaf,
+                    size_bytes: s.size_bytes,
+                    mtime_ms: s.mtime_ms,
+                    sha256: s.sha256.clone(),
+                    capture_ms: s.capture_ms,
+                })
+            },
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn run_relink_planner(
+    root_id: i64,
+    targets: Vec<OfflineTarget>,
+    scanned: [ScannedFile],
+    forced_prefix: Option<(str, str)>,
+    options: RelinkOptions,
+) -> Result<RelinkPlan, CatError> {
+    let plan = RelinkPlan {
+        root_id,
+        new_handle_key: options.new_handle_key.clone(),
+        total_offline: targets.len(),
+    }
+    let cands = build_valid_cands(scanned, mut plan.refused, mut plan.issues)?
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    let by_sha: Map<str, Vec<u64>> = Map.new()
+    for i in 0u64..cands.len() {
+        let c = cands[i]
+        let nv = by_name.get_cloned_str(c.lc_filename) ?? []
+        nv.push(i)
+        by_name.insert(c.lc_filename.clone(), move nv)
+        if c.sha256 is .Some(sh) && sh.len() == 32u64 {
+            let hk = hex_lower_bytes(sh.view_of())
+            let sv = by_sha.get_cloned_str(hk) ?? []
+            sv.push(i)
+            by_sha.insert(move hk, move sv)
+        }
+    }
+
+    let (old_pref, new_pref) = match forced_prefix {
+        .Some(pair) => (pair.0.clone(), pair.1.clone()),
+        .None => {
+            let d = detect_best_prefix_shift(targets.view_of(), cands.view_of(), by_name)
+            (d.0, d.1)
+        },
+    }
+    plan.detected_old_prefix = old_pref.clone()
+    plan.detected_new_prefix = new_pref.clone()
+
+    let used_cand: Vec<bool> = Vec.filled(cands.len(), false)
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        let pool: Vec<u64> = []
+        if t.sha256 is .Some(sh) && sh.len() == 32u64 {
+            let hk = hex_lower_bytes(sh.view_of())
+            if by_sha.get_view_str(hk) is .Some(sv) {
+                for j in 0u64..sv.len() { pool.push(sv[j]) }
+            }
+        }
+        if by_name.get_view_str(t.lc_filename) is .Some(nv) {
+            for j in 0u64..nv.len() {
+                let ci = nv[j]
+                let dup = for k in 0u64..pool.len() {
+                    if pool[k] == ci { break true }
+                } else { false }
+                if !dup { pool.push(ci) }
+            }
+        }
+
+        let remapped = remap_prefix(t.folder_rel, old_pref, new_pref)
+        let remapped_lc: Option<str> = match remapped {
+            .Some(r) => .Some(std.text.ascii_lower_str(r)),
+            .None => .None,
+        }
+
+        let best_ci: Option<u64> = .None
+        let best_score: i32 = -1_000_000i32
+        let best_conf: RelinkConfidence = .NameOnly
+        let second_score: i32 = -1_000_000i32
+
+        for j in 0u64..pool.len() {
+            let ci = pool[j]
+            if used_cand[ci] { continue }
+            let cd = cands[ci]
+            let path_ok = (cd.lc_folder_rel == t.lc_folder_rel)
+                || (remapped_lc is .Some(rl) && cd.lc_folder_rel == rl)
+            if forced_prefix is .Some(_) && !path_ok {
+                continue
+            }
+            let .Some(sc) = score_relink_candidate(
+                t.lc_filename, t.size_bytes, t.sha256, t.capture_ms,
+                cd.lc_filename, cd.size_bytes, cd.sha256, cd.capture_ms,
+                path_ok, options.capture_tolerance_ms,
+            ) else { continue }
+            let (score, conf) = sc
+            if score < options.min_score { continue }
+            if !options.allow_name_only && conf is .NameOnly { continue }
+            if best_ci is .None || score > best_score {
+                second_score = best_score
+                best_score = score
+                best_conf = conf
+                best_ci = .Some(ci)
+            } else if score == best_score {
+                second_score = score
+                if best_ci is .Some(bci) && cmp_str_bytes(cd.rel_path, cands[bci].rel_path) is .Less {
+                    best_ci = .Some(ci)
+                    best_conf = conf
+                }
+            } else if score > second_score {
+                second_score = score
+            }
+        }
+
+        let .Some(win_i) = best_ci else {
+            plan.unmatched_file_ids.push(t.file_id)
+            continue
+        }
+        let amb = second_score == best_score
+        if amb {
+            plan.ambiguous_file_ids.push(t.file_id)
+            push_import_issue(mut plan.issues, MAX_IMPORT_ISSUES, .Warning, ISSUE_RELINK_AMBIGUOUS, t.old_rel_path, "multiple candidates tied at score ${best_score}")
+        }
+        if !amb || options.allow_ambiguous {
+            used_cand[win_i] = true
+        }
+        let w = cands[win_i]
+        plan.matches.push(RelinkMatch {
+            file_id: t.file_id,
+            old_folder_id: t.folder_id,
+            old_rel_path: t.old_rel_path.clone(),
+            new_rel_path: w.rel_path.clone(),
+            new_folder_rel: w.folder_rel.clone(),
+            new_filename: w.filename.clone(),
+            score: best_score,
+            confidence: best_conf,
+            size_bytes: w.size_bytes,
+            mtime_ms: w.mtime_ms,
+            sha256: w.sha256.clone(),
+            ambiguous: amb,
+        })
+    }
+    .Ok(move plan)
+}
+
+/// Builds a dry-run relink plan for all offline files under `root_id` (zero DB writes).
+pub fn plan_relink(
+    mut c: Catalog,
+    root_id: i64,
+    scanned: [ScannedFile],
+    options: RelinkOptions = RelinkOptions {},
+) -> Result<RelinkPlan, CatError> needs { std.sys.Fs } {
+    if c.get_root(root_id)? is .None {
+        return .Err(cat_err(.NotFound, "root ${root_id} not found"))
+    }
+    let targets = load_offline_targets(mut c, root_id)?
+    run_relink_planner(root_id, targets, scanned, .None, options)
+}
+
+/// Builds a dry-run relink plan under `root_id` (zero DB writes), treating
+/// `extra_offline` file IDs (e.g. newly stat-detected absent files) as offline
+/// and optionally restricting targets to a subfolder, file set, or folder set.
+pub fn plan_relink_scoped(
+    mut c: Catalog,
+    root_id: i64,
+    scanned: [ScannedFile],
+    extra_offline: Set<i64>,
+    folder_scope: Option<str> = .None,
+    only_files: Option<Set<i64>> = .None,
+    allowed_folders: Option<Set<i64>> = .None,
+    options: RelinkOptions = RelinkOptions {},
+) -> Result<RelinkPlan, CatError> needs { std.sys.Fs } {
+    if c.get_root(root_id)? is .None {
+        return .Err(cat_err(.NotFound, "root ${root_id} not found"))
+    }
+    let targets = load_offline_targets(mut c, root_id, extra_offline, folder_scope, only_files, allowed_folders)?
+    run_relink_planner(root_id, targets, scanned, .None, options)
+}
+
+/// Builds a dry-run relink plan restricting matches to an explicit
+/// `old_prefix -> new_prefix` folder-prefix remap.
+pub fn plan_relink_prefix(
+    mut c: Catalog,
+    root_id: i64,
+    old_prefix: str,
+    new_prefix: str,
+    scanned: [ScannedFile],
+    options: RelinkOptions = RelinkOptions {},
+) -> Result<RelinkPlan, CatError> needs { std.sys.Fs } {
+    if c.get_root(root_id)? is .None {
+        return .Err(cat_err(.NotFound, "root ${root_id} not found"))
+    }
+    let op = validate_prefix_opt(old_prefix)?
+    let np = validate_prefix_opt(new_prefix)?
+    let targets = load_offline_targets(mut c, root_id)?
+    let filtered: Vec<OfflineTarget> = []
+    for i in 0u64..targets.len() {
+        if remap_prefix(targets[i].folder_rel, op, np) is .Some(_) {
+            filtered.push(targets[i].clone())
+        }
+    }
+    run_relink_planner(root_id, filtered, scanned, .Some((op, np)), options)
+}
+
+/// Builds a dry-run single-file relink plan (validating path safety and
+/// hash/size compatibility; unknown `size_bytes` acts as a wildcard).
+pub fn plan_relink_file(
+    mut c: Catalog,
+    file_id: i64,
+    candidate: ScannedFile,
+    options: RelinkOptions = RelinkOptions {},
+) -> Result<RelinkPlan, CatError> needs { std.sys.Fs } {
+    let .Some(f) = c.get_file(file_id)? else {
+        return .Err(cat_err(.NotFound, "file ${file_id} not found"))
+    }
+    let .Some(fl) = c.get_folder(f.folder_id)? else {
+        return .Err(cat_err(.NotFound, "folder ${f.folder_id} not found"))
+    }
+    let (clean, parent, leaf) = validate_relink_rel_path(candidate.rel_path)?
+    if f.sha256 is .Some(ts) && candidate.sha256 is .Some(cs) {
+        if ts.len() == 32u64 && cs.len() == 32u64 && !ts.view_of().eq(cs.view_of()) {
+            return .Err(cat_err(.Conflict, "candidate sha256 does not match catalog file"))
+        }
+    }
+    if f.size_bytes is .Some(tsz) && candidate.size_bytes is .Some(csz) && tsz != csz {
+        return .Err(cat_err(.Conflict, "candidate file size (${csz}) does not match catalog (${tsz})"))
+    }
+    let conf: RelinkConfidence = if f.sha256 is .Some(_) && candidate.sha256 is .Some(_) {
+        .ExactHash
+    } else if f.size_bytes is .Some(_) && candidate.size_bytes is .Some(_) {
+        .NameAndSize
+    } else {
+        .NameOnly
+    }
+    let score: i32 = match conf {
+        .ExactHash => 1050i32,
+        .NameAndSize => 90i32,
+        _ => 50i32,
+    }
+    let m = RelinkMatch {
+        file_id: f.id,
+        old_folder_id: f.folder_id,
+        old_rel_path: join_rel(fl.rel_path, f.filename),
+        new_rel_path: move clean,
+        new_folder_rel: move parent,
+        new_filename: move leaf,
+        score,
+        confidence: conf,
+        size_bytes: candidate.size_bytes,
+        mtime_ms: candidate.mtime_ms,
+        sha256: candidate.sha256.clone(),
+        ambiguous: false,
+    }
+    .Ok(RelinkPlan {
+        root_id: fl.root_id,
+        new_handle_key: options.new_handle_key.clone(),
+        matches: [move m],
+        total_offline: 1u64,
+    })
+}
+
+/// Applies a `RelinkPlan` atomically inside one SQLite transaction (or returns
+/// a preview count with zero mutations when `dry_run == true`). Re-validates
+/// every path via `validate_relink_rel_path` before opening the transaction.
+pub fn apply_relink(
+    mut c: Catalog,
+    plan: RelinkPlan,
+    dry_run: bool = false,
+    options: RelinkOptions = RelinkOptions {},
+) -> Result<RelinkApplyResult, CatError> needs { std.sys.Fs } {
+    // Re-validate every match path up front (caller may have constructed/edited plan).
+    let seen_dst: Set<str> = Set.new()
+    let to_apply: Vec<u64> = []
+    let skipped_amb: u64 = 0u64
+    for i in 0u64..plan.matches.len() {
+        let m = plan.matches[i]
+        if m.ambiguous && !options.allow_ambiguous {
+            skipped_amb += 1u64
+            continue
+        }
+        let (clean, _, _) = validate_relink_rel_path(m.new_rel_path)?
+        let lc = std.text.ascii_lower_str(clean)
+        if !seen_dst.insert(move lc) {
+            return .Err(cat_err(.Conflict, "duplicate destination path in relink plan: ${m.new_rel_path}"))
+        }
+        to_apply.push(i)
+    }
+
+    if dry_run {
+        return .Ok(RelinkApplyResult {
+            relinked_files: to_apply.len(),
+            relinked_photos: to_apply.len(),
+            skipped_ambiguous: skipped_amb,
+            created_folders: 0u64,
+            dry_run: true,
+        })
+    }
+
+    let .Some(dst_rt) = c.get_root(plan.root_id)? else {
+        return .Err(cat_err(.NotFound, "root ${plan.root_id} not found"))
+    }
+    let root_was_offline = dst_rt.status is .Offline
+    if to_apply.is_empty() {
+        return .Ok(RelinkApplyResult { skipped_ambiguous: skipped_amb, dry_run: false })
+    }
+
+    let own_tx = !c.is_in_transaction()
+    if own_tx { c.begin_tx()? }
+    let created_folders: u64 = 0u64
+    let relinked_files: u64 = 0u64
+    let relinked_photos: u64 = 0u64
+    let touched_photos: Vec<(i64, u32, str)> = []
+    let offline_photos: Vec<i64> = []
+    let relinked_ids: Set<i64> = Set.new()
+    let ok = true
+    let fail_err = cat_err(.Io, "")
+
+    for k in 0u64..to_apply.len() {
+        let m = plan.matches[to_apply[k]]
+        let step_res: Result<(), CatError> = apply_one_relink(
+            mut c, plan.root_id, m, mut created_folders, mut relinked_photos, mut touched_photos,
+        )
+        match step_res {
+            .Ok(_) => {
+                relinked_files += 1u64
+                let _ = relinked_ids.insert(m.file_id)
+            },
+            .Err(e) => { ok = false; fail_err = e; break },
+        }
+    }
+
+    // Persist `offline = 1` on unmatched / skipped-ambiguous targets (and any
+    // remaining un-relinked files under a previously offline root, such as an
+    // imported bundle whose snapshot stored `files.offline = 0`) before flipping
+    // `plan.root_id` to online.
+    if ok {
+        if relink_mark_remaining_offline(mut c, plan, root_was_offline, options.allow_ambiguous, relinked_ids, mut offline_photos) is .Err(e) {
+            ok = false; fail_err = e
+        }
+    }
+
+    if ok {
+        let hk = if !options.new_handle_key.is_empty() {
+            options.new_handle_key.clone()
+        } else {
+            plan.new_handle_key.clone()
+        }
+        let rp: Vec<bsqlite.OwnedVal> = [
+            .Int(RootStatus.Online.to_i64()),
+            bsqlite.OwnedVal.text(hk),
+            bsqlite.OwnedVal.text(hk),
+            .Int(options.now_ms),
+            .Int(plan.root_id),
+        ]
+        if db_exec_params(
+            mut c.db,
+            "UPDATE roots SET status = ?, handle_key = CASE WHEN ? != '' THEN ? ELSE handle_key END, last_scan_ms = ? WHERE id = ?",
+            rp.view_of(),
+            "relink update root",
+        ) is .Err(e) {
+            ok = false; fail_err = e
+        }
+    }
+    if ok {
+        if c.refresh_folder_counts() is .Err(e) {
+            ok = false; fail_err = e
+        }
+    }
+    if !ok {
+        if own_tx {
+            c.rollback_tx()
+            let _ = c.rebuild_hot_index()
+        }
+        return .Err(fail_err)
+    }
+    if own_tx {
+        if c.commit_tx() is .Err(e) {
+            c.rollback_tx()
+            let _ = c.rebuild_hot_index()
+            return .Err(e)
+        }
+    }
+    for i in 0u64..touched_photos.len() {
+        let tp = touched_photos[i]
+        c.hot.patch_folder_and_name(tp.0, tp.1, false, tp.2)
+    }
+    for i in 0u64..offline_photos.len() {
+        c.hot.patch_offline(offline_photos[i], true)
+    }
+    .Ok(RelinkApplyResult {
+        relinked_files,
+        relinked_photos,
+        skipped_ambiguous: skipped_amb,
+        created_folders,
+        dry_run: false,
+    })
+}
+
+priv fn relink_flag_file_offline(mut c: Catalog, file_id: i64, mut offline_photos: Vec<i64>) -> Result<(), CatError> needs { std.sys.Fs } {
+    let fp: Vec<bsqlite.OwnedVal> = [.Int(file_id)]
+    let n = db_exec_params(mut c.db, "UPDATE files SET offline = 1 WHERE id = ? AND offline = 0", fp.view_of(), "relink flag file offline")?
+    let pn = db_exec_params(mut c.db, "UPDATE photos SET offline = 1 WHERE file_id = ? AND offline = 0", fp.view_of(), "relink flag photo offline")?
+    if n > 0i64 || pn > 0i64 {
+        let prs = db_query_params(mut c.db, "SELECT id FROM photos WHERE file_id = ?", fp.view_of(), "relink offline photos")?
+        for i in 0u64..prs.len() {
+            offline_photos.push(cell_i64(prs, i, 0u64, 0i64))
+        }
+    }
+    .Ok(())
+}
+
+priv fn relink_mark_remaining_offline(
+    mut c: Catalog,
+    plan: RelinkPlan,
+    root_was_offline: bool,
+    allow_ambiguous: bool,
+    relinked_ids: Set<i64>,
+    mut offline_photos: Vec<i64>,
+) -> Result<(), CatError> needs { std.sys.Fs } {
+    for i in 0u64..plan.unmatched_file_ids.len() {
+        let fid = plan.unmatched_file_ids[i]
+        if !relinked_ids.contains(fid) {
+            relink_flag_file_offline(mut c, fid, mut offline_photos)?
+        }
+    }
+    if !allow_ambiguous {
+        for i in 0u64..plan.ambiguous_file_ids.len() {
+            let fid = plan.ambiguous_file_ids[i]
+            if !relinked_ids.contains(fid) {
+                relink_flag_file_offline(mut c, fid, mut offline_photos)?
+            }
+        }
+    }
+    if root_was_offline {
+        let rp: Vec<bsqlite.OwnedVal> = [.Int(plan.root_id)]
+        let rs = db_query_params(
+            mut c.db,
+            "SELECT f.id FROM files f JOIN folders d ON d.id = f.folder_id WHERE d.root_id = ? AND f.offline = 0",
+            rp.view_of(),
+            "relink remaining root files",
+        )?
+        for i in 0u64..rs.len() {
+            let fid = cell_i64(rs, i, 0u64, 0i64)
+            if !relinked_ids.contains(fid) {
+                relink_flag_file_offline(mut c, fid, mut offline_photos)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn apply_one_relink(
+    mut c: Catalog,
+    root_id: i64,
+    m: RelinkMatch,
+    mut created_folders: u64,
+    mut relinked_photos: u64,
+    mut touched_photos: Vec<(i64, u32, str)>,
+) -> Result<(), CatError> needs { std.sys.Fs } {
+    let (_, parent_rel, leaf) = validate_relink_rel_path(m.new_rel_path)?
+    let .Some(cur) = c.get_file(m.file_id)? else {
+        return .Err(cat_err(.NotFound, "file ${m.file_id} not found"))
+    }
+    let (dst_fid, cf) = c.ensure_folder_path(root_id, parent_rel)?
+    created_folders += cf
+    let lc = std.text.ascii_lower_str(leaf)
+    let (_, ext_raw) = split_stem_ext(leaf)
+    let ext = std.text.ascii_lower_str(ext_raw)
+    let new_sz = if m.size_bytes is .Some(_) { m.size_bytes } else { cur.size_bytes }
+    let new_mt = if m.mtime_ms != 0i64 { m.mtime_ms } else { cur.mtime_ms }
+    let new_sha = if m.sha256 is .Some(_) { m.sha256.clone() } else { cur.sha256.clone() }
+    let fp: Vec<bsqlite.OwnedVal> = [
+        .Int(dst_fid),
+        bsqlite.OwnedVal.text(leaf),
+        bsqlite.OwnedVal.text(lc),
+        bsqlite.OwnedVal.text(ext),
+        val_opt_u64(new_sz),
+        .Int(new_mt),
+        val_opt_blob(new_sha),
+        .Int(m.file_id),
+    ]
+    let _ = db_exec_params(
+        mut c.db,
+        "UPDATE files SET folder_id = ?, filename = ?, lc_filename = ?, ext = ?, size_bytes = ?, mtime_ms = ?, sha256 = ?, offline = 0 WHERE id = ?",
+        fp.view_of(),
+        "relink update file",
+    )?
+    let pp: Vec<bsqlite.OwnedVal> = [.Int(dst_fid), .Int(m.file_id)]
+    let _ = db_exec_params(
+        mut c.db,
+        "UPDATE photos SET folder_id = ?, offline = 0 WHERE file_id = ?",
+        pp.view_of(),
+        "relink update photos",
+    )?
+    let qp: Vec<bsqlite.OwnedVal> = [.Int(m.file_id)]
+    let prs = db_query_params(mut c.db, "SELECT id FROM photos WHERE file_id = ?", qp.view_of(), "relink file photos")?
+    let renamed = cur.lc_filename != lc
+    for i in 0u64..prs.len() {
+        let pid = cell_i64(prs, i, 0u64, 0i64)
+        relinked_photos += 1u64
+        if renamed {
+            fts_rebuild_photo(mut c.db, pid)?
+        }
+        touched_photos.push((pid, clamp_u32_from_i64(dst_fid), lc.clone()))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "catalog.relink: missing detection, prefix-shift, scoring, size wildcard, traversal/rules.json refusal, dry-run & atomic apply" {
+    provide { std.sys.MemFs } {
+        let .Ok(c) = Catalog.open_memory(cat_test_sip()) else { assert false; return }
+        defer Catalog.close(move c)
+
+        let .Ok(rid) = c.add_root(RootRecord { name: "OldRoot", status: .Offline }) else { assert false; return }
+        let .Ok((fd, _)) = c.ensure_folder_path(rid, "2024/Summer") else { assert false; return }
+        let h1 = sha256_vec(b"photo-one-bytes")
+        let .Ok(f1) = c.add_file(FileRecord { folder_id: fd, filename: "A.ARW", size_bytes: .Some(1000u64), sha256: .Some(h1.clone()), offline: false }) else { assert false; return }
+        // Unknown size -> wildcard!
+        let .Ok(f2) = c.add_file(FileRecord { folder_id: fd, filename: "B.ARW", size_bytes: .None, offline: true }) else { assert false; return }
+        // Known size, wrong size candidate must be rejected, right one matched.
+        let .Ok(f3) = c.add_file(FileRecord { folder_id: fd, filename: "C.JPG", size_bytes: .Some(500u64), offline: true }) else { assert false; return }
+        // Ambiguous duplicate filename in two unrelated folders.
+        let .Ok(f4) = c.add_file(FileRecord { folder_id: fd, filename: "DUP.JPG", size_bytes: .Some(777u64), offline: true }) else { assert false; return }
+
+        let .Ok(p1) = c.add_photo(PhotoRecord { file_id: f1, capture_ms: 10_000i64, rating: 5u8 }) else { assert false; return }
+        let .Ok(p2) = c.add_photo(PhotoRecord { file_id: f2, capture_ms: 20_000i64 }) else { assert false; return }
+        let .Ok(_p3) = c.add_photo(PhotoRecord { file_id: f3, capture_ms: 30_000i64 }) else { assert false; return }
+        let .Ok(_p4) = c.add_photo(PhotoRecord { file_id: f4, capture_ms: 40_000i64 }) else { assert false; return }
+
+        // Missing-file detection marks f1 offline.
+        let .Ok(marked) = mark_missing_files(mut c, rid, []) else { assert false; return }
+        assert marked == 4u64
+        assert c.hot_get(p1) is .Some(hp1) && hp1.offline
+
+        let scanned = [
+            // Hostile paths must be refused!
+            ScannedFile { rel_path: "../etc/passwd", size_bytes: .Some(10u64) },
+            ScannedFile { rel_path: "/abs/A.ARW", size_bytes: .Some(1000u64) },
+            ScannedFile { rel_path: "Archive/rules.json", size_bytes: .Some(10u64) },
+            ScannedFile { rel_path: "Archive/.git/config", size_bytes: .Some(10u64) },
+            ScannedFile { rel_path: "Archive\\A.ARW", size_bytes: .Some(1000u64) },
+            // Renamed file matched by exact SHA-256!
+            ScannedFile { rel_path: "Archive/2024/Summer/A_renamed.ARW", size_bytes: .Some(1000u64), sha256: .Some(h1) },
+            // Wildcard size match under shifted prefix!
+            ScannedFile { rel_path: "Archive/2024/Summer/B.ARW", size_bytes: .Some(999_999u64), capture_ms: .Some(20_500i64) },
+            // Wrong-size C.JPG (rejected) + right-size C.JPG (matched).
+            ScannedFile { rel_path: "Archive/2024/Summer/C.JPG", size_bytes: .Some(500u64), capture_ms: .Some(30_000i64) },
+            ScannedFile { rel_path: "Wrong/C.JPG", size_bytes: .Some(123u64) },
+            // Tied ambiguous DUP.JPG candidates.
+            ScannedFile { rel_path: "X/DUP.JPG", size_bytes: .Some(777u64) },
+            ScannedFile { rel_path: "Y/DUP.JPG", size_bytes: .Some(777u64) },
+        ]
+        let .Ok(plan) = plan_relink(mut c, rid, scanned, RelinkOptions { new_handle_key: "hk-new", now_ms: 50_000i64 }) else {
+            assert false; return
+        }
+        assert plan.refused.len() == 5u64
+        assert plan.detected_new_prefix == "Archive"
+        assert plan.ambiguous_file_ids == [f4]
+        assert plan.matches.len() == 4u64
+
+        // Dry run makes ZERO mutations.
+        let .Ok(dry) = apply_relink(mut c, plan, true) else { assert false; return }
+        assert dry.dry_run && dry.relinked_files == 3u64 && dry.skipped_ambiguous == 1u64
+        assert c.get_file(f1) is .Ok(.Some(still_off)) && still_off.offline
+
+        // Tampered plan with traversal path is refused before touching DB.
+        let bad_plan = plan.clone()
+        bad_plan.matches[0u64].new_rel_path = "../../escape.arw"
+        assert apply_relink(mut c, bad_plan, false) is .Err(pe) && pe.kind is .PathRefused
+        assert c.get_file(f2) is .Ok(.Some(f2_still)) && f2_still.offline
+
+        // Atomic rollback when a later entry references a missing file_id.
+        let fail_plan = plan.clone()
+        fail_plan.matches.push(RelinkMatch { file_id: 999_999i64, new_rel_path: "Archive/ghost.jpg" })
+        assert apply_relink(mut c, fail_plan, false) is .Err(fe) && fe.kind is .NotFound
+        assert c.get_file(f1) is .Ok(.Some(f1_rb)) && f1_rb.offline
+
+        // Real apply succeeds atomically, preserves rating, updates HotIndex & root.
+        let .Ok(app) = apply_relink(mut c, plan, false, RelinkOptions { now_ms: 50_000i64 }) else {
+            assert false; return
+        }
+        assert !app.dry_run && app.relinked_files == 3u64 && app.skipped_ambiguous == 1u64
+        let .Ok(.Some(f1_ok)) = c.get_file(f1) else { assert false; return }
+        assert !f1_ok.offline && f1_ok.filename == "A_renamed.ARW"
+        let .Ok(.Some(f2_ok)) = c.get_file(f2) else { assert false; return }
+        assert !f2_ok.offline && f2_ok.size_bytes == .Some(999_999u64)
+        assert c.hot_get(p1) is .Some(hp1_ok) && !hp1_ok.offline && hp1_ok.rating == 5u8
+        assert c.hot_get(p2) is .Some(hp2_ok) && !hp2_ok.offline
+        assert c.get_file(f4) is .Ok(.Some(f4_off)) && f4_off.offline
+        assert c.get_root(rid) is .Ok(.Some(rt)) && rt.status is .Online && rt.handle_key == "hk-new"
+
+        // Single-file relink refuses rules.json and size mismatch.
+        assert plan_relink_file(mut c, f4, ScannedFile { rel_path: "rules.json" }) is .Err(_)
+        assert plan_relink_file(mut c, f4, ScannedFile { rel_path: "X/DUP.JPG", size_bytes: .Some(1u64) }) is .Err(_)
+        let .Ok(sp) = plan_relink_file(mut c, f4, ScannedFile { rel_path: "X/DUP.JPG", size_bytes: .Some(777u64) }) else { assert false; return }
+        assert apply_relink(mut c, sp, false) is .Ok(_)
+        assert c.get_file(f4) is .Ok(.Some(f4_ok)) && !f4_ok.offline
+
+        // Partial relink of an offline root with unflagged files (e.g. imported
+        // bundle) marks unmatched files offline before bringing the root online.
+        let .Ok(rid2) = c.add_root(RootRecord { name: "Bundle", status: .Offline }) else { assert false; return }
+        let .Ok((fd2, _)) = c.ensure_folder_path(rid2, "") else { assert false; return }
+        let .Ok(bf1) = c.add_file(FileRecord { folder_id: fd2, filename: "one.jpg", size_bytes: .Some(100u64), offline: false }) else { assert false; return }
+        let .Ok(bf2) = c.add_file(FileRecord { folder_id: fd2, filename: "two.jpg", size_bytes: .Some(200u64), offline: false }) else { assert false; return }
+        let .Ok(_bp1) = c.add_photo(PhotoRecord { file_id: bf1 }) else { assert false; return }
+        let .Ok(bp2) = c.add_photo(PhotoRecord { file_id: bf2 }) else { assert false; return }
+        let .Ok(bp) = plan_relink(mut c, rid2, [ScannedFile { rel_path: "one.jpg", size_bytes: .Some(100u64) }]) else { assert false; return }
+        assert bp.total_offline == 2u64 && bp.matches.len() == 1u64 && bp.unmatched_file_ids == [bf2]
+        assert apply_relink(mut c, bp, false) is .Ok(_)
+        assert c.get_file(bf1) is .Ok(.Some(bf1_ok)) && !bf1_ok.offline
+        assert c.get_file(bf2) is .Ok(.Some(bf2_off)) && bf2_off.offline
+        assert c.hot_get(bp2) is .Some(hbp2) && hbp2.offline
+
+        // `plan_relink_scoped` picks up extra_offline files within folder_scope with zero writes.
+        let .Ok((fdx, _)) = c.ensure_folder_path(rid2, "x") else { assert false; return }
+        let .Ok((fdy, _)) = c.ensure_folder_path(rid2, "y") else { assert false; return }
+        let .Ok(xf) = c.add_file(FileRecord { folder_id: fdx, filename: "x.jpg", size_bytes: .Some(300u64), offline: false }) else { assert false; return }
+        let .Ok(yf) = c.add_file(FileRecord { folder_id: fdy, filename: "y.jpg", size_bytes: .Some(400u64), offline: false }) else { assert false; return }
+        let ex: Set<i64> = Set.new()
+        let _ = ex.insert(xf)
+        let _ = ex.insert(yf)
+        let .Ok(scp) = plan_relink_scoped(mut c, rid2, [ScannedFile { rel_path: "x.jpg", size_bytes: .Some(300u64) }], ex, .Some("x")) else { assert false; return }
+        assert scp.total_offline == 1u64 && scp.matches.len() == 1u64 && scp.matches[0u64].file_id == xf
+        assert c.get_file(xf) is .Ok(.Some(xf_still)) && !xf_still.offline
+    }
+}

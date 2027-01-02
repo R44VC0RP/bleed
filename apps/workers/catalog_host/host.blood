@@ -1,0 +1,778 @@
+/// Reusable `fs_guard`-backed native `catalog.CatalogHost` layer for CLI
+/// (`apps/server`) and desktop (`apps/desktop/bleed`).
+///
+/// Security invariants:
+/// - Every file/directory open goes through `fs_guard` (`DirFd` + `O_NOFOLLOW`).
+/// - Symlinks, `..` traversal, control/bidi characters, hard-linked write
+///   targets, and `rules.json` (RED-18) are refused.
+/// - Optional `read_roots` / `write_roots` enforcement (`enforce_roots`).
+/// - Originals are strictly immutable; `write_sidecar` checks
+///   `catalog.validate_sidecar_target`.
+namespace worker_catalog_host
+
+pub const CH_MAX_SOURCE_BYTES: u64 = 1_073_741_824u64 // 1 GiB
+pub const CH_MAX_COPY_BYTES: u64 = 536_870_912u64     // 512 MiB
+pub const CH_MAX_DECODE_BYTES: u64 = 268_435_456u64   // 256 MiB
+pub const CH_MAX_MATTE_BYTES: u64 = 134_217_728u64    // 128 MiB
+pub const CH_MAX_CAMDB_BYTES: u64 = 16_777_216u64        // 16 MiB
+pub const CH_MAX_PROFILE_BYTES: u64 = 67_108_864u64      // 64 MiB (matches CW6_MAX_PROFILE_BYTES / RW6_MAX_DCP_BYTES)
+pub const CH_MAX_LENS_PROFILE_BYTES: u64 = 16_777_216u64 // 16 MiB (matches RW6_MAX_XMP_BYTES)
+pub const CH_PROFILES_REL_DIR: str = "blood-design/v1/profiles"
+
+/// Configuration for `NativeCatalogHost`.
+@derive(Eq, Show)
+pub struct HostConfig {
+    pub read_roots: Vec<str> = []
+    pub write_roots: Vec<str> = []
+    pub enforce_roots: bool = false
+    pub now_ms: i64 = 0i64
+    pub mem_budget_mb: u64 = 0u64
+    pub max_source_bytes: u64 = CH_MAX_SOURCE_BYTES
+    pub max_copy_bytes: u64 = CH_MAX_COPY_BYTES
+    pub max_decode_bytes: u64 = CH_MAX_DECODE_BYTES
+    pub max_render_pixels: u64 = CH_DEFAULT_MAX_RENDER_PIXELS
+    pub masks_dir: str = ""
+    /// Optional local `cameras.bin` path staged into `OP_RAW_OPEN` for Tier-3 lookup.
+    pub camdb_path: str = ""
+    /// Optional local user-profile directory (`<data_dir>/blood-design/v1/profiles`)
+    /// containing `<sha256>.<dcp|lcp|xml>` blobs read via `fs_guard` (never embedded).
+    pub profiles_dir: str = ""
+    /// When `true`, `overwrite` is allowed only for normalized paths in `created_files` (C-C2).
+    pub enforce_overwrite_ownership: bool = false
+    pub created_files: Vec<str> = []
+}
+
+pub fn can_overwrite_path(cfg: HostConfig, dir_norm: str, leaf: str) -> bool needs { std.sys.Fs } {
+    if !cfg.enforce_overwrite_ownership { return true }
+    if cfg.created_files.is_empty() { return false }
+    let .Ok(target) = norm_abs_path(std.path.join(dir_norm, leaf), "target") else { return false }
+    for i in 0u64..cfg.created_files.len() {
+        if cfg.created_files[i] == target { return true }
+        if norm_abs_path(cfg.created_files[i], "created") is .Ok(cn) && cn == target { return true }
+    }
+    false
+}
+
+pub fn is_rules_json_name(path: str) -> bool {
+    let start: u64 = 0u64
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { start = i + 1u64 }
+    }
+    std.text.ascii_lower_str(path[start..path.len()].trim()) == "rules.json"
+}
+
+pub fn map_fg_err(e: fs_guard.FsGuardError, ctx: str) -> catalog.CatError {
+    let kind: catalog.CatErrorKind = match e {
+        .NotFound => .NotFound,
+        .AlreadyExists => .Conflict,
+        .Symlink | .HardLinked { .. } | .InvalidPath { .. } | .IdentityMismatch => .PathRefused,
+        .NotDirectory | .NotRegularFile => .InvalidInput,
+        .TooLarge { .. } => .LimitExceeded,
+        .Unsupported => .Unsupported,
+        .Io { code, .. } => if code == std.os.ENOSPC { .Full } else { .Io },
+    }
+    catalog.cat_err(kind, "$ctx: ${e.message()}")
+}
+
+priv fn ch_clean_abs_lexical(raw: str, label: str) -> Result<str, str> {
+    if raw.is_empty() { return .Err("$label path is required") }
+    if catalog.has_control_or_bidi(raw) { return .Err("$label path contains control or bidi character") }
+    let has_drive = std.os.windows() && raw.len() >= 2u64 && raw.byte(1u64) == ':'
+    let start: u64 = if has_drive { 2u64 } else { 0u64 }
+    if !has_drive && raw.byte(0u64) != '/' {
+        return .Err("$label must be an absolute path")
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    if has_drive {
+        out.push_byte(raw.byte(0u64))
+        out.push_byte(':')
+    }
+    let i = start
+    let n = raw.len()
+    let any_seg = false
+    while i < n {
+        while i < n && (raw.byte(i) == '/' || (std.os.windows() && raw.byte(i) == '\\')) { i += 1u64 }
+        if i >= n { break }
+        let s0 = i
+        while i < n && raw.byte(i) != '/' && !(std.os.windows() && raw.byte(i) == '\\') {
+            if raw.byte(i) == 0u8 { return .Err("$label path contains NUL byte") }
+            if !std.os.windows() && raw.byte(i) == '\\' { return .Err("$label path contains backslash") }
+            i += 1u64
+        }
+        let seg = raw[s0..i]
+        if seg == "." { continue }
+        if seg == ".." { return .Err("$label path must not contain '..'") }
+        out.push_byte('/')
+        out.push_str(seg)
+        any_seg = true
+    }
+    if !any_seg { out.push_byte('/') }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Normalizes a filesystem path to a canonical lexical absolute path, rejecting
+/// `..`, NUL, control/bidi characters, and `rules.json`, and expanding OS
+/// symlinked root prefixes (e.g. `/var` -> `/private/var` on macOS).
+pub fn norm_abs_path(raw: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    let t = raw.trim()
+    if t.is_empty() { return .Err("$label path is required") }
+    if is_rules_json_name(t) { return .Err("refusing forbidden path rules.json for $label") }
+    if catalog.has_control_or_bidi(t) { return .Err("$label path contains control or bidi character") }
+    let is_abs = t.starts_with("/") || (std.os.windows() && t.len() >= 3u64 && t.byte(1u64) == ':')
+    let cand = if is_abs {
+        t.clone()
+    } else {
+        let .Ok(cwd) = (try std.sys.Fs.resolve(".")) else {
+            return .Err("cannot resolve current directory for $label")
+        }
+        std.path.join(cwd, t)
+    }
+    let norm = ch_clean_abs_lexical(cand, label)?
+    let exp = fs_guard.expand_os_prefix(norm)
+    let enorm = ch_clean_abs_lexical(exp, label)?
+    if is_rules_json_name(enorm) { return .Err("refusing forbidden path rules.json for $label") }
+    .Ok(move enorm)
+}
+
+/// Returns `true` when `norm_abs` equals or is strictly nested under any root in `roots`.
+pub fn path_in_roots(norm_abs: str, roots: [str]) -> bool needs { std.sys.Fs } {
+    let p = if std.os.windows() { std.text.ascii_lower_str(norm_abs) } else { norm_abs.clone() }
+    for i in 0u64..roots.len() {
+        let r0 = roots[i]
+        if r0.is_empty() { continue }
+        let r_exp = fs_guard.expand_os_prefix(r0)
+        let r = if std.os.windows() { std.text.ascii_lower_str(r_exp) } else { r_exp }
+        let rlen = r.len()
+        let rt = if rlen > 1u64 && r.byte(rlen - 1u64) == '/' { r[0u64..(rlen - 1u64)] } else { r[0u64..rlen] }
+        if rt == "/" && p.starts_with("/") { return true }
+        if p == rt { return true }
+        if p.len() > rt.len() && p.starts_with(rt) && p.byte(rt.len()) == '/' { return true }
+    }
+    false
+}
+
+pub fn check_file_path(
+    cfg: HostConfig,
+    raw: str,
+    need_write: bool,
+    must_exist: bool,
+    label: str,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Fs } {
+    let norm = norm_abs_path(raw, label)?
+    if cfg.enforce_roots {
+        if need_write {
+            if !path_in_roots(norm, cfg.write_roots.view_of()) {
+                return .Err("$label is outside --allow-write roots")
+            }
+        } else if !path_in_roots(norm, cfg.read_roots.view_of()) && !path_in_roots(norm, cfg.write_roots.view_of()) {
+            return .Err("$label is outside --allow-read roots")
+        }
+    }
+    let (parent, leaf) = match fs_guard.open_file_parent(norm, need_write && !must_exist, fs_guard.MODE_DIR_PRIVATE) {
+        .Ok((pd, lf)) => (move pd, move lf),
+        .Err(e) => return .Err("$label: ${e.message()}"),
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    if is_rules_json_name(leaf) { return .Err("refusing rules.json for $label") }
+    match fs_guard.stat_nofollow_at(parent, leaf) {
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink { return .Err("$label is a symlink (refused)") }
+            if !(st.kind is .File) { return .Err("$label is not a regular file") }
+            if need_write && st.nlink > 1u64 { return .Err("$label is hard-linked (refused)") }
+        },
+        .Ok(.None) => {
+            if must_exist { return .Err("$label does not exist") }
+        },
+        .Err(e) => return .Err("$label: ${e.message()}"),
+    }
+    .Ok(move norm)
+}
+
+pub fn check_dir_path(
+    cfg: HostConfig,
+    raw: str,
+    need_write: bool,
+    create: bool,
+    label: str,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Fs } {
+    let norm = norm_abs_path(raw, label)?
+    if cfg.enforce_roots {
+        if need_write {
+            if !path_in_roots(norm, cfg.write_roots.view_of()) {
+                return .Err("$label is outside --allow-write roots")
+            }
+        } else if !path_in_roots(norm, cfg.read_roots.view_of()) && !path_in_roots(norm, cfg.write_roots.view_of()) {
+            return .Err("$label is outside --allow-read roots")
+        }
+    }
+    let fd = match fs_guard.open_root_strict(norm, create && need_write, fs_guard.MODE_DIR_PRIVATE) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err("$label: ${e.message()}"),
+    }
+    std.os.DirFd.close_quiet(move fd)
+    .Ok(move norm)
+}
+
+priv fn ch_load_cfg(h: u64) -> Option<HostConfig> {
+    let .Some(c) = std.hot.try_box_take<HostConfig>(h) else { return .None }
+    let cp = c.clone()
+    let _ = std.hot.try_box_put<HostConfig>(h, move c)
+    .Some(move cp)
+}
+
+/// Loads `MaskAssetRecord` blobs (inline `payload` or `masks_dir/<blob_key>` via
+/// `fs_guard`) into `LoadedMatte` entries for `render_export_bytes`.
+pub fn load_mask_assets(
+    cfg: HostConfig,
+    masks_dir: str,
+    records: [catalog.MaskAssetRecord],
+) -> Vec<LoadedMatte> needs { std.os.Libc, std.sys.Fs } {
+    let out: Vec<LoadedMatte> = []
+    if records.is_empty() { return out }
+    let mdir = if !masks_dir.is_empty() { masks_dir.clone() } else { cfg.masks_dir.clone() }
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        if rec.needs_recompute { continue }
+        let px = std.u64.saturating_mul(rec.width.to_u64(), rec.height.to_u64())
+        let raw_opt: Option<Vec<u8>> = if rec.payload is .Some(pb) && !pb.is_empty() {
+            .Some(pb.clone())
+        } else if !mdir.is_empty() && !rec.blob_key.is_empty() && path_safe.validate_leaf(rec.blob_key) is .Ok(()) && !is_rules_json_name(rec.blob_key) {
+            let p = std.path.join(mdir, rec.blob_key)
+            match check_file_path(cfg, p, false, true, "mask asset") {
+                .Ok(np) => match fs_guard.read_file_nofollow(np, CH_MAX_MATTE_BYTES) {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => .None,
+                },
+                .Err(_) => .None,
+            }
+        } else { .None }
+        let .Some(raw) = raw_opt else { continue }
+        // Accept PNG (R channel = coverage), raw u8 (w*h), raw f32 LE (w*h*4), or compressed payload.
+        let (mw, mh, is_u8, bytes) = if ch_is_png(raw.view_of()) {
+            let .Ok(dec) = ch_decode_png(raw.view_of(), CH_MAX_MATTE_BYTES) else { continue }
+            let (dw, dh) = (dec.w, dec.h)
+            if dw == 0u32 || dh == 0u32 { continue }
+            let rgba = ch_raster_to_rgba8(dec)
+            let dn = std.u64.saturating_mul(dw.to_u64(), dh.to_u64())
+            if rgba.len() < std.u64.saturating_mul(dn, 4u64) { continue }
+            let plane = Vec.zeroed_u8(dn)
+            for pi in 0u64..dn { plane[pi] = rgba[pi * 4u64] }
+            (dw, dh, true, move plane)
+        } else {
+            if px == 0u64 { continue }
+            let bs = if raw.len() == px || raw.len() == std.u64.saturating_mul(px, 4u64) {
+                raw
+            } else {
+                match catalog.decompress_payload(raw.view_of(), CH_MAX_MATTE_BYTES) {
+                    .Ok(dv) => dv,
+                    .Err(_) => continue,
+                }
+            }
+            let u8f = if bs.len() == px { true }
+                else if bs.len() == std.u64.saturating_mul(px, 4u64) { false }
+                else { continue }
+            (rec.width, rec.height, u8f, move bs)
+        }
+        let is_depth = rec.kind is .Depth
+        out.push(LoadedMatte {
+            key: rec.mask_key.clone(),
+            width: mw,
+            height: mh,
+            is_u8,
+            is_depth,
+            bytes: move bytes,
+        })
+    }
+    out
+}
+
+pub fn list_folder_guarded(
+    cfg: HostConfig,
+    dir_path: str,
+    recursive: bool,
+    max_files: u64,
+) -> Result<Vec<catalog.HostFileEntry>, catalog.CatError> needs { std.os.Libc, std.sys.Fs } {
+    let root = match check_dir_path(cfg, dir_path, false, false, "folder") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    let out: Vec<catalog.HostFileEntry> = []
+    let stack: Vec<str> = [""]
+    while !stack.is_empty() && out.len() < max_files {
+        let rel_dir = stack.pop() catch { _ => break }
+        let abs_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+        let dfd = match fs_guard.open_root_strict(abs_dir, false, fs_guard.MODE_DIR_PRIVATE) {
+            .Ok(d) => move d,
+            .Err(_) => continue,
+        }
+        let ents = match (try std.sys.Fs.list(abs_dir)) {
+            .Ok(v) => v,
+            .Err(e) => { std.os.DirFd.close_quiet(move dfd); return .Err(catalog.cat_err_io(e, "list folder")) },
+        }
+        let names: Vec<str> = []
+        for i in 0u64..ents.len() {
+            let nm = ents[i].name.clone()
+            if nm.is_empty() || nm == "." || nm == ".." || nm.starts_with(".") || nm == ".git" { continue }
+            names.push(move nm)
+        }
+        let gap = names.len() / 2u64
+        while gap > 0u64 {
+            for i in gap..names.len() {
+                let cur = names[i].clone()
+                let j = i
+                while j >= gap && catalog.cmp_str_bytes(names[j - gap], cur) is .Greater {
+                    names[j] = names[j - gap].clone()
+                    j -= gap
+                }
+                names[j] = move cur
+            }
+            gap /= 2u64
+        }
+        let subdirs: Vec<str> = []
+        for i in 0u64..names.len() {
+            let nm = names[i]
+            let st_opt = match fs_guard.stat_nofollow_at(dfd, nm) {
+                .Ok(v) => v,
+                .Err(_) => continue,
+            }
+            let .Some(st) = st_opt else { continue }
+            if st.kind is .Symlink { continue }
+            let rel = if rel_dir.is_empty() { nm.clone() } else { "$rel_dir/$nm" }
+            if st.kind is .Dir {
+                if recursive { subdirs.push(move rel) }
+            } else if st.kind is .File {
+                out.push(catalog.HostFileEntry {
+                    rel_path: rel.clone(),
+                    name: nm.clone(),
+                    abs_path: std.path.join(root, rel),
+                    size_bytes: .Some(st.len),
+                    mtime_ms: st.modified.ns / 1_000_000i64,
+                })
+                if out.len() >= max_files { break }
+            }
+        }
+        std.os.DirFd.close_quiet(move dfd)
+        let k = subdirs.len()
+        while k > 0u64 {
+            k -= 1u64
+            stack.push(subdirs[k].clone())
+        }
+    }
+    .Ok(move out)
+}
+
+/// Reads a guarded source file up to `max_bytes` (shared by `NativeCatalogHost`
+/// and host-side RPC runners for `develop.*` / `raw.*` / `meta.*`).
+pub fn read_source_all(
+    cfg: HostConfig,
+    src: catalog.HostSourceRef,
+    max_bytes: u64 = 0u64,
+) -> Result<Vec<u8>, catalog.CatError> needs { std.os.Libc, std.sys.Fs } {
+    if src.path.is_empty() { return .Err(catalog.cat_err(.Unsupported, "source has no local filesystem path")) }
+    let norm = match check_file_path(cfg, src.path, false, true, "source") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    let cap = if max_bytes > 0u64 { max_bytes } else { cfg.max_decode_bytes }
+    match fs_guard.read_file_nofollow(norm, cap) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(map_fg_err(e, "read source")),
+    }
+}
+
+pub fn stat_source_guarded(cfg: HostConfig, src: catalog.HostSourceRef) -> Result<Option<catalog.HostFileEntry>, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if src.path.is_empty() { return .Err(catalog.cat_err(.Unsupported, "source has no local filesystem path")) }
+    let norm = match norm_abs_path(src.path, "source") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    if cfg.enforce_roots && !path_in_roots(norm, cfg.read_roots.view_of()) && !path_in_roots(norm, cfg.write_roots.view_of()) {
+        return .Err(catalog.cat_err(.PathRefused, "source is outside --allow-read roots"))
+    }
+    let (parent, leaf) = match fs_guard.open_file_parent(norm, false, fs_guard.MODE_DIR_PRIVATE) {
+        .Ok((pd, lf)) => (move pd, move lf),
+        .Err(.NotFound) => return .Ok(.None),
+        .Err(e) => return .Err(map_fg_err(e, "stat source")),
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    if is_rules_json_name(leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+    match fs_guard.stat_nofollow_at(parent, leaf) {
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink { return .Err(catalog.cat_err(.PathRefused, "refusing symlink source")) }
+            .Ok(.Some(catalog.HostFileEntry {
+                rel_path: leaf.clone(),
+                name: leaf,
+                abs_path: norm,
+                size_bytes: .Some(st.len),
+                mtime_ms: st.modified.ns / 1_000_000i64,
+                is_dir: st.kind is .Dir,
+            }))
+        },
+        .Err(e) => .Err(map_fg_err(e, "stat source")),
+    }
+}
+
+pub fn read_source_guarded(cfg: HostConfig, src: catalog.HostSourceRef, offset: u64, max_bytes: u64) -> Result<Vec<u8>, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if src.path.is_empty() { return .Err(catalog.cat_err(.Unsupported, "source has no local filesystem path")) }
+    let norm = match check_file_path(cfg, src.path, false, true, "source") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    if max_bytes == 0u64 { return .Ok([]) }
+    let (parent, leaf) = match fs_guard.open_file_parent(norm, false, fs_guard.MODE_DIR_PRIVATE) {
+        .Ok((pd, lf)) => (move pd, move lf),
+        .Err(e) => return .Err(map_fg_err(e, "open source parent")),
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    let (fd, st) = match fs_guard.open_read_host_at(parent, leaf, fs_guard.ReadOpts.bounded(cfg.max_source_bytes)) {
+        .Ok((f, s)) => (move f, s),
+        .Err(e) => return .Err(map_fg_err(e, "open source")),
+    }
+    defer std.sys.close_quiet(move fd)
+    if offset >= st.len { return .Ok([]) }
+    let rem = st.len - offset
+    let take = if max_bytes < rem { max_bytes } else { rem }
+    let buf = std.bytes.Bytes.with_capacity(take)
+    match (try std.sys.Fs.read_at(fd, offset, take, mut buf)) {
+        .Ok(_) => .Ok(std.bytes.Bytes.into_vec(move buf)),
+        .Err(e) => .Err(catalog.cat_err_io(e, "read source")),
+    }
+}
+
+pub fn copy_source_guarded(cfg: HostConfig, src: catalog.HostSourceRef, dest_dir: str, rel_path: str) -> Result<catalog.HostFileEntry, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let src_norm = match check_file_path(cfg, src.path, false, true, "copy source") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    let dst_root = match check_dir_path(cfg, dest_dir, true, true, "dest_dir") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    let (clean, _, leaf) = catalog.validate_relink_rel_path(rel_path)?
+    if is_rules_json_name(leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+    let data = match fs_guard.read_file_nofollow(src_norm, cfg.max_copy_bytes) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(map_fg_err(e, "read copy source")),
+    }
+    let wopts = fs_guard.WriteOpts {
+        mode: fs_guard.MODE_FILE_DEFAULT,
+        dir_mode: fs_guard.MODE_DIR_DEFAULT,
+        create_parents: true,
+        allow_overwrite: false,
+    }
+    if fs_guard.write_rel_atomic(dst_root, clean, data.view_of(), wopts) is .Err(e) {
+        return .Err(map_fg_err(e, "write copied file"))
+    }
+    .Ok(catalog.HostFileEntry {
+        rel_path: clean.clone(),
+        name: leaf,
+        abs_path: std.path.join(dst_root, clean),
+        size_bytes: .Some(data.len()),
+        mtime_ms: cfg.now_ms,
+    })
+}
+
+pub fn write_sidecar_guarded(cfg: HostConfig, dir_path: str, original_leaf: str, sidecar_leaf: str, bytes: [u8], conflict: str) -> Result<catalog.SidecarDiskInfo, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    catalog.validate_sidecar_target(original_leaf, sidecar_leaf)?
+    if is_rules_json_name(sidecar_leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+    let dir_norm = match check_dir_path(cfg, dir_path, true, false, "sidecar dir") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    let dfd = match fs_guard.open_root_strict(dir_norm, false, fs_guard.MODE_DIR_PRIVATE) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(map_fg_err(e, "open sidecar dir")),
+    }
+    defer std.os.DirFd.close_quiet(move dfd)
+    let wants_ow = conflict == "overwrite"
+    if wants_ow && !can_overwrite_path(cfg, dir_norm, sidecar_leaf) {
+        return .Err(catalog.cat_err(.PathRefused, "forbidden_overwrite: a session may only overwrite sidecar files it created"))
+    }
+    let wopts = fs_guard.WriteOpts {
+        mode: fs_guard.MODE_FILE_DEFAULT,
+        preserve_mode: true,
+        allow_overwrite: wants_ow,
+    }
+    if fs_guard.write_atomic_at(dfd, sidecar_leaf, bytes, wopts) is .Err(e) {
+        return .Err(map_fg_err(e, "write sidecar"))
+    }
+    let (mt, md) = match fs_guard.stat_nofollow_at(dfd, sidecar_leaf) {
+        .Ok(.Some(st)) => (st.modified.ns / 1_000_000i64, (st.mode & 0o777u16).to_u32()),
+        _ => (cfg.now_ms, fs_guard.MODE_FILE_DEFAULT),
+    }
+    .Ok(catalog.SidecarDiskInfo {
+        exists: true,
+        name: sidecar_leaf.clone(),
+        mtime_ms: mt,
+        size_bytes: bytes.len(),
+        mode: md,
+        sha256: .Some(catalog.sha256_vec(bytes)),
+    })
+}
+
+pub fn write_export_guarded(cfg: HostConfig, out_dir: str, leaf: str, bytes: [u8], allow_overwrite: bool) -> Result<u64, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if path_safe.validate_leaf(leaf) is .Err(e) {
+        return .Err(catalog.cat_err(.PathRefused, "invalid export filename: ${e.message()}"))
+    }
+    if is_rules_json_name(leaf) { return .Err(catalog.cat_err(.PathRefused, "refusing rules.json")) }
+    let dir_norm = match check_dir_path(cfg, out_dir, true, true, "out_dir") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    let dfd = match fs_guard.open_root_strict(dir_norm, false, fs_guard.MODE_DIR_DEFAULT) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(map_fg_err(e, "open out_dir")),
+    }
+    defer std.os.DirFd.close_quiet(move dfd)
+    if allow_overwrite && !can_overwrite_path(cfg, dir_norm, leaf) {
+        return .Err(catalog.cat_err(.PathRefused, "forbidden_overwrite: a session may only overwrite files it created"))
+    }
+    let wopts = fs_guard.WriteOpts {
+        mode: fs_guard.MODE_FILE_DEFAULT,
+        allow_overwrite,
+    }
+    if fs_guard.write_atomic_at(dfd, leaf, bytes, wopts) is .Err(e) {
+        return .Err(map_fg_err(e, "write export"))
+    }
+    .Ok(bytes.len())
+}
+
+/// Resolves the optional local `cameras.bin` path using the shared CLI/desktop
+/// precedence: explicit `env_camdb` (`BLEED_CAMDB_PATH`, returned even when
+/// missing so RAW opens fail loudly), `<data_dir>/blood-design/v1/profiles/cameras.bin`,
+/// `<data_dir>/cameras.bin`, then `<env_dist>/data/cameras.bin` (`BLEED_DIST`).
+/// Returns `""` when no local database is present (the normal default).
+pub fn resolve_local_camdb_path(data_dir: str, env_camdb: str = "", env_dist: str = "") -> str
+    needs { std.sys.Fs }
+{
+    let ep = env_camdb.trim()
+    if !ep.is_empty() { return ep.clone() }
+    if !data_dir.is_empty() {
+        let rels: [str; 2] = ["blood-design/v1/profiles/cameras.bin", "cameras.bin"]
+        for i in 0u64..2u64 {
+            let cand = std.path.join(data_dir, rels[i])
+            if (try std.sys.Fs.stat(cand)) is .Ok(_) { return cand }
+        }
+    }
+    let dp = env_dist.trim()
+    if !dp.is_empty() {
+        let cand = std.path.join(dp, "data/cameras.bin")
+        if (try std.sys.Fs.stat(cand)) is .Ok(_) { return cand }
+    }
+    ""
+}
+/// Reads an optional configured `cameras.bin` path via `fs_guard` (`O_NOFOLLOW`,
+/// regular file, `rules.json` refused, bounded to `CH_MAX_CAMDB_BYTES`).
+/// Returns `.Ok(.None)` when `cfg.camdb_path` is empty; errors explicitly if a
+/// configured path is missing, unsafe, or oversized (bytes are validated by
+/// `worker_raw_core` via `raw.decode_camera_db` on `OP_RAW_OPEN`).
+pub fn load_camdb_guarded(cfg: HostConfig) -> Result<Option<Vec<u8>>, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let raw_p = cfg.camdb_path.trim()
+    if raw_p.is_empty() { return .Ok(.None) }
+    let norm = match norm_abs_path(raw_p, "camdb_path") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    match fs_guard.read_file_nofollow(norm, CH_MAX_CAMDB_BYTES) {
+        .Ok(b) => if b.is_empty() {
+            .Err(catalog.cat_err(.InvalidInput, "configured camera DB is empty"))
+        } else {
+            .Ok(.Some(move b))
+        },
+        .Err(e) => .Err(map_fg_err(e, "read camera DB")),
+    }
+}
+priv fn ch_is_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns `<data_dir>/blood-design/v1/profiles` (even if not yet created, so
+/// profiles imported later in the same session are found), or `""` when empty.
+pub fn resolve_local_profiles_dir(data_dir: str) -> str {
+    let d = data_dir.trim()
+    if d.is_empty() { return "" }
+    std.path.join(d, CH_PROFILES_REL_DIR)
+}
+
+/// Reads a local user-imported profile `<profiles_dir>/<sha256>.<ext>` via
+/// `fs_guard` (`DirFd` + `O_NOFOLLOW`, regular file, bounded size). Accepts
+/// only 64-hex keys and `"dcp"`, `"lcp"`, or `"xml"`. Returns `.Ok(.None)`
+/// when `cfg.profiles_dir` is empty or the file/directory is absent.
+pub fn load_profile_guarded(cfg: HostConfig, sha: str, ext: str) -> Result<Option<Vec<u8>>, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if !ch_is_hex64(sha) {
+        return .Err(catalog.cat_err(.PathRefused, "invalid profile asset key (expected 64 hex characters)"))
+    }
+    let max_bytes: u64 = if ext == "dcp" {
+        CH_MAX_PROFILE_BYTES
+    } else if ext == "lcp" || ext == "xml" {
+        CH_MAX_LENS_PROFILE_BYTES
+    } else {
+        return .Err(catalog.cat_err(.PathRefused, "unsupported profile extension '$ext'"))
+    }
+    let dir_p = cfg.profiles_dir.trim()
+    if dir_p.is_empty() { return .Ok(.None) }
+    let norm_dir = match norm_abs_path(dir_p, "profiles_dir") {
+        .Ok(p) => p,
+        .Err(m) => return .Err(catalog.cat_err(.PathRefused, m)),
+    }
+    let leaf = "${std.text.ascii_lower_str(sha)}.$ext"
+    if path_safe.validate_leaf(leaf) is .Err(_) {
+        return .Err(catalog.cat_err(.PathRefused, "invalid profile filename"))
+    }
+    match fs_guard.read_rel_optional(norm_dir, leaf, max_bytes) {
+        .Ok(.Some(bs)) => if bs.is_empty() { .Ok(.None) } else { .Ok(.Some(move bs)) },
+        .Ok(.None) => .Ok(.None),
+        .Err(e) => .Err(map_fg_err(e, "read profile '$leaf'")),
+    }
+}
+
+/// Reads a local user-imported lens profile (`<sha256>.lcp`, falling back to
+/// `<sha256>.xml`) via `load_profile_guarded`.
+pub fn load_lens_profile_guarded(cfg: HostConfig, sha: str) -> Result<Option<(str, Vec<u8>)>, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if load_profile_guarded(cfg, sha, "lcp")? is .Some(bs) {
+        return .Ok(.Some(("lcp", move bs)))
+    }
+    if load_profile_guarded(cfg, sha, "xml")? is .Some(bs) {
+        return .Ok(.Some(("xml", move bs)))
+    }
+    .Ok(.None)
+}
+
+/// Loads the optional local DCP and lens profile blobs referenced by `settings`.
+/// When `require_assets` is `false` (thumbnails, previews, auto-tone), read
+/// errors fall back to `.None`; missing-profile export refusal happens in
+/// `decode_to_develop_req`.
+pub fn load_render_profiles_guarded(
+    cfg: HostConfig,
+    settings: doc.DevelopSettings,
+    is_raw: bool,
+    require_assets: bool,
+) -> Result<(Option<Vec<u8>>, Option<(str, Vec<u8>)>), catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let udcp: Option<Vec<u8>> = if is_raw && settings.is_section_enabled(.Profile) && !settings.dcp_asset.is_empty() {
+        match load_profile_guarded(cfg, settings.dcp_asset, "dcp") {
+            .Ok(v) => v,
+            .Err(e) => if require_assets { return .Err(e) } else { .None },
+        }
+    } else { .None }
+    let ulens: Option<(str, Vec<u8>)> = if settings.is_section_enabled(.Optics) && !settings.lcp_asset.is_empty() {
+        match load_lens_profile_guarded(cfg, settings.lcp_asset) {
+            .Ok(v) => v,
+            .Err(e) => if require_assets { return .Err(e) } else { .None },
+        }
+    } else { .None }
+    .Ok((move udcp, move ulens))
+}
+
+/// Shared `fs_guard`-backed `CatalogHost.render_export` body for CLI and desktop.
+pub fn render_export_guarded(cfg: HostConfig, req: catalog.HostRenderRequest) -> Result<catalog.HostRenderResult, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let raw = read_source_all(cfg, req.source, cfg.max_decode_bytes)?
+    let mattes = load_mask_assets(cfg, req.masks_dir, req.mask_assets.view_of())
+    let is_raw = ch_is_source_raw(raw.view_of(), req.filename, req.is_raw)
+    let cdb: Option<Vec<u8>> = if is_raw { load_camdb_guarded(cfg)? } else { .None }
+    let require_assets = req.purpose != "thumb" && req.purpose != "preview"
+    let (udcp, ulens) = load_render_profiles_guarded(cfg, req.settings, is_raw, require_assets)?
+    render_export_bytes(raw.view_of(), req, mattes.view_of(), cfg.mem_budget_mb, cfg.max_render_pixels, udcp, cdb, ulens)
+}
+
+/// Shared `fs_guard`-backed `CatalogHost.auto_tone` body for CLI and desktop.
+pub fn auto_tone_guarded(cfg: HostConfig, req: catalog.HostAutoToneRequest) -> Result<str, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let raw = read_source_all(cfg, req.source, cfg.max_decode_bytes)?
+    let nm = if !req.filename.is_empty() { req.filename } else { req.source.path }
+    let is_raw = ch_is_source_raw(raw.view_of(), nm, req.is_raw)
+    let cdb: Option<Vec<u8>> = if is_raw { load_camdb_guarded(cfg)? } else { .None }
+    let (udcp, ulens) = load_render_profiles_guarded(cfg, req.settings, is_raw, false)?
+    auto_tone_bytes(raw.view_of(), nm, req.is_raw, req.orientation, req.settings, cfg.mem_budget_mb, cfg.max_render_pixels, cdb, udcp, ulens)
+}
+
+/// Shared `fs_guard`-backed `CatalogHost.decode_preview` body for CLI and desktop.
+pub fn decode_preview_guarded(cfg: HostConfig, src: catalog.HostSourceRef, max_edge: u32, want_thumb: bool, want_dhash: bool) -> Result<catalog.HostDecodedImage, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let raw = read_source_all(cfg, src, cfg.max_decode_bytes)?
+    let cdb: Option<Vec<u8>> = if ch_is_source_raw(raw.view_of(), src.path, false) { load_camdb_guarded(cfg)? } else { .None }
+    decode_preview_bytes(raw.view_of(), src.path, max_edge, want_thumb, want_dhash, cfg.mem_budget_mb, cfg.max_render_pixels, cdb)
+}
+
+/// Shared `fs_guard`-backed `CatalogHost.decode_offline_proxy` body for CLI and desktop.
+pub fn decode_offline_proxy_guarded(cfg: HostConfig, src: catalog.HostSourceRef, is_raw: bool, max_edge: u32) -> Result<catalog.HostLinearProxy, catalog.CatError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let raw = read_source_all(cfg, src, cfg.max_decode_bytes)?
+    let cdb: Option<Vec<u8>> = if ch_is_source_raw(raw.view_of(), src.path, is_raw) { load_camdb_guarded(cfg)? } else { .None }
+    decode_offline_proxy_bytes(raw.view_of(), src.path, is_raw, max_edge, cfg.mem_budget_mb, cfg.max_render_pixels, cdb)
+}
+
+/// Reusable native `catalog.CatalogHost` layer backed by a `std.hot` boxed `HostConfig`.
+pub layer NativeCatalogHost(cfg_h: u64): catalog.CatalogHost needs { std.os.Libc, std.sys.Fs } {
+    fn list_folder(dir_path: str, _handle_id: u64, recursive: bool, max_files: u64) -> Result<Vec<catalog.HostFileEntry>, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        if dir_path.is_empty() { return .Err(catalog.cat_err(.InvalidInput, "native host requires a directory path")) }
+        list_folder_guarded(cfg, dir_path, recursive, max_files)
+    }
+    fn stat_source(src: catalog.HostSourceRef) -> Result<Option<catalog.HostFileEntry>, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        stat_source_guarded(cfg, src)
+    }
+    fn read_source(src: catalog.HostSourceRef, offset: u64, max_bytes: u64) -> Result<Vec<u8>, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        read_source_guarded(cfg, src, offset, max_bytes)
+    }
+    fn copy_source(src: catalog.HostSourceRef, dest_dir: str, rel_path: str) -> Result<catalog.HostFileEntry, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        copy_source_guarded(cfg, src, dest_dir, rel_path)
+    }
+    fn write_sidecar(dir_path: str, original_leaf: str, sidecar_leaf: str, bytes: [u8], conflict: str) -> Result<catalog.SidecarDiskInfo, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        write_sidecar_guarded(cfg, dir_path, original_leaf, sidecar_leaf, bytes, conflict)
+    }
+    fn write_export(out_dir: str, _handle_id: u64, leaf: str, bytes: [u8], allow_overwrite: bool) -> Result<u64, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        write_export_guarded(cfg, out_dir, leaf, bytes, allow_overwrite)
+    }
+    fn decode_preview(src: catalog.HostSourceRef, max_edge: u32, want_thumb: bool, want_dhash: bool) -> Result<catalog.HostDecodedImage, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        decode_preview_guarded(cfg, src, max_edge, want_thumb, want_dhash)
+    }
+    fn render_export(req: catalog.HostRenderRequest) -> Result<catalog.HostRenderResult, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        render_export_guarded(cfg, req)
+    }
+    fn decode_offline_proxy(src: catalog.HostSourceRef, is_raw: bool, max_edge: u32, _codec: catalog.ProxyCodec) -> Result<catalog.HostLinearProxy, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        decode_offline_proxy_guarded(cfg, src, is_raw, max_edge)
+    }
+    fn auto_tone(req: catalog.HostAutoToneRequest) -> Result<str, catalog.CatError> {
+        let .Some(cfg) = ch_load_cfg(cfg_h) else { return .Err(catalog.cat_err(.Io, "missing host config")) }
+        auto_tone_guarded(cfg, req)
+    }
+}

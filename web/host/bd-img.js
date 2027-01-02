@@ -207,10 +207,10 @@ export function createImgHost({ onHeader, onDecoded, onRgba, onMissing, loadBlob
     if (fwd.length) post({ type: "cancel", reqIds: fwd });
   }
 
-  function readRgba(reqId, hash, url = "", maxDim = 8192) {
+  function readRgba(reqId, hash, url = "", maxDim = 8192, toSrgb = false) {
     if (destroyed || !hash) { onRgba?.(reqId, hash, 0, 0, null); return; }
     rgbaDims.set(reqId, maxDim);
-    withBlob(hash, url, () => post({ type: "rgba", reqId, hash, maxDim }), () => { rgbaDims.delete(reqId); onRgba?.(reqId, hash, 0, 0, null); });
+    withBlob(hash, url, () => post({ type: "rgba", reqId, hash, maxDim, toSrgb: !!toSrgb }), () => { rgbaDims.delete(reqId); onRgba?.(reqId, hash, 0, 0, null); });
   }
 
   const freeBitmap = (bmpId) => { const b = bitmaps.get(bmpId); if (b) { bitmaps.delete(bmpId); b.close?.(); } };

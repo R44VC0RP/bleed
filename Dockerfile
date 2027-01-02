@@ -145,6 +145,8 @@ COPY pkg/scene/package.blood pkg/scene/package.blood
 COPY pkg/render/package.blood pkg/render/package.blood
 COPY pkg/codec/package.blood pkg/codec/package.blood
 COPY pkg/codec_io/package.blood pkg/codec_io/package.blood
+COPY pkg/meta/package.blood pkg/meta/package.blood
+COPY pkg/catalog/package.blood pkg/catalog/package.blood
 COPY pkg/codec_psd/package.blood pkg/codec_psd/package.blood
 COPY pkg/codec_presets/package.blood pkg/codec_presets/package.blood
 COPY pkg/codec_raster/package.blood pkg/codec_raster/package.blood
@@ -163,16 +165,19 @@ COPY apps/workers/raw_core/package.blood apps/workers/raw_core/package.blood
 COPY apps/workers/raw/package.blood apps/workers/raw/package.blood
 COPY apps/workers/codecs_core/package.blood apps/workers/codecs_core/package.blood
 COPY apps/workers/codecs/package.blood apps/workers/codecs/package.blood
+COPY apps/workers/catalog_host/package.blood apps/workers/catalog_host/package.blood
 COPY apps/workers/catalog/package.blood apps/workers/catalog/package.blood
 COPY apps/workers/vector_core/package.blood apps/workers/vector_core/package.blood
 COPY apps/workers/vector/package.blood apps/workers/vector/package.blood
 COPY apps/workers/ml/package.blood apps/workers/ml/package.blood
+COPY tools/camdb_build/package.blood tools/camdb_build/package.blood
 
 RUN blood pkg fetch
 
 # Copy full workspace sources.
 COPY pkg/ pkg/
 COPY apps/ apps/
+COPY tools/camdb_build/ tools/camdb_build/
 COPY web/ web/
 
 # Build site_build, editor.wasm (+ wasm-opt + import allowlist check), dist/, and server binary.
@@ -212,16 +217,18 @@ RUN set -eu; \
       "apps/workers/photo:photo-worker.wasm:3:worker" \
       "apps/workers/raw:raw.wasm:3:worker" \
       "apps/workers/codecs:codecs.wasm:2:worker" \
-      "apps/workers/catalog:catalog.wasm:2:catalog" \
+      "apps/workers/catalog:catalog.wasm:z:catalog" \
       "apps/workers/vector:vector-worker.wasm:3:worker" \
       "apps/workers/ml:ml.wasm:2:worker"; do \
       w_pkg="${spec%%:*}"; rest="${spec#*:}"; \
       w_file="${rest%%:*}"; rest="${rest#*:}"; \
       w_opt="${rest%%:*}"; w_prof="${rest#*:}"; \
       w_out="target/wasm/${w_file}"; \
+      w_extra=""; \
+      if [ "${w_opt}" = "z" ]; then w_extra="--strip-blame --lto full"; fi; \
       blood --db /tmp/blood-store --frozen build "${w_pkg}" \
         --emit cdylib --target wasm32-unknown-unknown \
-        --release --opt "${w_opt}" -o "${w_out}"; \
+        --release --opt "${w_opt}" ${w_extra} -o "${w_out}"; \
       wasm-opt -O3 \
         --enable-simd \
         --enable-bulk-memory \

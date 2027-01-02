@@ -1,0 +1,2411 @@
+/// Sharded append-only thumbnail and preview packfiles (`p00.bdtp`..`p3f.bdtp`)
+/// with a crash-safe atomic index (`index.bcti`), CRC-32 + SHA-256 integrity
+/// verification, 1:1 full-resolution tier support, dead-byte compaction/GC,
+/// and deterministic LRU byte-budget eviction.
+///
+/// Uses 4CC `BCTP` (shard header), `BCTR` (record header), and `BCTI` (index
+/// header) so catalog preview packfiles never collide with CRDT `BDTP` tile
+/// packs while preserving the `pXX.bdtp` shard naming.
+///
+/// Every file read opens with `lstat` + `OpenHow.ReadNonBlockNoFollow` + `fstat`
+/// identity verification; every append opens with `ReadWriteCreateNoFollow`
+/// (refusing symlinks, non-regular files, and hardlinks `nlink > 1`); index
+/// saves and shard compactions commit atomically via `std.sys.AtomicFile`.
+/// Strictly iterative (zero recursion), zero FFI, and checked `u64` arithmetic.
+namespace catalog
+
+// ---------------------------------------------------------------------------
+// Constants & wire framing
+// ---------------------------------------------------------------------------
+
+/// Default number of packfile shards (`p00.bdtp`..`p3f.bdtp`).
+pub const PACK_DEFAULT_SHARDS: u16 = 64u16
+/// Hard upper bound on shard count.
+pub const PACK_MAX_SHARDS: u16 = 256u16
+/// Shard file header size in bytes.
+pub const PACK_SHARD_HDR_BYTES: u64 = 16u64
+/// Per-record header size in bytes.
+pub const PACK_REC_HDR_BYTES: u64 = 28u64
+/// Index file header size in bytes.
+pub const PACK_INDEX_HDR_BYTES: u64 = 32u64
+/// Index file SHA-256 trailer size in bytes.
+pub const PACK_INDEX_TRAILER_BYTES: u64 = 32u64
+/// Canonical atomic index filename inside the packfile directory.
+pub const PACK_INDEX_LEAF: str = "index.bcti"
+/// Filename of the per-store catalog ownership marker (`BDCO1\n<uuid>\n`).
+pub const STORE_OWNER_LEAF: str = "owner.bdco"
+priv const STORE_OWNER_PREFIX: str = "BDCO1\n"
+priv const STORE_OWNER_MAX_BYTES: u64 = 512u64
+priv const STORE_OWNER_MAX_UUID_BYTES: u64 = 256u64
+/// Default max payload for thumbnail tiers (`Thumb256`..`Thumb2048`, 16 MiB).
+pub const PACK_DEFAULT_MAX_THUMB_BYTES: u64 = 16_777_216u64
+/// Default max payload for `OfflinePreview2560` and `Full1To1` tiers (64 MiB).
+pub const PACK_DEFAULT_MAX_LARGE_BYTES: u64 = 67_108_864u64
+/// Hard ceiling on any single packfile record payload (128 MiB).
+pub const PACK_HARD_MAX_RECORD_BYTES: u64 = 134_217_728u64
+/// Hard ceiling on a single shard file (4 GiB).
+pub const PACK_HARD_MAX_SHARD_BYTES: u64 = 4_294_967_296u64
+/// Hard ceiling on serialized `index.bcti` size (256 MiB).
+pub const PACK_MAX_INDEX_BYTES: u64 = 268_435_456u64
+/// Hard ceiling on live index entries (2,000,000).
+pub const PACK_MAX_ENTRIES: u64 = 2_000_000u64
+/// Maximum byte length of a stored `develop_digest` string.
+pub const PACK_MAX_DIGEST_BYTES: u64 = 128u64
+/// Default desktop thumbnail cache budget (16 GiB).
+pub const PACK_DEFAULT_THUMB_BUDGET: u64 = 17_179_869_184u64
+/// Default offline-preview cache budget (8 GiB).
+pub const PACK_DEFAULT_PROXY_BUDGET: u64 = 8_589_934_592u64
+/// Default web thumbnail cache cap (4 GiB).
+pub const PACK_WEB_MAX_THUMB_BUDGET: u64 = 4_294_967_296u64
+/// Default minimum dead bytes before automatic shard compaction (16 MiB).
+pub const PACK_DEFAULT_COMPACT_MIN_DEAD: u64 = 16_777_216u64
+/// Default dead-byte percentage threshold before automatic compaction (40%).
+pub const PACK_DEFAULT_COMPACT_DEAD_PCT: u8 = 40u8
+
+// Little-endian 4CC magics.
+priv const PF_SHARD_MAGIC: u32 = 0x5054_4342u32 // "BCTP"
+priv const PF_REC_MAGIC: u32 = 0x5254_4342u32   // "BCTR"
+priv const PF_INDEX_MAGIC: u32 = 0x4954_4342u32 // "BCTI"
+priv const PF_FORMAT_VERSION: u16 = 1u16
+priv const PF_IO_CHUNK_BYTES: u64 = 262_144u64
+priv const PF_INDEX_ENTRY_FIXED: u64 = 80u64
+priv const PF_SHARD_META_BYTES: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & shared no-follow helpers (package-internal)
+// ---------------------------------------------------------------------------
+
+priv fn cat_add_u64(a: u64, b: u64, ctx: str) -> Result<u64, CatError> {
+    if a > std.u64.MAX - b {
+        return .Err(cat_err(.LimitExceeded, "${ctx}: u64 addition overflow"))
+    }
+    .Ok(a + b)
+}
+
+priv fn cat_mul_u64(a: u64, b: u64, ctx: str) -> Result<u64, CatError> {
+    if a == 0u64 || b == 0u64 { return .Ok(0u64) }
+    if a > std.u64.MAX / b {
+        return .Err(cat_err(.LimitExceeded, "${ctx}: u64 multiplication overflow"))
+    }
+    .Ok(a * b)
+}
+
+priv fn cat_ensure_dir_nofollow(dir: str) -> Result<(), CatError> needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return .Err(cat_err(.InvalidInput, "directory path is empty"))
+    }
+    match (try std.sys.Fs.stat(dir)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return .Err(cat_err(.PathRefused, "directory is a symlink: ${dir}"))
+            }
+            if !(st.kind is .Dir) {
+                return .Err(cat_err(.InvalidInput, "path is not a directory: ${dir}"))
+            }
+            .Ok(())
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                return .Err(cat_err_io(e, "stat dir"))
+            }
+            if (try std.sys.Fs.make_dir_all(dir)) is .Err(me) {
+                return .Err(cat_err_io(me, "create dir"))
+            }
+            let post = match (try std.sys.Fs.stat(dir)) {
+                .Ok(s) => s,
+                .Err(se) => return .Err(cat_err_io(se, "stat created dir")),
+            }
+            if post.kind is .Symlink || !(post.kind is .Dir) {
+                return .Err(cat_err(.PathRefused, "created path is not a plain directory"))
+            }
+            .Ok(())
+        },
+    }
+}
+
+priv fn cat_open_ro_nofollow(path: str, max_bytes: u64, ctx: str) -> Result<(std.os.Fd, std.sys.Stat), CatError>
+    needs { std.sys.Fs }
+{
+    let pre = match (try std.sys.Fs.stat(path)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cat_err_io(e, "stat ${ctx}")),
+    }
+    if pre.kind is .Symlink {
+        return .Err(cat_err(.PathRefused, "${ctx} is a symlink"))
+    }
+    if !(pre.kind is .File) {
+        return .Err(cat_err(.InvalidInput, "${ctx} is not a regular file"))
+    }
+    if pre.len > max_bytes {
+        return .Err(cat_err(.LimitExceeded, "${ctx} exceeds ${max_bytes} bytes"))
+    }
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(cat_err_io(e, "open ${ctx}")),
+    }
+    let post = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.close_quiet(move fd)
+            return .Err(cat_err_io(e, "fstat ${ctx}"))
+        },
+    }
+    if !(post.kind is .File) || post.len > max_bytes {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.LimitExceeded, "${ctx} changed or exceeded limit"))
+    }
+    if pre.file_id() is .Some(a) && post.file_id() is .Some(b) && a != b {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.PathRefused, "${ctx} identity changed during open"))
+    }
+    .Ok((move fd, post))
+}
+
+priv fn cat_read_exact_at(fd: std.os.Fd, off: u64, len: u64, ctx: str) -> Result<Vec<u8>, CatError>
+    needs { std.sys.Fs }
+{
+    let _ = cat_add_u64(off, len, ctx)?
+    if len == 0u64 { return .Ok([]) }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let done: u64 = 0u64
+    while done < len {
+        let rem = len - done
+        let take = if rem > PF_IO_CHUNK_BYTES { PF_IO_CHUNK_BYTES } else { rem }
+        match (try std.sys.Fs.read_at(fd, off + done, take, mut buf)) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    return .Err(cat_err(.Corrupt, "${ctx}: unexpected EOF at offset ${off + done}"))
+                }
+                if got > take {
+                    return .Err(cat_err(.Io, "${ctx}: short-read invariant violated"))
+                }
+                done += got
+            },
+            .Err(e) => return .Err(cat_err_io(e, "read ${ctx}")),
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn cat_read_file_nofollow(path: str, max_bytes: u64, ctx: str) -> Result<Vec<u8>, CatError>
+    needs { std.sys.Fs }
+{
+    let (fd, st) = cat_open_ro_nofollow(path, max_bytes, ctx)?
+    let res = cat_read_exact_at(fd, 0u64, st.len, ctx)
+    std.sys.close_quiet(move fd)
+    res
+}
+
+priv fn cat_write_all_at(fd: std.os.Fd, off: u64, data: [u8], ctx: str) -> Result<(), CatError>
+    needs { std.sys.Fs }
+{
+    let _ = cat_add_u64(off, data.len(), ctx)?
+    let done: u64 = 0u64
+    while done < data.len() {
+        let rem = data.len() - done
+        let take = if rem > PF_IO_CHUNK_BYTES { PF_IO_CHUNK_BYTES } else { rem }
+        match (try std.sys.Fs.write_at(fd, off + done, data[done..done + take])) {
+            .Ok(wrote) => {
+                if wrote == 0u64 {
+                    return .Err(cat_err(.Io, "${ctx}: zero-byte write"))
+                }
+                if wrote > take {
+                    return .Err(cat_err(.Io, "${ctx}: write length exceeded chunk"))
+                }
+                done += wrote
+            },
+            .Err(e) => return .Err(cat_err_io(e, "write ${ctx}")),
+        }
+    }
+    .Ok(())
+}
+
+priv fn cat_check_writable_target_nofollow(path: str, ctx: str) -> Result<Option<std.sys.Stat>, CatError>
+    needs { std.sys.Fs }
+{
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return .Err(cat_err(.PathRefused, "refusing symlink target for ${ctx}"))
+            }
+            if !(st.kind is .File) {
+                return .Err(cat_err(.InvalidInput, "${ctx} target is not a regular file"))
+            }
+            if st.nlink > 1u64 {
+                return .Err(cat_err(.PathRefused, "refusing hardlinked target for ${ctx}"))
+            }
+            .Ok(.Some(st))
+        },
+        .Err(e) => {
+            if e.kind is .NotFound { .Ok(.None) } else { .Err(cat_err_io(e, "stat ${ctx}")) }
+        },
+    }
+}
+
+priv fn cat_write_atomic_nofollow(
+    path: str,
+    bytes: [u8],
+    mode: u32,
+    sync_durable: bool,
+    ctx: str,
+) -> Result<(), CatError> needs { std.sys.Fs } {
+    let _ = cat_check_writable_target_nofollow(path, ctx)?
+    let staged = match (try std.sys.AtomicFile.create(path, mode)) {
+        .Ok(af) => move af,
+        .Err(e) => return .Err(cat_err_io(e, "create atomic ${ctx}")),
+    }
+    if (try staged.write_all(bytes)) is .Err(e) {
+        std.sys.AtomicFile.abort(move staged)
+        return .Err(cat_err_io(e, "write atomic ${ctx}"))
+    }
+    let cres = if sync_durable {
+        try std.sys.AtomicFile.commit_durable(move staged, .Stable)
+    } else {
+        try std.sys.AtomicFile.commit(move staged)
+    }
+    if cres is .Err(e) {
+        return .Err(cat_err_io(e, "commit atomic ${ctx}"))
+    }
+    .Ok(())
+}
+
+priv fn cat_push_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    let b: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut b, 0u64, v)
+    out.push_bytes(b[0u64..2u64])
+}
+
+priv fn cat_push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b, 0u64, v)
+    out.push_bytes(b[0u64..4u64])
+}
+
+priv fn cat_push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut b, 0u64, v)
+    out.push_bytes(b[0u64..8u64])
+}
+
+priv fn cat_push_i64_le(mut out: std.bytes.Bytes, v: i64) {
+    cat_push_u64_le(mut out, i64_to_dhash(v))
+}
+
+priv fn cat_load_i64_le(data: [u8], at: u64) -> i64 {
+    dhash_to_i64(std.bytes.load_u64_le(data, at))
+}
+
+priv fn cat_push_u8(mut out: std.bytes.Bytes, v: u8) {
+    let b: [u8; 1] = [v]
+    out.push_bytes(b[0u64..1u64])
+}
+
+priv fn cat_sha256_arr(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+priv fn cat_copy_sha32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tier & format helpers
+// ---------------------------------------------------------------------------
+
+/// Strictly parses a wire `u8` into `PreviewTier` (rejects unknown values).
+pub fn parse_preview_tier_u8(v: u8) -> Option<PreviewTier> {
+    match v {
+        0u8 => .Some(.Thumb256),
+        1u8 => .Some(.Thumb512),
+        2u8 => .Some(.Thumb1024),
+        3u8 => .Some(.Thumb2048),
+        4u8 => .Some(.OfflinePreview2560),
+        5u8 => .Some(.Full1To1),
+        _ => .None,
+    }
+}
+
+/// Strictly parses a wire `u8` into `PreviewFormat` (rejects unknown values).
+pub fn parse_preview_format_u8(v: u8) -> Option<PreviewFormat> {
+    match v {
+        0u8 => .Some(.Jpeg),
+        1u8 => .Some(.Webp),
+        2u8 => .Some(.BdpLog12),
+        3u8 => .Some(.BdpF16),
+        4u8 => .Some(.DngLinear),
+        _ => .None,
+    }
+}
+
+/// Canonical lowercase tag for a `PreviewTier`.
+pub fn preview_tier_tag(tier: PreviewTier) -> str {
+    match tier {
+        .Thumb256 => "thumb256",
+        .Thumb512 => "thumb512",
+        .Thumb1024 => "thumb1024",
+        .Thumb2048 => "thumb2048",
+        .OfflinePreview2560 => "offline_preview",
+        .Full1To1 => "full_1to1",
+    }
+}
+
+/// Nominal max long edge in pixels for `tier` (`0` means native 1:1 resolution).
+pub fn preview_tier_max_edge(tier: PreviewTier) -> u32 {
+    match tier {
+        .Thumb256 => 256u32,
+        .Thumb512 => 512u32,
+        .Thumb1024 => 1024u32,
+        .Thumb2048 => 2048u32,
+        .OfflinePreview2560 => 2560u32,
+        .Full1To1 => 0u32,
+    }
+}
+
+/// Returns `true` when `tier` is billed against the separate offline-preview budget.
+pub fn preview_tier_is_proxy(tier: PreviewTier) -> bool {
+    tier is .OfflinePreview2560
+}
+
+/// Deterministic shard routing: `photo_id % shard_count` (equals `photo_id & 63`
+/// for the default 64 shards). Requires `photo_id > 0` and `shard_count >= 1`.
+pub fn pack_shard_for_photo(photo_id: i64, shard_count: u16 = 64u16) -> Result<u16, CatError> {
+    if photo_id <= 0i64 {
+        return .Err(cat_err(.InvalidInput, "photo_id must be positive (got ${photo_id})"))
+    }
+    if shard_count == 0u16 || shard_count > PACK_MAX_SHARDS {
+        return .Err(cat_err(.InvalidInput, "invalid shard_count ${shard_count}"))
+    }
+    .Ok((photo_id.to_u64() % shard_count.to_u64()).to_u16())
+}
+
+/// Canonical shard filename leaf (`p00.bdtp`..`pff.bdtp`).
+pub fn pack_shard_leaf(shard: u16) -> Result<str, CatError> {
+    if shard >= PACK_MAX_SHARDS {
+        return .Err(cat_err(.InvalidInput, "shard index ${shard} out of range"))
+    }
+    let digits: [u8] = b"0123456789abcdef"
+    let hi = digits[((shard >> 4u16) & 0x0Fu16).to_u64()]
+    let lo = digits[(shard & 0x0Fu16).to_u64()]
+    let raw: [u8; 8] = ['p', hi, lo, '.', 'b', 'd', 't', 'p']
+    .Ok(std.text.from_utf8_lossy(raw[0u64..8u64]))
+}
+
+/// Returns `true` iff `leaf` is a valid packfile shard leaf (`p00.bdtp`..`pff.bdtp`).
+pub fn is_pack_shard_leaf(leaf: str) -> bool {
+    let b: [u8] = leaf
+    if b.len() != 8u64 { return false }
+    if b[0u64] != 'p' || b[3u64] != '.' || b[4u64] != 'b'
+        || b[5u64] != 'd' || b[6u64] != 't' || b[7u64] != 'p' {
+        return false
+    }
+    pf_is_lower_hex(b[1u64]) && pf_is_lower_hex(b[2u64])
+}
+
+priv fn pf_is_lower_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+// ---------------------------------------------------------------------------
+// Public configuration, entry, and report types
+// ---------------------------------------------------------------------------
+
+/// Configuration for a `PackStore` (exactly 64 B: 7 x `u64` + `u16` + `u8` + 5 x `bool`).
+@derive(Copy, Eq, Show)
+pub struct PackOptions {
+    pub max_thumb_bytes: u64 = 16_777_216u64
+    pub max_large_bytes: u64 = 67_108_864u64
+    pub max_shard_bytes: u64 = 4_294_967_296u64
+    pub max_entries: u64 = 2_000_000u64
+    /// Byte budget for thumbnail and 1:1 tiers (`0, 1, 2, 3, 5`). `0` disables cap.
+    pub thumb_budget_bytes: u64 = 17_179_869_184u64
+    /// Separate byte budget for `OfflinePreview2560` (`tier = 4`). `0` disables cap.
+    pub proxy_budget_bytes: u64 = 8_589_934_592u64
+    pub compact_min_dead_bytes: u64 = 16_777_216u64
+    pub shard_count: u16 = 64u16
+    pub compact_dead_pct: u8 = 40u8
+    /// Verify full SHA-256 in addition to header/payload CRC-32 on every read.
+    pub verify_sha256: bool = true
+    /// Automatically persist `index.bcti` after each mutating call.
+    pub auto_save_index: bool = true
+    /// Automatically evict LRU entries when `put` exceeds the tier budget.
+    pub auto_evict: bool = false
+    /// Use durable fsync commits for `AtomicFile` and shard appends.
+    pub sync_durable: bool = false
+    /// Rebuild `index.bcti` by scanning shards if the index file is missing.
+    pub recover_missing_index: bool = true
+}
+
+/// Returns desktop defaults (`16 GiB` thumbs, `8 GiB` offline previews).
+pub fn PackOptions.for_desktop() -> PackOptions {
+    PackOptions {}
+}
+
+/// Returns web OPFS defaults: `min(4 GiB, 20% of remaining_quota_bytes)` for
+/// thumbnails and a separate `8 GiB` (or 40% of remaining) cap for proxies.
+pub fn PackOptions.for_web(remaining_quota_bytes: u64) -> PackOptions {
+    let fifth = remaining_quota_bytes / 5u64
+    let tb = if fifth < PACK_WEB_MAX_THUMB_BUDGET { fifth } else { PACK_WEB_MAX_THUMB_BUDGET }
+    let two_fifths = std.u64.saturating_mul(fifth, 2u64)
+    let pb = if two_fifths < PACK_DEFAULT_PROXY_BUDGET { two_fifths } else { PACK_DEFAULT_PROXY_BUDGET }
+    PackOptions {
+        thumb_budget_bytes: tb,
+        proxy_budget_bytes: pb,
+    }
+}
+
+/// Per-shard byte accounting (`<= 32 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PackShardStats {
+    pub shard: u16 = 0u16
+    pub file_bytes: u64 = 0u64
+    pub live_bytes: u64 = 0u64
+    pub dead_bytes: u64 = 0u64
+    pub live_entries: u64 = 0u64
+}
+
+/// One indexed preview record inside a shard.
+@derive(Eq, Show)
+pub struct PackEntry {
+    pub photo_id: i64 = 0i64
+    pub tier: PreviewTier = .Thumb256
+    pub fmt: PreviewFormat = .Jpeg
+    pub shard: u16 = 0u16
+    pub byte_off: u64 = 0u64
+    pub byte_len: u32 = 0u32
+    pub payload_crc32: u32 = 0u32
+    pub last_used_ms: i64 = 0i64
+    pub access_seq: u64 = 0u64
+    pub sha256: [u8; 32] = [0u8; 32]
+    pub digest: str = ""
+}
+
+/// Total framed bytes occupied on disk by `e` (header + payload).
+pub fn PackEntry.framed_bytes(e: PackEntry) -> u64 {
+    PACK_REC_HDR_BYTES + e.byte_len.to_u64()
+}
+
+/// Converts `e` into a `PreviewRecord` suitable for `Catalog.put_preview`.
+pub fn PackEntry.to_preview_record(e: PackEntry) -> PreviewRecord {
+    PreviewRecord {
+        photo_id: e.photo_id,
+        tier: e.tier,
+        digest: e.digest.clone(),
+        shard: e.shard.to_i64(),
+        byte_off: if e.byte_off <= std.i64.MAX.to_u64() { e.byte_off.to_i64() } else { 0i64 },
+        byte_len: e.byte_len.to_i64(),
+        fmt: e.fmt,
+        last_used_ms: e.last_used_ms,
+    }
+}
+
+/// Input descriptor for `PackStore.put`.
+@derive(Eq, Show)
+pub struct PackPutRequest {
+    pub photo_id: i64
+    pub tier: PreviewTier
+    pub fmt: PreviewFormat
+    pub digest: str = ""
+    pub now_ms: i64 = 0i64
+}
+
+/// Verified payload returned by `PackStore.get`.
+@derive(Eq, Show)
+pub struct PackReadResult {
+    pub data: Vec<u8>
+    pub fmt: PreviewFormat
+    pub tier: PreviewTier
+    pub digest: str
+    /// `true` when caller supplied a non-empty `expected_digest` that differs
+    /// from the stored record's `digest` (caller may display briefly while updating).
+    pub stale: bool = false
+    pub sha256: [u8; 32] = [0u8; 32]
+}
+
+/// Outcome of compacting one or more shards.
+@derive(Copy, Eq, Show)
+pub struct PackCompactReport {
+    pub shards_compacted: u32 = 0u32
+    pub shards_removed: u32 = 0u32
+    pub records_kept: u64 = 0u64
+    pub bytes_before: u64 = 0u64
+    pub bytes_after: u64 = 0u64
+    pub bytes_reclaimed: u64 = 0u64
+}
+
+/// Outcome of an LRU eviction pass.
+@derive(Eq, Show)
+pub struct PackEvictReport {
+    pub evicted_count: u64 = 0u64
+    pub evicted_thumb_bytes: u64 = 0u64
+    pub evicted_proxy_bytes: u64 = 0u64
+    pub evicted_keys: Vec<(i64, PreviewTier)> = []
+}
+
+/// Aggregate store statistics (56 B, `<= 64 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PackStoreStats {
+    pub entry_count: u64 = 0u64
+    pub thumb_live_bytes: u64 = 0u64
+    pub proxy_live_bytes: u64 = 0u64
+    pub total_file_bytes: u64 = 0u64
+    pub total_dead_bytes: u64 = 0u64
+    pub torn_tail_bytes: u64 = 0u64
+    pub shard_count: u16 = 0u16
+    pub active_shards: u16 = 0u16
+    pub recovered_from_shards: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv struct PfShardMeta {
+    file_bytes: u64 = 0u64
+    dead_bytes: u64 = 0u64
+}
+
+/// Sharded append-only preview packfile store backed by `std.sys.Fs`.
+pub struct PackStore {
+    priv dir: str
+    priv options: PackOptions
+    priv shards: Vec<PfShardMeta>
+    /// Kept sorted strictly ascending by `(photo_id, tier)`.
+    priv entries: Vec<PackEntry>
+    priv next_seq: u64
+    priv dirty: bool
+    priv recovered: bool
+    priv torn_tail_bytes: u64
+    priv owner_uuid: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Wire header encoding / decoding
+// ---------------------------------------------------------------------------
+
+priv fn pf_encode_shard_hdr(shard: u16) -> [u8; 16] {
+    let h: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut h, 0u64, PF_SHARD_MAGIC)
+    std.bytes.store_u16_le_slice(mut h, 4u64, PF_FORMAT_VERSION)
+    std.bytes.store_u16_le_slice(mut h, 6u64, shard)
+    std.bytes.store_u32_le_slice(mut h, 8u64, 0u32)
+    let crc = std.hash.crc32(h[0u64..12u64])
+    std.bytes.store_u32_le_slice(mut h, 12u64, crc)
+    h
+}
+
+priv fn pf_verify_shard_hdr(raw: [u8], expected_shard: u16) -> Result<(), CatError> {
+    if raw.len() < PACK_SHARD_HDR_BYTES {
+        return .Err(cat_err(.InvalidHeader, "packfile shard header truncated"))
+    }
+    let magic = std.bytes.load_u32_le(raw, 0u64)
+    if magic != PF_SHARD_MAGIC {
+        return .Err(cat_err(.InvalidHeader, "invalid packfile shard magic"))
+    }
+    let ver = std.bytes.load_u16_le(raw, 4u64)
+    if ver != PF_FORMAT_VERSION {
+        return .Err(cat_err(.Unsupported, "unsupported packfile shard version ${ver}"))
+    }
+    let sid = std.bytes.load_u16_le(raw, 6u64)
+    if sid != expected_shard {
+        return .Err(cat_err(.Corrupt, "packfile shard id mismatch (expected ${expected_shard}, got ${sid})"))
+    }
+    let flags = std.bytes.load_u32_le(raw, 8u64)
+    if flags != 0u32 {
+        return .Err(cat_err(.Unsupported, "unsupported packfile shard flags ${flags}"))
+    }
+    let want_crc = std.bytes.load_u32_le(raw, 12u64)
+    let got_crc = std.hash.crc32(raw[0u64..12u64])
+    if want_crc != got_crc {
+        return .Err(cat_err(.Corrupt, "packfile shard header CRC-32 mismatch"))
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+priv struct PfRecHdr {
+    photo_id: i64
+    tier: PreviewTier
+    fmt: PreviewFormat
+    payload_len: u32
+    payload_crc32: u32
+}
+
+priv fn pf_encode_rec_hdr(h: PfRecHdr) -> [u8; 28] {
+    let b: [u8; 28] = [0u8; 28]
+    std.bytes.store_u32_le_slice(mut b, 0u64, PF_REC_MAGIC)
+    std.bytes.store_u64_le_slice(mut b, 4u64, h.photo_id.to_u64())
+    b[12u64] = h.tier.to_i64().to_u8()
+    b[13u64] = h.fmt.to_i64().to_u8()
+    std.bytes.store_u16_le_slice(mut b, 14u64, 0u16)
+    std.bytes.store_u32_le_slice(mut b, 16u64, h.payload_len)
+    std.bytes.store_u32_le_slice(mut b, 20u64, h.payload_crc32)
+    let hcrc = std.hash.crc32(b[0u64..24u64])
+    std.bytes.store_u32_le_slice(mut b, 24u64, hcrc)
+    b
+}
+
+priv fn pf_decode_rec_hdr(raw: [u8], max_payload: u64) -> Result<PfRecHdr, CatError> {
+    if raw.len() < PACK_REC_HDR_BYTES {
+        return .Err(cat_err(.Corrupt, "packfile record header truncated"))
+    }
+    let magic = std.bytes.load_u32_le(raw, 0u64)
+    if magic != PF_REC_MAGIC {
+        return .Err(cat_err(.Corrupt, "invalid packfile record magic"))
+    }
+    let want_hcrc = std.bytes.load_u32_le(raw, 24u64)
+    let got_hcrc = std.hash.crc32(raw[0u64..24u64])
+    if want_hcrc != got_hcrc {
+        return .Err(cat_err(.Corrupt, "packfile record header CRC-32 mismatch"))
+    }
+    let pid_u = std.bytes.load_u64_le(raw, 4u64)
+    if pid_u == 0u64 || pid_u > std.i64.MAX.to_u64() {
+        return .Err(cat_err(.Corrupt, "packfile record has invalid photo_id"))
+    }
+    let .Some(tier) = parse_preview_tier_u8(raw[12u64]) else {
+        return .Err(cat_err(.Corrupt, "packfile record has unknown tier ${raw[12u64]}"))
+    }
+    let .Some(fmt) = parse_preview_format_u8(raw[13u64]) else {
+        return .Err(cat_err(.Corrupt, "packfile record has unknown format ${raw[13u64]}"))
+    }
+    let flags = std.bytes.load_u16_le(raw, 14u64)
+    if flags != 0u16 {
+        return .Err(cat_err(.Unsupported, "packfile record has unknown flags ${flags}"))
+    }
+    let plen = std.bytes.load_u32_le(raw, 16u64)
+    if plen.to_u64() > max_payload {
+        return .Err(cat_err(.LimitExceeded, "packfile record payload ${plen} exceeds limit ${max_payload}"))
+    }
+    let pcrc = std.bytes.load_u32_le(raw, 20u64)
+    .Ok(PfRecHdr {
+        photo_id: pid_u.to_i64(),
+        tier,
+        fmt,
+        payload_len: plen,
+        payload_crc32: pcrc,
+    })
+}
+
+priv fn pf_validate_options(options: PackOptions) -> Result<PackOptions, CatError> {
+    if options.shard_count == 0u16 || options.shard_count > PACK_MAX_SHARDS {
+        return .Err(cat_err(.InvalidInput, "shard_count must be 1..=${PACK_MAX_SHARDS}"))
+    }
+    if options.compact_dead_pct > 100u8 {
+        return .Err(cat_err(.InvalidInput, "compact_dead_pct must be 0..=100"))
+    }
+    let out = options
+    if out.max_thumb_bytes == 0u64 || out.max_thumb_bytes > PACK_HARD_MAX_RECORD_BYTES {
+        out.max_thumb_bytes = PACK_HARD_MAX_RECORD_BYTES
+    }
+    if out.max_large_bytes == 0u64 || out.max_large_bytes > PACK_HARD_MAX_RECORD_BYTES {
+        out.max_large_bytes = PACK_HARD_MAX_RECORD_BYTES
+    }
+    if out.max_shard_bytes < PACK_SHARD_HDR_BYTES + PACK_REC_HDR_BYTES
+        || out.max_shard_bytes > PACK_HARD_MAX_SHARD_BYTES {
+        out.max_shard_bytes = PACK_HARD_MAX_SHARD_BYTES
+    }
+    if out.max_entries == 0u64 || out.max_entries > PACK_MAX_ENTRIES {
+        out.max_entries = PACK_MAX_ENTRIES
+    }
+    .Ok(move out)
+}
+
+priv fn pf_max_record_for_tier(options: PackOptions, tier: PreviewTier) -> u64 {
+    match tier {
+        .OfflinePreview2560 | .Full1To1 => options.max_large_bytes,
+        _ => options.max_thumb_bytes,
+    }
+}
+
+priv fn pf_cmp_key(a_pid: i64, a_tier: PreviewTier, b_pid: i64, b_tier: PreviewTier) -> i32 {
+    if a_pid < b_pid { return -1i32 }
+    if a_pid > b_pid { return 1i32 }
+    let at = a_tier.to_i64()
+    let bt = b_tier.to_i64()
+    if at < bt { -1i32 } else if at > bt { 1i32 } else { 0i32 }
+}
+
+priv fn pf_search_entry(entries: [PackEntry], photo_id: i64, tier: PreviewTier) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = pf_cmp_key(entries[mid].photo_id, entries[mid].tier, photo_id, tier)
+        if c < 0i32 {
+            lo = mid + 1u64
+        } else if c > 0i32 {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+priv fn pf_shard_path(dir: str, shard: u16) -> Result<str, CatError> {
+    let leaf = pack_shard_leaf(shard)?
+    .Ok(join_dir_leaf(dir, leaf))
+}
+
+priv fn pf_dead_exceeds_pct(dead: u64, total: u64, pct: u8) -> bool {
+    if total == 0u64 || dead == 0u64 { return false }
+    if pct == 0u8 { return true }
+    if pct >= 100u8 { return false }
+    let p = pct.to_u64()
+    // Overflow-safe check for `dead * 100 > total * p`.
+    if dead <= std.u64.MAX / 100u64 && total <= std.u64.MAX / p {
+        return dead * 100u64 > total * p
+    }
+    let q_dead = dead / p
+    let q_tot = total / 100u64
+    q_dead > q_tot
+}
+
+// ---------------------------------------------------------------------------
+// Index serialization (`index.bcti`)
+// ---------------------------------------------------------------------------
+
+priv fn pf_encode_index(s: PackStore) -> Result<Vec<u8>, CatError> {
+    let sc = s.shards.len()
+    let ec = s.entries.len()
+    let shard_tbl = cat_mul_u64(sc, PF_SHARD_META_BYTES, "index shard table")?
+    let fixed_ents = cat_mul_u64(ec, PF_INDEX_ENTRY_FIXED, "index entries")?
+    let est = cat_add_u64(PACK_INDEX_HDR_BYTES, shard_tbl, "index size")?
+    est = cat_add_u64(est, fixed_ents, "index size")?
+    for i in 0u64..ec {
+        let dl = s.entries[i].digest.len()
+        if dl > PACK_MAX_DIGEST_BYTES {
+            return .Err(cat_err(.LimitExceeded, "packfile entry digest exceeds ${PACK_MAX_DIGEST_BYTES} bytes"))
+        }
+        est = cat_add_u64(est, dl, "index digest size")?
+    }
+    est = cat_add_u64(est, PACK_INDEX_TRAILER_BYTES, "index trailer")?
+    if est > PACK_MAX_INDEX_BYTES {
+        return .Err(cat_err(.LimitExceeded, "packfile index exceeds ${PACK_MAX_INDEX_BYTES} bytes"))
+    }
+
+    let out = std.bytes.Bytes.with_capacity(est)
+    let hdr: [u8; 32] = [0u8; 32]
+    std.bytes.store_u32_le_slice(mut hdr, 0u64, PF_INDEX_MAGIC)
+    std.bytes.store_u16_le_slice(mut hdr, 4u64, PF_FORMAT_VERSION)
+    std.bytes.store_u16_le_slice(mut hdr, 6u64, s.options.shard_count)
+    std.bytes.store_u64_le_slice(mut hdr, 8u64, ec)
+    std.bytes.store_u64_le_slice(mut hdr, 16u64, s.next_seq)
+    std.bytes.store_u32_le_slice(mut hdr, 24u64, 0u32)
+    let hcrc = std.hash.crc32(hdr[0u64..28u64])
+    std.bytes.store_u32_le_slice(mut hdr, 28u64, hcrc)
+    out.push_bytes(hdr[0u64..32u64])
+
+    for i in 0u64..sc {
+        cat_push_u64_le(mut out, s.shards[i].file_bytes)
+        cat_push_u64_le(mut out, s.shards[i].dead_bytes)
+    }
+
+    for i in 0u64..ec {
+        let e = s.entries[i]
+        let db: [u8] = e.digest
+        cat_push_i64_le(mut out, e.photo_id)
+        cat_push_u8(mut out, e.tier.to_i64().to_u8())
+        cat_push_u8(mut out, e.fmt.to_i64().to_u8())
+        cat_push_u16_le(mut out, e.shard)
+        cat_push_u16_le(mut out, db.len().to_u16())
+        cat_push_u16_le(mut out, 0u16)
+        cat_push_u64_le(mut out, e.byte_off)
+        cat_push_u32_le(mut out, e.byte_len)
+        cat_push_u32_le(mut out, e.payload_crc32)
+        cat_push_i64_le(mut out, e.last_used_ms)
+        cat_push_u64_le(mut out, e.access_seq)
+        out.push_bytes(e.sha256[0u64..32u64])
+        if !db.is_empty() {
+            out.push_bytes(db)
+        }
+    }
+
+    let sum = cat_sha256_arr(out.view_of())
+    out.push_bytes(sum[0u64..32u64])
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn pf_decode_index(
+    raw: [u8],
+    options: PackOptions,
+) -> Result<(Vec<PfShardMeta>, Vec<PackEntry>, u64), CatError> {
+    if raw.len() < PACK_INDEX_HDR_BYTES + PACK_INDEX_TRAILER_BYTES {
+        return .Err(cat_err(.InvalidHeader, "packfile index truncated"))
+    }
+    if raw.len() > PACK_MAX_INDEX_BYTES {
+        return .Err(cat_err(.LimitExceeded, "packfile index exceeds limit"))
+    }
+    let body_len = raw.len() - PACK_INDEX_TRAILER_BYTES
+    let want_sha = raw[body_len..raw.len()]
+    let got_sha = cat_sha256_arr(raw[0u64..body_len])
+    if !std.crypto.ct_eq_fixed(got_sha[0u64..32u64], want_sha) {
+        return .Err(cat_err(.Corrupt, "packfile index SHA-256 mismatch"))
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != PF_INDEX_MAGIC {
+        return .Err(cat_err(.InvalidHeader, "invalid packfile index magic"))
+    }
+    let ver = std.bytes.load_u16_le(raw, 4u64)
+    if ver != PF_FORMAT_VERSION {
+        return .Err(cat_err(.Unsupported, "unsupported packfile index version ${ver}"))
+    }
+    let sc = std.bytes.load_u16_le(raw, 6u64)
+    if sc != options.shard_count {
+        return .Err(cat_err(.InvalidInput, "packfile index shard_count ${sc} != configured ${options.shard_count}"))
+    }
+    let ec = std.bytes.load_u64_le(raw, 8u64)
+    if ec > options.max_entries {
+        return .Err(cat_err(.LimitExceeded, "packfile index entry count ${ec} exceeds limit"))
+    }
+    let next_seq = std.bytes.load_u64_le(raw, 16u64)
+    let flags = std.bytes.load_u32_le(raw, 24u64)
+    if flags != 0u32 {
+        return .Err(cat_err(.Unsupported, "unsupported packfile index flags ${flags}"))
+    }
+    let want_hcrc = std.bytes.load_u32_le(raw, 28u64)
+    if std.hash.crc32(raw[0u64..28u64]) != want_hcrc {
+        return .Err(cat_err(.Corrupt, "packfile index header CRC-32 mismatch"))
+    }
+
+    let pos = PACK_INDEX_HDR_BYTES
+    let shard_tbl = cat_mul_u64(sc.to_u64(), PF_SHARD_META_BYTES, "index shard table")?
+    let after_shards = cat_add_u64(pos, shard_tbl, "index shard end")?
+    if after_shards > body_len {
+        return .Err(cat_err(.Corrupt, "packfile index shard table truncated"))
+    }
+    let shards: Vec<PfShardMeta> = Vec.with_capacity(sc.to_u64())
+    for _ in 0u64..sc.to_u64() {
+        let fb = std.bytes.load_u64_le(raw, pos)
+        let db = std.bytes.load_u64_le(raw, pos + 8u64)
+        if fb > options.max_shard_bytes || db > fb {
+            return .Err(cat_err(.Corrupt, "packfile index has invalid shard byte counts"))
+        }
+        shards.push(PfShardMeta { file_bytes: fb, dead_bytes: db })
+        pos += PF_SHARD_META_BYTES
+    }
+
+    let min_ents = cat_mul_u64(ec, PF_INDEX_ENTRY_FIXED, "index entries min")?
+    if min_ents > body_len - pos {
+        return .Err(cat_err(.Corrupt, "packfile index entries truncated"))
+    }
+    let entries: Vec<PackEntry> = Vec.with_capacity(ec)
+    let has_prev = false
+    let prev_pid: i64 = 0i64
+    let prev_tier: PreviewTier = .Thumb256
+    for _ in 0u64..ec {
+        if body_len - pos < PF_INDEX_ENTRY_FIXED {
+            return .Err(cat_err(.Corrupt, "packfile index entry truncated"))
+        }
+        let pid = cat_load_i64_le(raw, pos)
+        if pid <= 0i64 {
+            return .Err(cat_err(.Corrupt, "packfile index entry has non-positive photo_id"))
+        }
+        let .Some(tier) = parse_preview_tier_u8(raw[pos + 8u64]) else {
+            return .Err(cat_err(.Corrupt, "packfile index entry has invalid tier"))
+        }
+        let .Some(fmt) = parse_preview_format_u8(raw[pos + 9u64]) else {
+            return .Err(cat_err(.Corrupt, "packfile index entry has invalid format"))
+        }
+        let shard = std.bytes.load_u16_le(raw, pos + 10u64)
+        let dlen = std.bytes.load_u16_le(raw, pos + 12u64).to_u64()
+        let rsv = std.bytes.load_u16_le(raw, pos + 14u64)
+        if rsv != 0u16 || dlen > PACK_MAX_DIGEST_BYTES {
+            return .Err(cat_err(.Corrupt, "packfile index entry has invalid reserved/digest_len"))
+        }
+        let expected_shard = pack_shard_for_photo(pid, sc)?
+        if shard != expected_shard {
+            return .Err(cat_err(.Corrupt, "packfile index entry shard mismatch"))
+        }
+        let boff = std.bytes.load_u64_le(raw, pos + 16u64)
+        let blen = std.bytes.load_u32_le(raw, pos + 24u64)
+        let pcrc = std.bytes.load_u32_le(raw, pos + 28u64)
+        let used_ms = cat_load_i64_le(raw, pos + 32u64)
+        let aseq = std.bytes.load_u64_le(raw, pos + 40u64)
+        let sha = cat_copy_sha32(raw, pos + 48u64)
+        if blen.to_u64() > pf_max_record_for_tier(options, tier) {
+            return .Err(cat_err(.LimitExceeded, "packfile index entry exceeds record limit"))
+        }
+        if boff < PACK_SHARD_HDR_BYTES {
+            return .Err(cat_err(.Corrupt, "packfile index entry offset inside shard header"))
+        }
+        let rec_end = cat_add_u64(boff, PACK_REC_HDR_BYTES + blen.to_u64(), "index record end")?
+        if rec_end > shards[shard.to_u64()].file_bytes {
+            return .Err(cat_err(.Corrupt, "packfile index entry extends past shard EOF"))
+        }
+        pos += PF_INDEX_ENTRY_FIXED
+        if body_len - pos < dlen {
+            return .Err(cat_err(.Corrupt, "packfile index digest truncated"))
+        }
+        let digest = if dlen == 0u64 {
+            ""
+        } else {
+            match (try std.text.from_utf8_slice(raw[pos..pos + dlen])) {
+                .Ok(s) => s.clone(),
+                .Err(_) => return .Err(cat_err(.Corrupt, "packfile index digest is not UTF-8")),
+            }
+        }
+        pos += dlen
+        if has_prev && pf_cmp_key(prev_pid, prev_tier, pid, tier) >= 0i32 {
+            return .Err(cat_err(.Corrupt, "packfile index entries are unsorted or duplicated"))
+        }
+        has_prev = true
+        prev_pid = pid
+        prev_tier = tier
+        entries.push(PackEntry {
+            photo_id: pid,
+            tier,
+            fmt,
+            shard,
+            byte_off: boff,
+            byte_len: blen,
+            payload_crc32: pcrc,
+            last_used_ms: used_ms,
+            access_seq: aseq,
+            sha256: sha,
+            digest: move digest,
+        })
+    }
+    if pos != body_len {
+        return .Err(cat_err(.Corrupt, "packfile index has trailing bytes"))
+    }
+    .Ok((move shards, move entries, next_seq))
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle, index save, and crash-recovery rebuild
+// ---------------------------------------------------------------------------
+
+/// Peeks the `shard_count` of an existing `index.bcti` without creating `dir`
+/// or recovering unindexed shard files. Returns `.Ok(.None)` if `dir` or
+/// `index.bcti` does not exist.
+priv fn pf_peek_index_shard_count(dir: str) -> Result<Option<u16>, CatError>
+    needs { std.sys.Fs }
+{
+    if dir.is_empty() { return .Ok(.None) }
+    match (try std.sys.Fs.stat(dir)) {
+        .Ok(st) => {
+            if st.kind is .Symlink { return .Err(cat_err(.PathRefused, "packfile dir is a symlink")) }
+            if !(st.kind is .Dir) { return .Err(cat_err(.InvalidInput, "packfile dir is not a directory")) }
+        },
+        .Err(e) => if e.kind is .NotFound { return .Ok(.None) } else { return .Err(cat_err_io(e, "stat packfile dir")) },
+    }
+    let idx_path = join_dir_leaf(dir, PACK_INDEX_LEAF)
+    match (try std.sys.Fs.stat(idx_path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink { return .Err(cat_err(.PathRefused, "packfile index is a symlink")) }
+            if !(st.kind is .File) { return .Err(cat_err(.InvalidInput, "packfile index is not a regular file")) }
+        },
+        .Err(e) => if e.kind is .NotFound { return .Ok(.None) } else { return .Err(cat_err_io(e, "stat packfile index")) },
+    }
+    let (fd, st) = cat_open_ro_nofollow(idx_path, PACK_MAX_INDEX_BYTES, "packfile index")?
+    if st.len < PACK_INDEX_HDR_BYTES + PACK_INDEX_TRAILER_BYTES {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.InvalidHeader, "packfile index truncated"))
+    }
+    let hdr_res = cat_read_exact_at(fd, 0u64, PACK_INDEX_HDR_BYTES, "packfile index header")
+    std.sys.close_quiet(move fd)
+    let hdr = hdr_res?
+    if std.bytes.load_u32_le(hdr.view_of(), 0u64) != PF_INDEX_MAGIC {
+        return .Err(cat_err(.InvalidHeader, "invalid packfile index magic"))
+    }
+    let ver = std.bytes.load_u16_le(hdr.view_of(), 4u64)
+    if ver != PF_FORMAT_VERSION {
+        return .Err(cat_err(.Unsupported, "unsupported packfile index version ${ver}"))
+    }
+    let sc = std.bytes.load_u16_le(hdr.view_of(), 6u64)
+    if sc == 0u16 || sc > PACK_MAX_SHARDS {
+        return .Err(cat_err(.InvalidHeader, "invalid packfile shard_count ${sc}"))
+    }
+    .Ok(.Some(sc))
+}
+
+priv fn cat_owner_bytes_check(raw: [u8], want_uid: str, label: str) -> Result<(), CatError> {
+    let .Ok(txt) = (try std.text.from_utf8_slice(raw)) else {
+        return .Err(cat_err(.Conflict, "${label} owner marker is invalid"))
+    }
+    if !txt.starts_with(STORE_OWNER_PREFIX) || !txt.ends_with("\n") {
+        return .Err(cat_err(.Conflict, "${label} owner marker is invalid"))
+    }
+    let plen = STORE_OWNER_PREFIX.len()
+    if txt.len() <= plen + 1u64 {
+        return .Err(cat_err(.Conflict, "${label} owner marker is invalid"))
+    }
+    let got = txt[plen..(txt.len() - 1u64)]
+    if got.is_empty() || got.len() > STORE_OWNER_MAX_UUID_BYTES || has_control_or_bidi(got) {
+        return .Err(cat_err(.Conflict, "${label} owner marker is invalid"))
+    }
+    if got != want_uid {
+        return .Err(cat_err(.Conflict, "${label} belongs to a different catalog"))
+    }
+    .Ok(())
+}
+
+/// Checks an existing `owner.bdco` marker inside `dir`. Returns `.Ok(true)` if
+/// present and matching `want_uid`, `.Ok(false)` if absent, or `.Err` on
+/// mismatch, corruption, symlink, or I/O error.
+priv fn cat_read_store_owner(dir: str, want_uid: str, label: str) -> Result<bool, CatError>
+    needs { std.sys.Fs }
+{
+    let mp = join_dir_leaf(dir, STORE_OWNER_LEAF)
+    match (try std.sys.Fs.stat(mp)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return .Err(cat_err(.PathRefused, "${label} owner marker is a symlink"))
+            }
+            if !(st.kind is .File) {
+                return .Err(cat_err(.Conflict, "${label} owner marker is not a regular file"))
+            }
+            let raw = cat_read_file_nofollow(mp, STORE_OWNER_MAX_BYTES, "${label} owner marker")?
+            cat_owner_bytes_check(raw.view_of(), want_uid, label)?
+            .Ok(true)
+        },
+        .Err(e) => {
+            if e.kind is .NotFound { .Ok(false) } else { .Err(cat_err_io(e, "stat ${label} owner marker")) }
+        },
+    }
+}
+
+priv fn cat_validate_owner_uid(owner_uuid: str, label: str) -> Result<str, CatError> {
+    let uid = owner_uuid.trim()
+    if uid.is_empty() || uid.len() > STORE_OWNER_MAX_UUID_BYTES || has_control_or_bidi(uid) {
+        return .Err(cat_err(.InvalidInput, "${label} requires a valid catalog owner UUID"))
+    }
+    .Ok(uid.clone())
+}
+
+/// Verifies or exclusively claims `owner.bdco` inside an existing directory
+/// `dir`. Refuses stores with existing data (`has_data`) and no marker. Returns
+/// `.Ok(true)` when bound to `uid`, or `.Ok(false)` when empty and `!allow_claim`.
+priv fn cat_claim_store_owner(
+    dir: str,
+    uid: str,
+    has_data: bool,
+    allow_claim: bool,
+    sync_durable: bool,
+    label: str,
+) -> Result<bool, CatError> needs { std.sys.Fs } {
+    if has_data {
+        return .Err(cat_err(.Conflict, "${label} has existing data without a catalog owner marker"))
+    }
+    if !allow_claim {
+        return .Ok(false)
+    }
+    let mp = join_dir_leaf(dir, STORE_OWNER_LEAF)
+    let body = "${STORE_OWNER_PREFIX}${uid}\n"
+    let wb: [u8] = body
+    let fd = match (try std.sys.Fs.open(mp, .ReadWriteCreateNew)) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e.kind is .Exists {
+                let raw = cat_read_file_nofollow(mp, STORE_OWNER_MAX_BYTES, "${label} owner marker")?
+                cat_owner_bytes_check(raw.view_of(), uid, label)?
+                return .Ok(true)
+            }
+            return .Err(cat_err_io(e, "create ${label} owner marker"))
+        },
+    }
+    let off: u64 = 0u64
+    let werr: Option<CatError> = .None
+    while off < wb.len() {
+        match (try std.sys.Fs.write_at(fd, off, wb[off..wb.len()])) {
+            .Ok(n) => {
+                if n == 0u64 { werr = .Some(cat_err(.Io, "short write on ${label} owner marker")); break }
+                off += n
+            },
+            .Err(e) => { werr = .Some(cat_err_io(e, "write ${label} owner marker")); break },
+        }
+    }
+    if werr is .None && sync_durable {
+        if (try std.sys.Fs.sync(fd, .Stable)) is .Err(e) {
+            werr = .Some(cat_err_io(e, "sync ${label} owner marker"))
+        }
+    }
+    std.sys.close_quiet(move fd)
+    if werr is .Some(ce) {
+        let _ = try std.sys.Fs.remove(mp)
+        return .Err(ce)
+    }
+    .Ok(true)
+}
+
+priv fn pf_dir_has_pack_data(dir: str) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let idx_path = join_dir_leaf(dir, PACK_INDEX_LEAF)
+    match (try std.sys.Fs.stat(idx_path)) {
+        .Ok(_) => return .Ok(true),
+        .Err(e) => if !(e.kind is .NotFound) { return .Err(cat_err_io(e, "stat packfile index")) },
+    }
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(ents) => {
+            for i in 0u64..ents.len() {
+                if ents[i].name == PACK_INDEX_LEAF || is_pack_shard_leaf(ents[i].name) {
+                    return .Ok(true)
+                }
+            }
+            .Ok(false)
+        },
+        .Err(e) => {
+            let ce = cat_err_io(e, "list packfile dir")
+            if !(ce.kind is .Unsupported) { return .Err(ce) }
+            // OPFS SAH pool has no directory listing; probe deterministic shard leaves.
+            let si: u16 = 0u16
+            while si < PACK_MAX_SHARDS {
+                let lf = pack_shard_leaf(si)?
+                match (try std.sys.Fs.stat(join_dir_leaf(dir, lf))) {
+                    .Ok(_) => return .Ok(true),
+                    .Err(se) => if !(se.kind is .NotFound) { return .Err(cat_err_io(se, "stat packfile shard")) },
+                }
+                si += 1u16
+            }
+            .Ok(false)
+        },
+    }
+}
+
+/// Verifies (and optionally claims) `dir` as the thumbnail store owned by `owner_uuid`.
+priv fn pf_verify_or_claim_owner(
+    dir: str,
+    owner_uuid: str,
+    allow_claim: bool,
+    sync_durable: bool,
+) -> Result<bool, CatError> needs { std.sys.Fs } {
+    let uid = cat_validate_owner_uid(owner_uuid, "thumbnail store")?
+    if allow_claim {
+        cat_ensure_dir_nofollow(dir)?
+    } else {
+        match (try std.sys.Fs.stat(dir)) {
+            .Ok(st) => {
+                if st.kind is .Symlink { return .Err(cat_err(.PathRefused, "directory is a symlink: ${dir}")) }
+                if !(st.kind is .Dir) { return .Err(cat_err(.InvalidInput, "path is not a directory: ${dir}")) }
+            },
+            .Err(e) => if e.kind is .NotFound { return .Ok(false) } else { return .Err(cat_err_io(e, "stat thumbnail dir")) },
+        }
+    }
+    if cat_read_store_owner(dir, uid, "thumbnail store")? {
+        return .Ok(true)
+    }
+    let has_data = pf_dir_has_pack_data(dir)?
+    cat_claim_store_owner(dir, uid, has_data, allow_claim, sync_durable, "thumbnail store")
+}
+
+/// Opens a `PackStore` bound to `owner_uuid`, refusing stores owned by another
+/// catalog or containing unmarked data. When `allow_claim` is `false`, an empty
+/// unclaimed directory is opened without writing `owner.bdco`.
+pub fn PackStore.open_owned(
+    dir: str,
+    owner_uuid: str,
+    options: PackOptions = PackOptions {},
+    allow_claim: bool = true,
+) -> Result<PackStore, CatError> needs { std.sys.Fs } {
+    let cfg = pf_validate_options(options)?
+    let uid = cat_validate_owner_uid(owner_uuid, "thumbnail store")?
+    let bound = pf_verify_or_claim_owner(dir, uid, allow_claim, cfg.sync_durable)?
+    if !bound {
+        let sc = cfg.shard_count.to_u64()
+        let shards: Vec<PfShardMeta> = Vec.with_capacity(sc)
+        for _ in 0u64..sc { shards.push(PfShardMeta {}) }
+        return .Ok(PackStore {
+            dir: dir.clone(),
+            options: move cfg,
+            shards: move shards,
+            entries: [],
+            next_seq: 1u64,
+            dirty: false,
+            recovered: false,
+            torn_tail_bytes: 0u64,
+            owner_uuid: "",
+        })
+    }
+    let ps = PackStore.open(dir, cfg)?
+    ps.owner_uuid = uid
+    .Ok(move ps)
+}
+
+/// Opens or initializes a `PackStore` at `dir` (creating `dir` if absent).
+pub fn PackStore.open(dir: str, options: PackOptions = PackOptions {}) -> Result<PackStore, CatError>
+    needs { std.sys.Fs }
+{
+    let cfg = pf_validate_options(options)?
+    cat_ensure_dir_nofollow(dir)?
+    let sc = cfg.shard_count.to_u64()
+    let idx_path = join_dir_leaf(dir, PACK_INDEX_LEAF)
+    match (try std.sys.Fs.stat(idx_path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return .Err(cat_err(.PathRefused, "packfile index is a symlink"))
+            }
+            if !(st.kind is .File) {
+                return .Err(cat_err(.InvalidInput, "packfile index is not a regular file"))
+            }
+            let raw = cat_read_file_nofollow(idx_path, PACK_MAX_INDEX_BYTES, "packfile index")?
+            let (shards, entries, next_seq) = pf_decode_index(raw.view_of(), cfg)?
+            .Ok(PackStore {
+                dir: dir.clone(),
+                options: move cfg,
+                shards: move shards,
+                entries: move entries,
+                next_seq,
+                dirty: false,
+                recovered: false,
+                torn_tail_bytes: 0u64,
+            })
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                return .Err(cat_err_io(e, "stat packfile index"))
+            }
+            let shards: Vec<PfShardMeta> = Vec.with_capacity(sc)
+            for _ in 0u64..sc { shards.push(PfShardMeta {}) }
+            let store = PackStore {
+                dir: dir.clone(),
+                options: move cfg,
+                shards: move shards,
+                entries: [],
+                next_seq: 1u64,
+                dirty: false,
+                recovered: false,
+                torn_tail_bytes: 0u64,
+            }
+            if store.options.recover_missing_index {
+                let any_shard = store.list_existing_shards()?
+                if !any_shard.is_empty() {
+                    let _ = store.rebuild_index_from_shards()?
+                }
+            }
+            .Ok(move store)
+        },
+    }
+}
+
+/// Directory path backing this store.
+pub fn PackStore.dir(s: PackStore) -> str { s.dir.clone() }
+
+/// Number of configured shards.
+pub fn PackStore.shard_count(s: PackStore) -> u16 { s.options.shard_count }
+
+/// Number of live indexed entries.
+pub fn PackStore.len(s: PackStore) -> u64 { s.entries.len() }
+
+/// Returns `true` when no live entries are indexed.
+pub fn PackStore.is_empty(s: PackStore) -> bool { s.entries.is_empty() }
+
+/// Returns `true` when in-memory index changes have not yet been persisted.
+pub fn PackStore.is_dirty(s: PackStore) -> bool { s.dirty }
+
+/// Updates runtime byte budgets without reopening the store.
+pub fn PackStore.set_budgets(mut s: PackStore, thumb_budget_bytes: u64, proxy_budget_bytes: u64) {
+    s.options.thumb_budget_bytes = thumb_budget_bytes
+    s.options.proxy_budget_bytes = proxy_budget_bytes
+}
+
+/// Atomically writes `index.bcti` using `std.sys.AtomicFile`.
+pub fn PackStore.save_index(mut s: PackStore) -> Result<(), CatError> needs { std.sys.Fs } {
+    cat_ensure_dir_nofollow(s.dir)?
+    let raw = pf_encode_index(s)?
+    let idx_path = join_dir_leaf(s.dir, PACK_INDEX_LEAF)
+    cat_write_atomic_nofollow(idx_path, raw.view_of(), 0o600u32, s.options.sync_durable, "packfile index")?
+    s.dirty = false
+    .Ok(())
+}
+
+/// Lists existing shard leaves (sorted ascending, e.g. `["p00.bdtp", "p05.bdtp"]`).
+pub fn PackStore.list_existing_shards(s: PackStore) -> Result<Vec<str>, CatError> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for i in 0u64..s.options.shard_count.to_u64() {
+        let leaf = pack_shard_leaf(i.to_u16())?
+        let path = join_dir_leaf(s.dir, leaf)
+        match (try std.sys.Fs.stat(path)) {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return .Err(cat_err(.PathRefused, "packfile shard is a symlink: ${leaf}"))
+                }
+                if st.kind is .File {
+                    out.push(move leaf)
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    return .Err(cat_err_io(e, "stat packfile shard"))
+                }
+            },
+        }
+    }
+    .Ok(move out)
+}
+
+/// Rebuilds the in-memory index by sequentially scanning every existing shard
+/// file, verifying shard headers and per-record CRC-32s, stopping cleanly at
+/// any torn trailing record (counting torn/superseded bytes as dead), and
+/// atomically writing `index.bcti`. Returns the number of live records found.
+pub fn PackStore.rebuild_index_from_shards(mut s: PackStore) -> Result<u64, CatError> needs { std.sys.Fs } {
+    let sc = s.options.shard_count.to_u64()
+    let new_shards: Vec<PfShardMeta> = Vec.with_capacity(sc)
+    for _ in 0u64..sc { new_shards.push(PfShardMeta {}) }
+    let new_entries: Vec<PackEntry> = []
+    let seq: u64 = 1u64
+    let torn_total: u64 = 0u64
+
+    for si in 0u64..sc {
+        let sid = si.to_u16()
+        let path = pf_shard_path(s.dir, sid)?
+        let open_res = cat_open_ro_nofollow(path, s.options.max_shard_bytes, "packfile shard")
+        let (fd, st) = match move open_res {
+            .Ok((f, s0)) => (move f, s0),
+            .Err(e) => {
+                if e.kind is .NotFound { continue }
+                return .Err(e)
+            },
+        }
+        if st.len < PACK_SHARD_HDR_BYTES {
+            std.sys.close_quiet(move fd)
+            torn_total = std.u64.saturating_add(torn_total, st.len)
+            continue
+        }
+        let hraw = match cat_read_exact_at(fd, 0u64, PACK_SHARD_HDR_BYTES, "shard hdr") {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+        }
+        if pf_verify_shard_hdr(hraw.view_of(), sid) is .Err(e) {
+            std.sys.close_quiet(move fd)
+            return .Err(e)
+        }
+        let off: u64 = PACK_SHARD_HDR_BYTES
+        let dead: u64 = 0u64
+        let max_rec = if s.options.max_large_bytes > s.options.max_thumb_bytes {
+            s.options.max_large_bytes
+        } else {
+            s.options.max_thumb_bytes
+        }
+        while off < st.len {
+            if st.len - off < PACK_REC_HDR_BYTES {
+                torn_total = std.u64.saturating_add(torn_total, st.len - off)
+                break
+            }
+            let .Ok(rh_raw) = cat_read_exact_at(fd, off, PACK_REC_HDR_BYTES, "rec hdr") else {
+                torn_total = std.u64.saturating_add(torn_total, st.len - off)
+                break
+            }
+            let .Ok(rh) = pf_decode_rec_hdr(rh_raw.view_of(), max_rec) else {
+                torn_total = std.u64.saturating_add(torn_total, st.len - off)
+                break
+            }
+            let framed = PACK_REC_HDR_BYTES + rh.payload_len.to_u64()
+            if st.len - off < framed {
+                torn_total = std.u64.saturating_add(torn_total, st.len - off)
+                break
+            }
+            let .Ok(payload) = cat_read_exact_at(fd, off + PACK_REC_HDR_BYTES, rh.payload_len.to_u64(), "rec payload") else {
+                torn_total = std.u64.saturating_add(torn_total, st.len - off)
+                break
+            }
+            if std.hash.crc32(payload.view_of()) != rh.payload_crc32 {
+                torn_total = std.u64.saturating_add(torn_total, st.len - off)
+                break
+            }
+            let want_sid = match pack_shard_for_photo(rh.photo_id, s.options.shard_count) {
+                .Ok(v) => v,
+                .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+            }
+            if want_sid != sid || rh.payload_len.to_u64() > pf_max_record_for_tier(s.options, rh.tier) {
+                dead = std.u64.saturating_add(dead, framed)
+                off += framed
+                continue
+            }
+            let sha = cat_sha256_arr(payload.view_of())
+            let ent = PackEntry {
+                photo_id: rh.photo_id,
+                tier: rh.tier,
+                fmt: rh.fmt,
+                shard: sid,
+                byte_off: off,
+                byte_len: rh.payload_len,
+                payload_crc32: rh.payload_crc32,
+                last_used_ms: 0i64,
+                access_seq: seq,
+                sha256: sha,
+                digest: "",
+            }
+            seq = std.u64.saturating_add(seq, 1u64)
+            let (found, idx) = pf_search_entry(new_entries.view_of(), rh.photo_id, rh.tier)
+            if found {
+                dead = std.u64.saturating_add(dead, new_entries[idx].framed_bytes())
+                new_entries[idx] = move ent
+            } else {
+                if new_entries.len() >= s.options.max_entries {
+                    std.sys.close_quiet(move fd)
+                    return .Err(cat_err(.LimitExceeded, "rebuilt packfile exceeds max_entries"))
+                }
+                if (try new_entries.insert(idx, move ent)) is .Err(_) {
+                    std.sys.close_quiet(move fd)
+                    return .Err(cat_err(.Corrupt, "packfile rebuild insert out of bounds"))
+                }
+            }
+            off += framed
+        }
+        std.sys.close_quiet(move fd)
+        new_shards[si] = PfShardMeta { file_bytes: off, dead_bytes: dead }
+    }
+
+    s.shards = move new_shards
+    s.entries = move new_entries
+    s.next_seq = seq
+    s.recovered = true
+    s.torn_tail_bytes = torn_total
+    s.dirty = true
+    s.save_index()?
+    .Ok(s.entries.len())
+}
+
+// ---------------------------------------------------------------------------
+// Read / write / remove
+// ---------------------------------------------------------------------------
+
+/// Looks up index metadata without reading the shard payload.
+pub fn PackStore.lookup(s: PackStore, photo_id: i64, tier: PreviewTier) -> Option<PackEntry> {
+    let (found, idx) = pf_search_entry(s.entries.view_of(), photo_id, tier)
+    if found { .Some(s.entries[idx].clone()) } else { .None }
+}
+
+/// Returns a cloned snapshot of all live index entries (sorted by `(photo_id, tier)`).
+pub fn PackStore.entries(s: PackStore) -> Vec<PackEntry> {
+    s.entries.clone()
+}
+
+priv fn pf_append_record_to_shard(
+    dir: str,
+    shard: u16,
+    meta_cur: PfShardMeta,
+    max_shard_bytes: u64,
+    sync_durable: bool,
+    hdr: [u8; 28],
+    payload: [u8],
+) -> Result<(u64, u64), CatError> needs { std.sys.Fs } {
+    let path = pf_shard_path(dir, shard)?
+    let pre = cat_check_writable_target_nofollow(path, "packfile shard")?
+    let fd = match (try std.sys.Fs.open(path, .ReadWriteCreateNoFollow)) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(cat_err_io(e, "open packfile shard rw")),
+    }
+    let post = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(cat_err_io(e, "fstat shard")) },
+    }
+    if !(post.kind is .File) || post.nlink > 1u64 {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.PathRefused, "packfile shard is not a single-link regular file"))
+    }
+    if pre is .Some(ps) {
+        if ps.file_id() is .Some(a) && post.file_id() is .Some(b) && a != b {
+            std.sys.close_quiet(move fd)
+            return .Err(cat_err(.PathRefused, "packfile shard identity changed during open"))
+        }
+    }
+
+    let write_off: u64 = 0u64
+    if meta_cur.file_bytes == 0u64 || post.len == 0u64 {
+        if meta_cur.file_bytes > PACK_SHARD_HDR_BYTES && post.len == 0u64 {
+            std.sys.close_quiet(move fd)
+            return .Err(cat_err(.Corrupt, "packfile shard ${shard} unexpectedly empty"))
+        }
+        let sh = pf_encode_shard_hdr(shard)
+        if cat_write_all_at(fd, 0u64, sh[0u64..16u64], "shard header") is .Err(e) {
+            std.sys.close_quiet(move fd)
+            return .Err(e)
+        }
+        if post.len > PACK_SHARD_HDR_BYTES {
+            if (try std.sys.Fs.truncate(fd, PACK_SHARD_HDR_BYTES)) is .Err(e) {
+                std.sys.close_quiet(move fd)
+                return .Err(cat_err_io(e, "truncate stale shard tail"))
+            }
+        }
+        write_off = PACK_SHARD_HDR_BYTES
+    } else {
+        if post.len < meta_cur.file_bytes {
+            std.sys.close_quiet(move fd)
+            return .Err(cat_err(.Corrupt, "packfile shard ${shard} shorter than indexed length"))
+        }
+        let sh_raw = match cat_read_exact_at(fd, 0u64, PACK_SHARD_HDR_BYTES, "shard header") {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+        }
+        if pf_verify_shard_hdr(sh_raw.view_of(), shard) is .Err(e) {
+            std.sys.close_quiet(move fd)
+            return .Err(e)
+        }
+        // Trim any uncommitted torn tail left by a previous crash before appending.
+        if post.len > meta_cur.file_bytes {
+            if (try std.sys.Fs.truncate(fd, meta_cur.file_bytes)) is .Err(e) {
+                std.sys.close_quiet(move fd)
+                return .Err(cat_err_io(e, "truncate torn shard tail"))
+            }
+        }
+        write_off = meta_cur.file_bytes
+    }
+
+    let framed = match cat_add_u64(PACK_REC_HDR_BYTES, payload.len(), "record framed len") {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+    }
+    let new_end = match cat_add_u64(write_off, framed, "shard new end") {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+    }
+    if new_end > max_shard_bytes {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.LimitExceeded, "packfile shard ${shard} would exceed ${max_shard_bytes} bytes"))
+    }
+    if cat_write_all_at(fd, write_off, hdr[0u64..28u64], "record header") is .Err(e) {
+        let _rolled_back = (try std.sys.Fs.truncate(fd, write_off)) is .Ok(_)
+        std.sys.close_quiet(move fd)
+        return .Err(e)
+    }
+    if !payload.is_empty() {
+        if cat_write_all_at(fd, write_off + PACK_REC_HDR_BYTES, payload, "record payload") is .Err(e) {
+            let _rolled_back = (try std.sys.Fs.truncate(fd, write_off)) is .Ok(_)
+            std.sys.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    if sync_durable {
+        if (try std.sys.Fs.sync(fd, .Stable)) is .Err(e) {
+            std.sys.close_quiet(move fd)
+            return .Err(cat_err_io(e, "sync shard"))
+        }
+    }
+    std.sys.close_quiet(move fd)
+    .Ok((write_off, new_end))
+}
+
+/// Appends a preview record for `(req.photo_id, req.tier)` and updates the index.
+/// Any previous record for the same key is accounted as dead bytes for compaction.
+pub fn PackStore.put(mut s: PackStore, req: PackPutRequest, payload: [u8]) -> Result<PackEntry, CatError>
+    needs { std.sys.Fs }
+{
+    let shard = pack_shard_for_photo(req.photo_id, s.options.shard_count)?
+    let max_rec = pf_max_record_for_tier(s.options, req.tier)
+    if payload.len() > max_rec || payload.len() > std.u32.MAX.to_u64() {
+        return .Err(cat_err(.LimitExceeded, "preview payload ${payload.len()} exceeds tier limit ${max_rec}"))
+    }
+    if req.digest.len() > PACK_MAX_DIGEST_BYTES {
+        return .Err(cat_err(.LimitExceeded, "preview digest exceeds ${PACK_MAX_DIGEST_BYTES} bytes"))
+    }
+    let (found, idx) = pf_search_entry(s.entries.view_of(), req.photo_id, req.tier)
+    if !found && s.entries.len() >= s.options.max_entries {
+        return .Err(cat_err(.LimitExceeded, "packfile index reached max_entries (${s.options.max_entries})"))
+    }
+
+    let pcrc = std.hash.crc32(payload)
+    let sha = cat_sha256_arr(payload)
+    let rh = pf_encode_rec_hdr(PfRecHdr {
+        photo_id: req.photo_id,
+        tier: req.tier,
+        fmt: req.fmt,
+        payload_len: payload.len().to_u32(),
+        payload_crc32: pcrc,
+    })
+    let si = shard.to_u64()
+    let (boff, new_end) = pf_append_record_to_shard(
+        s.dir, shard, s.shards[si], s.options.max_shard_bytes, s.options.sync_durable, rh, payload,
+    )?
+
+    let seq = s.next_seq
+    s.next_seq = std.u64.saturating_add(s.next_seq, 1u64)
+    let ent = PackEntry {
+        photo_id: req.photo_id,
+        tier: req.tier,
+        fmt: req.fmt,
+        shard,
+        byte_off: boff,
+        byte_len: payload.len().to_u32(),
+        payload_crc32: pcrc,
+        last_used_ms: req.now_ms,
+        access_seq: seq,
+        sha256: sha,
+        digest: req.digest.clone(),
+    }
+    let dead = s.shards[si].dead_bytes
+    if found {
+        dead = std.u64.saturating_add(dead, s.entries[idx].framed_bytes())
+        s.entries[idx] = ent.clone()
+    } else {
+        if (try s.entries.insert(idx, ent.clone())) is .Err(_) {
+            return .Err(cat_err(.Corrupt, "packfile index insert out of bounds"))
+        }
+    }
+    s.shards[si] = PfShardMeta { file_bytes: new_end, dead_bytes: dead }
+    s.dirty = true
+
+    if s.options.auto_evict {
+        let _ = s.evict_to_budget(true)?
+    } else if s.options.auto_save_index {
+        s.save_index()?
+    }
+    .Ok(move ent)
+}
+
+priv fn pf_read_verified_record(
+    dir: str,
+    options: PackOptions,
+    ent: PackEntry,
+    verify_sha: bool,
+) -> Result<Vec<u8>, CatError> needs { std.sys.Fs } {
+    let path = pf_shard_path(dir, ent.shard)?
+    let (fd, st) = cat_open_ro_nofollow(path, options.max_shard_bytes, "packfile shard")?
+    let framed = match cat_add_u64(PACK_REC_HDR_BYTES, ent.byte_len.to_u64(), "read framed") {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+    }
+    let rec_end = match cat_add_u64(ent.byte_off, framed, "read rec end") {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+    }
+    if st.len < PACK_SHARD_HDR_BYTES || rec_end > st.len {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.Corrupt, "packfile record extends past shard file"))
+    }
+    let sh_raw = match cat_read_exact_at(fd, 0u64, PACK_SHARD_HDR_BYTES, "shard header") {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+    }
+    if pf_verify_shard_hdr(sh_raw.view_of(), ent.shard) is .Err(e) {
+        std.sys.close_quiet(move fd)
+        return .Err(e)
+    }
+    let rh_raw = match cat_read_exact_at(fd, ent.byte_off, PACK_REC_HDR_BYTES, "record header") {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+    }
+    let max_rec = pf_max_record_for_tier(options, ent.tier)
+    let rh = match pf_decode_rec_hdr(rh_raw.view_of(), max_rec) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+    }
+    if rh.photo_id != ent.photo_id || rh.tier != ent.tier || rh.fmt != ent.fmt
+        || rh.payload_len != ent.byte_len || rh.payload_crc32 != ent.payload_crc32 {
+        std.sys.close_quiet(move fd)
+        return .Err(cat_err(.Corrupt, "packfile record header disagrees with index"))
+    }
+    let payload = match cat_read_exact_at(fd, ent.byte_off + PACK_REC_HDR_BYTES, ent.byte_len.to_u64(), "record payload") {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move fd); return .Err(e) },
+    }
+    std.sys.close_quiet(move fd)
+    if std.hash.crc32(payload.view_of()) != rh.payload_crc32 {
+        return .Err(cat_err(.Corrupt, "packfile record payload CRC-32 mismatch"))
+    }
+    if verify_sha {
+        let got_sha = cat_sha256_arr(payload.view_of())
+        if !std.crypto.ct_eq_fixed(got_sha[0u64..32u64], ent.sha256[0u64..32u64]) {
+            return .Err(cat_err(.Corrupt, "packfile record payload SHA-256 mismatch"))
+        }
+    }
+    .Ok(move payload)
+}
+
+/// Reads and verifies a preview record, refreshing its in-memory LRU timestamp
+/// when `now_ms` is provided. Call `save_index()` to persist LRU touches.
+pub fn PackStore.get(
+    mut s: PackStore,
+    photo_id: i64,
+    tier: PreviewTier,
+    expected_digest: str = "",
+    now_ms: Option<i64> = .None,
+) -> Result<Option<PackReadResult>, CatError> needs { std.sys.Fs } {
+    let (found, idx) = pf_search_entry(s.entries.view_of(), photo_id, tier)
+    if !found { return .Ok(.None) }
+    let ent = s.entries[idx].clone()
+    let data = pf_read_verified_record(s.dir, s.options, ent, s.options.verify_sha256)?
+    if now_ms is .Some(ts) {
+        s.entries[idx].last_used_ms = ts
+        s.entries[idx].access_seq = s.next_seq
+        s.next_seq = std.u64.saturating_add(s.next_seq, 1u64)
+        s.dirty = true
+    }
+    let stale = !expected_digest.is_empty() && ent.digest != expected_digest
+    .Ok(.Some(PackReadResult {
+        data: move data,
+        fmt: ent.fmt,
+        tier: ent.tier,
+        digest: ent.digest,
+        stale,
+        sha256: ent.sha256,
+    }))
+}
+
+/// Removes one `(photo_id, tier)` entry from the index, accounting its framed
+/// bytes as dead space on its shard.
+pub fn PackStore.remove(mut s: PackStore, photo_id: i64, tier: PreviewTier) -> Result<bool, CatError>
+    needs { std.sys.Fs }
+{
+    let (found, idx) = pf_search_entry(s.entries.view_of(), photo_id, tier)
+    if !found { return .Ok(false) }
+    let .Some(old) = s.entries.try_remove(idx) else { return .Ok(false) }
+    let si = old.shard.to_u64()
+    s.shards[si].dead_bytes = std.u64.saturating_add(s.shards[si].dead_bytes, old.framed_bytes())
+    s.dirty = true
+    if s.options.auto_save_index {
+        s.save_index()?
+    }
+    .Ok(true)
+}
+
+/// Removes all tiers for `photo_id`, returning the number of removed entries.
+pub fn PackStore.remove_photo(mut s: PackStore, photo_id: i64) -> Result<u32, CatError>
+    needs { std.sys.Fs }
+{
+    let kept: Vec<PackEntry> = Vec.with_capacity(s.entries.len())
+    let removed: u32 = 0u32
+    for i in 0u64..s.entries.len() {
+        let e = s.entries[i]
+        if e.photo_id == photo_id {
+            let si = e.shard.to_u64()
+            s.shards[si].dead_bytes = std.u64.saturating_add(s.shards[si].dead_bytes, e.framed_bytes())
+            removed += 1u32
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    if removed > 0u32 {
+        s.entries = move kept
+        s.dirty = true
+        if s.options.auto_save_index {
+            s.save_index()?
+        }
+    }
+    .Ok(removed)
+}
+
+/// Removes all entries whose `photo_id` is absent from `live_photo_ids`.
+pub fn PackStore.gc_orphans(mut s: PackStore, live_photo_ids: [i64]) -> Result<u64, CatError>
+    needs { std.sys.Fs }
+{
+    let live: Set<i64> = Set.new()
+    for i in 0u64..live_photo_ids.len() {
+        let _ = live.insert(live_photo_ids[i])
+    }
+    let kept: Vec<PackEntry> = Vec.with_capacity(s.entries.len())
+    let removed: u64 = 0u64
+    for i in 0u64..s.entries.len() {
+        let e = s.entries[i]
+        if live.contains(e.photo_id) {
+            kept.push(e.clone())
+        } else {
+            let si = e.shard.to_u64()
+            s.shards[si].dead_bytes = std.u64.saturating_add(s.shards[si].dead_bytes, e.framed_bytes())
+            removed += 1u64
+        }
+    }
+    if removed > 0u64 {
+        s.entries = move kept
+        s.dirty = true
+        if s.options.auto_save_index {
+            s.save_index()?
+        }
+    }
+    .Ok(removed)
+}
+
+// ---------------------------------------------------------------------------
+// Stats, compaction, and deterministic LRU eviction
+// ---------------------------------------------------------------------------
+
+/// Computes per-shard statistics for `shard`.
+pub fn PackStore.shard_stats(s: PackStore, shard: u16) -> Result<PackShardStats, CatError> {
+    if shard >= s.options.shard_count {
+        return .Err(cat_err(.InvalidInput, "shard ${shard} out of range"))
+    }
+    let live_b: u64 = 0u64
+    let live_n: u64 = 0u64
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].shard == shard {
+            live_b = std.u64.saturating_add(live_b, s.entries[i].framed_bytes())
+            live_n += 1u64
+        }
+    }
+    let m = s.shards[shard.to_u64()]
+    .Ok(PackShardStats {
+        shard,
+        file_bytes: m.file_bytes,
+        live_bytes: live_b,
+        dead_bytes: m.dead_bytes,
+        live_entries: live_n,
+    })
+}
+
+/// Computes aggregate statistics across all shards.
+pub fn PackStore.stats(s: PackStore) -> PackStoreStats {
+    let thumb_b: u64 = 0u64
+    let proxy_b: u64 = 0u64
+    for i in 0u64..s.entries.len() {
+        let fb = s.entries[i].framed_bytes()
+        if preview_tier_is_proxy(s.entries[i].tier) {
+            proxy_b = std.u64.saturating_add(proxy_b, fb)
+        } else {
+            thumb_b = std.u64.saturating_add(thumb_b, fb)
+        }
+    }
+    let total_f: u64 = 0u64
+    let total_d: u64 = 0u64
+    let active: u16 = 0u16
+    for i in 0u64..s.shards.len() {
+        if s.shards[i].file_bytes > 0u64 { active += 1u16 }
+        total_f = std.u64.saturating_add(total_f, s.shards[i].file_bytes)
+        total_d = std.u64.saturating_add(total_d, s.shards[i].dead_bytes)
+    }
+    PackStoreStats {
+        shard_count: s.options.shard_count,
+        active_shards: active,
+        entry_count: s.entries.len(),
+        thumb_live_bytes: thumb_b,
+        proxy_live_bytes: proxy_b,
+        total_file_bytes: total_f,
+        total_dead_bytes: total_d,
+        recovered_from_shards: s.recovered,
+        torn_tail_bytes: s.torn_tail_bytes,
+    }
+}
+
+/// Returns `true` when `shard` exceeds both `compact_min_dead_bytes` and
+/// `compact_dead_pct` of its file size (default `> 16 MiB` and `> 40%`).
+pub fn PackStore.shard_needs_compaction(s: PackStore, shard: u16) -> bool {
+    if shard >= s.options.shard_count { return false }
+    let m = s.shards[shard.to_u64()]
+    if m.file_bytes == 0u64 || m.dead_bytes <= s.options.compact_min_dead_bytes {
+        return false
+    }
+    pf_dead_exceeds_pct(m.dead_bytes, m.file_bytes, s.options.compact_dead_pct)
+}
+
+priv fn pf_sort_u64_by_offset(mut idxs: Vec<u64>, entries: [PackEntry]) {
+    // Iterative shell sort (zero recursion, O(1) stack).
+    let n = idxs.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let cur = idxs[i]
+            let cur_off = entries[cur].byte_off
+            let j = i
+            while j >= gap && entries[idxs[j - gap]].byte_off > cur_off {
+                idxs[j] = idxs[j - gap]
+                j -= gap
+            }
+            idxs[j] = cur
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+/// Atomically compacts one shard, re-verifying every live record's CRC-32 and
+/// SHA-256 and rewriting via `std.sys.AtomicFile`. Empty shards are unlinked.
+pub fn PackStore.compact_shard(mut s: PackStore, shard: u16) -> Result<PackCompactReport, CatError>
+    needs { std.sys.Fs }
+{
+    if shard >= s.options.shard_count {
+        return .Err(cat_err(.InvalidInput, "shard ${shard} out of range"))
+    }
+    let si = shard.to_u64()
+    let before = s.shards[si].file_bytes
+    let path = pf_shard_path(s.dir, shard)?
+    let live_idxs: Vec<u64> = []
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].shard == shard {
+            live_idxs.push(i)
+        }
+    }
+    if live_idxs.is_empty() {
+        let removed: u32 = 0u32
+        let existing = cat_check_writable_target_nofollow(path, "compact empty shard")?
+        if existing is .Some(_) {
+            if (try std.sys.Fs.remove(path)) is .Err(e) {
+                return .Err(cat_err_io(e, "remove empty shard"))
+            }
+            removed = 1u32
+        }
+        s.shards[si] = PfShardMeta {}
+        if before > 0u64 || removed > 0u32 {
+            s.dirty = true
+            s.save_index()?
+        }
+        return .Ok(PackCompactReport {
+            shards_compacted: if before > 0u64 { 1u32 } else { 0u32 },
+            shards_removed: removed,
+            records_kept: 0u64,
+            bytes_before: before,
+            bytes_after: 0u64,
+            bytes_reclaimed: before,
+        })
+    }
+
+    pf_sort_u64_by_offset(mut live_idxs, s.entries.view_of())
+    let _ = cat_check_writable_target_nofollow(path, "compact shard")?
+    let (src_fd, src_st) = cat_open_ro_nofollow(path, s.options.max_shard_bytes, "compact shard src")?
+    let sh_raw = match cat_read_exact_at(src_fd, 0u64, PACK_SHARD_HDR_BYTES, "compact shard hdr") {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.close_quiet(move src_fd); return .Err(e) },
+    }
+    if pf_verify_shard_hdr(sh_raw.view_of(), shard) is .Err(e) {
+        std.sys.close_quiet(move src_fd)
+        return .Err(e)
+    }
+
+    let staged = match (try std.sys.AtomicFile.create(path, 0o600u32)) {
+        .Ok(af) => move af,
+        .Err(e) => { std.sys.close_quiet(move src_fd); return .Err(cat_err_io(e, "create compact temp")) },
+    }
+    let new_hdr = pf_encode_shard_hdr(shard)
+    if (try staged.write_all(new_hdr[0u64..16u64])) is .Err(e) {
+        std.sys.AtomicFile.abort(move staged)
+        std.sys.close_quiet(move src_fd)
+        return .Err(cat_err_io(e, "write compact header"))
+    }
+
+    let new_offs: Vec<u64> = Vec.with_capacity(live_idxs.len())
+    let out_off: u64 = PACK_SHARD_HDR_BYTES
+    for k in 0u64..live_idxs.len() {
+        let ent = s.entries[live_idxs[k]].clone()
+        let framed = PACK_REC_HDR_BYTES + ent.byte_len.to_u64()
+        let src_end = match cat_add_u64(ent.byte_off, framed, "compact src end") {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.AtomicFile.abort(move staged); std.sys.close_quiet(move src_fd); return .Err(e) },
+        }
+        if src_end > src_st.len {
+            std.sys.AtomicFile.abort(move staged)
+            std.sys.close_quiet(move src_fd)
+            return .Err(cat_err(.Corrupt, "compact source record past EOF"))
+        }
+        let rh_raw = match cat_read_exact_at(src_fd, ent.byte_off, PACK_REC_HDR_BYTES, "compact rec hdr") {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.AtomicFile.abort(move staged); std.sys.close_quiet(move src_fd); return .Err(e) },
+        }
+        let rh = match pf_decode_rec_hdr(rh_raw.view_of(), pf_max_record_for_tier(s.options, ent.tier)) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.AtomicFile.abort(move staged); std.sys.close_quiet(move src_fd); return .Err(e) },
+        }
+        if rh.photo_id != ent.photo_id || rh.tier != ent.tier || rh.fmt != ent.fmt
+            || rh.payload_len != ent.byte_len || rh.payload_crc32 != ent.payload_crc32 {
+            std.sys.AtomicFile.abort(move staged)
+            std.sys.close_quiet(move src_fd)
+            return .Err(cat_err(.Corrupt, "compact record header disagrees with index"))
+        }
+        let payload = match cat_read_exact_at(src_fd, ent.byte_off + PACK_REC_HDR_BYTES, ent.byte_len.to_u64(), "compact payload") {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.AtomicFile.abort(move staged); std.sys.close_quiet(move src_fd); return .Err(e) },
+        }
+        if std.hash.crc32(payload.view_of()) != rh.payload_crc32 {
+            std.sys.AtomicFile.abort(move staged)
+            std.sys.close_quiet(move src_fd)
+            return .Err(cat_err(.Corrupt, "compact payload CRC-32 mismatch"))
+        }
+        let got_sha = cat_sha256_arr(payload.view_of())
+        if !std.crypto.ct_eq_fixed(got_sha[0u64..32u64], ent.sha256[0u64..32u64]) {
+            std.sys.AtomicFile.abort(move staged)
+            std.sys.close_quiet(move src_fd)
+            return .Err(cat_err(.Corrupt, "compact payload SHA-256 mismatch"))
+        }
+        let next_off = match cat_add_u64(out_off, framed, "compact out end") {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.AtomicFile.abort(move staged); std.sys.close_quiet(move src_fd); return .Err(e) },
+        }
+        if (try staged.write_all(rh_raw.view_of())) is .Err(e) {
+            std.sys.AtomicFile.abort(move staged)
+            std.sys.close_quiet(move src_fd)
+            return .Err(cat_err_io(e, "write compact rec hdr"))
+        }
+        if !payload.is_empty() {
+            if (try staged.write_all(payload.view_of())) is .Err(e) {
+                std.sys.AtomicFile.abort(move staged)
+                std.sys.close_quiet(move src_fd)
+                return .Err(cat_err_io(e, "write compact payload"))
+            }
+        }
+        new_offs.push(out_off)
+        out_off = next_off
+    }
+    std.sys.close_quiet(move src_fd)
+
+    let cres = if s.options.sync_durable {
+        try std.sys.AtomicFile.commit_durable(move staged, .Stable)
+    } else {
+        try std.sys.AtomicFile.commit(move staged)
+    }
+    if cres is .Err(e) {
+        return .Err(cat_err_io(e, "commit compacted shard"))
+    }
+    for k in 0u64..live_idxs.len() {
+        s.entries[live_idxs[k]].byte_off = new_offs[k]
+    }
+    s.shards[si] = PfShardMeta { file_bytes: out_off, dead_bytes: 0u64 }
+    s.dirty = true
+    s.save_index()?
+
+    let reclaimed = if before > out_off { before - out_off } else { 0u64 }
+    .Ok(PackCompactReport {
+        shards_compacted: 1u32,
+        shards_removed: 0u32,
+        records_kept: live_idxs.len(),
+        bytes_before: before,
+        bytes_after: out_off,
+        bytes_reclaimed: reclaimed,
+    })
+}
+
+/// Compacts all shards that need compaction (or every shard with `dead_bytes > 0`
+/// when `force == true`).
+pub fn PackStore.compact_all(mut s: PackStore, force: bool = false) -> Result<PackCompactReport, CatError>
+    needs { std.sys.Fs }
+{
+    let total = PackCompactReport {}
+    for i in 0u64..s.options.shard_count.to_u64() {
+        let sid = i.to_u16()
+        let run = if force { s.shards[i].dead_bytes > 0u64 } else { s.shard_needs_compaction(sid) }
+        if !run { continue }
+        let r = s.compact_shard(sid)?
+        total.shards_compacted += r.shards_compacted
+        total.shards_removed += r.shards_removed
+        total.records_kept = std.u64.saturating_add(total.records_kept, r.records_kept)
+        total.bytes_before = std.u64.saturating_add(total.bytes_before, r.bytes_before)
+        total.bytes_after = std.u64.saturating_add(total.bytes_after, r.bytes_after)
+        total.bytes_reclaimed = std.u64.saturating_add(total.bytes_reclaimed, r.bytes_reclaimed)
+    }
+    .Ok(total)
+}
+
+priv fn pf_lru_older(a: PackEntry, b: PackEntry) -> bool {
+    if a.last_used_ms != b.last_used_ms { return a.last_used_ms < b.last_used_ms }
+    if a.access_seq != b.access_seq { return a.access_seq < b.access_seq }
+    pf_cmp_key(a.photo_id, a.tier, b.photo_id, b.tier) < 0i32
+}
+
+priv fn pf_sort_lru_indices(mut idxs: Vec<u64>, entries: [PackEntry]) {
+    // Iterative shell sort by `(last_used_ms, access_seq, photo_id, tier)` ascending.
+    let n = idxs.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let cur = idxs[i]
+            let j = i
+            while j >= gap && pf_lru_older(entries[cur], entries[idxs[j - gap]]) {
+                idxs[j] = idxs[j - gap]
+                j -= gap
+            }
+            idxs[j] = cur
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+/// Deterministically evicts least-recently-used entries until thumbnail and
+/// (when `include_proxies == true`) offline-preview live bytes fit within their
+/// configured budgets. Evicted bytes become dead bytes reclaimed by compaction.
+pub fn PackStore.evict_to_budget(mut s: PackStore, include_proxies: bool = true) -> Result<PackEvictReport, CatError>
+    needs { std.sys.Fs }
+{
+    let n = s.entries.len()
+    let thumb_live: u64 = 0u64
+    let proxy_live: u64 = 0u64
+    let thumb_idxs: Vec<u64> = []
+    let proxy_idxs: Vec<u64> = []
+    for i in 0u64..n {
+        let fb = s.entries[i].framed_bytes()
+        if preview_tier_is_proxy(s.entries[i].tier) {
+            proxy_live = std.u64.saturating_add(proxy_live, fb)
+            proxy_idxs.push(i)
+        } else {
+            thumb_live = std.u64.saturating_add(thumb_live, fb)
+            thumb_idxs.push(i)
+        }
+    }
+
+    let drop_flag = Vec.zeroed_u8(n)
+    let rep = PackEvictReport {}
+
+    let tb = s.options.thumb_budget_bytes
+    if tb > 0u64 && thumb_live > tb {
+        pf_sort_lru_indices(mut thumb_idxs, s.entries.view_of())
+        for k in 0u64..thumb_idxs.len() {
+            if thumb_live <= tb { break }
+            let ei = thumb_idxs[k]
+            let fb = s.entries[ei].framed_bytes()
+            drop_flag[ei] = 1u8
+            thumb_live = std.u64.saturating_sub(thumb_live, fb)
+            rep.evicted_count += 1u64
+            rep.evicted_thumb_bytes = std.u64.saturating_add(rep.evicted_thumb_bytes, fb)
+            rep.evicted_keys.push((s.entries[ei].photo_id, s.entries[ei].tier))
+        }
+    }
+
+    let pb = s.options.proxy_budget_bytes
+    if include_proxies && pb > 0u64 && proxy_live > pb {
+        pf_sort_lru_indices(mut proxy_idxs, s.entries.view_of())
+        for k in 0u64..proxy_idxs.len() {
+            if proxy_live <= pb { break }
+            let ei = proxy_idxs[k]
+            let fb = s.entries[ei].framed_bytes()
+            drop_flag[ei] = 1u8
+            proxy_live = std.u64.saturating_sub(proxy_live, fb)
+            rep.evicted_count += 1u64
+            rep.evicted_proxy_bytes = std.u64.saturating_add(rep.evicted_proxy_bytes, fb)
+            rep.evicted_keys.push((s.entries[ei].photo_id, s.entries[ei].tier))
+        }
+    }
+
+    if rep.evicted_count > 0u64 {
+        let kept: Vec<PackEntry> = Vec.with_capacity(n - rep.evicted_count)
+        for i in 0u64..n {
+            if drop_flag[i] != 0u8 {
+                let si = s.entries[i].shard.to_u64()
+                s.shards[si].dead_bytes = std.u64.saturating_add(s.shards[si].dead_bytes, s.entries[i].framed_bytes())
+            } else {
+                kept.push(s.entries[i].clone())
+            }
+        }
+        s.entries = move kept
+        s.dirty = true
+    }
+    if s.dirty && s.options.auto_save_index {
+        s.save_index()?
+    }
+    .Ok(move rep)
+}
+
+// ---------------------------------------------------------------------------
+// `Catalog` `preview_cache` integration
+// ---------------------------------------------------------------------------
+
+priv fn pf_ensure_catalog_owner(mut s: PackStore, owner_uuid: str, allow_claim: bool) -> Result<(), CatError>
+    needs { std.sys.Fs }
+{
+    let uid = cat_validate_owner_uid(owner_uuid, "thumbnail store")?
+    if !s.owner_uuid.is_empty() {
+        if s.owner_uuid != uid {
+            return .Err(cat_err(.Conflict, "thumbnail store belongs to a different catalog"))
+        }
+        return .Ok(())
+    }
+    if pf_verify_or_claim_owner(s.dir, uid, allow_claim, s.options.sync_durable)? {
+        s.owner_uuid = uid
+    }
+    .Ok(())
+}
+
+/// Returns `true` when `ent` matches this catalog DB's own `preview_cache` row
+/// (photo, tier, format, digest, shard, byte offset, and byte length; plus
+/// `last_used_ms` for empty-digest entries when `check_lru` is `true`).
+priv fn pf_entry_matches_preview(ent: PackEntry, rec: PreviewRecord, check_lru: bool) -> bool {
+    if ent.photo_id != rec.photo_id || ent.tier != rec.tier || ent.fmt != rec.fmt {
+        return false
+    }
+    if rec.byte_len < 0i64 || ent.byte_len.to_u64() != rec.byte_len.to_u64() {
+        return false
+    }
+    if rec.shard < 0i64 || ent.shard.to_i64() != rec.shard {
+        return false
+    }
+    if rec.byte_off < 0i64 || ent.byte_off != rec.byte_off.to_u64() {
+        return false
+    }
+    if ent.digest != rec.digest {
+        return false
+    }
+    if check_lru && rec.digest.is_empty() && ent.last_used_ms != rec.last_used_ms {
+        return false
+    }
+    true
+}
+
+/// Writes a preview into `s` and records its location in `c`'s `preview_cache`.
+pub fn PackStore.put_for_catalog(
+    mut s: PackStore,
+    mut c: Catalog,
+    req: PackPutRequest,
+    payload: [u8],
+) -> Result<PackEntry, CatError> needs { std.sys.Fs } {
+    pf_ensure_catalog_owner(mut s, c.store_owner_id(), true)?
+    let ent = s.put(req, payload)?
+    c.put_preview(ent.to_preview_record())?
+    .Ok(move ent)
+}
+
+/// Removes all preview tiers for `photo_id` from both `s` and `c`.
+pub fn PackStore.remove_photo_for_catalog(
+    mut s: PackStore,
+    mut c: Catalog,
+    photo_id: i64,
+) -> Result<u32, CatError> needs { std.sys.Fs } {
+    pf_ensure_catalog_owner(mut s, c.store_owner_id(), false)?
+    let n = s.remove_photo(photo_id)?
+    c.remove_previews_for_photo(photo_id)?
+    .Ok(n)
+}
+
+/// Evicts LRU entries from `s` and deletes matching rows from `c`'s `preview_cache`.
+pub fn PackStore.evict_for_catalog(
+    mut s: PackStore,
+    mut c: Catalog,
+    include_proxies: bool = true,
+) -> Result<PackEvictReport, CatError> needs { std.sys.Fs } {
+    pf_ensure_catalog_owner(mut s, c.store_owner_id(), false)?
+    let rep = s.evict_to_budget(include_proxies)?
+    for i in 0u64..rep.evicted_keys.len() {
+        let (pid, tier) = rep.evicted_keys[i]
+        let p: Vec<bsqlite.OwnedVal> = [.Int(pid), .Int(tier.to_i64())]
+        let _ = db_exec_params(
+            mut c.db,
+            "DELETE FROM preview_cache WHERE photo_id = ? AND tier = ?",
+            p.view_of(),
+            "evict preview_cache row",
+        )?
+        if tier is .OfflinePreview2560 {
+            let _ = c.set_photo_proxy(pid, false)
+        }
+    }
+    .Ok(move rep)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "catalog.packfile: shard R/W, 1:1 tier, reopen, CRC tamper, compaction, GC, LRU, recovery" {
+    provide { std.sys.MemFs } {
+        // Verify all Copy structs stay <= 64 B.
+        assert std.mem.size_of<PackOptions>() <= 64u64
+        assert std.mem.size_of<PackStoreStats>() <= 64u64
+        assert std.mem.size_of<PackShardStats>() <= 64u64
+        assert std.mem.size_of<PackCompactReport>() <= 64u64
+        // Deterministic shard routing and leaf naming.
+        let .Ok(s0) = pack_shard_for_photo(64i64, 64u16) else { assert false; return }
+        assert s0 == 0u16
+        let .Ok(s63) = pack_shard_for_photo(127i64, 64u16) else { assert false; return }
+        assert s63 == 63u16
+        assert pack_shard_for_photo(0i64, 64u16) is .Err(_)
+        assert pack_shard_for_photo(-5i64, 64u16) is .Err(_)
+        let .Ok(l63) = pack_shard_leaf(63u16) else { assert false; return }
+        assert l63 == "p3f.bdtp"
+        assert is_pack_shard_leaf("p00.bdtp")
+        assert is_pack_shard_leaf("p3f.bdtp")
+        assert !is_pack_shard_leaf("p3F.bdtp")
+        assert !is_pack_shard_leaf("rules.json")
+
+        let dir = "/cat/thumbs"
+        let options = PackOptions {
+            shard_count: 64u16,
+            max_thumb_bytes: 1024u64,
+            max_large_bytes: 4096u64,
+            compact_min_dead_bytes: 16u64,
+            compact_dead_pct: 40u8,
+        }
+        let .Ok(ps) = PackStore.open(dir, options) else { assert false; return }
+
+        // Write micro/grid, single, and 1:1 tiers (including > max_thumb_bytes for 1:1!).
+        let t0: [u8] = b"jpeg-thumb-256-v1"
+        let t1: [u8] = b"jpeg-thumb-512-v1"
+        let t2: [u8] = b"jpeg-thumb-1024-v1"
+        let t3: [u8] = b"jpeg-thumb-2048-v1"
+        let full = Vec.zeroed_u8(2048u64)
+        for i in 0u64..full.len() { full[i] = ((i * 31u64 + 7u64) & 0xFFu64).to_u8() }
+
+        assert ps.put(PackPutRequest { photo_id: 1i64, tier: .Thumb256, fmt: .Jpeg, digest: "d1", now_ms: 100i64 }, t0) is .Ok(_)
+        assert ps.put(PackPutRequest { photo_id: 1i64, tier: .Thumb512, fmt: .Jpeg, digest: "d1", now_ms: 101i64 }, t1) is .Ok(_)
+        assert ps.put(PackPutRequest { photo_id: 1i64, tier: .Thumb1024, fmt: .Webp, digest: "d1", now_ms: 102i64 }, t2) is .Ok(_)
+        assert ps.put(PackPutRequest { photo_id: 1i64, tier: .Thumb2048, fmt: .Jpeg, digest: "d1", now_ms: 103i64 }, t3) is .Ok(_)
+        // 2048 B rejected for Thumb256, accepted for Full1To1.
+        assert ps.put(PackPutRequest { photo_id: 1i64, tier: .Thumb256, fmt: .Jpeg, digest: "d1", now_ms: 104i64 }, full.view_of()) is .Err(_)
+        let .Ok(fe) = ps.put(PackPutRequest { photo_id: 1i64, tier: .Full1To1, fmt: .Jpeg, digest: "d1", now_ms: 105i64 }, full.view_of()) else { assert false; return }
+        assert fe.shard == 1u16
+        assert fe.byte_len == 2048u32
+        assert preview_tier_max_edge(.Full1To1) == 0u32
+
+        // Same shard (1 and 65 both route to shard 1).
+        let p65: [u8] = b"photo-65-grid"
+        let .Ok(e65) = ps.put(PackPutRequest { photo_id: 65i64, tier: .Thumb256, fmt: .Jpeg, digest: "d65", now_ms: 110i64 }, p65) else { assert false; return }
+        assert e65.shard == 1u16
+
+        // Reopen from atomic index.bcti and verify stale digest flag + 1:1 bytes.
+        let .Ok(ps2) = PackStore.open(dir, options) else { assert false; return }
+        assert ps2.len() == 6u64
+        let .Ok(.Some(got_full)) = ps2.get(1i64, .Full1To1, "d1", .Some(200i64)) else { assert false; return }
+        assert !got_full.stale
+        assert bytes_eq(got_full.data.view_of(), full.view_of())
+        let .Ok(.Some(got_stale)) = ps2.get(1i64, .Thumb256, "d2") else { assert false; return }
+        assert got_stale.stale
+        assert bytes_eq(got_stale.data.view_of(), t0)
+
+        // Overwrite 1:1 with small payload to create > 40% dead bytes, then compact.
+        let small: [u8] = b"new-1to1-small"
+        assert ps2.put(PackPutRequest { photo_id: 1i64, tier: .Full1To1, fmt: .Jpeg, digest: "d2", now_ms: 210i64 }, small) is .Ok(_)
+        assert ps2.shard_needs_compaction(1u16)
+        let .Ok(cr) = ps2.compact_all(false) else { assert false; return }
+        assert cr.shards_compacted == 1u32
+        assert cr.bytes_reclaimed >= 2048u64
+        assert !ps2.shard_needs_compaction(1u16)
+        let .Ok(ss) = ps2.shard_stats(1u16) else { assert false; return }
+        assert ss.dead_bytes == 0u64
+        let .Ok(.Some(after_c)) = ps2.get(1i64, .Full1To1, "d2") else { assert false; return }
+        assert bytes_eq(after_c.data.view_of(), small)
+        let .Ok(.Some(after_65)) = ps2.get(65i64, .Thumb256, "d65") else { assert false; return }
+        assert bytes_eq(after_65.data.view_of(), p65)
+
+        // Orphan GC removes photo 65 while keeping photo 1.
+        let .Ok(gc_n) = ps2.gc_orphans([1i64]) else { assert false; return }
+        assert gc_n == 1u64
+        let .Ok(miss65) = ps2.get(65i64, .Thumb256) else { assert false; return }
+        assert miss65 is .None
+
+        // LRU eviction keeps newest (Full1To1 @ 210) and leaves separate proxy budget untouched.
+        let proxy_b: [u8] = b"offline-proxy-payload-1234567890"
+        assert ps2.put(PackPutRequest { photo_id: 1i64, tier: .OfflinePreview2560, fmt: .BdpLog12, digest: "px", now_ms: 50i64 }, proxy_b) is .Ok(_)
+        ps2.set_budgets(60u64, 1024u64)
+        let .Ok(ev) = ps2.evict_to_budget(true) else { assert false; return }
+        assert ev.evicted_count == 4u64
+        assert ev.evicted_proxy_bytes == 0u64
+        assert ps2.lookup(1i64, .Full1To1) is .Some(_)
+        assert ps2.lookup(1i64, .OfflinePreview2560) is .Some(_)
+        assert ps2.lookup(1i64, .Thumb256) is .None
+
+        // Compact, delete index.bcti, append torn tail, and recover from shards.
+        let _ = ps2.compact_shard(1u16)
+        let shard1_path = "/cat/thumbs/p01.bdtp"
+        let .Ok(s1_bytes) = (try std.sys.Fs.read(shard1_path)) else { assert false; return }
+        let with_tail = s1_bytes.clone()
+        with_tail.push(0x42u8)
+        with_tail.push(0x43u8)
+        with_tail.push(0xFFu8)
+        assert (try std.sys.Fs.write(shard1_path, with_tail)) is .Ok(_)
+        assert (try std.sys.Fs.remove("/cat/thumbs/index.bcti")) is .Ok(_)
+        let .Ok(ps3) = PackStore.open(dir, options) else { assert false; return }
+        let st3 = ps3.stats()
+        assert st3.recovered_from_shards
+        assert st3.torn_tail_bytes == 3u64
+        assert ps3.len() == 2u64
+
+        // Tamper one payload byte -> CRC-32 mismatch rejected!
+        let .Some(cur_e) = ps3.lookup(1i64, .Full1To1) else { assert false; return }
+        let .Ok(tamper) = (try std.sys.Fs.read(shard1_path)) else { assert false; return }
+        let flip_at = cur_e.byte_off + PACK_REC_HDR_BYTES
+        tamper[flip_at] = tamper[flip_at] ^ 0x01u8
+        assert (try std.sys.Fs.write(shard1_path, tamper)) is .Ok(_)
+        match ps3.get(1i64, .Full1To1) {
+            .Err(e) => assert e.kind is .Corrupt,
+            .Ok(_) => assert false,
+        }
+
+        // Tamper index.bcti -> SHA-256 mismatch rejected on open!
+        let .Ok(idx_raw) = (try std.sys.Fs.read("/cat/thumbs/index.bcti")) else { assert false; return }
+        idx_raw[10u64] = idx_raw[10u64] ^ 0x80u8
+        assert (try std.sys.Fs.write("/cat/thumbs/index.bcti", idx_raw)) is .Ok(_)
+        match PackStore.open(dir, options) {
+            .Err(e) => assert e.kind is .Corrupt,
+            .Ok(_) => assert false,
+        }
+
+        // Overflow-safe dead-percentage helper at near u64::MAX.
+        assert pf_dead_exceeds_pct(std.u64.MAX / 2u64, std.u64.MAX, 40u8)
+        assert !pf_dead_exceeds_pct(std.u64.MAX / 4u64, std.u64.MAX, 40u8)
+        assert cat_add_u64(std.u64.MAX, 1u64, "t") is .Err(_)
+        assert cat_mul_u64(std.u64.MAX, 2u64, "t") is .Err(_)
+    }
+}

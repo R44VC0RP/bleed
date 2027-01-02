@@ -58,7 +58,7 @@ if (( build && ! dist_explicit )); then
         "$root/scripts/build.sh" --release --wasm-only --workers-only --site-only --dist "$dist_src"
     )
 fi
-for req in app.html editor.wasm css/tokens.css css/app.css css/photo.css css/vector.css host/bd-boot.js \
+for req in app.html editor.wasm css/tokens.css css/app.css css/photo.css css/vector.css css/develop.css css/library.css host/bd-boot.js \
     wasm/manifest.json wasm/photo-worker.wasm wasm/raw.wasm wasm/codecs.wasm \
     wasm/catalog.wasm wasm/vector-worker.wasm wasm/ml.wasm; do
     [[ -f "$dist_src/$req" ]] || die "missing $dist_src/$req; run scripts/build.sh --wasm-only --workers-only --site-only or pass --dist-dir"

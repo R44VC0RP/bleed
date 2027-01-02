@@ -41,6 +41,7 @@ const ts = (name, dim = 0, st = "float") => ({ name, dim, st });
 
 // [hasScene, uboSize, drawBlockName(s), texSlots(t0..t5), hasVb, hasDepth] indexed by PK_0..22.
 // PK 0..11 are 100% compatible with BDGP v1.
+const PIPE_CUSTOM_BASE = 256;
 const PK_SPEC = [
   [1, 0,   null, [], 0, 0],                                                                          // 0: PK_SHAPE
   [1, 16,  "TrisUniforms", [], 1, 0],                                                                // 1: PK_TRIS
@@ -1014,7 +1015,7 @@ export async function createWebGl2Rhi(
   }
 
   function startProg(pipeId, kind, spec, vertSrc, fragSrc) {
-    const key = pipeId < 100 ? `${kind}\0${vertSrc}\0${fragSrc}` : "";
+    const key = pipeId < PIPE_CUSTOM_BASE ? `${kind}\0${vertSrc}\0${fragSrc}` : "";
     if (key) {
       const hit = progCache.get(key);
       if (hit) { hit.refs++; return hit; }
@@ -1095,7 +1096,7 @@ export async function createWebGl2Rhi(
       return null;
     }
     const out = installPipe(id, rec.kind, rec.blend, rec.target, rec.spec, pr);
-    if (id >= 100) queueMicrotask(() => { if (!destroyed && pipeGen.get(id) === rec.gen) safe(() => onPipelineReady?.(id)); });
+    if (id >= PIPE_CUSTOM_BASE) queueMicrotask(() => { if (!destroyed && pipeGen.get(id) === rec.gen) safe(() => onPipelineReady?.(id)); });
     return out;
   }
 
@@ -1152,7 +1153,7 @@ export async function createWebGl2Rhi(
     if (!isAsync) {
       const old = pipes.get(pipeId);
       if (old) { if (curPipe === old) curPipe = null; releasePipe(old); pipes.delete(pipeId); }
-      if (pipeId < 100 && VARIANT_KINDS.has(kind) && VARIANT_RE.test(fragSrc)) {
+      if (pipeId < PIPE_CUSTOM_BASE && VARIANT_KINDS.has(kind) && VARIANT_RE.test(fragSrc)) {
         pipes.set(pipeId, { pr: null, kind, blend, target, spec, id: pipeId, gen, vertSrc, fragSrc, variants: new Map() });
         return;
       }

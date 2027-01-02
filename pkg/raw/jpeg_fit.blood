@@ -1,0 +1,1106 @@
+/// Tier-4 embedded-JPEG-guided `3x3` camera color-matrix fitter (C-M4).
+///
+/// Pairs a downsampled linear RAW mosaic (Bayer / X-Trans) or linear RGB/RGBG
+/// image with the file's own embedded sRGB JPEG preview, excludes clipped,
+/// shadow, over-saturated, edge, and misaligned patches, splits deterministically
+/// into spatially blocked train and held-out sets, inverts a bounded camera
+/// tone-curve gamma + exposure offset (fit on train only), solves a
+/// white-point-constrained (`AsShotNeutral -> D50_ICC`) ridge-regularized `3x3`
+/// `ForwardMatrix`, and **strictly gates on held-out CIEDE2000** (mean, p95,
+/// max, plus condition-number and `NaN` guards).
+///
+/// Whenever patches are insufficient or the held-out `delta_e_2000` gate fails,
+/// cleanly falls back to `generic_cmos_profile()` with an honest
+/// `doc.ImportIssue` (`raw.matrix_fallback`) and warning string.
+/// Strictly iterative (zero recursion); 1 MiB wasm32 shadow-stack safe.
+namespace raw
+
+/// Maximum downsample grid edge used by `jpeg_fit`.
+pub const MAX_JPEG_FIT_GRID: u32 = 128u32
+/// Minimum downsample grid edge used by `jpeg_fit`.
+pub const MIN_JPEG_FIT_GRID: u32 = 8u32
+/// Default maximum embedded JPEG preview size (32 MiB).
+pub const DEFAULT_MAX_JPEG_FIT_BYTES: u64 = 33_554_432u64
+/// Default maximum embedded JPEG preview pixels (64 MP; decoded at 1/8 scale when >= 1024 px).
+pub const DEFAULT_MAX_JPEG_FIT_PIXELS: u64 = 67_108_864u64
+
+/// Reason a Tier-4 `jpeg_fit` fell back to the generic CMOS matrix.
+@derive(Copy, Eq, Show)
+pub enum JpegFitRejectReason {
+    None
+    InvalidInput
+    JpegDecodeFailed
+    AspectMismatch
+    InsufficientPatches
+    InsufficientChroma
+    LowLumaCorrelation
+    TooManyMismatchedPatches
+    IllConditioned
+    HeldOutDeltaEExceeded
+    WorseThanGeneric
+}
+
+/// Returns a short, honest reason string for `r`.
+pub fn JpegFitRejectReason.message(r: JpegFitRejectReason) -> str {
+    match r {
+        .None => "",
+        .InvalidInput => "invalid or unsupported RAW/preview buffers for color-matrix fit; using generic matrix",
+        .JpegDecodeFailed => "could not decode embedded JPEG preview for color-matrix fit; using generic matrix",
+        .AspectMismatch => "RAW and embedded JPEG aspect ratios differ; using generic matrix",
+        .InsufficientPatches => "too few unclipped, flat patches for color-matrix fit; using generic matrix",
+        .InsufficientChroma => "too few chromatic patches to constrain color matrix; using generic matrix",
+        .LowLumaCorrelation => "RAW and embedded JPEG luminance do not match; using generic matrix",
+        .TooManyMismatchedPatches => "too many tone-mismatched patches between RAW and preview; using generic matrix",
+        .IllConditioned => "fitted color matrix was ill-conditioned or out of range; using generic matrix",
+        .HeldOutDeltaEExceeded => "fitted color matrix failed held-out CIEDE2000 gate; using generic matrix",
+        .WorseThanGeneric => "fitted color matrix did not improve on generic CMOS matrix on held-out patches",
+    }
+}
+
+/// Configuration and strict held-out `delta_e_2000` gate thresholds for `jpeg_fit`.
+/// Intentionally non-`Copy` (> 64 bytes).
+@derive(Eq, Show)
+pub struct JpegFitOptions {
+    pub grid_size: u32 = 128u32
+    pub raw_min: f64 = 0.01
+    pub raw_max: f64 = 0.90
+    pub srgb_min_lin: f64 = 0.008
+    pub srgb_max_lin: f64 = 0.80
+    pub max_saturation: f64 = 0.85
+    pub max_edge_grad: f64 = 0.12
+    pub max_luma_mismatch_log: f64 = 0.65
+    pub min_inlier_fraction: f64 = 0.50
+    pub min_luma_corr: f64 = 0.65
+    pub max_aspect_ratio_diff: f64 = 1.35
+    pub min_total_patches: u32 = 32u32
+    pub min_train_patches: u32 = 20u32
+    pub min_holdout_patches: u32 = 8u32
+    pub min_chromatic_patches: u32 = 8u32
+    pub holdout_stride: u32 = 4u32
+    pub ridge_lambda: f64 = 0.005
+    pub fit_tone_gamma: bool = true
+    pub max_cond_number: f64 = 18.0
+    pub max_entry_abs: f64 = 4.0
+    pub max_heldout_mean_de00: f64 = 4.0
+    pub max_heldout_p95_de00: f64 = 10.0
+    pub max_heldout_max_de00: f64 = 20.0
+    pub max_jpeg_bytes: u64 = DEFAULT_MAX_JPEG_FIT_BYTES
+    pub max_jpeg_pixels: u64 = DEFAULT_MAX_JPEG_FIT_PIXELS
+}
+
+/// Returns default `JpegFitOptions`.
+pub fn JpegFitOptions.default() -> JpegFitOptions {
+    JpegFitOptions {}
+}
+
+/// Output of a Tier-4 embedded-JPEG color-matrix fit.
+/// When `accepted` is `false`, `profile`, `forward_matrix`, and `color_matrix`
+/// hold the safe generic CMOS fallback.
+@derive(Eq, Show)
+pub struct JpegFitResult {
+    pub accepted: bool = false
+    pub reject_reason: JpegFitRejectReason = .None
+    pub profile: DcpProfile
+    pub forward_matrix: Mat3d
+    pub color_matrix: Mat3d
+    pub cam_to_xyz_d50: Mat3d
+    pub as_shot_neutral: [f64; 3] = [1.0; 3]
+    pub estimated_gamma: f64 = 1.0
+    pub baseline_ev: f64 = 0.0
+    pub luma_corr: f64 = 0.0
+    pub cond_number: f64 = 0.0
+    pub train_count: u32 = 0u32
+    pub holdout_count: u32 = 0u32
+    pub train_stats: DeltaEStats = DeltaEStats {}
+    pub holdout_stats: DeltaEStats = DeltaEStats {}
+    pub generic_holdout_mean: f64 = 0.0
+    pub badge: str = ESTIMATED_PROFILE_BADGE
+    pub warning: str = ""
+    pub issue: doc.ImportIssue
+}
+
+priv fn jf_fallback(reason: JpegFitRejectReason, extra: str) -> JpegFitResult {
+    let fm = generic_cmos_forward_matrix_d50()
+    let cm = generic_cmos_color_matrix_d65()
+    let base_msg = reason.message()
+    let msg = if extra.is_empty() { base_msg.clone() } else { "$base_msg ($extra)" }
+    let issue = cdb_make_issue(.Warning, "jpeg_fit", msg)
+    JpegFitResult {
+        accepted: false,
+        reject_reason: reason,
+        profile: generic_cmos_profile(),
+        forward_matrix: fm,
+        color_matrix: cm,
+        cam_to_xyz_d50: fm,
+        badge: ESTIMATED_PROFILE_BADGE,
+        warning: move msg,
+        issue: move issue,
+    }
+}
+
+priv struct JfGrid {
+    w: u32
+    h: u32
+    rgb: Vec<f32>   // w * h * 3
+    valid: Vec<u8>  // 1 = valid & unclipped, 0 = excluded
+}
+
+/// Box-downsamples a normalized linear RAW image (1-plane Bayer/X-Trans mosaic,
+/// 3-plane RGB, or 4-plane RGBG) into a `dst_w x dst_h` chunky linear RGB `f32`
+/// buffer (`dst_w * dst_h * 3`).
+pub fn downsample_raw_to_rgb(
+    raw_img: F32Image,
+    cfa: CfaPattern,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<f32>, Error> {
+    let g = jf_downsample_raw(raw_img, cfa, dst_w, dst_h, 0.0, 1.0e9)?
+    .Ok(move g.rgb)
+}
+
+priv fn jf_downsample_raw(
+    raw_img: F32Image,
+    cfa: CfaPattern,
+    dst_w: u32,
+    dst_h: u32,
+    raw_min: f64,
+    raw_max: f64,
+) -> Result<JfGrid, Error> {
+    if raw_img.width == 0u32 || raw_img.height == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return .Err(raw_err(.InvalidInput, 0u64, "zero-sized RAW image or grid"))
+    }
+    if dst_w > MAX_JPEG_FIT_GRID || dst_h > MAX_JPEG_FIT_GRID {
+        return .Err(raw_err(.LimitExceeded, 0u64, "jpeg_fit grid exceeds MAX_JPEG_FIT_GRID"))
+    }
+    let planes = raw_img.planes
+    if planes != 1u32 && planes != 3u32 && planes != 4u32 {
+        return .Err(raw_err(.InvalidInput, 0u64, "unsupported RAW plane count for jpeg_fit"))
+    }
+    if planes == 1u32 && !((cfa.kind is .Bayer) || (cfa.kind is .XTrans6)) {
+        return .Err(raw_err(.InvalidInput, 0u64, "1-plane RAW requires Bayer or X-Trans CFA for jpeg_fit"))
+    }
+    let need = checked_mul3(raw_img.width.to_u64(), raw_img.height.to_u64(), planes.to_u64())?
+    if raw_img.data.len() < need {
+        return .Err(raw_err(.Truncated, 0u64, "RAW image buffer shorter than declared dimensions"))
+    }
+    let cells = dst_w.to_u64() * dst_h.to_u64()
+    let rgb = zeroed_f32(cells * 3u64)
+    let valid = zeroed_u8(cells)
+    let sw = raw_img.width.to_u64()
+    let sh = raw_img.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let data = raw_img.data.view_of()
+
+    // For very large sensors, stride inside each cell (preserving CFA periodicity)
+    // so fitting stays fast and bounded.
+    let period = if planes == 1u32 {
+        if cfa.kind is .XTrans6 { 6u64 } else { 2u64 }
+    } else {
+        1u64
+    }
+
+    for gy in 0u64..dh {
+        let y0 = (gy * sh) / dh
+        let y1 = ((gy + 1u64) * sh) / dh
+        let ye = if y1 <= y0 { if y0 + 1u64 <= sh { y0 + 1u64 } else { sh } } else if y1 > sh { sh } else { y1 }
+        let span_y = ye - y0
+        let step_y = if span_y > 16u64 * period { (span_y / (12u64 * period)) * period } else { 1u64 }
+        let sy_inc = if step_y == 0u64 { 1u64 } else { step_y }
+        for gx in 0u64..dw {
+            let x0 = (gx * sw) / dw
+            let x1 = ((gx + 1u64) * sw) / dw
+            let xe = if x1 <= x0 { if x0 + 1u64 <= sw { x0 + 1u64 } else { sw } } else if x1 > sw { sw } else { x1 }
+            let span_x = xe - x0
+            let step_x = if span_x > 16u64 * period { (span_x / (12u64 * period)) * period } else { 1u64 }
+            let sx_inc = if step_x == 0u64 { 1u64 } else { step_x }
+
+            let sum: [f64; 3] = [0.0; 3]
+            let cnt: [u64; 3] = [0u64; 3]
+            let clipped = false
+
+            if planes == 1u32 {
+                let y = y0
+                while y < ye {
+                    let row_blk_end = if sy_inc > 1u64 && y + period <= ye { y + period } else { y + 1u64 }
+                    for yy in y..row_blk_end {
+                        let rbase = yy * sw
+                        let x = x0
+                        while x < xe {
+                            let col_blk_end = if sx_inc > 1u64 && x + period <= xe { x + period } else { x + 1u64 }
+                            for xx in x..col_blk_end {
+                                let v = data[rbase + xx].to_f64()
+                                if !std.f64.is_finite(v) || v > raw_max {
+                                    clipped = true
+                                } else {
+                                    let cc = cfa.at(yy.to_u32(), xx.to_u32())
+                                    let ch = if cc == 0u8 { 0u64 } else if cc == 2u8 { 2u64 } else { 1u64 }
+                                    sum[ch] += v
+                                    cnt[ch] += 1u64
+                                }
+                            }
+                            x += sx_inc
+                        }
+                    }
+                    y += sy_inc
+                }
+            } else {
+                let p64 = planes.to_u64()
+                let y = y0
+                while y < ye {
+                    let rbase = y * sw * p64
+                    let x = x0
+                    while x < xe {
+                        let at = rbase + x * p64
+                        let rv = data[at].to_f64()
+                        let gv = if planes == 4u32 {
+                            0.5 * (data[at + 1u64].to_f64() + data[at + 3u64].to_f64())
+                        } else {
+                            data[at + 1u64].to_f64()
+                        }
+                        let bv = data[at + 2u64].to_f64()
+                        if !std.f64.is_finite(rv) || !std.f64.is_finite(gv) || !std.f64.is_finite(bv)
+                            || rv > raw_max || gv > raw_max || bv > raw_max {
+                            clipped = true
+                        } else {
+                            sum[0u64] += rv; sum[1u64] += gv; sum[2u64] += bv
+                            cnt[0u64] += 1u64; cnt[1u64] += 1u64; cnt[2u64] += 1u64
+                        }
+                        x += sx_inc
+                    }
+                    y += sy_inc
+                }
+            }
+
+            let ci = gy * dw + gx
+            if cnt[0u64] > 0u64 && cnt[1u64] > 0u64 && cnt[2u64] > 0u64 {
+                let mr = sum[0u64] / cnt[0u64].to_f64()
+                let mg = sum[1u64] / cnt[1u64].to_f64()
+                let mb = sum[2u64] / cnt[2u64].to_f64()
+                rgb[ci * 3u64] = sanitize_f32(mr.to_f32())
+                rgb[ci * 3u64 + 1u64] = sanitize_f32(mg.to_f32())
+                rgb[ci * 3u64 + 2u64] = sanitize_f32(mb.to_f32())
+                if !clipped && mr >= raw_min && mg >= raw_min && mb >= raw_min
+                    && mr <= raw_max && mg <= raw_max && mb <= raw_max {
+                    valid[ci] = 1u8
+                }
+            }
+        }
+    }
+    .Ok(JfGrid { w: dst_w, h: dst_h, rgb: move rgb, valid: move valid })
+}
+
+/// Box-downsamples an 8-bit sRGB `RGB` (`ch = 3`) or `RGBA` (`ch = 4`) preview
+/// into `dst_w x dst_h` **linear** sRGB `f32` (`[0, 1]`).
+pub fn downsample_srgb_u8(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    ch: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<f32>, Error> {
+    let g = jf_downsample_srgb(src, src_w, src_h, ch, dst_w, dst_h, 0.0, 1.0)?
+    .Ok(move g.rgb)
+}
+
+priv fn jf_downsample_srgb(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    ch: u32,
+    dst_w: u32,
+    dst_h: u32,
+    min_lin: f64,
+    max_lin: f64,
+) -> Result<JfGrid, Error> {
+    if src_w == 0u32 || src_h == 0u32 || dst_w == 0u32 || dst_h == 0u32 || (ch != 3u32 && ch != 4u32) {
+        return .Err(raw_err(.InvalidInput, 0u64, "invalid sRGB preview dimensions or channel count"))
+    }
+    if dst_w > MAX_JPEG_FIT_GRID || dst_h > MAX_JPEG_FIT_GRID {
+        return .Err(raw_err(.LimitExceeded, 0u64, "jpeg_fit grid exceeds MAX_JPEG_FIT_GRID"))
+    }
+    let need = checked_mul3(src_w.to_u64(), src_h.to_u64(), ch.to_u64())?
+    if src.len() < need {
+        return .Err(raw_err(.Truncated, 0u64, "sRGB preview buffer shorter than declared dimensions"))
+    }
+    // Precompute 256-entry sRGB -> linear LUT on the heap (2 KiB, keeps stack tiny).
+    let lut: Vec<f64> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        lut.push(srgb_decode_v(i.to_f64() / 255.0))
+    }
+    let cells = dst_w.to_u64() * dst_h.to_u64()
+    let rgb = zeroed_f32(cells * 3u64)
+    let valid = zeroed_u8(cells)
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let c64 = ch.to_u64()
+
+    for gy in 0u64..dh {
+        let y0 = (gy * sh) / dh
+        let y1 = ((gy + 1u64) * sh) / dh
+        let ye = if y1 <= y0 { if y0 + 1u64 <= sh { y0 + 1u64 } else { sh } } else if y1 > sh { sh } else { y1 }
+        let sy = if ye - y0 > 16u64 { (ye - y0) / 12u64 } else { 1u64 }
+        for gx in 0u64..dw {
+            let x0 = (gx * sw) / dw
+            let x1 = ((gx + 1u64) * sw) / dw
+            let xe = if x1 <= x0 { if x0 + 1u64 <= sw { x0 + 1u64 } else { sw } } else if x1 > sw { sw } else { x1 }
+            let sx = if xe - x0 > 16u64 { (xe - x0) / 12u64 } else { 1u64 }
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let cnt = 0u64
+            let clipped = false
+            let y = y0
+            while y < ye {
+                let rbase = y * sw * c64
+                let x = x0
+                while x < xe {
+                    let at = rbase + x * c64
+                    let br = src[at]
+                    let bg = src[at + 1u64]
+                    let bb = src[at + 2u64]
+                    if br >= 252u8 || bg >= 252u8 || bb >= 252u8 || br <= 2u8 || bg <= 2u8 || bb <= 2u8 {
+                        clipped = true
+                    }
+                    sr += lut[br.to_u64()]
+                    sg += lut[bg.to_u64()]
+                    sb += lut[bb.to_u64()]
+                    cnt += 1u64
+                    x += sx
+                }
+                y += sy
+            }
+            let ci = gy * dw + gx
+            if cnt > 0u64 {
+                let inv = 1.0 / cnt.to_f64()
+                let mr = sr * inv
+                let mg = sg * inv
+                let mb = sb * inv
+                rgb[ci * 3u64] = sanitize_f32(mr.to_f32())
+                rgb[ci * 3u64 + 1u64] = sanitize_f32(mg.to_f32())
+                rgb[ci * 3u64 + 2u64] = sanitize_f32(mb.to_f32())
+                if !clipped && mr >= min_lin && mg >= min_lin && mb >= min_lin
+                    && mr <= max_lin && mg <= max_lin && mb <= max_lin {
+                    valid[ci] = 1u8
+                }
+            }
+        }
+    }
+    .Ok(JfGrid { w: dst_w, h: dst_h, rgb: move rgb, valid: move valid })
+}
+
+@inline
+priv fn jf_luma(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+@inline
+priv fn jf_sat(r: f64, g: f64, b: f64) -> f64 {
+    let mx = std.f64.max(r, std.f64.max(g, b))
+    let mn = std.f64.min(r, std.f64.min(g, b))
+    if mx <= 1.0e-9 { 0.0 } else { (mx - mn) / mx }
+}
+
+@inline
+priv fn jf_cell_luma(g: JfGrid, x: u64, y: u64) -> f64 {
+    let at = (y * g.w.to_u64() + x) * 3u64
+    jf_luma(g.rgb[at].to_f64(), g.rgb[at + 1u64].to_f64(), g.rgb[at + 2u64].to_f64())
+}
+
+priv fn jf_choose_grid(raw_w: u32, raw_h: u32, cfa_period: u32, jpg_w: u32, jpg_h: u32, want: u32) -> Option<(u32, u32)> {
+    let cap = if want < MIN_JPEG_FIT_GRID {
+        MIN_JPEG_FIT_GRID
+    } else if want > MAX_JPEG_FIT_GRID {
+        MAX_JPEG_FIT_GRID
+    } else {
+        want
+    }
+    let rw = raw_w / (if cfa_period == 0u32 { 1u32 } else { cfa_period })
+    let rh = raw_h / (if cfa_period == 0u32 { 1u32 } else { cfa_period })
+    let mw = if rw < jpg_w { rw } else { jpg_w }
+    let mh = if rh < jpg_h { rh } else { jpg_h }
+    if mw < MIN_JPEG_FIT_GRID || mh < MIN_JPEG_FIT_GRID { return .None }
+    let gw = if mw < cap { mw } else { cap }
+    let gh = if mh < cap { mh } else { cap }
+    .Some((gw, gh))
+}
+
+@derive(Copy)
+priv struct JfSample {
+    raw: [f64; 3]
+    jpg: [f64; 3]
+    gx: u32
+    gy: u32
+}
+
+priv fn jf_fit_from_grids(
+    rg: JfGrid,
+    jg: JfGrid,
+    as_shot_neutral: Option<[f64; 3]>,
+    options: JpegFitOptions,
+) -> JpegFitResult {
+    let gw = rg.w.to_u64()
+    let gh = rg.h.to_u64()
+    if gw < 4u64 || gh < 4u64 || jg.w != rg.w || jg.h != rg.h {
+        return jf_fallback(.InvalidInput, "grid too small")
+    }
+
+    // 1. Collect interior, unclipped, non-shadow, non-oversaturated, low-gradient patches.
+    let samples: Vec<JfSample> = []
+    let chroma_cnt = 0u32
+    for y in 1u64..(gh - 1u64) {
+        for x in 1u64..(gw - 1u64) {
+            let ci = y * gw + x
+            if rg.valid[ci] == 0u8 || jg.valid[ci] == 0u8 { continue }
+            let at = ci * 3u64
+            let rr = rg.rgb[at].to_f64()
+            let rg_v = rg.rgb[at + 1u64].to_f64()
+            let rb = rg.rgb[at + 2u64].to_f64()
+            let jr = jg.rgb[at].to_f64()
+            let jg_v = jg.rgb[at + 1u64].to_f64()
+            let jb = jg.rgb[at + 2u64].to_f64()
+            let jsat = jf_sat(jr, jg_v, jb)
+            if jsat > options.max_saturation { continue }
+
+            // Relative 4-neighbor gradient excludes edges/misalignment.
+            let ry_c = std.f64.max(jf_luma(rr, rg_v, rb), 1.0e-4)
+            let r_grad = ((jf_cell_luma(rg, x + 1u64, y) - jf_cell_luma(rg, x - 1u64, y)).abs()
+                + (jf_cell_luma(rg, x, y + 1u64) - jf_cell_luma(rg, x, y - 1u64)).abs()) / (2.0 * ry_c)
+            if !std.f64.is_finite(r_grad) || r_grad > options.max_edge_grad { continue }
+
+            let jy_c = std.f64.max(jf_luma(jr, jg_v, jb), 1.0e-4)
+            let j_grad = ((jf_cell_luma(jg, x + 1u64, y) - jf_cell_luma(jg, x - 1u64, y)).abs()
+                + (jf_cell_luma(jg, x, y + 1u64) - jf_cell_luma(jg, x, y - 1u64)).abs()) / (2.0 * jy_c)
+            if !std.f64.is_finite(j_grad) || j_grad > options.max_edge_grad { continue }
+
+            if jsat >= 0.08 { chroma_cnt += 1u32 }
+            samples.push(JfSample { raw: [rr, rg_v, rb], jpg: [jr, jg_v, jb], gx: x.to_u32(), gy: y.to_u32() })
+        }
+    }
+
+    let min_tot = if options.min_total_patches < 12u32 { 12u32 } else { options.min_total_patches }
+    if samples.len() < min_tot.to_u64() {
+        return jf_fallback(.InsufficientPatches, "${samples.len()} valid patches")
+    }
+    if chroma_cnt < options.min_chromatic_patches {
+        return jf_fallback(.InsufficientChroma, "$chroma_cnt chromatic patches")
+    }
+
+    // 2. White balance (preserve supplied AsShotNeutral, else estimate from near-neutral JPEG patches).
+    let wb: [f64; 3] = [1.0, 1.0, 1.0]
+    let got_wb = false
+    if as_shot_neutral is .Some(n_in) {
+        if cdb_normalize_neutral(n_in) is .Some(nn) {
+            wb = nn
+            got_wb = true
+        }
+    }
+    if !got_wb {
+        let nacc: [f64; 3] = [0.0; 3]
+        let ncnt = 0u64
+        for i in 0u64..samples.len() {
+            let s = samples[i]
+            if jf_sat(s.jpg[0u64], s.jpg[1u64], s.jpg[2u64]) < 0.08 {
+                nacc[0u64] += s.raw[0u64]
+                nacc[1u64] += s.raw[1u64]
+                nacc[2u64] += s.raw[2u64]
+                ncnt += 1u64
+            }
+        }
+        if ncnt >= 4u64 {
+            if cdb_normalize_neutral(nacc) is .Some(nn) { wb = nn; got_wb = true }
+        }
+        if !got_wb {
+            let racc: [f64; 3] = [0.0; 3]
+            let jacc: [f64; 3] = [0.0; 3]
+            for i in 0u64..samples.len() {
+                let s = samples[i]
+                for c in 0u64..3u64 {
+                    racc[c] += s.raw[c]
+                    jacc[c] += s.jpg[c]
+                }
+            }
+            let ratio = [
+                racc[0u64] / std.f64.max(jacc[0u64], 1.0e-6),
+                racc[1u64] / std.f64.max(jacc[1u64], 1.0e-6),
+                racc[2u64] / std.f64.max(jacc[2u64], 1.0e-6),
+            ]
+            let .Some(nn) = cdb_normalize_neutral(ratio) else {
+                return jf_fallback(.IllConditioned, "invalid estimated white balance")
+            }
+            wb = nn
+        }
+    }
+
+    // 3. Global log-luminance Pearson correlation (before any outlier pruning!).
+    let ns = samples.len()
+    let lr_all: Vec<f64> = Vec.with_capacity(ns)
+    let lj_all: Vec<f64> = Vec.with_capacity(ns)
+    let mr = 0.0
+    let mj = 0.0
+    for i in 0u64..ns {
+        let s = samples[i]
+        let yr = jf_luma(s.raw[0u64] / wb[0u64], s.raw[1u64] / wb[1u64], s.raw[2u64] / wb[2u64])
+        let yj = jf_luma(s.jpg[0u64], s.jpg[1u64], s.jpg[2u64])
+        let lr = std.f64.ln(std.f64.max(yr, 1.0e-6))
+        let lj = std.f64.ln(std.f64.max(yj, 1.0e-6))
+        lr_all.push(lr)
+        lj_all.push(lj)
+        mr += lr
+        mj += lj
+    }
+    mr = mr / ns.to_f64()
+    mj = mj / ns.to_f64()
+    let srr = 0.0
+    let sjj = 0.0
+    let srj = 0.0
+    for i in 0u64..ns {
+        let dr = lr_all[i] - mr
+        let dj = lj_all[i] - mj
+        srr += dr * dr
+        sjj += dj * dj
+        srj += dr * dj
+    }
+    let corr = if srr > 1.0e-9 && sjj > 1.0e-9 {
+        srj / std.f64.sqrt(srr * sjj)
+    } else {
+        0.0
+    }
+    if !std.f64.is_finite(corr) || corr < options.min_luma_corr {
+        let res = jf_fallback(.LowLumaCorrelation, "r=${meta.fmt_f64_fixed(sanitize_f64(corr), 3u8)}")
+        res.luma_corr = sanitize_f64(corr)
+        return res
+    }
+
+    // 4. Deterministic spatially blocked train / held-out split (2x2 cell blocks).
+    let stride = if options.holdout_stride < 2u32 { 2u32 } else if options.holdout_stride > 10u32 { 10u32 } else { options.holdout_stride }
+    let train_idx: Vec<u64> = []
+    let hold_idx: Vec<u64> = []
+    for i in 0u64..ns {
+        let s = samples[i]
+        let bx = s.gx / 2u32
+        let by = s.gy / 2u32
+        if (bx * 3u32 + by) % stride == 0u32 {
+            hold_idx.push(i)
+        } else {
+            train_idx.push(i)
+        }
+    }
+    if hold_idx.len() < options.min_holdout_patches.to_u64() || train_idx.len() < options.min_train_patches.to_u64() {
+        train_idx = []
+        hold_idx = []
+        for i in 0u64..ns {
+            if (i % stride.to_u64()) == 0u64 { hold_idx.push(i) } else { train_idx.push(i) }
+        }
+    }
+    if train_idx.len() < options.min_train_patches.to_u64() || hold_idx.len() < options.min_holdout_patches.to_u64() {
+        return jf_fallback(.InsufficientPatches, "train/holdout split too small")
+    }
+
+    // 5. Estimate tone-curve gamma & exposure offset on TRAIN ONLY: lj ~= gamma * lr + b.
+    let tmr = 0.0
+    let tmj = 0.0
+    let tn = train_idx.len().to_f64()
+    for i in 0u64..train_idx.len() {
+        let k = train_idx[i]
+        tmr += lr_all[k]
+        tmj += lj_all[k]
+    }
+    tmr = tmr / tn
+    tmj = tmj / tn
+    let gamma = 1.0
+    if options.fit_tone_gamma {
+        let trr = 0.0
+        let trj = 0.0
+        for i in 0u64..train_idx.len() {
+            let k = train_idx[i]
+            let dr = lr_all[k] - tmr
+            trr += dr * dr
+            trj += dr * (lj_all[k] - tmj)
+        }
+        if trr > 1.0e-6 {
+            gamma = clamp_f64(trj / trr, 0.6, 1.8)
+        }
+    }
+    let b_off = tmj - gamma * tmr
+    let inv_gamma = 1.0 / gamma
+    let inv_gain = std.f64.exp(clamp_f64(-b_off * inv_gamma, -8.0, 8.0))
+    let baseline_ev = clamp_f64((b_off * inv_gamma) / std.f64.ln(2.0), -5.0, 5.0)
+    if !std.f64.is_finite(inv_gain) || inv_gain <= 1.0e-4 || inv_gain > 1.0e4 {
+        return jf_fallback(.IllConditioned, "invalid exposure alignment")
+    }
+
+    // 6. Build train inliers (rejecting luma-mismatch outliers; check global inlier fraction).
+    let srgb_to_d50 = generic_cmos_forward_matrix_d50()
+    let tx: Vec<[f64; 3]> = []
+    let ty: Vec<[f64; 3]> = []
+    let tw: Vec<f64> = []
+    let tw_sum = 0.0
+    for i in 0u64..train_idx.len() {
+        let k = train_idx[i]
+        let resid = (lj_all[k] - (gamma * lr_all[k] + b_off)).abs() * inv_gamma
+        if resid > options.max_luma_mismatch_log { continue }
+        let s = samples[k]
+        let x = [s.raw[0u64] / wb[0u64], s.raw[1u64] / wb[1u64], s.raw[2u64] / wb[2u64]]
+        let j_scene = [
+            std.f64.pow(std.f64.max(s.jpg[0u64], 1.0e-6), inv_gamma) * inv_gain,
+            std.f64.pow(std.f64.max(s.jpg[1u64], 1.0e-6), inv_gamma) * inv_gain,
+            std.f64.pow(std.f64.max(s.jpg[2u64], 1.0e-6), inv_gamma) * inv_gain,
+        ]
+        let y_xyz = srgb_to_d50.mul_vec(j_scene)
+        let w = 1.0 / std.f64.max(y_xyz[1u64], 0.05)
+        tx.push(x)
+        ty.push(y_xyz)
+        tw.push(w)
+        tw_sum += w
+    }
+    let inlier_frac = tx.len().to_f64() / tn
+    if inlier_frac < options.min_inlier_fraction || tx.len() < options.min_train_patches.to_u64() {
+        let res = jf_fallback(.TooManyMismatchedPatches, "inliers=${tx.len()}/${train_idx.len()}")
+        res.luma_corr = corr
+        return res
+    }
+
+    // 7. White-point-constrained ridge-regularized 3x3 ForwardMatrix fit.
+    let lam_eff = clamp_f64(options.ridge_lambda, 1.0e-9, 100.0) * tw_sum
+    let .Some(f_mat) = solve_forward_matrix_ridge(
+        tx.view_of(), ty.view_of(), tw.view_of(), srgb_to_d50, lam_eff, true,
+    ) else {
+        return jf_fallback(.IllConditioned, "ridge solve failed")
+    }
+    // Sanity, determinant, diagonal, entry-bound, and condition-number guards.
+    if !f_mat.is_finite() || f_mat.det() <= 1.0e-6 {
+        return jf_fallback(.IllConditioned, "non-positive determinant")
+    }
+    if f_mat.m[0u64] <= 0.05 || f_mat.m[4u64] <= 0.05 || f_mat.m[8u64] <= 0.05 {
+        return jf_fallback(.IllConditioned, "non-positive matrix diagonal")
+    }
+    for i in 0u64..9u64 {
+        if f_mat.m[i].abs() > options.max_entry_abs {
+            return jf_fallback(.IllConditioned, "matrix entry exceeds bound")
+        }
+    }
+    let .Some(cond) = mat3_cond_frobenius(f_mat) else {
+        return jf_fallback(.IllConditioned, "singular fitted matrix")
+    }
+    if cond > options.max_cond_number {
+        let res = jf_fallback(.IllConditioned, "cond=${meta.fmt_f64_fixed(cond, 2u8)}")
+        res.cond_number = cond
+        res.luma_corr = corr
+        return res
+    }
+    let .Some(cm) = color_matrix_from_forward(f_mat, wb, 21u16) else {
+        return jf_fallback(.IllConditioned, "could not invert ForwardMatrix to ColorMatrix")
+    }
+
+    // 8. Evaluate train and UNPRUNED held-out CIEDE2000 (cannot cheat by dropping outliers!).
+    let t_des: Vec<f64> = Vec.with_capacity(tx.len())
+    for i in 0u64..tx.len() {
+        t_des.push(delta_e_2000_xyz_d50(f_mat.mul_vec(tx[i]), ty[i]))
+    }
+    let train_stats = compute_delta_e_stats(t_des.view_of())
+
+    let h_des: Vec<f64> = Vec.with_capacity(hold_idx.len())
+    let g_des: Vec<f64> = Vec.with_capacity(hold_idx.len())
+    for i in 0u64..hold_idx.len() {
+        let s = samples[hold_idx[i]]
+        let x = [s.raw[0u64] / wb[0u64], s.raw[1u64] / wb[1u64], s.raw[2u64] / wb[2u64]]
+        let j_scene = [
+            std.f64.pow(std.f64.max(s.jpg[0u64], 1.0e-6), inv_gamma) * inv_gain,
+            std.f64.pow(std.f64.max(s.jpg[1u64], 1.0e-6), inv_gamma) * inv_gain,
+            std.f64.pow(std.f64.max(s.jpg[2u64], 1.0e-6), inv_gamma) * inv_gain,
+        ]
+        let ref_xyz = srgb_to_d50.mul_vec(j_scene)
+        h_des.push(delta_e_2000_xyz_d50(f_mat.mul_vec(x), ref_xyz))
+        g_des.push(delta_e_2000_xyz_d50(srgb_to_d50.mul_vec(x), ref_xyz))
+    }
+    let hold_stats = compute_delta_e_stats(h_des.view_of())
+    let gen_stats = compute_delta_e_stats(g_des.view_of())
+
+    let gate_ok = hold_stats.mean <= options.max_heldout_mean_de00
+        && hold_stats.p95 <= options.max_heldout_p95_de00
+        && hold_stats.max <= options.max_heldout_max_de00
+    if !gate_ok {
+        let detail = "mean=${meta.fmt_f64_fixed(hold_stats.mean, 2u8)}, p95=${meta.fmt_f64_fixed(hold_stats.p95, 2u8)}, max=${meta.fmt_f64_fixed(hold_stats.max, 2u8)}"
+        let res = jf_fallback(.HeldOutDeltaEExceeded, detail)
+        res.luma_corr = corr
+        res.cond_number = cond
+        res.estimated_gamma = gamma
+        res.train_count = tx.len().to_u32()
+        res.holdout_count = hold_idx.len().to_u32()
+        res.train_stats = train_stats
+        res.holdout_stats = hold_stats
+        res.generic_holdout_mean = gen_stats.mean
+        return res
+    }
+    if hold_stats.mean > gen_stats.mean + 0.25 {
+        let res = jf_fallback(.WorseThanGeneric, "fit=${meta.fmt_f64_fixed(hold_stats.mean, 2u8)} vs generic=${meta.fmt_f64_fixed(gen_stats.mean, 2u8)}")
+        res.luma_corr = corr
+        res.cond_number = cond
+        res.estimated_gamma = gamma
+        res.train_count = tx.len().to_u32()
+        res.holdout_count = hold_idx.len().to_u32()
+        res.train_stats = train_stats
+        res.holdout_stats = hold_stats
+        res.generic_holdout_mean = gen_stats.mean
+        return res
+    }
+
+    let prof = DcpProfile.empty()
+    prof.name = "Estimated (Embedded Preview)"
+    prof.copyright = "MIT (per-file Bleed estimate)"
+    prof.embed_policy = .NoRestrictions
+    prof.illum_count = 1u8
+    prof.illum_codes[0u64] = 21u16 // D65
+    prof.color_matrix[0u64] = cm
+    prof.forward_matrix[0u64] = f_mat
+    prof.has_forward[0u64] = true
+    prof.baseline_ev_offset = baseline_ev
+    prof.is_estimated = true
+
+    let cam_to_xyz = f_mat.mul(Mat3d.diag([1.0 / wb[0u64], 1.0 / wb[1u64], 1.0 / wb[2u64]]))
+    let warn = "Estimated color profile from embedded preview (held-out mean dE00=${meta.fmt_f64_fixed(hold_stats.mean, 2u8)})"
+    let issue = cdb_make_issue(.Approx, "jpeg_fit", warn)
+    JpegFitResult {
+        accepted: true,
+        reject_reason: .None,
+        profile: move prof,
+        forward_matrix: f_mat,
+        color_matrix: cm,
+        cam_to_xyz_d50: cam_to_xyz,
+        as_shot_neutral: wb,
+        estimated_gamma: gamma,
+        baseline_ev,
+        luma_corr: corr,
+        cond_number: cond,
+        train_count: tx.len().to_u32(),
+        holdout_count: hold_idx.len().to_u32(),
+        train_stats,
+        holdout_stats: hold_stats,
+        generic_holdout_mean: gen_stats.mean,
+        badge: ESTIMATED_PROFILE_BADGE,
+        warning: move warn,
+        issue: move issue,
+    }
+}
+
+priv fn jf_aspect_ok(rw: u32, rh: u32, jw: u32, jh: u32, max_diff: f64) -> bool {
+    if rw == 0u32 || rh == 0u32 || jw == 0u32 || jh == 0u32 { return false }
+    let ar = rw.to_f64() / rh.to_f64()
+    let aj = jw.to_f64() / jh.to_f64()
+    let ratio = if ar >= aj { ar / aj } else { aj / ar }
+    std.f64.is_finite(ratio) && ratio <= std.f64.max(1.01, max_diff)
+}
+
+/// Fits a Tier-4 color matrix from a normalized linear `F32Image` (1-plane
+/// Bayer/X-Trans mosaic, 3-plane RGB, or 4-plane RGBG) and a decoded 8-bit sRGB
+/// `RGB` (`jpeg_ch = 3`) or `RGBA` (`jpeg_ch = 4`) preview buffer.
+pub fn fit_ccm_from_raw_image(
+    raw_img: F32Image,
+    cfa: CfaPattern,
+    jpeg_srgb: [u8],
+    jpeg_w: u32,
+    jpeg_h: u32,
+    jpeg_ch: u32,
+    as_shot_neutral: Option<[f64; 3]> = .None,
+    options: JpegFitOptions = JpegFitOptions.default(),
+) -> JpegFitResult {
+    if raw_img.width == 0u32 || raw_img.height == 0u32 || jpeg_w == 0u32 || jpeg_h == 0u32 {
+        return jf_fallback(.InvalidInput, "zero dimensions")
+    }
+    if !jf_aspect_ok(raw_img.width, raw_img.height, jpeg_w, jpeg_h, options.max_aspect_ratio_diff) {
+        return jf_fallback(.AspectMismatch, "")
+    }
+    let period = if raw_img.planes == 1u32 {
+        if cfa.kind is .XTrans6 { 6u32 } else if cfa.kind is .Bayer { 2u32 } else {
+            return jf_fallback(.InvalidInput, "unsupported 1-plane CFA")
+        }
+    } else {
+        1u32
+    }
+    let .Some((gw, gh)) = jf_choose_grid(raw_img.width, raw_img.height, period, jpeg_w, jpeg_h, options.grid_size) else {
+        return jf_fallback(.InsufficientPatches, "image smaller than minimum grid")
+    }
+    let .Ok(rg) = jf_downsample_raw(raw_img, cfa, gw, gh, options.raw_min, options.raw_max) else {
+        return jf_fallback(.InvalidInput, "RAW downsample failed")
+    }
+    let .Ok(jg) = jf_downsample_srgb(jpeg_srgb, jpeg_w, jpeg_h, jpeg_ch, gw, gh, options.srgb_min_lin, options.srgb_max_lin) else {
+        return jf_fallback(.InvalidInput, "preview downsample failed")
+    }
+    jf_fit_from_grids(rg, jg, as_shot_neutral, options)
+}
+
+/// Convenience wrapper for `fit_ccm_from_raw_image` taking an already-chunky
+/// 3-plane linear RGB `f32` slice (`raw_w * raw_h * 3`).
+pub fn fit_ccm_from_rgb_grids(
+    raw_rgb: [f32],
+    raw_w: u32,
+    raw_h: u32,
+    jpeg_srgb: [u8],
+    jpeg_w: u32,
+    jpeg_h: u32,
+    jpeg_ch: u32,
+    as_shot_neutral: Option<[f64; 3]> = .None,
+    options: JpegFitOptions = JpegFitOptions.default(),
+) -> JpegFitResult {
+    let .Ok(need) = checked_mul3(raw_w.to_u64(), raw_h.to_u64(), 3u64) else {
+        return jf_fallback(.InvalidInput, "dimension overflow")
+    }
+    if raw_rgb.len() < need {
+        return jf_fallback(.InvalidInput, "truncated raw_rgb slice")
+    }
+    let img = F32Image { width: raw_w, height: raw_h, planes: 3u32, data: std.slice.to_vec(raw_rgb[0u64..need]) }
+    fit_ccm_from_raw_image(img, CfaPattern.linear3(), jpeg_srgb, jpeg_w, jpeg_h, jpeg_ch, as_shot_neutral, options)
+}
+
+/// Peeks `(width, height)` from a JPEG SOF marker to pick a fast `1/8..8/8` decode scale.
+priv fn jf_peek_jpeg_dims(data: [u8]) -> Option<(u32, u32)> {
+    if data.len() < 4u64 || data[0u64] != 0xFFu8 || data[1u64] != 0xD8u8 { return .None }
+    let i = 2u64
+    let steps = 0u64
+    while i + 4u64 <= data.len() && steps < 4096u64 {
+        steps += 1u64
+        if data[i] != 0xFFu8 { return .None }
+        while i < data.len() && data[i] == 0xFFu8 { i += 1u64 }
+        if i >= data.len() { return .None }
+        let m = data[i]
+        i += 1u64
+        if m == 0xD9u8 || m == 0xDAu8 { return .None }
+        if m == 0x01u8 || (m >= 0xD0u8 && m <= 0xD7u8) { continue }
+        if i + 2u64 > data.len() { return .None }
+        let seg_len = std.bytes.load_u16_be(data, i).to_u64()
+        if seg_len < 2u64 || i + seg_len > data.len() { return .None }
+        if (m == 0xC0u8 || m == 0xC1u8 || m == 0xC2u8) && seg_len >= 7u64 {
+            let h = std.bytes.load_u16_be(data, i + 3u64).to_u32()
+            let w = std.bytes.load_u16_be(data, i + 5u64).to_u32()
+            if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+            return .None
+        }
+        i += seg_len
+    }
+    .None
+}
+
+/// Decodes an embedded JPEG preview (with automatic `1/8..8/8` IDCT scaling for
+/// large previews) and runs `fit_ccm_from_raw_image`.
+pub fn fit_ccm_from_jpeg_bytes(
+    raw_img: F32Image,
+    cfa: CfaPattern,
+    jpeg_bytes: [u8],
+    as_shot_neutral: Option<[f64; 3]> = .None,
+    options: JpegFitOptions = JpegFitOptions.default(),
+) -> JpegFitResult {
+    if jpeg_bytes.is_empty() || jpeg_bytes.len() > options.max_jpeg_bytes {
+        return jf_fallback(.JpegDecodeFailed, "empty or oversized JPEG preview")
+    }
+    let (scale, cap_px) = match jf_peek_jpeg_dims(jpeg_bytes) {
+        .Some((w, h)) => {
+            let mn = if w < h { w } else { h }
+            let sc = if mn >= 1024u32 { 1u32 }
+                else if mn >= 512u32 { 2u32 }
+                else if mn >= 256u32 { 4u32 }
+                else { 8u32 }
+            (sc, options.max_jpeg_pixels)
+        },
+        .None => (8u32, if options.max_jpeg_pixels < 16_777_216u64 { options.max_jpeg_pixels } else { 16_777_216u64 }),
+    }
+    let caps = image.Caps { max_pixels: cap_px, max_chunks: 4096u64 }
+    let rgba: Vec<u8> = []
+    let (jw, jh) = match (try image.decode_jpeg_into(
+        jpeg_bytes,
+        caps,
+        image.JpegOptions { scale, conversion: .Scalar },
+        mut rgba,
+    )) {
+        .Ok(wh) => wh,
+        .Err(_) => return jf_fallback(.JpegDecodeFailed, "JPEG decoder error"),
+    }
+    fit_ccm_from_raw_image(raw_img, cfa, rgba.view_of(), jw, jh, 4u32, as_shot_neutral, options)
+}
+
+/// Evaluates CIEDE2000 between a fitted `cam_to_xyz_d50` matrix and a known
+/// ground-truth `ref_cam_to_xyz_d50` matrix across `samples_raw_rgb` (used for
+/// `C-M4` held-out-body validation on the compatibility corpus).
+pub fn evaluate_ccm_against_reference(
+    fitted_cam_to_xyz: Mat3d,
+    ref_cam_to_xyz: Mat3d,
+    samples_raw_rgb: [[f64; 3]],
+) -> DeltaEStats {
+    let des: Vec<f64> = Vec.with_capacity(samples_raw_rgb.len())
+    for i in 0u64..samples_raw_rgb.len() {
+        let s = samples_raw_rgb[i]
+        des.push(delta_e_2000_xyz_d50(fitted_cam_to_xyz.mul_vec(s), ref_cam_to_xyz.mul_vec(s)))
+    }
+    compute_delta_e_stats(des.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn jf_test_build_scene(
+    fm_true: Mat3d,
+    wb_true: [f64; 3],
+    tone_gamma: f64,
+    gain: f64,
+    scramble_jpeg: bool,
+    noise_amp: f64,
+) -> (Vec<f32>, Vec<u8>, u32, u32) {
+    // 32x32 image of 4x4 = 16 flat 8x8 patches (so interior cells have 0 gradient!).
+    let w = 32u32
+    let h = 32u32
+    let palette: [[f64; 3]; 16] = [
+        [0.45, 0.22, 0.18], [0.20, 0.42, 0.22], [0.18, 0.26, 0.50], [0.52, 0.44, 0.16],
+        [0.48, 0.20, 0.42], [0.16, 0.46, 0.48], [0.35, 0.35, 0.35], [0.15, 0.15, 0.15],
+        [0.55, 0.32, 0.20], [0.28, 0.50, 0.18], [0.22, 0.18, 0.44], [0.50, 0.50, 0.50],
+        [0.12, 0.28, 0.24], [0.40, 0.16, 0.24], [0.30, 0.38, 0.52], [0.24, 0.24, 0.24],
+    ]
+    let s2x = generic_cmos_forward_matrix_d50()
+    let .Some(fm_inv) = fm_true.inv() else { return ([], [], 0u32, 0u32) }
+    let raw_rgb = zeroed_f32((w * h * 3u32).to_u64())
+    let jpg_u8 = zeroed_u8((w * h * 3u32).to_u64())
+    let rng = 0x1234_5678_9abc_def0u64
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..w.to_u64() {
+            let pid = (y / 8u64) * 4u64 + (x / 8u64)
+            let srgb_lin = palette[pid]
+            let xyz = s2x.mul_vec(srgb_lin)
+            let cwb = fm_inv.mul_vec(xyz)
+            let at = (y * w.to_u64() + x) * 3u64
+            raw_rgb[at] = clamp_f64(cwb[0u64] * wb_true[0u64], 0.02, 0.85).to_f32()
+            raw_rgb[at + 1u64] = clamp_f64(cwb[1u64] * wb_true[1u64], 0.02, 0.85).to_f32()
+            raw_rgb[at + 2u64] = clamp_f64(cwb[2u64] * wb_true[2u64], 0.02, 0.85).to_f32()
+
+            let jpid = if scramble_jpeg { (pid * 7u64 + 5u64) % 16u64 } else { pid }
+            let jl = palette[jpid]
+            for c in 0u64..3u64 {
+                let v = std.f64.pow(clamp_f64(jl[c] * gain, 0.001, 0.95), tone_gamma)
+                if noise_amp > 0.0 {
+                    let u = ((meta.fuzz_next_u64(mut rng) & 0xFFFFu64).to_f64() / 65535.0) * 2.0 - 1.0
+                    v = clamp_f64(v + u * noise_amp, 0.01, 0.95)
+                }
+                let enc = clamp_f64(srgb_encode_v(v) * 255.0 + 0.5, 0.0, 255.0)
+                jpg_u8[at + c] = enc.to_u8()
+            }
+        }
+    }
+    (move raw_rgb, move jpg_u8, w, h)
+}
+
+test "raw.jpeg_fit recovers known synthetic CCM (incl. tone gamma & Bayer mosaic) and passes held-out dE00" {
+    // Distinct non-sRGB camera ForwardMatrix with exact D50_ICC row sums.
+    let fm_true = Mat3d {
+        m: [
+            0.54, cms.D50_ICC[0u64] - 0.54 - 0.10, 0.10,
+            0.24, cms.D50_ICC[1u64] - 0.24 - 0.06, 0.06,
+            0.03, cms.D50_ICC[2u64] - 0.03 - 0.66, 0.66,
+        ],
+    }
+    let wb_true: [f64; 3] = [0.58, 1.0, 0.72]
+    let (raw_rgb, jpg_u8, w, h) = jf_test_build_scene(fm_true, wb_true, 1.15, 1.05, false, 0.0)
+    let options = JpegFitOptions.default()
+    options.grid_size = 32u32
+    options.ridge_lambda = 1.0e-4
+
+    let res = fit_ccm_from_rgb_grids(raw_rgb.view_of(), w, h, jpg_u8.view_of(), w, h, 3u32, .Some(wb_true), options)
+    assert res.accepted && (res.reject_reason is .None)
+    assert res.profile.is_estimated && res.badge == ESTIMATED_PROFILE_BADGE
+    assert res.holdout_count >= 8u32
+    assert res.holdout_stats.mean < 2.0 && res.holdout_stats.p95 < 4.0
+    assert res.holdout_stats.mean < res.generic_holdout_mean
+    assert (res.estimated_gamma - 1.15).abs() < 0.15
+    // White-point constraint preserved.
+    let wp = res.forward_matrix.mul_vec([1.0, 1.0, 1.0])
+    assert (wp[0u64] - cms.D50_ICC[0u64]).abs() < 1.0e-12
+    assert (wp[1u64] - cms.D50_ICC[1u64]).abs() < 1.0e-12
+    assert (wp[2u64] - cms.D50_ICC[2u64]).abs() < 1.0e-12
+
+    // Also test 1-plane RGGB Bayer mosaic (64x64 -> 32x32) and real JPEG bytes round-trip.
+    let mw = 64u32
+    let mh = 64u32
+    let mosaic = zeroed_f32((mw * mh).to_u64())
+    let cfa = CfaPattern.rggb()
+    for y in 0u64..mh.to_u64() {
+        for x in 0u64..mw.to_u64() {
+            let sx = x / 2u64
+            let sy = y / 2u64
+            let ch = cfa.at(y.to_u32(), x.to_u32()).to_u64()
+            mosaic[y * mw.to_u64() + x] = raw_rgb[(sy * w.to_u64() + sx) * 3u64 + ch]
+        }
+    }
+    let mimg = F32Image { width: mw, height: mh, planes: 1u32, data: move mosaic }
+    let rgba = zeroed_u8((w * h * 4u32).to_u64())
+    for i in 0u64..(w * h).to_u64() {
+        rgba[i * 4u64] = jpg_u8[i * 3u64]
+        rgba[i * 4u64 + 1u64] = jpg_u8[i * 3u64 + 1u64]
+        rgba[i * 4u64 + 2u64] = jpg_u8[i * 3u64 + 2u64]
+        rgba[i * 4u64 + 3u64] = 255u8
+    }
+    let .Ok(jpg_bytes) = (try image.jpeg_encode(image.Image { w, h, pixels: move rgba }, 95u32)) else {
+        assert false; return
+    }
+    let jres = fit_ccm_from_jpeg_bytes(mimg, cfa, jpg_bytes.view_of(), .Some(wb_true), options)
+    assert jres.accepted && jres.holdout_stats.mean < 3.0
+
+    // Resolver picks Tier 4 when accepted.
+    let resolved = resolve_color_matrix("NewCam", "Z1", .None, .None, .None, .Some(jres))
+    assert (resolved.tier is .JpegFit) && resolved.is_estimated
+}
+
+test "raw.jpeg_fit rejects mismatched, noisy, hue-corrupted, gray, and insufficient JPEGs to generic fallback" {
+    let fm_true = generic_cmos_forward_matrix_d50()
+    let wb_true: [f64; 3] = [0.6, 1.0, 0.7]
+    let options = JpegFitOptions.default()
+    options.grid_size = 32u32
+
+    // 1. Scrambled/mismatched JPEG -> rejected to generic fallback with honest ImportIssue.
+    let (raw_s, jpg_s, w, h) = jf_test_build_scene(fm_true, wb_true, 1.0, 1.0, true, 0.0)
+    let r_mis = fit_ccm_from_rgb_grids(raw_s.view_of(), w, h, jpg_s.view_of(), w, h, 3u32, .Some(wb_true), options)
+    assert !r_mis.accepted && !(r_mis.reject_reason is .None)
+    assert r_mis.profile.name == "Bleed Generic CMOS"
+    assert r_mis.issue.code == ISSUE_RAW_MATRIX_FALLBACK && (r_mis.issue.severity is .Warning)
+
+    // 2. Heavily noisy JPEG -> rejected.
+    let (raw_n, jpg_n, wn, hn) = jf_test_build_scene(fm_true, wb_true, 1.0, 1.0, false, 0.35)
+    let r_noi = fit_ccm_from_rgb_grids(raw_n.view_of(), wn, hn, jpg_n.view_of(), wn, hn, 3u32, .Some(wb_true), options)
+    assert !r_noi.accepted
+
+    // 3. Same luminance, wildly nonlinear per-patch chroma swap -> fails held-out ΔE00 gate.
+    let (raw_c, jpg_c, wc, hc) = jf_test_build_scene(fm_true, wb_true, 1.0, 1.0, false, 0.0)
+    for y in 0u64..hc.to_u64() {
+        for x in 0u64..wc.to_u64() {
+            if ((y / 8u64) + (x / 8u64)) % 2u64 == 0u64 {
+                let at = (y * wc.to_u64() + x) * 3u64
+                let tmp = jpg_c[at]
+                jpg_c[at] = jpg_c[at + 2u64]
+                jpg_c[at + 2u64] = tmp
+            }
+        }
+    }
+    let r_hue = fit_ccm_from_rgb_grids(raw_c.view_of(), wc, hc, jpg_c.view_of(), wc, hc, 3u32, .Some(wb_true), options)
+    assert !r_hue.accepted && r_hue.profile.name == "Bleed Generic CMOS"
+
+    // 4. Flat neutral gray image -> InsufficientChroma.
+    let gray_raw: Vec<f32> = []
+    let gray_jpg: Vec<u8> = []
+    for _ in 0u64..(32u64 * 32u64 * 3u64) {
+        gray_raw.push(0.25f32)
+        gray_jpg.push(128u8)
+    }
+    let r_gray = fit_ccm_from_rgb_grids(gray_raw.view_of(), 32u32, 32u32, gray_jpg.view_of(), 32u32, 32u32, 3u32, .None, options)
+    assert !r_gray.accepted && (r_gray.reject_reason is .InsufficientChroma)
+
+    // 5. Corrupt JPEG bytes & aspect mismatch -> clean fallback.
+    let img = F32Image { width: 32u32, height: 32u32, planes: 3u32, data: move gray_raw }
+    let r_bad = fit_ccm_from_jpeg_bytes(img, CfaPattern.linear3(), "not a jpeg")
+    assert !r_bad.accepted && (r_bad.reject_reason is .JpegDecodeFailed)
+    let r_asp = fit_ccm_from_raw_image(img, CfaPattern.linear3(), gray_jpg.view_of(), 32u32, 8u32, 3u32)
+    assert !r_asp.accepted && (r_asp.reject_reason is .AspectMismatch)
+
+    // Resolver skips rejected JpegFit and returns GenericFallback.
+    let resolved = resolve_color_matrix("NewCam", "Z1", .None, .None, .None, .Some(r_mis))
+    assert resolved.tier is .GenericFallback && !resolved.warnings.is_empty()
+}

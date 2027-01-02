@@ -1,0 +1,1362 @@
+/// Wave 6 (`W6.11a`) sans-I/O CPU Develop, demosaic, and analysis engine for
+/// `worker_photo_core` (`mod_id = 1`):
+/// - `OP_PHOTO_DEVELOP`             (`0x0001_0101`): exact 16-bit `RGBA U16`
+///   (no 11-bit `f16` rounding), `RGBA U8`, or `RGBA F32` via `photo_heavy`.
+/// - `OP_PHOTO_DEMOSAIC`            (`0x0001_0102`): all 7 `DemosaicMode`s.
+/// - `OP_PHOTO_DEVELOP_HISTOGRAM`   (`0x0001_0103`): RGB + luma bins & clipping.
+/// - `OP_PHOTO_DEVELOP_SAMPLE`      (`0x0001_0104`): up to 4,096 point samples
+///   (RGBA + `[0, 1]` HSL for point-color picking).
+/// - `OP_PHOTO_DEVELOP_AUTO`        (`0x0001_0105`): deterministic auto tone,
+///   WB (gray-world or neutral-pick point), presence, and B&W mix analysis.
+/// - `OP_PHOTO_DEVELOP_PERSPECTIVE` (`0x0001_0106`): line-based / guided
+///   perspective homography solve + optional `constrain_crop`.
+///
+/// Zero FFI, strictly iterative, `caps: []`.
+namespace worker_photo_core
+
+priv const PW6_MAX_INPUT_BYTES: u64 = 1_073_741_824u64 // 1 GiB (clamped by max_heap)
+priv const PW6_INLINE_DELIV_BYTES: u64 = 1_572_864u64  // 1.5 MiB
+priv const PW6_BAND_MAX_BYTES: u64 = 33_554_432u64     // 32 MiB
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn pw6_sf32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { if v == 0.0f32 { 0.0f32 } else { v } } else { 0.0f32 }
+}
+
+@inline
+priv fn pw6_sf64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { if v == 0.0 { 0.0 } else { v } } else { 0.0 }
+}
+
+@inline
+priv fn pw6_clamp01_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+}
+
+@inline
+priv fn pw6_f32_to_u16(v: f32) -> u16 {
+    let c = pw6_clamp01_f64(v.to_f64())
+    std.f64.floor(c * 65535.0 + 0.5).to_u16()
+}
+
+@inline
+priv fn pw6_f32_to_u8(v: f32) -> u8 {
+    let c = pw6_clamp01_f64(v.to_f64())
+    std.f64.floor(c * 255.0 + 0.5).to_u8()
+}
+
+priv fn pw6_zeroed_u8(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n { v.push(0u8) }
+    v
+}
+
+priv fn pw6_emit_done(job_id: u32, payload: [u8]) -> u32 needs { worker_proto.JobSink } {
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, payload)
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+priv fn pw6_emit_json(job_id: u32, json: str, count: u32 = 0u32) -> u32 needs { worker_proto.JobSink } {
+    let .Ok(enc) = worker_proto.encode_w6_json_res(worker_proto.W6JsonRes { count, json: json.clone() }) else {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "encoded W6JsonRes exceeds frame cap")
+        return worker_proto.BDW_STEP_ERR
+    }
+    pw6_emit_done(job_id, enc.view_of())
+}
+
+priv fn pw6_emit_host_buf(job_id: u32, data: [u8]) -> Result<(), (u32, str)> needs { worker_proto.JobSink } {
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_HOST_BUF_PUT, job_id, data)
+    match st {
+        .Ok | .Backpressure => .Ok(()),
+        .TooLarge => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, "host buffer rejected as too large")),
+        .Err => .Err((worker_proto.WORKER_STATUS_QUOTA, "host buffer emit failed")),
+    }
+}
+
+priv fn pw6_read_bytes(file_id: u32, inline_data: [u8], need: u64, max_heap: u64) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let cap = if max_heap > 0u64 && max_heap < PW6_MAX_INPUT_BYTES { max_heap } else { PW6_MAX_INPUT_BYTES }
+    if need > cap {
+        return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "input buffer exceeds worker memory budget"))
+    }
+    if file_id != 0u32 {
+        let sz = match worker_proto.ByteStore.size(file_id) {
+            .Ok(v) => v,
+            .Err(_) => return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_IO, "failed to stat input pixel file")),
+        }
+        if sz < need {
+            return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DIMENSION_MISMATCH, "input pixel file shorter than declared dimensions"))
+        }
+        let buf = pw6_zeroed_u8(need)
+        if need > 0u64 {
+            let sl = buf.slice_mut(0u64, need)
+            if worker_proto.read_exact_at(file_id, 0u64, mut sl) is .Err(_) {
+                return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_IO, "failed to read input pixel file"))
+            }
+        }
+        return .Ok(move buf)
+    }
+    if inline_data.len() < need {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DIMENSION_MISMATCH, "inline pixel buffer shorter than declared dimensions"))
+    }
+    .Ok(pw_copy_vec(inline_data[0u64..need]))
+}
+
+priv fn pw6_read_plane(file_id: u32, w: u32, h: u32, is_u8: bool, max_heap: u64) -> Result<photo_heavy.CpuPlane, (u32, str, str)> needs { worker_proto.ByteStore } {
+    if file_id == 0u32 || w == 0u32 || h == 0u32 {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid auxiliary plane dimensions"))
+    }
+    let n = std.u64.saturating_mul(w.to_u64(), h.to_u64())
+    let elem: u64 = if is_u8 { 1u64 } else { 4u64 }
+    let need = std.u64.saturating_mul(n, elem)
+    if n > (1u64 << 27u64) {
+        return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "auxiliary plane too large"))
+    }
+    let bytes = pw6_read_bytes(file_id, [], need, max_heap)?
+    let bv = bytes.view_of()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    if is_u8 {
+        for i in 0u64..n { data.push(bv[i].to_f32() * (1.0f32 / 255.0f32)) }
+    } else {
+        for i in 0u64..n { data.push(pw6_sf32(std.f32.from_bits(std.bytes.load_u32_le(bv, i * 4u64)))) }
+    }
+    .Ok(photo_heavy.CpuPlane { w, h, channels: 1u32, data: move data })
+}
+
+priv fn pw6_in_bpp(in_fmt: u8) -> u64 {
+    match in_fmt {
+        0u8 => 2u64,  // CfaU16
+        1u8 => 4u64,  // CfaF32
+        2u8 => 12u64, // RgbF32
+        3u8 => 16u64, // RgbaF32
+        4u8 => 4u64,  // RgbaU8
+        5u8 => 8u64,  // RgbaU16
+        _ => 0u64,
+    }
+}
+
+priv fn pw6_out_bpp(out_fmt: u8) -> u64 {
+    match out_fmt {
+        0u8 => 8u64,  // RgbaU16
+        1u8 => 4u64,  // RgbaU8
+        _ => 16u64,   // RgbaF32
+    }
+}
+
+priv fn pw6_lens_from_wire(opt: Option<worker_proto.W6LensCorrWire>, radial_knots: [f64], w: u32, h: u32) -> (develop.LensDistortion, [f32; 5], f32, f32, bool) {
+    let .Some(l) = opt else {
+        return (develop.LensDistortion {}, [0.0f32; 5], 0.5f32, 0.5f32, false)
+    }
+    if !l.has_any || l.requires_jpeg_check {
+        // C-M8: unverified MakerNote lens tables are not auto-applied until <= 1 px JPEG check passes.
+        return (develop.LensDistortion {}, [0.0f32; 5], 0.5f32, 0.5f32, false)
+    }
+    let d = develop.LensDistortion {
+        k1: l.k1, k2: l.k2, k3: l.k3, p1: l.p1, p2: l.p2,
+        fx: if l.fx > 1.0e-4 { l.fx } else { 1.0 },
+        fy: if l.fy > 1.0e-4 { l.fy } else { 1.0 },
+        cx: l.cx, cy: l.cy,
+        fisheye: l.fisheye,
+        tca_r: l.tca_r,
+        tca_b: l.tca_b,
+        radial_knots: radial_knots.to_vec(),
+        radial_aspect: if h > 0u32 { w.to_f64() / h.to_f64() } else { 1.0 },
+        radial_scale: 1.0,
+    }
+    let vk: [f32; 5] = [l.vig_k[0u64].to_f32(), l.vig_k[1u64].to_f32(), l.vig_k[2u64].to_f32(), l.vig_k[3u64].to_f32(), l.vig_k[4u64].to_f32()]
+    let has_v = std.f32.abs(vk[0u64]) > 1.0e-9f32 || std.f32.abs(vk[1u64]) > 1.0e-9f32 || std.f32.abs(vk[2u64]) > 1.0e-9f32
+    (d, vk, l.vig_cx.to_f32(), l.vig_cy.to_f32(), has_v)
+}
+
+priv fn pw6_check_alias(req: worker_proto.W6DevelopImageReq) -> bool {
+    if req.out_file_id == 0u32 { return false }
+    if req.out_file_id == req.in_file_id || req.out_file_id == req.depth_file_id || req.out_file_id == req.src_icc_file_id { return true }
+    for i in 0u64..req.mattes.len() {
+        if req.mattes[i].file_id == req.out_file_id { return true }
+    }
+    false
+}
+
+priv const PW6_MAX_ICC_BYTES: u64 = 16_777_216u64 // 16 MiB
+
+priv fn pw6_apply_src_icc(
+    icc_file_id: u32,
+    px: u64,
+    is_gray: bool,
+    is_f32: bool,
+    premul: bool,
+    max_heap: u64,
+    mut rgba: Vec<f32>,
+) -> Result<(), (u32, str, str)> needs { worker_proto.ByteStore } {
+    let sz = match worker_proto.ByteStore.size(icc_file_id) {
+        .Ok(v) => v,
+        .Err(_) => return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_IO, "failed to stat input ICC profile")),
+    }
+    if sz == 0u64 { return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "embedded ICC profile is empty")) }
+    if sz > PW6_MAX_ICC_BYTES || (max_heap > 0u64 && sz > max_heap) {
+        return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "embedded ICC profile exceeds 16 MiB limit"))
+    }
+    let icc_b = pw6_read_bytes(icc_file_id, [], sz, max_heap)?
+    let src_prof = match cms.parse_icc(icc_b.view_of(), cms.ParseOpts {}) {
+        .Ok(p) => p,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "unsupported or malformed embedded ICC profile: $e")),
+    }
+    let is_rgb_icc = src_prof.header.data_space is .Rgb
+    let is_gray_icc = src_prof.header.data_space is .Gray
+    if !is_rgb_icc && !(is_gray_icc && is_gray) {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "unsupported embedded ICC color space (${src_prof.header.data_space}) for raster input"))
+    }
+    let .Some(dst_prof) = cms.builtin_profile("linear-romm-rgb") else {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DEVELOP_FAILED, "missing built-in linear-romm-rgb ICC profile"))
+    }
+    let tf = match cms.Transform.new(src_prof, dst_prof, cms.TransformOpts { intent: 1u8, bpc: true, unclamped_hdr: is_f32 }) {
+        .Ok(t) => t,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "cannot build input ICC transform: $e")),
+    }
+    let dst_f: Vec<f32> = Vec.filled(px * 4u64, 0.0f32)
+    if is_rgb_icc {
+        let layout = cms.StrideOpts {
+            src_stride: 4u64,
+            dst_stride: 4u64,
+            src_has_alpha: true,
+            dst_has_alpha: true,
+            alpha: if premul { .Premultiplied } else { .Copy },
+        }
+        if tf.eval_f32_strided(rgba.view_of(), mut dst_f, px, layout) is .Err(e) {
+            return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "input ICC transform failed: $e"))
+        }
+    } else {
+        let g_in: Vec<f32> = Vec.with_capacity(px)
+        let sf = rgba.view_of()
+        for i in 0u64..px {
+            let o = i * 4u64
+            let a = develop.clamp01_f32(sf[o + 3u64])
+            let g = if premul { if a > 1.0e-6f32 { sf[o] / a } else { 0.0f32 } } else { sf[o] }
+            g_in.push(g)
+        }
+        let rgb_out: Vec<f32> = Vec.filled(px * 3u64, 0.0f32)
+        tf.eval_f32(g_in.view_of(), mut rgb_out, px)
+        for i in 0u64..px {
+            let o = i * 4u64
+            let r0 = i * 3u64
+            let a = develop.clamp01_f32(sf[o + 3u64])
+            let sc = if premul { a } else { 1.0f32 }
+            dst_f[o] = pw6_sf32(rgb_out[r0] * sc)
+            dst_f[o + 1u64] = pw6_sf32(rgb_out[r0 + 1u64] * sc)
+            dst_f[o + 2u64] = pw6_sf32(rgb_out[r0 + 2u64] * sc)
+            dst_f[o + 3u64] = a
+        }
+    }
+    for i in 0u64..(px * 4u64) { dst_f[i] = pw6_sf32(dst_f[i]) }
+    rgba = move dst_f
+    .Ok(())
+}
+
+priv fn pw6_run_icc_profile(job_id: u32, req: worker_proto.W6BlobReq) -> u32 needs { worker_proto.JobSink } {
+    let id = req.name.trim()
+    if id.is_empty() {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "missing output ICC color space tag")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let icc = match cms.try_write_rgb_profile(id, false, .None) {
+        .Ok(v) => v,
+        .Err(e) => {
+            pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "cannot generate output ICC profile for '$id': $e")
+            return worker_proto.BDW_STEP_ERR
+        },
+    }
+    let n = icc.len()
+    let .Ok(enc) = worker_proto.encode_w6_bytes_res(worker_proto.W6BytesRes {
+        flags: worker_proto.W6_DELIV_INLINE,
+        total_bytes: n,
+        mime: "application/vnd.iccprofile",
+        inline_data: move icc,
+    }) else {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "encoded ICC profile exceeds frame cap")
+        return worker_proto.BDW_STEP_ERR
+    }
+    pw6_emit_done(job_id, enc.view_of())
+}
+priv fn pw6_build_input(
+    req: worker_proto.W6DevelopImageReq,
+    max_heap: u64,
+) -> Result<(photo_heavy.DevelopCpuInput, doc.DevelopSettings), (u32, str, str)> needs { worker_proto.ByteStore } {
+    if req.w == 0u32 || req.h == 0u32 {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DIMENSION_MISMATCH, "empty input dimensions"))
+    }
+    let px = std.u64.saturating_mul(req.w.to_u64(), req.h.to_u64())
+    if px > (1u64 << 27u64) {
+        return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "input pixel count exceeds limit"))
+    }
+    let bpp = pw6_in_bpp(req.in_fmt)
+    if bpp == 0u64 {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "unsupported input pixel format"))
+    }
+    let entry: develop.EntryMode = match req.entry {
+        0u8 => .RawCfa,
+        1u8 => .LinearRaw,
+        _ => .RenderedFilter,
+    }
+    let is_cfa_fmt = req.in_fmt == worker_proto.W6_DEV_IN_CFA_U16 || req.in_fmt == worker_proto.W6_DEV_IN_CFA_F32
+    if (entry is .RawCfa) != is_cfa_fmt {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "entry mode and in_fmt mismatch"))
+    }
+    let need = std.u64.saturating_mul(px, bpp)
+    let work_est = std.u64.saturating_mul(px, 32u64)
+    if max_heap > 0u64 && work_est > max_heap {
+        return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "CPU develop working set exceeds worker heap budget"))
+    }
+    let raw_bytes = pw6_read_bytes(req.in_file_id, req.inline_pixels.view_of(), need, max_heap)?
+    let bv = raw_bytes.view_of()
+
+    let is_raw_entry = !(entry is .RenderedFilter)
+    let is_before = (req.flags & worker_proto.W6_DEV_FLAG_BEFORE) != 0u32
+    let settings = if is_before || req.settings_json.is_empty() {
+        if is_raw_entry { doc.DevelopSettings.for_raw() } else { doc.DevelopSettings.for_rendered() }
+    } else {
+        match doc.decode_develop_settings(req.settings_json) {
+            .Ok(s) => s,
+            .Err(msg) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, msg)),
+        }
+    }
+
+    let (dist, vk, vcx, vcy, has_v) = pw6_lens_from_wire(req.lens_corr, req.lens_radial_knots.view_of(), req.w, req.h)
+    let is_mono = (req.flags & worker_proto.W6_DEV_FLAG_IS_MONO) != 0u32
+    let is_xtrans = (req.flags & worker_proto.W6_DEV_FLAG_IS_XTRANS) != 0u32
+    let dcp_fl: u32 = (if has_v { develop.DCP_FLAG_HAS_VIG } else { 0u32 })
+        | (if is_mono { develop.DCP_FLAG_MONO } else { 0u32 })
+
+    let inp = photo_heavy.DevelopCpuInput {
+        entry,
+        w: req.w,
+        h: req.h,
+        src_cs: doc.ColorSpace.from_tag(req.src_cs),
+        src_premul: (req.flags & worker_proto.W6_DEV_FLAG_SRC_PREMUL) != 0u32,
+        is_mono,
+        is_xtrans,
+        orientation: req.orientation,
+        flip_h: (req.flags & worker_proto.W6_DEV_FLAG_FLIP_H) != 0u32,
+        flip_v: (req.flags & worker_proto.W6_DEV_FLAG_FLIP_V) != 0u32,
+        prep: develop.RawPrepParams {
+            src_w: req.w, src_h: req.h, dst_w: req.w, dst_h: req.h,
+            cfa_ox: req.cfa_ox, cfa_oy: req.cfa_oy, cfa_pattern: req.cfa_pattern,
+            black: req.black, white: req.white,
+            lin_resp_limit: req.lin_resp_limit,
+            noise_s: req.noise_s, noise_o: req.noise_o,
+        },
+        wb_gains: req.wb_gains,
+        raw_ca_k: req.raw_ca_k,
+        dcp: develop.DcpColorParams {
+            w: req.w, h: req.h, full_w: req.w, full_h: req.h,
+            flags: dcp_fl,
+            cam_to_romm: req.cam_to_romm,
+            baseline_ev: req.baseline_ev,
+            vig_k: vk, vig_cx: vcx, vig_cy: vcy,
+        },
+        distortion: dist,
+        prof_curve: req.prof_curve.clone(),
+        prof_tone_method: req.prof_tone_method,
+    }
+
+    match req.in_fmt {
+        0u8 => {
+            let v: Vec<u16> = Vec.with_capacity(px)
+            for i in 0u64..px { v.push(std.bytes.load_u16_le(bv, i * 2u64)) }
+            inp.cfa_u16 = move v
+        }
+        1u8 => {
+            let v: Vec<f32> = Vec.with_capacity(px)
+            for i in 0u64..px { v.push(pw6_sf32(std.f32.from_bits(std.bytes.load_u32_le(bv, i * 4u64)))) }
+            inp.cfa_f32 = move v
+        }
+        2u8 => {
+            let v: Vec<f32> = Vec.with_capacity(px * 4u64)
+            for i in 0u64..px {
+                let o = i * 12u64
+                v.push(pw6_sf32(std.f32.from_bits(std.bytes.load_u32_le(bv, o))))
+                v.push(pw6_sf32(std.f32.from_bits(std.bytes.load_u32_le(bv, o + 4u64))))
+                v.push(pw6_sf32(std.f32.from_bits(std.bytes.load_u32_le(bv, o + 8u64))))
+                v.push(1.0f32)
+            }
+            inp.rgba_f32 = move v
+        }
+        3u8 => {
+            let n4 = px * 4u64
+            let v: Vec<f32> = Vec.with_capacity(n4)
+            for i in 0u64..n4 { v.push(pw6_sf32(std.f32.from_bits(std.bytes.load_u32_le(bv, i * 4u64)))) }
+            inp.rgba_f32 = move v
+        }
+        4u8 => {
+            let n4 = px * 4u64
+            let v: Vec<f32> = Vec.with_capacity(n4)
+            let inv = 1.0f32 / 255.0f32
+            for i in 0u64..n4 { v.push(bv[i].to_f32() * inv) }
+            inp.rgba_f32 = move v
+        }
+        _ => {
+            let n4 = px * 4u64
+            let v: Vec<f32> = Vec.with_capacity(n4)
+            let inv = 1.0f32 / 65535.0f32
+            for i in 0u64..n4 { v.push(std.bytes.load_u16_le(bv, i * 2u64).to_f32() * inv) }
+            inp.rgba_f32 = move v
+        }
+    }
+
+    if (entry is .RenderedFilter) && req.src_icc_file_id != 0u32 {
+        let is_gray = (req.flags & worker_proto.W6_DEV_FLAG_SRC_IS_GRAY) != 0u32
+        let is_f32 = req.in_fmt == worker_proto.W6_DEV_IN_RGBA_F32 || req.in_fmt == worker_proto.W6_DEV_IN_RGB_F32
+        let premul = inp.src_premul
+        pw6_apply_src_icc(req.src_icc_file_id, px, is_gray, is_f32, premul, max_heap, mut inp.rgba_f32)?
+        inp.src_cs = .LinearRommRgb
+    }
+    if req.depth_file_id != 0u32 {
+        let dw = if req.depth_w > 0u32 { req.depth_w } else { req.w }
+        let dh = if req.depth_h > 0u32 { req.depth_h } else { req.h }
+        let is_u8 = (req.flags & worker_proto.W6_DEV_FLAG_DEPTH_IS_U8) != 0u32
+        inp.depth = .Some(pw6_read_plane(req.depth_file_id, dw, dh, is_u8, max_heap)?)
+    }
+    for i in 0u64..req.mattes.len() {
+        let mr = req.mattes[i]
+        let pl = pw6_read_plane(mr.file_id, mr.w, mr.h, mr.is_u8, max_heap)?
+        inp.mattes.push(photo_heavy.CpuMatteEntry {
+            key: mr.key.clone(),
+            surface_id: mr.surface_id,
+            is_subject: mr.is_subject,
+            plane: move pl,
+        })
+    }
+    .Ok((move inp, move settings))
+}
+
+priv fn pw6_build_opts(req: worker_proto.W6DevelopImageReq, s: doc.DevelopSettings, out_w: u32, out_h: u32, want_hist: bool) -> photo_heavy.DevelopCpuOptions {
+    let hdr = (req.flags & worker_proto.W6_DEV_FLAG_HDR_MODE) != 0u32 || s.hdr_mode
+    let sdr_p = (req.flags & worker_proto.W6_DEV_FLAG_SDR_PREVIEW) != 0u32
+    let cs = doc.ColorSpace.from_tag(req.out_cs)
+    let out_spec = develop.OutputSpec {
+        color_space: cs,
+        hdr_mode: hdr,
+        sdr_preview: sdr_p,
+        src_headroom_ev: if hdr { std.f32.max(s.headroom, 0.0f32) } else { 0.0f32 },
+        target_headroom_ev: if hdr && !sdr_p { std.f32.max(s.headroom, 0.0f32) } else { 0.0f32 },
+        dither_8bit: (req.flags & worker_proto.W6_DEV_FLAG_DITHER_8BIT) != 0u32,
+        sdr_rendition: s.sdr_rendition,
+    }
+    photo_heavy.DevelopCpuOptions {
+        output: out_spec,
+        out_w,
+        out_h,
+        is_export: (req.flags & worker_proto.W6_DEV_FLAG_IS_EXPORT) != 0u32,
+        lanczos3: (req.flags & worker_proto.W6_DEV_FLAG_LANCZOS3) != 0u32,
+        clamp_border: (req.flags & worker_proto.W6_DEV_FLAG_CLAMP_BORDER) != 0u32,
+        want_histogram: want_hist,
+        skip_raw_prep: (req.flags & worker_proto.W6_DEV_FLAG_SKIP_RAW_PREP) != 0u32,
+        noise_s: req.noise_s,
+        noise_o: req.noise_o,
+        preview_scale: if req.preview_scale > 0.0f32 && std.f32.is_finite(req.preview_scale) { req.preview_scale } else { 1.0f32 },
+    }
+}
+
+priv fn pw6_run_cpu(
+    inp: photo_heavy.DevelopCpuInput,
+    s: doc.DevelopSettings,
+    opts: photo_heavy.DevelopCpuOptions,
+    tiled: bool,
+    core: u32,
+    halo: u32,
+) -> Result<photo_heavy.DevelopCpuOutput, (u32, str, str)> {
+    let r = if tiled {
+        photo_heavy.develop_image_cpu_tiled(inp, s, opts, if core == 0u32 { 256u32 } else { core }, if halo == 0u32 { 64u32 } else { halo })
+    } else {
+        photo_heavy.develop_image_cpu(inp, s, opts)
+    }
+    match move r {
+        .Ok(o) => .Ok(o),
+        .Err(e) => {
+            let (st, code, msg) = match e {
+                .EmptyDimensions => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DIMENSION_MISMATCH, "empty develop dimensions"),
+                .BufferTooSmall => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DIMENSION_MISMATCH, "develop input buffer too small"),
+                .DimensionOverflow => (worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "develop dimension overflow"),
+                .MissingDepth => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_MISSING_DEPTH, "missing depth-map asset required by active lens blur"),
+                .TooManyRetouchSpots => (worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "expanded retouch spots/dabs exceed 65536 limit"),
+                .Demosaic(_) => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DEVELOP_FAILED, "CPU demosaic failed"),
+            }
+            .Err((st, code, msg))
+        }
+    }
+}
+
+priv fn pw6_pack_rows(rgba: [f32], w: u32, y0: u32, rows: u32, out_fmt: u8) -> Vec<u8> {
+    let w64 = w.to_u64()
+    let bpp = pw6_out_bpp(out_fmt)
+    let b = std.bytes.Bytes.with_capacity(rows.to_u64() * w64 * bpp)
+    let start = y0.to_u64() * w64 * 4u64
+    let cnt = rows.to_u64() * w64 * 4u64
+    if out_fmt == worker_proto.W6_DEV_OUT_RGBA_U16 {
+        for i in start..(start + cnt) { b.push_u16_le(pw6_f32_to_u16(rgba[i])) }
+    } else if out_fmt == worker_proto.W6_DEV_OUT_RGBA_U8 {
+        for i in start..(start + cnt) { b.push_byte(pw6_f32_to_u8(rgba[i])) }
+    } else {
+        for i in start..(start + cnt) { b.push_u32_le(std.f32.to_bits(pw6_sf32(rgba[i]))) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pw6_deliver_rgba(
+    job_id: u32,
+    rgba: [f32],
+    w: u32,
+    h: u32,
+    out_fmt: u8,
+    out_file_id: u32,
+    prefer_hbuf: bool,
+    eff_dm: str,
+    airlight: [f32; 3],
+    move hist: Vec<u32>,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let bpp = pw6_out_bpp(out_fmt)
+    let row_bytes = std.u64.saturating_mul(w.to_u64(), bpp)
+    let total = std.u64.saturating_mul(row_bytes, h.to_u64())
+    let res = worker_proto.PhotoDevelopRes {
+        w, h, out_fmt,
+        effective_demosaic: eff_dm.clone(),
+        total_bytes: total,
+        airlight: [pw6_sf32(airlight[0u64]), pw6_sf32(airlight[1u64]), pw6_sf32(airlight[2u64])],
+        histogram_rgby: move hist,
+    }
+    if out_file_id == 0u32 && !prefer_hbuf && total <= PW6_INLINE_DELIV_BYTES {
+        res.flags = worker_proto.W6_DELIV_INLINE
+        res.inline_pixels = pw6_pack_rows(rgba, w, 0u32, h, out_fmt)
+    } else {
+        if row_bytes == 0u64 || row_bytes > worker_proto.MAX_HOST_BUF_BYTES {
+            pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "single output row exceeds 64 MiB cap")
+            return worker_proto.BDW_STEP_ERR
+        }
+        let band_cap = if row_bytes > PW6_BAND_MAX_BYTES { row_bytes } else { PW6_BAND_MAX_BYTES }
+        let max_rows = band_cap / row_bytes
+        let y0: u32 = 0u32
+        let bi: u32 = 0u32
+        let written: u64 = 0u64
+        while y0 < h {
+            let rem = (h - y0).to_u64()
+            let rows = (if rem < max_rows { rem } else { max_rows }).to_u32()
+            let band = pw6_pack_rows(rgba, w, y0, rows, out_fmt)
+            let blen = band.len()
+            if out_file_id != 0u32 {
+                if worker_proto.write_all_at(out_file_id, written, band.view_of()) is .Err(_) {
+                    pw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_IO, "failed writing developed pixels")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                written += blen
+            } else {
+                if res.host_bufs.len() >= worker_proto.W3_MAX_RAW_HOST_BUFS {
+                    pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "too many output host buffer bands")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                if pw6_emit_host_buf(job_id, band.view_of()) is .Err((st, msg)) {
+                    pw_emit_err(job_id, st, worker_proto.ERR_WORKER_SINK_FAILED, msg)
+                    return worker_proto.BDW_STEP_ERR
+                }
+                res.host_bufs.push(worker_proto.W3HostBufSlot {
+                    emit_seq: bi,
+                    local_id: worker_proto.W6_LOCAL_ID_DEV_BASE + bi,
+                    kind: worker_proto.W6_HBUF_DEVELOP_PIXELS,
+                    elem_count: rows.to_u64() * w.to_u64() * 4u64,
+                    byte_len: blen,
+                    y0,
+                    row_count: rows,
+                })
+            }
+            bi += 1u32
+            y0 += rows
+        }
+        if out_file_id != 0u32 {
+            let _ = worker_proto.ByteStore.truncate(out_file_id, written)
+            let _ = worker_proto.ByteStore.flush(out_file_id)
+            res.flags = worker_proto.W6_DELIV_OUT_FILE
+        } else {
+            res.flags = worker_proto.W6_DELIV_HOST_BUF
+        }
+    }
+    let .Ok(enc) = worker_proto.encode_photo_develop_res(res) else {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "encoded PhotoDevelopRes exceeds frame cap")
+        return worker_proto.BDW_STEP_ERR
+    }
+    pw6_emit_done(job_id, enc.view_of())
+}
+
+priv fn pw6_fit_dims(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    let m = if w > h { w } else { h }
+    if m <= max_edge || max_edge == 0u32 { return (w, h) }
+    let sc = max_edge.to_f64() / m.to_f64()
+    let nw = std.num.max(1u32, std.f64.floor(w.to_f64() * sc + 0.5).to_u32())
+    let nh = std.num.max(1u32, std.f64.floor(h.to_f64() * sc + 0.5).to_u32())
+    (nw, nh)
+}
+
+priv fn pw6_rgb_to_hsl(r_in: f64, g_in: f64, b_in: f64) -> [f64; 3] {
+    let r = pw6_clamp01_f64(r_in)
+    let g = pw6_clamp01_f64(g_in)
+    let b = pw6_clamp01_f64(b_in)
+    let mx = std.f64.max(r, std.f64.max(g, b))
+    let mn = std.f64.min(r, std.f64.min(g, b))
+    let l = 0.5 * (mx + mn)
+    let d = mx - mn
+    if d <= 1.0e-7 { return [0.0, 0.0, l] }
+    let s = if l > 0.5 { d / std.f64.max(2.0 - mx - mn, 1.0e-7) } else { d / std.f64.max(mx + mn, 1.0e-7) }
+    let h = if mx == r {
+        (g - b) / d + (if g < b { 6.0 } else { 0.0 })
+    } else if mx == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    }
+    [pw6_clamp01_f64(h / 6.0), pw6_clamp01_f64(s), pw6_clamp01_f64(l)]
+}
+
+priv fn pw6_srgb_to_lin(c: f64) -> f64 {
+    let x = pw6_clamp01_f64(c)
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+priv fn pw6_hist_quantile(bins: [u32], total: u64, q: f64) -> f64 {
+    if total == 0u64 || bins.is_empty() { return 0.0 }
+    let target = std.f64.floor(pw6_clamp01_f64(q) * (total - 1u64).to_f64()).to_u64()
+    let acc: u64 = 0u64
+    let nb = bins.len()
+    for i in 0u64..nb {
+        acc += bins[i].to_u64()
+        if acc > target {
+            return (i.to_f64() + 0.5) / nb.to_f64()
+        }
+    }
+    1.0
+}
+
+priv fn pw6_push_u32_arr(mut out: std.bytes.Bytes, xs: [u32]) {
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_u64(xs[i].to_u64())
+    }
+    out.push_byte(']')
+}
+
+// ---------------------------------------------------------------------------
+// Operation handlers
+// ---------------------------------------------------------------------------
+
+priv fn pw6_run_develop(job_id: u32, req: worker_proto.W6DevelopImageReq, max_heap: u64) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if pw6_check_alias(req) {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ALIAS_FILE_ID, "out_file_id must not alias an input file")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let (inp, s) = match pw6_build_input(req, max_heap) {
+        .Ok(t) => t,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    if s.is_section_enabled(.Profile) && !s.lut_asset.is_empty() && inp.look_lut is .None {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_LUT, "external LUT asset '${s.lut_asset}' is missing or unsupported in CPU develop")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let want_hist = (req.flags & worker_proto.W6_DEV_FLAG_WANT_HIST) != 0u32
+    let tiled = (req.flags & worker_proto.W6_DEV_FLAG_TILED) != 0u32
+    let opts = pw6_build_opts(req, s, req.out_w, req.out_h, want_hist)
+    let out = match pw6_run_cpu(inp, s, opts, tiled, req.tile_core, req.tile_halo) {
+        .Ok(o) => o,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    pw6_deliver_rgba(
+        job_id, out.rgba.view_of(), out.w, out.h, req.out_fmt, req.out_file_id,
+        (req.flags & worker_proto.W6_DEV_FLAG_PREFER_HOST_BUF) != 0u32,
+        out.effective_demosaic.tag(), out.airlight, move out.histogram_rgby,
+    )
+}
+
+priv fn pw6_run_demosaic(job_id: u32, req: worker_proto.PhotoDemosaicReq, max_heap: u64) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if req.out_file_id != 0u32 && req.out_file_id == req.in_file_id {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ALIAS_FILE_ID, "out_file_id must not alias in_file_id")
+        return worker_proto.BDW_STEP_ERR
+    }
+    if req.w == 0u32 || req.h == 0u32 {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DIMENSION_MISMATCH, "empty CFA dimensions")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let .Some(mode) = doc.DemosaicMode.parse_tag(std.text.ascii_lower_str(req.mode.trim())) else {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid demosaic mode")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let px = std.u64.saturating_mul(req.w.to_u64(), req.h.to_u64())
+    if px > (1u64 << 27u64) {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "CFA pixel count exceeds limit")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let elem: u64 = if req.in_fmt == worker_proto.W6_DEV_IN_CFA_U16 { 2u64 } else { 4u64 }
+    let bytes = match pw6_read_bytes(req.in_file_id, req.inline_cfa.view_of(), px * elem, max_heap) {
+        .Ok(b) => b,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    let bv = bytes.view_of()
+    let cfa: Vec<f32> = Vec.with_capacity(px)
+    if req.in_fmt == worker_proto.W6_DEV_IN_CFA_U16 {
+        let inv = 1.0f32 / 65535.0f32
+        for i in 0u64..px { cfa.push(std.bytes.load_u16_le(bv, i * 2u64).to_f32() * inv) }
+    } else {
+        for i in 0u64..px { cfa.push(pw6_sf32(std.f32.from_bits(std.bytes.load_u32_le(bv, i * 4u64)))) }
+    }
+    let dopt = photo_heavy.DemosaicOptions {
+        mode,
+        cfa_pattern: req.cfa_pattern,
+        cfa_ox: req.cfa_ox,
+        cfa_oy: req.cfa_oy,
+        is_mono: (req.flags & worker_proto.W6_DEV_FLAG_IS_MONO) != 0u32,
+        is_xtrans: (req.flags & worker_proto.W6_DEV_FLAG_IS_XTRANS) != 0u32,
+        noise_var: std.f32.max(0.0f32, req.noise_var),
+    }
+    let tiled = (req.flags & worker_proto.W6_DEV_FLAG_TILED) != 0u32
+    let dres = if tiled {
+        photo_heavy.demosaic_cfa_tiled(cfa.view_of(), req.w, req.h, dopt, 512u32)
+    } else {
+        photo_heavy.demosaic_cfa(cfa.view_of(), req.w, req.h, dopt)
+    }
+    let .Ok(dm) = dres else {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DEVELOP_FAILED, "CPU demosaic failed")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let empty_h: Vec<u32> = []
+    pw6_deliver_rgba(
+        job_id, dm.rgba.view_of(), dm.w, dm.h, req.out_fmt, req.out_file_id,
+        (req.flags & worker_proto.W6_DEV_FLAG_PREFER_HOST_BUF) != 0u32,
+        dm.effective_mode.tag(), [0.85f32, 0.88f32, 0.92f32], move empty_h,
+    )
+}
+
+priv fn pw6_run_histogram(job_id: u32, req: worker_proto.W6DevelopImageReq, max_heap: u64) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let (inp, s) = match pw6_build_input(req, max_heap) {
+        .Ok(t) => t,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    let opts = pw6_build_opts(req, s, req.out_w, req.out_h, false)
+    let out = match pw6_run_cpu(inp, s, opts, (req.flags & worker_proto.W6_DEV_FLAG_TILED) != 0u32, req.tile_core, req.tile_halo) {
+        .Ok(o) => o,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    let nb: u64 = if req.bins == 0u32 { 256u64 } else if req.bins < 16u32 { 16u64 } else if req.bins > 1024u32 { 1024u64 } else { req.bins.to_u64() }
+    let hr: Vec<u32> = Vec.with_capacity(nb)
+    let hg: Vec<u32> = Vec.with_capacity(nb)
+    let hb: Vec<u32> = Vec.with_capacity(nb)
+    let hy: Vec<u32> = Vec.with_capacity(nb)
+    for _ in 0u64..nb { hr.push(0u32); hg.push(0u32); hb.push(0u32); hy.push(0u32) }
+    let n = out.w.to_u64() * out.h.to_u64()
+    let sc = (nb - 1u64).to_f64()
+    let sh_clip: u64 = 0u64
+    let hl_clip: u64 = 0u64
+    let rv = out.rgba.view_of()
+    for i in 0u64..n {
+        let o = i * 4u64
+        let r = rv[o].to_f64(); let g = rv[o + 1u64].to_f64(); let b = rv[o + 2u64].to_f64()
+        if r <= 0.0005 || g <= 0.0005 || b <= 0.0005 { sh_clip += 1u64 }
+        if r >= 0.9995 || g >= 0.9995 || b >= 0.9995 { hl_clip += 1u64 }
+        let rc = pw6_clamp01_f64(r); let gc = pw6_clamp01_f64(g); let bc = pw6_clamp01_f64(b)
+        let yc = pw6_clamp01_f64(0.2126 * rc + 0.7152 * gc + 0.0722 * bc)
+        let ir = std.f64.floor(rc * sc + 0.5).to_u64()
+        let ig = std.f64.floor(gc * sc + 0.5).to_u64()
+        let ib = std.f64.floor(bc * sc + 0.5).to_u64()
+        let iy = std.f64.floor(yc * sc + 0.5).to_u64()
+        hr[ir] = std.u32.saturating_add(hr[ir], 1u32)
+        hg[ig] = std.u32.saturating_add(hg[ig], 1u32)
+        hb[ib] = std.u32.saturating_add(hb[ib], 1u32)
+        hy[iy] = std.u32.saturating_add(hy[iy], 1u32)
+    }
+    let jb = std.bytes.Bytes.with_capacity(256u64 + nb * 24u64)
+    jb.push_str("{\"w\":${out.w},\"h\":${out.h},\"bins\":$nb,\"total_pixels\":$n,\"space\":")
+    doc.push_json_str(mut jb, req.out_cs)
+    jb.push_str(",\"before\":"); jb.push_str(if (req.flags & worker_proto.W6_DEV_FLAG_BEFORE) != 0u32 { "true" } else { "false" })
+    jb.push_str(",\"r\":"); pw6_push_u32_arr(mut jb, hr.view_of())
+    jb.push_str(",\"g\":"); pw6_push_u32_arr(mut jb, hg.view_of())
+    jb.push_str(",\"b\":"); pw6_push_u32_arr(mut jb, hb.view_of())
+    jb.push_str(",\"luma\":"); pw6_push_u32_arr(mut jb, hy.view_of())
+    if (req.flags & worker_proto.W6_DEV_FLAG_INCLUDE_CLIPPING) != 0u32 {
+        let denom = if n == 0u64 { 1.0 } else { n.to_f64() }
+        jb.push_str(",\"clipping\":{\"shadow_pixels\":$sh_clip,\"highlight_pixels\":$hl_clip,\"shadow_pct\":")
+        doc.push_json_f64(mut jb, (sh_clip.to_f64() / denom) * 100.0)
+        jb.push_str(",\"highlight_pct\":")
+        doc.push_json_f64(mut jb, (hl_clip.to_f64() / denom) * 100.0)
+        jb.push_byte('}')
+    }
+    jb.push_byte('}')
+    pw6_emit_json(job_id, std.bytes.Bytes.into_str_lossy(move jb), nb.to_u32())
+}
+
+priv fn pw6_run_sample(job_id: u32, req: worker_proto.W6DevelopImageReq, max_heap: u64) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let (inp, s) = match pw6_build_input(req, max_heap) {
+        .Ok(t) => t,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    let opts = pw6_build_opts(req, s, req.out_w, req.out_h, false)
+    let out = match pw6_run_cpu(inp, s, opts, (req.flags & worker_proto.W6_DEV_FLAG_TILED) != 0u32, req.tile_core, req.tile_halo) {
+        .Ok(o) => o,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    let rad = (if req.sample_radius > 32u32 { 32u32 } else { req.sample_radius }).to_i64()
+    let wi = out.w.to_i64(); let hi = out.h.to_i64()
+    let rv = out.rgba.view_of()
+    let jb = std.bytes.Bytes.with_capacity(128u64 + req.points.len() * 128u64)
+    jb.push_str("{\"w\":${out.w},\"h\":${out.h},\"space\":"); doc.push_json_str(mut jb, req.out_cs)
+    jb.push_str(",\"before\":"); jb.push_str(if (req.flags & worker_proto.W6_DEV_FLAG_BEFORE) != 0u32 { "true" } else { "false" })
+    jb.push_str(",\"samples\":[")
+    for i in 0u64..req.points.len() {
+        let px = pw6_clamp01_f64(req.points[i][0u64].to_f64())
+        let py = pw6_clamp01_f64(req.points[i][1u64].to_f64())
+        let cx = std.f64.floor(px * (out.w - 1u32).to_f64() + 0.5).to_i64()
+        let cy = std.f64.floor(py * (out.h - 1u32).to_f64() + 0.5).to_i64()
+        let sr = 0.0; let sg = 0.0; let sb = 0.0; let sa = 0.0; let cnt = 0u64
+        let y0 = if cy - rad < 0i64 { 0i64 } else { cy - rad }
+        let y1 = if cy + rad >= hi { hi - 1i64 } else { cy + rad }
+        let x0 = if cx - rad < 0i64 { 0i64 } else { cx - rad }
+        let x1 = if cx + rad >= wi { wi - 1i64 } else { cx + rad }
+        let yy = y0
+        while yy <= y1 {
+            let xx = x0
+            while xx <= x1 {
+                let o = (yy.to_u64() * out.w.to_u64() + xx.to_u64()) * 4u64
+                sr += pw6_sf64(rv[o].to_f64())
+                sg += pw6_sf64(rv[o + 1u64].to_f64())
+                sb += pw6_sf64(rv[o + 2u64].to_f64())
+                sa += pw6_sf64(rv[o + 3u64].to_f64())
+                cnt += 1u64
+                xx += 1i64
+            }
+            yy += 1i64
+        }
+        let inv = if cnt == 0u64 { 1.0 } else { 1.0 / cnt.to_f64() }
+        let r = sr * inv; let g = sg * inv; let b = sb * inv; let a = sa * inv
+        let hsl = pw6_rgb_to_hsl(r, g, b)
+        if i > 0u64 { jb.push_byte(',') }
+        jb.push_str("{\"x\":"); doc.push_json_f64(mut jb, px)
+        jb.push_str(",\"y\":"); doc.push_json_f64(mut jb, py)
+        jb.push_str(",\"rgba\":["); doc.push_json_f64(mut jb, r); jb.push_byte(','); doc.push_json_f64(mut jb, g); jb.push_byte(','); doc.push_json_f64(mut jb, b); jb.push_byte(','); doc.push_json_f64(mut jb, a)
+        jb.push_str("],\"rgb8\":[${pw6_f32_to_u8(r.to_f32())},${pw6_f32_to_u8(g.to_f32())},${pw6_f32_to_u8(b.to_f32())}]")
+        jb.push_str(",\"hsl\":["); doc.push_json_f64(mut jb, hsl[0u64]); jb.push_byte(','); doc.push_json_f64(mut jb, hsl[1u64]); jb.push_byte(','); doc.push_json_f64(mut jb, hsl[2u64])
+        jb.push_str("]}")
+    }
+    jb.push_str("]}")
+    pw6_emit_json(job_id, std.bytes.Bytes.into_str_lossy(move jb), req.points.len().to_u32())
+}
+
+priv fn pw6_run_auto(job_id: u32, req: worker_proto.W6DevelopImageReq, max_heap: u64) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let (inp, cur_s) = match pw6_build_input(req, max_heap) {
+        .Ok(t) => t,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    // Analyze from neutral basic tone so repeated develop.auto calls are idempotent.
+    let base_s = cur_s.clone()
+    base_s.exposure = 0.0f32; base_s.contrast = 0.0f32
+    base_s.highlights = 0.0f32; base_s.shadows = 0.0f32
+    base_s.whites = 0.0f32; base_s.blacks = 0.0f32
+    base_s.vibrance = 0.0f32; base_s.saturation = 0.0f32
+    // Skip expensive full-res NR/sharpen and use Half demosaic for 512 px global tone analysis.
+    base_s.nr_luma = 0.0f32; base_s.nr_color = 0.0f32; base_s.sharp_amount = 0.0f32; base_s.blur_enabled = false
+    if base_s.is_raw && (req.flags & worker_proto.W6_DEV_FLAG_IS_XTRANS) == 0u32 && (req.w > 1024u32 || req.h > 1024u32) {
+        base_s.demosaic = .Half
+    }
+    let (aw, ah) = pw6_fit_dims(req.w, req.h, 512u32)
+    let opts = pw6_build_opts(req, base_s, aw, ah, false)
+    opts.output.color_space = .Srgb
+    opts.output.hdr_mode = false
+    let out = match pw6_run_cpu(inp, base_s, opts, false, 0u32, 0u32) {
+        .Ok(o) => o,
+        .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+    }
+    let nb: u64 = 1024u64
+    let bins: Vec<u32> = Vec.filled(nb, 0u32)
+    let mbins: Vec<u32> = Vec.filled(nb, 0u32)
+    let n_all = out.w.to_u64() * out.h.to_u64()
+    let rv = out.rgba.view_of()
+    let mr = 0.0; let mg = 0.0; let mb = 0.0; let mcnt = 0u64
+    let sat_sum = 0.0; let l_sum = 0.0
+    let r_sum = 0.0; let g_sum = 0.0; let b_sum = 0.0
+    let n = 0u64; let clip_cnt = 0u64; let dark_cnt = 0u64
+    for i in 0u64..n_all {
+        let o = i * 4u64
+        if rv[o + 3u64] < 0.05f32 { continue }
+        let r = pw6_clamp01_f64(rv[o].to_f64())
+        let g = pw6_clamp01_f64(rv[o + 1u64].to_f64())
+        let b = pw6_clamp01_f64(rv[o + 2u64].to_f64())
+        let y = pw6_clamp01_f64(0.2126 * r + 0.7152 * g + 0.0722 * b)
+        let mx = std.f64.max(r, std.f64.max(g, b))
+        let bi = std.f64.floor(y * 1023.0 + 0.5).to_u64()
+        let mi = std.f64.floor(mx * 1023.0 + 0.5).to_u64()
+        bins[bi] = std.u32.saturating_add(bins[bi], 1u32)
+        mbins[mi] = std.u32.saturating_add(mbins[mi], 1u32)
+        if mx >= 0.985 { clip_cnt += 1u64 }
+        if y < 0.08 { dark_cnt += 1u64 }
+        l_sum += pw6_srgb_to_lin(y)
+        let lr = pw6_srgb_to_lin(r); let lg = pw6_srgb_to_lin(g); let lb = pw6_srgb_to_lin(b)
+        r_sum += lr; g_sum += lg; b_sum += lb
+        if y > 0.05 && y < 0.92 {
+            mr += lr; mg += lg; mb += lb; mcnt += 1u64
+        }
+        let hsl = pw6_rgb_to_hsl(r, g, b)
+        sat_sum += hsl[1u64]
+        n += 1u64
+    }
+    let p01 = pw6_hist_quantile(bins.view_of(), n, 0.01)
+    let p10 = pw6_hist_quantile(bins.view_of(), n, 0.10)
+    let p25 = pw6_hist_quantile(bins.view_of(), n, 0.25)
+    let p50 = pw6_hist_quantile(bins.view_of(), n, 0.50)
+    let p90 = pw6_hist_quantile(bins.view_of(), n, 0.90)
+    let p95 = pw6_hist_quantile(bins.view_of(), n, 0.95)
+    let p98 = pw6_hist_quantile(bins.view_of(), n, 0.98)
+    let p99 = pw6_hist_quantile(bins.view_of(), n, 0.99)
+    let m99 = pw6_hist_quantile(mbins.view_of(), n, 0.99)
+    let nf = if n == 0u64 { 1.0 } else { n.to_f64() }
+    let mean_l = if n == 0u64 { 0.135 } else { l_sum / nf }
+    let clip_f = clip_cnt.to_f64() / nf
+    let dark_f = dark_cnt.to_f64() / nf
+    let mask = if req.auto_mask == 0u32 { worker_proto.W6_AUTO_TONE } else { req.auto_mask }
+
+    let jb = std.bytes.Bytes.with_capacity(512u64)
+    jb.push_str("{\"applied\":{")
+    let first = true
+    if (mask & worker_proto.W6_AUTO_TONE) != 0u32 {
+        // Highlight-safe, key-aware evaluative metering:
+        // - blend median and linear mean so dark-background scenes don't drag the target to 0;
+        // - cap positive EV by upper-tone headroom (m99 <= 0.80 lin, p95 <= 0.58 lin);
+        // - preserve intentional high-key (bright unclipped backdrop) and low-key (dark frame
+        //   with already-bright highlights) while still pulling down clipped overexposures;
+        // - apply a small soft deadband so well-exposed photos barely move.
+        let (ev_r, contrast, highlights, shadows, whites, blacks): (f64, f64, f64, f64, f64, f64) = if n == 0u64 {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        } else {
+            let lp50 = pw6_srgb_to_lin(p50)
+            let lp90 = pw6_srgb_to_lin(p90)
+            let lp95 = pw6_srgb_to_lin(p95)
+            let lp98 = pw6_srgb_to_lin(p98)
+            let lm99 = pw6_srgb_to_lin(m99)
+            let mid_l = 0.45 * lp50 + 0.55 * mean_l
+            let ev_mid = std.f64.log2(0.135 / std.f64.max(mid_l, 0.004)) * 0.70
+            let ev_hi_cap = std.f64.min(
+                std.f64.log2(0.80 / std.f64.max(lm99, 0.008)),
+                std.f64.log2(0.58 / std.f64.max(lp95, 0.008)),
+            )
+            let high_key = develop.smoothstep_f64(0.55, 0.78, p25) * (1.0 - develop.smoothstep_f64(0.01, 0.12, clip_f))
+            let low_key = develop.smoothstep_f64(0.30, 0.65, dark_f) * develop.smoothstep_f64(0.45, 0.78, m99)
+            let ev0 = if ev_mid >= 0.0 {
+                let ev_up = std.f64.min(ev_mid, std.f64.max(0.0, ev_hi_cap)) * (1.0 - 0.65 * low_key)
+                let ev_dn = std.f64.min(0.0, std.f64.log2(0.50 / std.f64.max(lp95, 0.01))) * develop.smoothstep_f64(0.01, 0.08, clip_f)
+                if ev_dn < -0.05 { ev_dn } else { ev_up }
+            } else {
+                let ev_cl = std.f64.min(0.0, std.f64.log2(0.48 / std.f64.max(lp95, 0.01))) * develop.smoothstep_f64(0.005, 0.06, clip_f)
+                std.f64.min(ev_mid, ev_cl) * (1.0 - 0.85 * high_key)
+            }
+            let ev_db = if std.f64.abs(ev0) <= 0.10 { 0.0 } else if ev0 > 0.0 { ev0 - 0.08 } else { ev0 + 0.08 }
+            let ev_c = std.f64.floor(geom.clamp_f64(ev_db, -2.0, 2.0) * 100.0 + 0.5) / 100.0
+            let gain = std.f64.pow(2.0, ev_c)
+            let sp01 = develop.srgb_encode_ext(pw6_clamp01_f64(pw6_srgb_to_lin(p01) * gain))
+            let sp10 = develop.srgb_encode_ext(pw6_clamp01_f64(pw6_srgb_to_lin(p10) * gain))
+            let sp90 = develop.srgb_encode_ext(pw6_clamp01_f64(lp90 * gain))
+            let sm99 = develop.srgb_encode_ext(pw6_clamp01_f64(lm99 * gain))
+            // Uniform high-key backdrops have a narrow p90-p10 span; avoid boosting contrast into clipping.
+            let c_damp = (1.0 - high_key) * (1.0 - 0.7 * low_key)
+            let c_raw = 0.55 - (sp90 - sp10)
+            let c_eff = if std.f64.abs(c_raw) < 0.08 { 0.0 } else { c_raw }
+            let con = std.f64.floor(geom.clamp_f64(c_eff * 50.0 * c_damp, -15.0, 20.0) + 0.5)
+            let hi_hot = std.f64.max(0.0, lp98 * gain - 0.62) + clip_f * 2.5
+            let hi = std.f64.floor(geom.clamp_f64(-hi_hot * 55.0 * (1.0 - 0.6 * high_key), -55.0, 0.0) + 0.5)
+            let sh_need = geom.clamp_f64(0.14 - sp10, 0.0, 0.14)
+            let sh = std.f64.floor(geom.clamp_f64(sh_need * 180.0 * (1.0 - 0.8 * low_key), 0.0, 25.0) + 0.5)
+            let w_diff = 0.88 - sm99
+            let w_eff = if std.f64.abs(w_diff) < 0.05 { 0.0 } else { w_diff }
+            let wh0 = std.f64.floor(geom.clamp_f64(w_eff * 120.0, -30.0, 25.0) + 0.5)
+            let wh = if clip_f > 0.03 { std.f64.min(wh0, std.f64.floor(geom.clamp_f64(-clip_f * 180.0, -30.0, 0.0) + 0.5)) } else { wh0 }
+            let b_diff = 0.04 - sp01
+            let b_eff = if std.f64.abs(b_diff) < 0.03 { 0.0 } else { b_diff }
+            let bl = std.f64.floor(geom.clamp_f64(b_eff * 140.0 * (1.0 - 0.85 * high_key), -20.0, 10.0) + 0.5)
+            (ev_c, con, hi, sh, wh, bl)
+        }
+        jb.push_str("\"exposure\":"); doc.push_json_f64(mut jb, ev_r)
+        jb.push_str(",\"contrast\":"); doc.push_json_f64(mut jb, contrast)
+        jb.push_str(",\"highlights\":"); doc.push_json_f64(mut jb, highlights)
+        jb.push_str(",\"shadows\":"); doc.push_json_f64(mut jb, shadows)
+        jb.push_str(",\"whites\":"); doc.push_json_f64(mut jb, whites)
+        jb.push_str(",\"blacks\":"); doc.push_json_f64(mut jb, blacks)
+        first = false
+    }
+    if (mask & worker_proto.W6_AUTO_WB) != 0u32 {
+        let (wr, wg, wb) = if !req.points.is_empty() {
+            let px = pw6_clamp01_f64(req.points[0u64][0u64].to_f64())
+            let py = pw6_clamp01_f64(req.points[0u64][1u64].to_f64())
+            let cx = std.f64.floor(px * (out.w - 1u32).to_f64() + 0.5).to_i64()
+            let cy = std.f64.floor(py * (out.h - 1u32).to_f64() + 0.5).to_i64()
+            let sr = 0.0; let sg = 0.0; let sb = 0.0; let c = 0u64
+            let yy = if cy - 2i64 < 0i64 { 0i64 } else { cy - 2i64 }
+            while yy <= cy + 2i64 && yy < out.h.to_i64() {
+                let xx = if cx - 2i64 < 0i64 { 0i64 } else { cx - 2i64 }
+                while xx <= cx + 2i64 && xx < out.w.to_i64() {
+                    let o = (yy.to_u64() * out.w.to_u64() + xx.to_u64()) * 4u64
+                    sr += pw6_srgb_to_lin(rv[o].to_f64())
+                    sg += pw6_srgb_to_lin(rv[o + 1u64].to_f64())
+                    sb += pw6_srgb_to_lin(rv[o + 2u64].to_f64())
+                    c += 1u64; xx += 1i64
+                }
+                yy += 1i64
+            }
+            let inv = if c == 0u64 { 1.0 } else { 1.0 / c.to_f64() }
+            (sr * inv, sg * inv, sb * inv)
+        } else if mcnt > 0u64 {
+            (mr / mcnt.to_f64(), mg / mcnt.to_f64(), mb / mcnt.to_f64())
+        } else {
+            let inv = if n == 0u64 { 1.0 } else { 1.0 / n.to_f64() }
+            (r_sum * inv, g_sum * inv, b_sum * inv)
+        }
+        let gr = std.f64.max(wr, 1.0e-4)
+        let gg = std.f64.max(wg, 1.0e-4)
+        let gb = std.f64.max(wb, 1.0e-4)
+        // Positive log2(b/r) means image is too cool -> raise temp_k to warm it.
+        let br_shift = std.f64.log2(gb / gr)
+        let gm_shift = std.f64.log2(gg / std.f64.sqrt(gr * gb))
+        let base_k = if cur_s.is_raw { if cur_s.temp >= 2000.0f32 { cur_s.temp.to_f64() } else { 5500.0 } } else { 0.0 }
+        let temp_out = if cur_s.is_raw {
+            std.f64.floor(geom.clamp_f64(base_k * std.f64.pow(1.35, br_shift), 2000.0, 50000.0) + 0.5)
+        } else {
+            std.f64.floor(geom.clamp_f64(br_shift * 35.0, -100.0, 100.0) + 0.5)
+        }
+        let tint_out = std.f64.floor(geom.clamp_f64(gm_shift * 45.0, -100.0, 100.0) + 0.5)
+        if !first { jb.push_byte(',') }
+        jb.push_str("\"temp\":"); doc.push_json_f64(mut jb, temp_out)
+        jb.push_str(",\"tint\":"); doc.push_json_f64(mut jb, tint_out)
+        first = false
+    }
+    if (mask & worker_proto.W6_AUTO_PRESENCE) != 0u32 {
+        let mean_sat = if n == 0u64 { 0.0 } else { sat_sum / n.to_f64() }
+        let vib = std.f64.floor(geom.clamp_f64((0.30 - mean_sat) * 60.0, -10.0, 25.0) + 0.5)
+        if !first { jb.push_byte(',') }
+        jb.push_str("\"vibrance\":"); doc.push_json_f64(mut jb, vib)
+        first = false
+    }
+    if (mask & worker_proto.W6_AUTO_BW_MIX) != 0u32 {
+        let tot = std.f64.max(r_sum + g_sum + b_sum, 1.0e-6)
+        let dr = geom.clamp_f64((r_sum / tot - 0.333) * 90.0, -30.0, 30.0)
+        let dg = geom.clamp_f64((g_sum / tot - 0.333) * 90.0, -30.0, 30.0)
+        let db = geom.clamp_f64((b_sum / tot - 0.333) * 90.0, -30.0, 30.0)
+        let vals: [f64; 8] = [
+            std.f64.floor(dr + 0.5), std.f64.floor(0.5 * (dr + dg) + 0.5),
+            std.f64.floor(dg * 0.7 + 0.5), std.f64.floor(dg + 0.5),
+            std.f64.floor(0.5 * (dg + db) + 0.5), std.f64.floor(db - 10.0 + 0.5),
+            std.f64.floor(0.5 * (db + dr) + 0.5), std.f64.floor(dr * 0.5 + 0.5),
+        ]
+        if !first { jb.push_byte(',') }
+        jb.push_str("\"bw_mix\":[")
+        for i in 0u64..8u64 { if i > 0u64 { jb.push_byte(',') }; doc.push_json_f64(mut jb, vals[i]) }
+        jb.push_byte(']')
+    }
+    jb.push_str("},\"stats\":{\"p01\":"); doc.push_json_f64(mut jb, p01)
+    jb.push_str(",\"p10\":"); doc.push_json_f64(mut jb, p10)
+    jb.push_str(",\"p50\":"); doc.push_json_f64(mut jb, p50)
+    jb.push_str(",\"p90\":"); doc.push_json_f64(mut jb, p90)
+    jb.push_str(",\"p99\":"); doc.push_json_f64(mut jb, p99)
+    jb.push_str("}}")
+    pw6_emit_json(job_id, std.bytes.Bytes.into_str_lossy(move jb))
+}
+
+priv fn pw6_persp_mode(v: u8) -> doc.PerspectiveMode {
+    match v {
+        1u8 => .Auto,
+        2u8 => .Level,
+        3u8 => .Vertical,
+        4u8 => .Full,
+        5u8 => .Guided,
+        _ => .Off,
+    }
+}
+
+priv fn pw6_run_perspective(job_id: u32, req: worker_proto.W6DevelopImageReq, max_heap: u64) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let mode = pw6_persp_mode(req.persp_mode)
+    let guides: Vec<doc.GuideSeg> = Vec.with_capacity(req.guides.len())
+    for i in 0u64..req.guides.len() {
+        let g = req.guides[i]
+        guides.push(doc.GuideSeg { x0: g[0u64], y0: g[1u64], x1: g[2u64], y1: g[3u64] })
+    }
+    let (dist, _, _, _, _) = pw6_lens_from_wire(req.lens_corr, req.lens_radial_knots.view_of(), req.w, req.h)
+    let crop_in: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+    let crop_ang: f64 = 0.0
+    if !req.settings_json.is_empty() {
+        if doc.decode_develop_settings(req.settings_json) is .Ok(cs) {
+            crop_in = [cs.crop[0u64].to_f64(), cs.crop[1u64].to_f64(), cs.crop[2u64].to_f64(), cs.crop[3u64].to_f64()]
+            crop_ang = cs.crop_angle.to_f64()
+        }
+    }
+    let (ow, oh) = develop.orient_dims(std.num.max(req.w, 1u32), std.num.max(req.h, 1u32), req.orientation)
+    let sol = if mode is .Off {
+        develop.PerspectiveSolveResult {}
+    } else if mode is .Guided {
+        let ia = ow.to_f64() / std.f64.max(oh.to_f64(), 1.0)
+        develop.solve_guided_perspective(guides.view_of(), ia, req.focal_norm)
+    } else {
+        let (inp, cur_s) = match pw6_build_input(req, max_heap) {
+            .Ok(t) => t,
+            .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+        }
+        let ps = cur_s.clone()
+        ps.blur_enabled = false
+        ps.perspective = .Off
+        ps.stored_homography = .None
+        ps.geom_vert = 0.0f32; ps.geom_horiz = 0.0f32; ps.geom_rot = 0.0f32
+        ps.geom_aspect = 0.0f32; ps.geom_scale = 100.0f32; ps.geom_ox = 0.0f32; ps.geom_oy = 0.0f32
+        ps.crop = [0.0f32, 0.0f32, 1.0f32, 1.0f32]; ps.crop_angle = 0.0f32; ps.constrain_crop = false
+        let (lw, lh) = pw6_fit_dims(ow, oh, 1024u32)
+        let opts = pw6_build_opts(req, ps, lw, lh, false)
+        opts.output.color_space = .Srgb
+        let out = match pw6_run_cpu(inp, ps, opts, false, 0u32, 0u32) {
+            .Ok(o) => o,
+            .Err((st, code, msg)) => { pw_emit_err(job_id, st, code, msg); return worker_proto.BDW_STEP_ERR }
+        }
+        let n = out.w.to_u64() * out.h.to_u64()
+        let luma: Vec<f32> = Vec.with_capacity(n)
+        let rv = out.rgba.view_of()
+        for i in 0u64..n {
+            let o = i * 4u64
+            luma.push(pw6_sf32(0.2126f32 * rv[o] + 0.7152f32 * rv[o + 1u64] + 0.0722f32 * rv[o + 2u64]))
+        }
+        develop.solve_perspective_from_luma(mode, luma.view_of(), out.w, out.h, guides.view_of(), req.focal_norm)
+    }
+
+    let jb = std.bytes.Bytes.with_capacity(384u64)
+    jb.push_str("{\"mode\":"); doc.push_json_str(mut jb, mode.tag())
+    jb.push_str(",\"valid\":"); jb.push_str(if sol.valid { "true" } else { "false" })
+    jb.push_str(",\"degenerate\":"); jb.push_str(if sol.degenerate { "true" } else { "false" })
+    jb.push_str(",\"homography\":[")
+    for i in 0u64..9u64 {
+        if i > 0u64 { jb.push_byte(',') }
+        doc.push_json_f64(mut jb, pw6_sf64(sol.homography[i]))
+    }
+    jb.push_str("],\"roll_deg\":"); doc.push_json_f64(mut jb, pw6_sf64(sol.roll_deg))
+    jb.push_str(",\"pitch_deg\":"); doc.push_json_f64(mut jb, pw6_sf64(sol.pitch_deg))
+    jb.push_str(",\"yaw_deg\":"); doc.push_json_f64(mut jb, pw6_sf64(sol.yaw_deg))
+    jb.push_str(",\"vertical_count\":${sol.vertical_count},\"horizontal_count\":${sol.horizontal_count}")
+    if (req.flags & worker_proto.W6_DEV_FLAG_CONSTRAIN_CROP) != 0u32 && sol.valid && !sol.degenerate && req.w > 0u32 && req.h > 0u32 {
+        let cc = develop.constrain_crop_rect(crop_in, crop_ang, sol.homography, dist, req.w, req.h, req.orientation)
+        jb.push_str(",\"crop\":[")
+        for i in 0u64..4u64 { if i > 0u64 { jb.push_byte(',') }; doc.push_json_f64(mut jb, pw6_sf64(cc[i])) }
+        jb.push_byte(']')
+    }
+    jb.push_byte('}')
+    pw6_emit_json(job_id, std.bytes.Bytes.into_str_lossy(move jb))
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch helper for `PhotoWorker`
+// ---------------------------------------------------------------------------
+
+priv enum Pw6Job {
+    Develop(worker_proto.W6DevelopImageReq)
+    Demosaic(worker_proto.PhotoDemosaicReq)
+    Histogram(worker_proto.W6DevelopImageReq)
+    Sample(worker_proto.W6DevelopImageReq)
+    Auto(worker_proto.W6DevelopImageReq)
+    Perspective(worker_proto.W6DevelopImageReq)
+    IccProfile(worker_proto.W6BlobReq)
+}
+
+priv fn pw6_decode_job(op: u32, payload: [u8]) -> Result<Pw6Job, str> {
+    if op == worker_proto.OP_PHOTO_DEMOSAIC {
+        let .Ok(r) = worker_proto.decode_photo_demosaic_req(payload) else { return .Err("malformed PhotoDemosaicReq") }
+        return .Ok(.Demosaic(move r))
+    }
+    if op == worker_proto.OP_PHOTO_ICC_PROFILE {
+        let .Ok(r) = worker_proto.decode_w6_blob_req(payload) else { return .Err("malformed W6BlobReq") }
+        return .Ok(.IccProfile(move r))
+    }
+    let .Ok(r) = worker_proto.decode_w6_develop_req(payload) else { return .Err("malformed W6DevelopImageReq") }
+    if op == worker_proto.OP_PHOTO_DEVELOP { .Ok(.Develop(move r)) }
+    else if op == worker_proto.OP_PHOTO_DEVELOP_HISTOGRAM { .Ok(.Histogram(move r)) }
+    else if op == worker_proto.OP_PHOTO_DEVELOP_SAMPLE { .Ok(.Sample(move r)) }
+    else if op == worker_proto.OP_PHOTO_DEVELOP_AUTO { .Ok(.Auto(move r)) }
+    else if op == worker_proto.OP_PHOTO_DEVELOP_PERSPECTIVE { .Ok(.Perspective(move r)) }
+    else { .Err("unsupported W6 photo op") }
+}
+
+priv fn pw6_run_job(job_id: u32, move job: Pw6Job, max_heap: u64) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    match move job {
+        .Develop(r) => pw6_run_develop(job_id, r, max_heap),
+        .Demosaic(r) => pw6_run_demosaic(job_id, r, max_heap),
+        .Histogram(r) => pw6_run_histogram(job_id, r, max_heap),
+        .Sample(r) => pw6_run_sample(job_id, r, max_heap),
+        .Auto(r) => pw6_run_auto(job_id, r, max_heap),
+        .Perspective(r) => pw6_run_perspective(job_id, r, max_heap),
+        .IccProfile(r) => pw6_run_icc_profile(job_id, r),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "worker_photo_core.w6 exact 16-bit develop, demosaic, histogram, sample, auto, and perspective" {
+    let bs = worker_proto.MemByteStore.new()
+    let sh = std.hot.box_new<PwTestSink>(PwTestSink {})
+    let wk = PhotoWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: 64u64 * 1024u64 * 1024u64 })
+
+    // 4x4 mid-gray RGBA u16 (value 32768 + 1 = 32769 to check >11-bit precision vs f16).
+    let px16 = std.bytes.Bytes.with_capacity(4u64 * 4u64 * 8u64)
+    for i in 0u64..16u64 {
+        let v = (20000u64 + i).to_u16()
+        px16.push_u16_le(v); px16.push_u16_le(v); px16.push_u16_le(v); px16.push_u16_le(65535u16)
+    }
+    let px16_v = std.bytes.Bytes.into_vec(move px16)
+
+    provide { worker_proto.MemByteStoreLayer(bs), PwTestSinkLayer(sh) } {
+        // 1. Exact 16-bit develop (identity vs +1 EV exposure).
+        let s0 = doc.DevelopSettings.for_rendered()
+        let .Ok(q0) = worker_proto.encode_w6_develop_req(worker_proto.W6DevelopImageReq {
+            entry: worker_proto.W6_DEV_ENTRY_RENDERED,
+            in_fmt: worker_proto.W6_DEV_IN_RGBA_U16,
+            out_fmt: worker_proto.W6_DEV_OUT_RGBA_U16,
+            w: 4u32, h: 4u32,
+            settings_json: doc.encode_develop_settings(s0),
+            inline_pixels: px16_v.clone(),
+        }) else { assert false; return }
+        assert wk.submit(1u32, worker_proto.OP_PHOTO_DEVELOP, 0u32, q0.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(1u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e1 = pw_test_take(sh)
+        let .Ok(r0) = worker_proto.decode_photo_develop_res(e1[0u64].payload.view_of()) else { assert false; return }
+        assert r0.w == 4u32 && r0.h == 4u32 && r0.inline_pixels.len() == 128u64
+        let u0 = std.bytes.load_u16_le(r0.inline_pixels.view_of(), 0u64)
+        let u1 = std.bytes.load_u16_le(r0.inline_pixels.view_of(), 8u64)
+        // Distinct 1-LSB 16-bit steps survive (f16 around 0.3 has step ~16 LSB!).
+        assert u1 > u0
+
+        let s1 = doc.DevelopSettings.for_rendered()
+        s1.exposure = 1.0f32
+        let .Ok(q1) = worker_proto.encode_w6_develop_req(worker_proto.W6DevelopImageReq {
+            entry: worker_proto.W6_DEV_ENTRY_RENDERED,
+            in_fmt: worker_proto.W6_DEV_IN_RGBA_U16,
+            out_fmt: worker_proto.W6_DEV_OUT_RGBA_U16,
+            w: 4u32, h: 4u32,
+            settings_json: doc.encode_develop_settings(s1),
+            inline_pixels: px16_v.clone(),
+        }) else { assert false; return }
+        assert wk.submit(2u32, worker_proto.OP_PHOTO_DEVELOP, 0u32, q1.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(2u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e2 = pw_test_take(sh)
+        let .Ok(r1) = worker_proto.decode_photo_develop_res(e2[0u64].payload.view_of()) else { assert false; return }
+        let u_hi = std.bytes.load_u16_le(r1.inline_pixels.view_of(), 0u64)
+        assert u_hi > u0 + 4000u16
+
+        // 2. Standalone demosaic (6x6 constant 0.5 CFA -> RGBA u16).
+        let cfa = std.bytes.Bytes.with_capacity(36u64 * 4u64)
+        for _ in 0u64..36u64 { cfa.push_u32_le(std.f32.to_bits(0.5f32)) }
+        let .Ok(dq) = worker_proto.encode_photo_demosaic_req(worker_proto.PhotoDemosaicReq {
+            in_fmt: worker_proto.W6_DEV_IN_CFA_F32, out_fmt: worker_proto.W6_DEV_OUT_RGBA_U16,
+            w: 6u32, h: 6u32, mode: "detail", inline_cfa: std.bytes.Bytes.into_vec(move cfa),
+        }) else { assert false; return }
+        assert wk.submit(3u32, worker_proto.OP_PHOTO_DEMOSAIC, 0u32, dq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(3u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e3 = pw_test_take(sh)
+        let .Ok(dr) = worker_proto.decode_photo_develop_res(e3[0u64].payload.view_of()) else { assert false; return }
+        assert dr.w == 6u32 && dr.h == 6u32 && dr.effective_demosaic == "detail"
+
+        // 3. Histogram, sample, auto, and guided perspective.
+        let .Ok(hq) = worker_proto.encode_w6_develop_req(worker_proto.W6DevelopImageReq {
+            entry: worker_proto.W6_DEV_ENTRY_RENDERED, in_fmt: worker_proto.W6_DEV_IN_RGBA_U16,
+            flags: worker_proto.W6_DEV_FLAG_INCLUDE_CLIPPING, w: 4u32, h: 4u32, bins: 64u32,
+            inline_pixels: px16_v.clone(),
+        }) else { assert false; return }
+        assert wk.submit(4u32, worker_proto.OP_PHOTO_DEVELOP_HISTOGRAM, 0u32, hq.view_of()) == 0u32
+        assert wk.step(4u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e4 = pw_test_take(sh)
+        let .Ok(hr) = worker_proto.decode_w6_json_res(e4[0u64].payload.view_of()) else { assert false; return }
+        assert hr.count == 64u32 && hr.json.contains("\"total_pixels\":16") && hr.json.contains("\"clipping\"")
+
+        let .Ok(sq) = worker_proto.encode_w6_develop_req(worker_proto.W6DevelopImageReq {
+            entry: worker_proto.W6_DEV_ENTRY_RENDERED, in_fmt: worker_proto.W6_DEV_IN_RGBA_U16,
+            w: 4u32, h: 4u32, points: [[0.5f32, 0.5f32]], inline_pixels: px16_v.clone(),
+        }) else { assert false; return }
+        assert wk.submit(5u32, worker_proto.OP_PHOTO_DEVELOP_SAMPLE, 0u32, sq.view_of()) == 0u32
+        assert wk.step(5u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e5 = pw_test_take(sh)
+        let .Ok(sr) = worker_proto.decode_w6_json_res(e5[0u64].payload.view_of()) else { assert false; return }
+        assert sr.count == 1u32 && sr.json.contains("\"hsl\":[")
+
+        let .Ok(aq) = worker_proto.encode_w6_develop_req(worker_proto.W6DevelopImageReq {
+            entry: worker_proto.W6_DEV_ENTRY_RENDERED, in_fmt: worker_proto.W6_DEV_IN_RGBA_U16,
+            w: 4u32, h: 4u32, auto_mask: worker_proto.W6_AUTO_TONE | worker_proto.W6_AUTO_WB | worker_proto.W6_AUTO_PRESENCE,
+            inline_pixels: px16_v,
+        }) else { assert false; return }
+        assert wk.submit(6u32, worker_proto.OP_PHOTO_DEVELOP_AUTO, 0u32, aq.view_of()) == 0u32
+        assert wk.step(6u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e6 = pw_test_take(sh)
+        let .Ok(ar) = worker_proto.decode_w6_json_res(e6[0u64].payload.view_of()) else { assert false; return }
+        assert ar.json.contains("\"exposure\":") && ar.json.contains("\"temp\":") && ar.json.contains("\"vibrance\":")
+
+        let .Ok(pq) = worker_proto.encode_w6_develop_req(worker_proto.W6DevelopImageReq {
+            w: 100u32, h: 100u32, persp_mode: 5u8,
+            flags: worker_proto.W6_DEV_FLAG_CONSTRAIN_CROP,
+            guides: [[0.25f32, 0.1f32, 0.2f32, 0.9f32], [0.75f32, 0.1f32, 0.8f32, 0.9f32]],
+        }) else { assert false; return }
+        assert wk.submit(7u32, worker_proto.OP_PHOTO_DEVELOP_PERSPECTIVE, 0u32, pq.view_of()) == 0u32
+        assert wk.step(7u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e7 = pw_test_take(sh)
+        let .Ok(pr) = worker_proto.decode_w6_json_res(e7[0u64].payload.view_of()) else { assert false; return }
+        assert pr.json.contains("\"mode\":\"guided\"") && pr.json.contains("\"homography\":[")
+
+        assert wk.active_jobs() == 0u64 && !wk.arena_has_leaks()
+    }
+    assert std.hot.try_box_drop<PwTestSink>(sh)
+    assert bs.close()
+}
+
+priv fn pw6_test_auto_ev(mut wk: PhotoWorker, sh: u64, jid: u32, move px: Vec<u8>) -> f64 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let .Ok(q) = worker_proto.encode_w6_develop_req(worker_proto.W6DevelopImageReq {
+        entry: worker_proto.W6_DEV_ENTRY_RENDERED, in_fmt: worker_proto.W6_DEV_IN_RGBA_U8,
+        w: 10u32, h: 10u32, auto_mask: worker_proto.W6_AUTO_TONE,
+        inline_pixels: move px,
+    }) else { return 999.0 }
+    if wk.submit(jid, worker_proto.OP_PHOTO_DEVELOP_AUTO, 0u32, q.view_of()) != 0u32 { return 999.0 }
+    if wk.step(jid, 40u32) != worker_proto.BDW_STEP_DONE { return 999.0 }
+    let evs = pw_test_take(sh)
+    if evs.is_empty() { return 999.0 }
+    let .Ok(ar) = worker_proto.decode_w6_json_res(evs[0u64].payload.view_of()) else { return 999.0 }
+    let .Ok(jd) = (try std.json.Doc.parse(ar.json)) else { return 999.0 }
+    let .Some(ap) = jd.root().get("applied") else { return 999.0 }
+    let .Some(evn) = ap.get("exposure") else { return 999.0 }
+    evn.as_f64() ?? 999.0
+}
+
+priv fn pw6_test_gray_10x10(n_lo: u64, v_lo: u8, n_mid: u64, v_mid: u8, v_hi: u8, alpha: u8) -> Vec<u8> {
+    let v = Vec.zeroed_u8(400u64)
+    for i in 0u64..100u64 {
+        let g = if i < n_lo { v_lo } else if i < n_mid { v_mid } else { v_hi }
+        let o = i * 4u64
+        v[o] = g; v[o + 1u64] = g; v[o + 2u64] = g; v[o + 3u64] = alpha
+    }
+    v
+}
+
+test "worker_photo_core.w6 auto tone respects headroom, key, deadband, and alpha" {
+    let bs = worker_proto.MemByteStore.new()
+    let sh = std.hot.box_new<PwTestSink>(PwTestSink {})
+    let wk = PhotoWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: 64u64 * 1024u64 * 1024u64 })
+    provide { worker_proto.MemByteStoreLayer(bs), PwTestSinkLayer(sh) } {
+        // Dark-median scene with bright highlights must not blow out.
+        let ev_ok = pw6_test_auto_ev(mut wk, sh, 10u32, pw6_test_gray_10x10(60u64, 48u8, 90u64, 140u8, 228u8, 255u8))
+        assert ev_ok >= -0.2 && ev_ok <= 0.25
+        // Genuinely underexposed scene lifts substantially.
+        let ev_dk = pw6_test_auto_ev(mut wk, sh, 11u32, pw6_test_gray_10x10(60u64, 24u8, 90u64, 60u8, 105u8, 255u8))
+        assert ev_dk >= 0.8 && ev_dk <= 2.0
+        // Overexposed clipped scene pulls down even with darker pixels present.
+        let ev_br = pw6_test_auto_ev(mut wk, sh, 12u32, pw6_test_gray_10x10(50u64, 90u8, 80u64, 210u8, 255u8, 255u8))
+        assert ev_br <= -0.35
+        // High-key unclipped studio backdrop barely moves.
+        let ev_hk = pw6_test_auto_ev(mut wk, sh, 13u32, pw6_test_gray_10x10(10u64, 120u8, 90u64, 210u8, 235u8, 255u8))
+        assert ev_hk >= -0.35 && ev_hk <= 0.15
+        // Fully transparent frame yields 0 EV.
+        let ev_tr = pw6_test_auto_ev(mut wk, sh, 14u32, pw6_test_gray_10x10(100u64, 10u8, 100u64, 10u8, 10u8, 0u8))
+        assert ev_tr == 0.0
+    }
+    assert std.hot.try_box_drop<PwTestSink>(sh)
+    assert bs.close()
+}

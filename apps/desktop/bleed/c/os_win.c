@@ -250,11 +250,13 @@ uint32_t bd_os_make_private(uint64_t source) {
 
 // Publish a sibling relative to the pinned directory, without re-resolving
 // the parent by name. SetFileInformationByHandle disallows relative roots.
-uint32_t bd_os_replace(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n) {
+// Returns 1 on success, 2 when !replace and destination exists
+// (STATUS_OBJECT_NAME_COLLISION), and 0 on any other error.
+static uint32_t bd_os_rename_impl(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n, BOOLEAN replace) {
     wchar_t *w = wide(leaf, n);
     if (!w) return 0;
     size_t len = wcslen(w);
-    if (len > 255 || wcspbrk(w, L"\\/:")) { free(w); return 0; }
+    if (len == 0 || len > 255 || wcspbrk(w, L"\\/:")) { free(w); return 0; }
     HANDLE file = ReOpenFile((HANDLE)(uintptr_t)source, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OPEN_REPARSE_POINT);
     if (file == INVALID_HANDLE_VALUE) { free(w); return 0; }
     typedef LONG (NTAPI *SetInfo)(HANDLE, void *, void *, ULONG, int);
@@ -262,18 +264,28 @@ uint32_t bd_os_replace(uint64_t root, uint64_t source, const uint8_t *leaf, size
     ULONG_PTR status[2] = {0, 0};
     size_t size = sizeof(FILE_RENAME_INFO) + len * sizeof(wchar_t);
     FILE_RENAME_INFO *info = calloc(1, size);
-    int ok = 0;
+    uint32_t rc = 0;
     if (info && set) {
-        info->ReplaceIfExists = TRUE;
+        info->ReplaceIfExists = replace ? TRUE : FALSE;
         info->RootDirectory = (HANDLE)(uintptr_t)root;
-        info->FileNameLength = (DWORD)len * 2;
-        memcpy(info->FileName, w, len * 2);
-        ok = set(file, status, info, (ULONG)size, 10) == 0;
+        info->FileNameLength = (DWORD)(len * sizeof(wchar_t));
+        memcpy(info->FileName, w, len * sizeof(wchar_t));
+        LONG nt = set(file, status, info, (ULONG)size, 10);
+        if (nt == 0) rc = 1;
+        else if (!replace && nt == (LONG)0xC0000035L) rc = 2;
     }
     free(info);
     free(w);
     CloseHandle(file);
-    return ok;
+    return rc;
+}
+
+uint32_t bd_os_replace(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n) {
+    return bd_os_rename_impl(root, source, leaf, n, TRUE) == 1 ? 1u : 0u;
+}
+
+uint32_t bd_os_rename_noreplace(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n) {
+    return bd_os_rename_impl(root, source, leaf, n, FALSE);
 }
 
 void bd_os_pump(void) {}

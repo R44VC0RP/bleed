@@ -156,7 +156,7 @@ try {
         $cliDist = Join-Path $cli 'dist'
         foreach ($sub in 'css','host','wasm','fonts') { New-Item -ItemType Directory -Force -Path (Join-Path $cliDist $sub) | Out-Null }
         $reqDist = @(
-            'css\tokens.css', 'css\app.css', 'css\photo.css', 'css\vector.css', 'host\bd-boot.js',
+            'css\tokens.css', 'css\app.css', 'css\photo.css', 'css\vector.css', 'css\develop.css', 'css\library.css', 'host\bd-boot.js',
             'wasm\manifest.json', 'wasm\photo-worker.wasm', 'wasm\raw.wasm',
             'wasm\codecs.wasm', 'wasm\catalog.wasm', 'wasm\vector-worker.wasm', 'wasm\ml.wasm'
         )
