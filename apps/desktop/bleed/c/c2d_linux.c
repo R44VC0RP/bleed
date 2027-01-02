@@ -753,9 +753,42 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
     return 12u;
 }
 
+static int app_font_count(FcConfig *cfg) {
+    FcFontSet *fs = cfg ? FcConfigGetFonts(cfg, FcSetApplication) : NULL;
+    return fs ? fs->nfont : 0;
+}
+
+// Downloaded fonts often carry another family name inside the file ("Martian
+// Mono SemiExpanded" for "Martian Mono"). Adds `alias` as one more family name
+// to the app fonts from index `first` on. Call with g_fc_mu held.
+static void add_family_alias(FcConfig *cfg, int first, const uint8_t *alias, size_t alias_len) {
+    if (!alias || alias_len == 0 || alias_len >= 256 || memchr(alias, ',', alias_len)) return;
+    char name[256];
+    memcpy(name, alias, alias_len);
+    name[alias_len] = '\0';
+    FcFontSet *fs = FcConfigGetFonts(cfg, FcSetApplication);
+    if (!fs) return;
+    for (int i = first; i < fs->nfont; i++) {
+        FcPattern *pat = fs->fonts[i];
+        FcChar8 *fam = NULL;
+        int k = 0, known = 0;
+        while (FcPatternGetString(pat, FC_FAMILY, k, &fam) == FcResultMatch) {
+            if (FcStrCmpIgnoreCase(fam, (const FcChar8 *)name) == 0) { known = 1; break; }
+            k++;
+        }
+        if (known) continue;
+        // Family languages pair up with family names by index.
+        FcChar8 *lang = NULL;
+        int l = 0;
+        while (FcPatternGetString(pat, FC_FAMILYLANG, l, &lang) == FcResultMatch) l++;
+        if (FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)name) && l == k) {
+            FcPatternAddString(pat, FC_FAMILYLANG, (const FcChar8 *)"en");
+        }
+    }
+}
+
 uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len,
                                     const uint8_t *data, size_t data_len) {
-    (void)alias; (void)alias_len;
     if (!data || data_len < 4) return 0u;
     // Fontconfig opens the font again when shaping. Keep an anonymous backing
     // file alive for the process, without leaving font data on disk.
@@ -772,8 +805,10 @@ uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len,
     snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
     pthread_mutex_lock(&g_fc_mu);
     FcConfig *cfg = FcConfigGetCurrent();
+    int first = app_font_count(cfg);
     FcBool ok = cfg ? FcConfigAppFontAddFile(cfg, (const FcChar8 *)path) : FcFalse;
     if (ok) {
+        add_family_alias(cfg, first, alias, alias_len);
         uint32_t gen = atomic_fetch_add_explicit(&g_fc_gen, 1u, memory_order_release) + 1u;
         sync_font_map(gen);
     } else {
@@ -785,15 +820,16 @@ uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len,
 
 uint32_t bd_c2d_register_font_file(const uint8_t *alias, size_t alias_len,
                                    const uint8_t *path, size_t path_len) {
-    (void)alias; (void)alias_len;
     if (!path || path_len == 0 || path_len >= 4096) return 0u;
     char cpath[4096];
     memcpy(cpath, path, path_len);
     cpath[path_len] = '\0';
     pthread_mutex_lock(&g_fc_mu);
     FcConfig *cfg = FcConfigGetCurrent();
+    int first = app_font_count(cfg);
     FcBool ok = cfg ? FcConfigAppFontAddFile(cfg, (const FcChar8 *)cpath) : FcFalse;
     if (ok) {
+        add_family_alias(cfg, first, alias, alias_len);
         uint32_t gen = atomic_fetch_add_explicit(&g_fc_gen, 1u, memory_order_release) + 1u;
         sync_font_map(gen);
     }

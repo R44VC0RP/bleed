@@ -38,12 +38,24 @@ constexpr double kPi = 3.14159265358979323846;
 std::mutex g_mu;
 ComPtr<ID2D1Factory> g_d2d;
 ComPtr<IDWriteFactory5> g_dw5;
+ComPtr<IDWriteFactory6> g_dw6;
 ComPtr<IDWriteFactory> g_dw;
 ComPtr<IWICImagingFactory> g_wic;
 ComPtr<IDWriteInMemoryFontFileLoader> g_mem_loader;
 ComPtr<IDWriteFontSetBuilder1> g_font_set_builder;
 ComPtr<IDWriteFontCollection1> g_custom_fonts;
 ComPtr<IDWriteFontCollection> g_sys_fonts;
+
+// DirectWrite files many variable fonts under another family name ("Inter
+// Variable Text" for "Inter Variable"). Each alias keeps its own collection of
+// the files registered under it.
+struct AliasFonts {
+    std::wstring alias;
+    std::wstring family;
+    ComPtr<IDWriteFontSetBuilder1> builder;
+    ComPtr<IDWriteFontCollection> col;
+};
+std::vector<AliasFonts> g_alias_fonts;
 uint32_t g_font_key_seq = 0;
 std::atomic<uint32_t> g_font_gen{1u};
 std::atomic<bool> g_factories_ready{false};
@@ -66,6 +78,7 @@ bool ensure_dwrite_locked() {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                        reinterpret_cast<IUnknown **>(g_dw.GetAddressOf())))) return false;
         (void)g_dw.As(&g_dw5);
+        (void)g_dw.As(&g_dw6);
         if (g_dw5 && SUCCEEDED(g_dw5->CreateInMemoryFontFileLoader(&g_mem_loader))) {
             (void)g_dw5->RegisterFontFileLoader(g_mem_loader.Get());
             (void)g_dw5->CreateFontSetBuilder(&g_font_set_builder);
@@ -417,6 +430,12 @@ ComPtr<IDWriteTextFormat> make_text_format(const std::string &families, float si
             if (g_custom_fonts && SUCCEEDED(g_custom_fonts->FindFamilyName(wf.c_str(), &idx, &exists)) && exists) {
                 chosen = wf; chosen_col = g_custom_fonts.Get(); break;
             }
+            for (const AliasFonts &af : g_alias_fonts) {
+                if (af.col && CompareStringOrdinal(af.alias.c_str(), -1, wf.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                    chosen = af.family; chosen_col = af.col.Get(); break;
+                }
+            }
+            if (chosen_col) break;
         }
         if (sys_col && SUCCEEDED(sys_col->FindFamilyName(wf.c_str(), &idx, &exists)) && exists) {
             chosen = wf; chosen_col = nullptr; break;
@@ -867,8 +886,45 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len, float size_
     return 12u;
 }
 
+// Adds `ff` to the collection kept for `alias`. Call with g_mu held.
+static void add_alias_font(const uint8_t *alias, size_t alias_len, IDWriteFontFile *ff) {
+    std::wstring wa = utf8_to_wide(alias, alias_len);
+    if (wa.empty()) return;
+    auto it = std::find_if(g_alias_fonts.begin(), g_alias_fonts.end(), [&](const AliasFonts &af) {
+        return CompareStringOrdinal(af.alias.c_str(), -1, wa.c_str(), -1, TRUE) == CSTR_EQUAL;
+    });
+    if (it == g_alias_fonts.end()) {
+        AliasFonts af;
+        af.alias = wa;
+        if (FAILED(g_dw5->CreateFontSetBuilder(&af.builder))) return;
+        g_alias_fonts.push_back(std::move(af));
+        it = g_alias_fonts.end() - 1;
+    }
+    ComPtr<IDWriteFontSet> fs;
+    if (FAILED(it->builder->AddFontFile(ff)) || FAILED(it->builder->CreateFontSet(&fs))) return;
+    ComPtr<IDWriteFontCollection> col;
+    ComPtr<IDWriteFontCollection2> col2;
+    // The typographic model keeps every instance of a variable font in one family.
+    if (g_dw6 && SUCCEEDED(g_dw6->CreateFontCollectionFromFontSet(fs.Get(), DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &col2))) {
+        col = col2;
+    } else {
+        ComPtr<IDWriteFontCollection1> col1;
+        if (FAILED(g_dw5->CreateFontCollectionFromFontSet(fs.Get(), &col1))) return;
+        col = col1;
+    }
+    ComPtr<IDWriteFontFamily> fam;
+    ComPtr<IDWriteLocalizedStrings> names;
+    UINT32 len = 0;
+    if (col->GetFontFamilyCount() == 0 || FAILED(col->GetFontFamily(0, &fam)) ||
+        FAILED(fam->GetFamilyNames(&names)) || FAILED(names->GetStringLength(0, &len)) || len == 0) return;
+    std::wstring ws(len + 1, L'\0');
+    if (FAILED(names->GetString(0, ws.data(), len + 1))) return;
+    ws.resize(len);
+    it->family = ws;
+    it->col = col;
+}
+
 uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len, const uint8_t *data, size_t data_len) {
-    (void)alias; (void)alias_len;
     if (!data || data_len < 4 || !ensure_dwrite()) return 0u;
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_dw5 || !g_mem_loader || !g_font_set_builder) return 0u;
@@ -881,12 +937,12 @@ uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len, cons
     if (FAILED(g_font_set_builder->CreateFontSet(&fs))) return 0u;
     g_custom_fonts.Reset();
     bool ok = SUCCEEDED(g_dw5->CreateFontCollectionFromFontSet(fs.Get(), &g_custom_fonts));
+    if (ok) add_alias_font(alias, alias_len, ff.Get());
     g_font_gen.fetch_add(1u, std::memory_order_release);
     return ok ? 1u : 0u;
 }
 
 uint32_t bd_c2d_register_font_file(const uint8_t *alias, size_t alias_len, const uint8_t *path, size_t path_len) {
-    (void)alias; (void)alias_len;
     if (!path || path_len == 0 || !ensure_dwrite()) return 0u;
     std::wstring wp = utf8_to_wide(path, path_len);
     if (wp.empty()) return 0u;
@@ -900,6 +956,7 @@ uint32_t bd_c2d_register_font_file(const uint8_t *alias, size_t alias_len, const
     if (FAILED(g_font_set_builder->CreateFontSet(&fs))) return 0u;
     g_custom_fonts.Reset();
     bool ok = SUCCEEDED(g_dw5->CreateFontCollectionFromFontSet(fs.Get(), &g_custom_fonts));
+    if (ok) add_alias_font(alias, alias_len, ff.Get());
     g_font_gen.fetch_add(1u, std::memory_order_release);
     return ok ? 1u : 0u;
 }
